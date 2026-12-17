@@ -1,4 +1,4 @@
-//! Side-by-side comparison of two or more `assay` JSON receipts (e.g. `baseline.json` vs
+//! Side-by-side comparison of two or more `clink` JSON receipts (e.g. `baseline.json` vs
 //! `mtp.json` vs `dflash2.json`), reporting exact `tok/s` speedup, speculative `alpha`,
 //! TTFT/ITL deltas, and quality pass deltas with parity & thermal throttle warnings.
 
@@ -8,7 +8,7 @@ use std::path::Path;
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
-use crate::models::AssayReport;
+use crate::models::ClinkReport;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct MetricDiff {
@@ -36,15 +36,15 @@ pub struct MultiComparisonReport {
     pub comparisons: Vec<ComparisonReport>,
 }
 
-pub fn load_report(path: &Path) -> Result<AssayReport> {
+pub fn load_report(path: &Path) -> Result<ClinkReport> {
     let text = fs::read_to_string(path)
         .with_context(|| format!("failed to read report {}", path.display()))?;
-    let report: AssayReport = serde_json::from_str(&text)
-        .with_context(|| format!("failed to parse Assay JSON {}", path.display()))?;
+    let report: ClinkReport = serde_json::from_str(&text)
+        .with_context(|| format!("failed to parse Clink JSON {}", path.display()))?;
     Ok(report)
 }
 
-pub fn compare_many(labeled: &[(String, AssayReport)]) -> Result<MultiComparisonReport> {
+pub fn compare_many(labeled: &[(String, ClinkReport)]) -> Result<MultiComparisonReport> {
     if labeled.len() < 2 {
         bail!("compare requires at least 2 reports (baseline and >= 1 candidate)");
     }
@@ -62,7 +62,7 @@ pub fn compare_many(labeled: &[(String, AssayReport)]) -> Result<MultiComparison
     })
 }
 
-pub fn compare_reports(base: &AssayReport, cand: &AssayReport) -> ComparisonReport {
+pub fn compare_reports(base: &ClinkReport, cand: &ClinkReport) -> ComparisonReport {
     let mut warnings = Vec::new();
     let mut diffs = Vec::new();
 
@@ -455,7 +455,7 @@ pub fn format_multi_comparison_table(multi: &MultiComparisonReport) -> String {
     if multi.comparisons.len() == 1 {
         let c = &multi.comparisons[0];
         let mut out = format!(
-            "ASSAY COMPARE: {} (baseline) vs {}\n\n",
+            "CLINK COMPARE: {} (baseline) vs {}\n\n",
             c.baseline_label, c.candidate_label
         );
         out.push_str(&format_comparison_table(c));
@@ -463,7 +463,7 @@ pub fn format_multi_comparison_table(multi: &MultiComparisonReport) -> String {
     }
 
     let mut out = format!(
-        "ASSAY MULTI-RECEIPT COMPARE (baseline: {})\n",
+        "CLINK MULTI-RECEIPT COMPARE (baseline: {})\n",
         multi.baseline_label
     );
     out.push_str(&"=".repeat(90));
@@ -489,13 +489,13 @@ mod tests {
     };
     use chrono::Utc;
 
-    fn make_receipt(model: &str, c1_tok_s: f64, alpha: f64, itl_p95: f64, math_pass: f64) -> AssayReport {
-        AssayReport {
+    fn make_receipt(model: &str, c1_tok_s: f64, alpha: f64, itl_p95: f64, math_pass: f64) -> ClinkReport {
+        ClinkReport {
             tool: TOOL_NAME.into(),
             provenance: Provenance {
                 tool: TOOL_NAME.into(),
                 schema_version: REPORT_SCHEMA_VERSION,
-                assay_version: "0.1.0".into(),
+                clink_version: "0.1.0".into(),
                 corpus_version: CORPUS_VERSION.into(),
                 run_nonce: 1,
                 started_at: Utc::now(),

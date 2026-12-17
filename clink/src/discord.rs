@@ -1,4 +1,4 @@
-//! Markdown & Discord-ready benchmark summary card exporter (`y` hotkey / `--markdown` / `assay discord`).
+//! Markdown & Discord-ready benchmark summary card exporter (`y` hotkey / `--markdown` / `clink discord`).
 
 use std::io::Write;
 use std::process::{Command, Stdio};
@@ -7,9 +7,9 @@ use anyhow::{Result, bail};
 use base64::Engine;
 
 use crate::cli::AggMode;
-use crate::models::{AssayReport, DecodeDomain};
+use crate::models::{ClinkReport, DecodeDomain};
 
-pub fn format_from_report(report: &AssayReport) -> String {
+pub fn format_from_report(report: &ClinkReport) -> String {
     let mut out = String::new();
     let model = report
         .provenance
@@ -19,7 +19,7 @@ pub fn format_from_report(report: &AssayReport) -> String {
         .unwrap_or("unknown");
     let agg_mode = report.provenance.config.agg_mode;
 
-    out.push_str(&format!("## ASSAY — superalloy Observatory  ·  `{model}`\n"));
+    out.push_str(&format!("## CLINK — superalloy Observatory  ·  `{model}`\n"));
 
     if let Some(gpu) = report
         .provenance
@@ -40,11 +40,11 @@ pub fn format_from_report(report: &AssayReport) -> String {
     }
 
     out.push_str(&format!(
-        "-# `{:?}` · seed `{}` · agg `{}` · tool `assay v{}`\n\n",
+        "-# `{:?}` · seed `{}` · agg `{}` · tool `clink v{}`\n\n",
         report.provenance.config.profile,
         report.provenance.config.seed,
         agg_mode.short_label(),
-        report.provenance.assay_version,
+        report.provenance.clink_version,
     ));
 
     // Headline stats line

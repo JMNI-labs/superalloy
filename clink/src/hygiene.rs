@@ -1,5 +1,5 @@
 //! Output hygiene scanning (U+FFFD corruption, leaked template tokens, repetition loops)
-//! AND host Apple Silicon benchmark hygiene checking (`assay hygiene`: background GPU/CPU load,
+//! AND host Apple Silicon benchmark hygiene checking (`clink hygiene`: background GPU/CPU load,
 //! unified memory pressure, and thermal throttling via `pmset -g therm` / `ioreg`).
 
 use std::path::Path;
@@ -232,7 +232,7 @@ pub fn format_host_hygiene_table(report: &HostHygieneReport) -> String {
     let mut out = String::new();
     let gib = 1024.0 * 1024.0 * 1024.0;
     out.push_str(&format!(
-        "ASSAY HOST HYGIENE  [{}]  host={}  {} ({}, {} GPU cores)\n",
+        "CLINK HOST HYGIENE  [{}]  host={}  {} ({}, {} GPU cores)\n",
         report.status,
         report.host,
         report.chip_name,

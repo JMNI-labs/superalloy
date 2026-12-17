@@ -1,4 +1,4 @@
-//! `superalloy-assay`: Materials-science precision benchmarking, API validation, and
+//! `superalloy-clink`: Materials-science precision benchmarking, API validation, and
 //! native Apple Silicon hardware telemetry observatory for `superalloy` (`forge` + `temper` + `lattice`).
 
 pub mod cli;

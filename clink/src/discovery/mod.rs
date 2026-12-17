@@ -372,7 +372,7 @@ fn servers_file_path(config_dir: Option<&Path>) -> Option<PathBuf> {
     if let Some(dir) = config_dir {
         return Some(dir.join("servers.txt"));
     }
-    std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config/assay/servers.txt"))
+    std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config/clink/servers.txt"))
 }
 
 pub fn load_saved_servers(config_dir: Option<&Path>) -> Vec<String> {

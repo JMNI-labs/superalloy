@@ -361,7 +361,7 @@ async fn run_prefix_cache_check(
             json!({"role": "system", "content": &shared_sys}),
             json!({"role": "user", "content": "Acknowledge receipt in five words."}),
             json!({"role": "assistant", "content": if obs1.full_text.is_empty() { "Acknowledged foundry telemetry receipt." } else { &obs1.full_text }}),
-            json!({"role": "user", "content": "Now quote the CANONICAL ASSAY CALIBRATION CODE from the system log."}),
+            json!({"role": "user", "content": "Now quote the CANONICAL CLINK CALIBRATION CODE from the system log."}),
         ],
         max_tokens: Some(32),
         temperature: None,

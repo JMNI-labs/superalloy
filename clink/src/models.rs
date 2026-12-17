@@ -6,8 +6,8 @@ use serde::{Deserialize, Serialize};
 use crate::cli::RunConfig;
 
 pub const REPORT_SCHEMA_VERSION: u32 = 1;
-pub const TOOL_NAME: &str = "assay";
-pub const CORPUS_VERSION: &str = "assay-corpus-v1";
+pub const TOOL_NAME: &str = "clink";
+pub const CORPUS_VERSION: &str = "clink-corpus-v1";
 
 /// `forge` `GET /metrics` (Prometheus exposition 0.0.4 or JSON fallback) point-in-time snapshot.
 /// Accepts both `superalloy_*` and legacy `helios_*` metric names.
@@ -544,7 +544,7 @@ impl HygieneReport {
     }
 }
 
-/// Host-level hardware & thermal readiness check (`assay hygiene`).
+/// Host-level hardware & thermal readiness check (`clink hygiene`).
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct HostHygieneReport {
@@ -932,7 +932,8 @@ pub struct Provenance {
     #[serde(default = "default_tool_name")]
     pub tool: String,
     pub schema_version: u32,
-    pub assay_version: String,
+    #[serde(alias = "assay_version")]
+    pub clink_version: String,
     pub corpus_version: String,
     #[serde(default)]
     pub run_nonce: u64,
@@ -1210,7 +1211,7 @@ pub struct SpeedBenchResult {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct AssayReport {
+pub struct ClinkReport {
     #[serde(default = "default_tool_name")]
     pub tool: String,
     pub provenance: Provenance,

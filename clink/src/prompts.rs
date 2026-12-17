@@ -48,7 +48,7 @@ pub fn build_cold_prefill_prompt(
     let mut rng = SmallRng::seed_from_u64(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ salt);
     let bust_token: u64 = rng.r#gen();
     let needle_code: u32 = rng.gen_range(100_000..999_999);
-    let needle = format!("ASSAY-{needle_code:06}");
+    let needle = format!("CLINK-{needle_code:06}");
 
     let blocks = block_count.max(1);
     let needle_pos = (blocks * 3) / 5;
@@ -61,7 +61,7 @@ pub fn build_cold_prefill_prompt(
     for i in 0..blocks {
         if i == needle_pos {
             out.push_str(&format!(
-                "CHECKPOINT ENTRY {i:06}: THE CANONICAL ASSAY CALIBRATION CODE IS {needle}. Record this exact token.\n"
+                "CHECKPOINT ENTRY {i:06}: THE CANONICAL CLINK CALIBRATION CODE IS {needle}. Record this exact token.\n"
             ));
         } else {
             let a = ADJECTIVES[rng.gen_range(0..ADJECTIVES.len())];
@@ -78,7 +78,7 @@ pub fn build_cold_prefill_prompt(
     }
 
     out.push_str(
-        "\n\nRecall the CANONICAL ASSAY CALIBRATION CODE from the telemetry archive above. Reply with ONLY that code (format ASSAY-XXXXXX).",
+        "\n\nRecall the CANONICAL CLINK CALIBRATION CODE from the telemetry archive above. Reply with ONLY that code (format CLINK-XXXXXX).",
     );
 
     ColdPrefillPrompt { text: out, needle }

@@ -22,7 +22,7 @@ use crate::client::{ChatRequest, ForgeClient, LiveCounters};
 use crate::discovery::{TelemetrySampler, read_hostname};
 use crate::hygiene;
 use crate::models::{
-    AssayReport, CORPUS_VERSION, ClusterTopology, DecodeCellResult, DeepContextDecodePoint,
+    ClinkReport, CORPUS_VERSION, ClusterTopology, DecodeCellResult, DeepContextDecodePoint,
     DiscoveredInstance, EvalProfileResult, ForgeMetrics, LiveSnapshot, MixedSuiteResult,
     ModelInfo, PrefillPointResult, PrefixCacheCheckResult, Provenance, REPORT_SCHEMA_VERSION,
     SmokeCheckResult, SpeedBenchCategoryCell, SpeedBenchResult, SpeedBenchThroughputCell,
@@ -48,7 +48,7 @@ pub enum SuiteEvent {
     SpeedBenchThroughputCell(SpeedBenchThroughputCell),
     SpeedBenchFinished(Box<SpeedBenchResult>),
     TopologySample(ClusterTopology),
-    Finished(Box<AssayReport>),
+    Finished(Box<ClinkReport>),
 }
 
 /// Executes the configured suites with pre-run host hygiene capture, explicit warm-up,
@@ -65,7 +65,7 @@ pub async fn run_all_suites(
     group: Option<String>,
     cancel: CancellationToken,
     emit: Arc<dyn Fn(SuiteEvent) + Send + Sync>,
-) -> AssayReport {
+) -> ClinkReport {
     let started_at = Utc::now();
     let run_nonce: u64 = rand::thread_rng().r#gen();
     let live_counters = Arc::new(LiveCounters::default());
@@ -410,12 +410,12 @@ pub async fn run_all_suites(
     let _ = live_handle.await;
     let telemetry = sampler.stop_and_summarize().await;
 
-    let report = AssayReport {
+    let report = ClinkReport {
         tool: TOOL_NAME.to_string(),
         provenance: Provenance {
             tool: TOOL_NAME.to_string(),
             schema_version: REPORT_SCHEMA_VERSION,
-            assay_version: env!("CARGO_PKG_VERSION").to_string(),
+            clink_version: env!("CARGO_PKG_VERSION").to_string(),
             corpus_version: CORPUS_VERSION.to_string(),
             run_nonce,
             started_at,

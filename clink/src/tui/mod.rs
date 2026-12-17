@@ -24,7 +24,7 @@ use crate::compare;
 use crate::discord;
 use crate::discovery::{DiscoveryOptions, discover_instances};
 use crate::models::{
-    AssayReport, ClusterTopology, DecodeCellResult, DeepContextDecodePoint, DiscoveredInstance,
+    ClinkReport, ClusterTopology, DecodeCellResult, DeepContextDecodePoint, DiscoveredInstance,
     EvalProfileResult, ForgeMetrics, LiveSnapshot, MixedSuiteResult, PrefillPointResult,
     PrefixCacheCheckResult, SmokeCheckResult, SpeedBenchResult, ToolEvalResult,
 };
@@ -94,7 +94,7 @@ pub struct InstanceViewState {
     pub speed_bench_result: Option<SpeedBenchResult>,
     pub live_topology: Option<ClusterTopology>,
     pub live_metrics: Option<ForgeMetrics>,
-    pub last_report: Option<AssayReport>,
+    pub last_report: Option<ClinkReport>,
     pub last_saved_path: Option<String>,
     pub logs: Vec<String>,
     pub live: Option<LiveSnapshot>,
@@ -143,7 +143,7 @@ pub struct App {
     pub views: HashMap<String, InstanceViewState>,
     pub running_url: Option<String>,
     pub active_cancel: Option<CancellationToken>,
-    pub baseline_report: Option<AssayReport>,
+    pub baseline_report: Option<ClinkReport>,
     pub modal_markdown: Option<String>,
     pub modal_scroll: u16,
     pub banner_note: String,
@@ -151,7 +151,7 @@ pub struct App {
 }
 
 impl App {
-    fn new(cli: Cli, baseline: Option<AssayReport>) -> Self {
+    fn new(cli: Cli, baseline: Option<ClinkReport>) -> Self {
         let profile = cli.profile;
         let agg_mode = cli.agg_mode;
         let thinking_mode = if cli.no_thinking {
@@ -221,7 +221,7 @@ pub async fn run_tui(cli: Cli, baseline_path: Option<PathBuf>) -> Result<()> {
 async fn run_event_loop(
     terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
     cli: Cli,
-    baseline: Option<AssayReport>,
+    baseline: Option<ClinkReport>,
 ) -> Result<()> {
     let mut app = App::new(cli.clone(), baseline);
     let (tx, mut rx) = mpsc::unbounded_channel::<BgMessage>();
@@ -483,7 +483,7 @@ fn handle_key(
                 && let Some(v) = app.views.get_mut(&inst.base_url)
                 && let Some(ref rep) = v.last_report
             {
-                let fname = format!("assay-report-{}.json", Utc::now().format("%Y%m%d-%H%M%S"));
+                let fname = format!("clink-report-{}.json", Utc::now().format("%Y%m%d-%H%M%S"));
                 if let Ok(json) = serde_json::to_string_pretty(rep)
                     && std::fs::write(&fname, json).is_ok()
                 {

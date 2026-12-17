@@ -5,13 +5,13 @@ use anyhow::{Result, bail};
 use clap::Parser;
 use tokio_util::sync::CancellationToken;
 
-use superalloy_assay::cli::{Cli, Command, RunConfig, SuiteKind};
-use superalloy_assay::compare;
-use superalloy_assay::discord;
-use superalloy_assay::discovery::{DiscoveryOptions, discover_instances, format_gpu_summary};
-use superalloy_assay::hygiene;
-use superalloy_assay::suites::{SuiteEvent, mixed, run_all_suites};
-use superalloy_assay::tui;
+use superalloy_clink::cli::{Cli, Command, RunConfig, SuiteKind};
+use superalloy_clink::compare;
+use superalloy_clink::discord;
+use superalloy_clink::discovery::{DiscoveryOptions, discover_instances, format_gpu_summary};
+use superalloy_clink::hygiene;
+use superalloy_clink::suites::{SuiteEvent, mixed, run_all_suites};
+use superalloy_clink::tui;
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -161,7 +161,7 @@ async fn cmd_run(cli: &Cli, suites: Vec<SuiteKind>) -> Result<()> {
 
     let cfg = RunConfig::from_cli(cli, suites);
     println!(
-        "ASSAY v{} | target={} | model={} | profile={:?} | seed={} | concurrencies={:?}",
+        "CLINK v{} | target={} | model={} | profile={:?} | seed={} | concurrencies={:?}",
         env!("CARGO_PKG_VERSION"),
         inst.base_url,
         inst.model.as_ref().map(|m| m.id.as_str()).unwrap_or("?"),

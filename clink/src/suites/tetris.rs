@@ -50,7 +50,7 @@ pub async fn run_tetris_suite(
 
     let saved_html_path = if has_html_doc && html.len() > 256 {
         let fname = format!(
-            "assay-tetris-{}.html",
+            "clink-tetris-{}.html",
             Utc::now().format("%Y%m%d-%H%M%S")
         );
         let path = PathBuf::from(&fname);

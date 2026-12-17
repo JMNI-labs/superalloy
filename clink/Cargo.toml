@@ -1,5 +1,5 @@
 [package]
-name = "superalloy-assay"
+name = "superalloy-clink"
 version = "0.1.0"
 edition = "2024"
 license = "Apache-2.0"
@@ -9,11 +9,11 @@ keywords = ["llm", "benchmark", "superalloy", "metal4", "tui", "telemetry"]
 categories = ["command-line-utilities", "development-tools::profiling"]
 
 [lib]
-name = "superalloy_assay"
+name = "superalloy_clink"
 path = "src/lib.rs"
 
 [[bin]]
-name = "assay"
+name = "clink"
 path = "src/main.rs"
 
 [dependencies]

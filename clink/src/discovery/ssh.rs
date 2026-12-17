@@ -33,7 +33,7 @@ pub fn sample_remote_macos_ssh(ssh_target: &str) -> Result<ClusterTopology, Stri
         "-o",
         "ControlPersist=60",
         "-o",
-        "ControlPath=/tmp/assay-ssh-%C",
+        "ControlPath=/tmp/clink-ssh-%C",
         ssh_target,
         REMOTE_MACOS_PROBE_CMD,
     ]);

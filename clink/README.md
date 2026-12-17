@@ -1,4 +1,4 @@
-# Assay (`superalloy-assay`)
+# Clink (`superalloy-clink`)
 
 **Materials-science precision benchmarking, API validation, and native Apple Silicon hardware telemetry observatory for `superalloy` (`forge` + `temper` + `lattice`).**
 
@@ -8,22 +8,22 @@ Ported from [`original-el8/astrolabe`](https://github.com/original-el8/astrolabe
 
 ```bash
 # Check host GPU/CPU load, unified memory pressure, and thermal throttling before timing
-assay hygiene
+clink hygiene
 
 # Discover running local `superalloy run` processes, mDNS gateways, SSH Macs, and `lattice` clusters
-assay discover
+clink discover
 
 # Launch interactive Ratatui observatory TUI
-assay
+clink
 
 # Run headless qualification suites against a `forge` endpoint
-assay --url http://127.0.0.1:8000 run --suites smoke,decode,prefill --json baseline.json --markdown baseline.md
+clink --url http://127.0.0.1:8000 run --suites smoke,decode,prefill --json baseline.json --markdown baseline.md
 
 # Run speculative & quality eval suites
-assay --url http://127.0.0.1:8000 run --suites speed-bench,evals,tool-eval --json candidate.json
+clink --url http://127.0.0.1:8000 run --suites speed-bench,evals,tool-eval --json candidate.json
 
 # Side-by-side A/B/C comparison (e.g., baseline vs MTP vs DFlash2)
-assay compare baseline.json mtp.json dflash2.json
+clink compare baseline.json mtp.json dflash2.json
 ```
 
 ## Architecture & Taxonomy

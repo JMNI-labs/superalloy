@@ -1,8 +1,8 @@
 //! End-to-end headless tests against an in-process Axum mock `forge` server:
-//! - Runs the `assay` binary (`--url <mock> run --suites smoke,decode,prefill --json <tmp> --markdown <md>`)
-//! - Verifies JSON schema (`tool: "assay"`), smoke checks (including UTF-8, `return_token_ids`,
+//! - Runs the `clink` binary (`--url <mock> run --suites smoke,decode,prefill --json <tmp> --markdown <md>`)
+//! - Verifies JSON schema (`tool: "clink"`), smoke checks (including UTF-8, `return_token_ids`,
 //!   `core_parameters`, error status), 4-domain decode with speculative `alpha`, and cold prefill
-//! - Verifies `assay compare` across 3 receipts (baseline vs MTP vs DFlash2)
+//! - Verifies `clink compare` across 3 receipts (baseline vs MTP vs DFlash2)
 
 use std::convert::Infallible;
 use std::sync::Arc;
@@ -18,7 +18,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use futures_util::stream;
 use serde_json::{Value, json};
-use superalloy_assay::models::AssayReport;
+use superalloy_clink::models::ClinkReport;
 use tokio::net::TcpListener;
 
 #[derive(Default)]
@@ -101,7 +101,7 @@ async fn count_tokens(Json(body): Json<Value>) -> Json<Value> {
 
 async fn chat_completions(State(st): State<Arc<MockForgeState>>, Json(body): Json<Value>) -> Response {
     let model = body["model"].as_str().unwrap_or("");
-    if model == "__assay_nonexistent_model_check__"
+    if model == "__clink_nonexistent_model_check__"
         || body["messages"].as_array().is_some_and(|a| a.is_empty())
     {
         return (
@@ -138,7 +138,7 @@ async fn chat_completions(State(st): State<Arc<MockForgeState>>, Json(body): Jso
     st.spec_accepted.fetch_add(25, Ordering::Relaxed);
     st.spec_steps.fetch_add(10, Ordering::Relaxed);
 
-    // Look for ASSAY-XXXXXX needle in prompt so needle recall succeeds
+    // Look for CLINK-XXXXXX needle in prompt so needle recall succeeds
     let all_prompt: String = body["messages"]
         .as_array()
         .into_iter()
@@ -147,7 +147,7 @@ async fn chat_completions(State(st): State<Arc<MockForgeState>>, Json(body): Jso
         .collect::<Vec<_>>()
         .join("\n");
     let needle = all_prompt
-        .find("ASSAY-")
+        .find("CLINK-")
         .and_then(|i| all_prompt.get(i..i + 12))
         .map(str::to_owned);
 
@@ -337,7 +337,7 @@ async fn responses_api() -> Response {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn headless_assay_run_and_multi_compare_against_mock_forge() {
+async fn headless_clink_run_and_multi_compare_against_mock_forge() {
     let state = Arc::new(MockForgeState::default());
     let app = Router::new()
         .route("/health", get(health))
@@ -359,7 +359,7 @@ async fn headless_assay_run_and_multi_compare_against_mock_forge() {
     let tmp = tempfile::tempdir().unwrap();
     let json_out = tmp.path().join("run1.json");
     let md_out = tmp.path().join("run1.md");
-    let bin = env!("CARGO_BIN_EXE_assay");
+    let bin = env!("CARGO_BIN_EXE_clink");
 
     let status = Command::new(bin)
         .args([
@@ -386,19 +386,19 @@ async fn headless_assay_run_and_multi_compare_against_mock_forge() {
         ])
         .output()
         .await
-        .expect("execute assay binary");
+        .expect("execute clink binary");
 
     assert!(
         status.status.success(),
-        "assay run failed:\nSTDOUT:\n{}\nSTDERR:\n{}",
+        "clink run failed:\nSTDOUT:\n{}\nSTDERR:\n{}",
         String::from_utf8_lossy(&status.stdout),
         String::from_utf8_lossy(&status.stderr)
     );
 
     let report_text = std::fs::read_to_string(&json_out).expect("read json output");
-    let report: AssayReport = serde_json::from_str(&report_text).expect("parse AssayReport");
-    assert_eq!(report.tool, "assay");
-    assert_eq!(report.provenance.tool, "assay");
+    let report: ClinkReport = serde_json::from_str(&report_text).expect("parse ClinkReport");
+    assert_eq!(report.tool, "clink");
+    assert_eq!(report.provenance.tool, "clink");
 
     let smoke = report.smoke.as_ref().expect("smoke result");
     assert!(
@@ -426,10 +426,10 @@ async fn headless_assay_run_and_multi_compare_against_mock_forge() {
     assert!(prefill.prefix_cache_check.as_ref().is_some_and(|p| p.ok && p.warm_reused_tokens > 0));
 
     let md = std::fs::read_to_string(&md_out).expect("read markdown");
-    assert!(md.contains("ASSAY — superalloy Observatory"));
+    assert!(md.contains("CLINK — superalloy Observatory"));
     assert!(md.contains("Alpha"));
 
-    // Verify `assay compare` CLI across 3 receipts (baseline, mtp, dflash2)
+    // Verify `clink compare` CLI across 3 receipts (baseline, mtp, dflash2)
     let mut r_mtp = report.clone();
     for c in &mut r_mtp.decode.as_mut().unwrap().cells {
         c.aggregate_tok_s *= 1.6;
@@ -454,7 +454,7 @@ async fn headless_assay_run_and_multi_compare_against_mock_forge() {
         ])
         .output()
         .await
-        .expect("run assay compare");
+        .expect("run clink compare");
     assert!(cmp_out.status.success());
     let cmp_stdout = String::from_utf8_lossy(&cmp_out.stdout);
     assert!(cmp_stdout.contains("mtp.json"));

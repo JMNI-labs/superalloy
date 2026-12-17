@@ -228,7 +228,7 @@ pub async fn run_smoke_suite(
         let ct_res = client
             .count_tokens(
                 &model.id,
-                &[json!({"role": "user", "content": "Measure exact token count for superalloy Assay."})],
+                &[json!({"role": "user", "content": "Measure exact token count for superalloy Clink."})],
             )
             .await;
         let ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -419,7 +419,7 @@ pub async fn run_smoke_suite(
             .raw_post_json(
                 "/v1/chat/completions",
                 json!({
-                    "model": "__assay_nonexistent_model_check__",
+                    "model": "__clink_nonexistent_model_check__",
                     "messages": [],
                     "max_tokens": 0
                 }),
@@ -479,7 +479,7 @@ pub async fn run_smoke_suite(
                         "role": "assistant",
                         "content": null,
                         "tool_calls": [{
-                            "id": "call_assay_1",
+                            "id": "call_clink_1",
                             "type": "function",
                             "function": {
                                 "name": "get_foundry_telemetry",
@@ -489,7 +489,7 @@ pub async fn run_smoke_suite(
                     }),
                     json!({
                         "role": "tool",
-                        "tool_call_id": "call_assay_1",
+                        "tool_call_id": "call_clink_1",
                         "content": "{\"site\":\"Kiln-Alpha\",\"temp_c\":1140.5,\"quench_bar\":4.2}"
                     }),
                 ],

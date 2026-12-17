@@ -63,7 +63,7 @@ fn render_header(frame: &mut Frame, app: &App, area: Rect) {
 
     let line = Line::from(vec![
         Span::styled(
-            " ASSAY — superalloy Observatory ",
+            " CLINK — superalloy Observatory ",
             Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
         ),
         Span::raw(" | "),
@@ -534,7 +534,7 @@ fn render_compare(frame: &mut Frame, app: &App, area: Rect) {
             compare::format_comparison_table(&diff)
         }
         (None, _) => {
-            "Launch with `assay tui --baseline baseline.json` to enable live A/B comparison.".into()
+            "Launch with `clink tui --baseline baseline.json` to enable live A/B comparison.".into()
         }
         (Some(_), None) => "Baseline loaded. Press `r` to run candidate suites and compare.".into(),
     };

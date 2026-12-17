@@ -75,7 +75,7 @@ pub fn parse_ps_for_forge_processes(
             exe_name,
             "superalloy" | "superalloy-cli" | "superalloy-forge" | "forge"
         ) || (exe_name.starts_with("superalloy")
-            && !exe_name.contains("assay"));
+            && !exe_name.contains("clink"));
         if !is_superalloy {
             continue;
         }
@@ -202,7 +202,7 @@ mod tests {
         let ps = "\
   101 /usr/local/bin/superalloy doctor --json
   202 /Users/jg/Code/superalloy/target/release/superalloy run model.safetensors --bind 0.0.0.0:8088
-  303 /Users/jg/Code/superalloy/assay/target/release/assay run
+  303 /Users/jg/Code/superalloy/clink/target/release/clink run
 ";
         let procs = parse_ps_for_forge_processes(ps, 999);
         assert_eq!(procs.len(), 1);

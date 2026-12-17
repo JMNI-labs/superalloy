@@ -5,9 +5,9 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Parser, Debug, Clone)]
 #[command(
-    name = "assay",
+    name = "clink",
     version,
-    about = "ASSAY — superalloy Materials-Science Benchmark & Apple Silicon Hardware Telemetry Observatory"
+    about = "CLINK — superalloy Materials-Science Benchmark & Apple Silicon Hardware Telemetry Observatory"
 )]
 pub struct Cli {
     /// Target `forge` server URL(s) (e.g. --url http://127.0.0.1:8000). Repeatable; auto-discovered if omitted.
@@ -30,7 +30,7 @@ pub struct Cli {
     #[arg(long, global = true)]
     pub lattice_config: Option<PathBuf>,
 
-    /// Optional Assay config directory (defaults to ~/.config/assay).
+    /// Optional Clink config directory (defaults to ~/.config/clink).
     #[arg(long, global = true)]
     pub config_dir: Option<PathBuf>,
 
@@ -219,9 +219,9 @@ pub enum Command {
         as_json: bool,
     },
 
-    /// Compare two or more saved Assay JSON reports side-by-side (e.g. baseline.json mtp.json dflash2.json).
+    /// Compare two or more saved Clink JSON reports side-by-side (e.g. baseline.json mtp.json dflash2.json).
     Compare {
-        /// Two or more Assay JSON report paths (first is baseline; each subsequent file is compared against baseline).
+        /// Two or more Clink JSON report paths (first is baseline; each subsequent file is compared against baseline).
         #[arg(required = true, num_args = 2..)]
         reports: Vec<PathBuf>,
         /// Output diff as JSON instead of formatted table.
@@ -241,10 +241,10 @@ pub enum Command {
         turns: usize,
     },
 
-    /// Format a saved Assay JSON report as a Discord / Markdown summary card (and optionally copy to clipboard).
+    /// Format a saved Clink JSON report as a Discord / Markdown summary card (and optionally copy to clipboard).
     #[command(alias = "markdown")]
     Discord {
-        /// Path to saved Assay JSON report.
+        /// Path to saved Clink JSON report.
         report: PathBuf,
         /// Copy the formatted summary directly to the system clipboard (`pbcopy` / OSC-52).
         #[arg(long, default_value_t = false)]
@@ -566,12 +566,12 @@ mod tests {
 
     #[test]
     fn default_mac_concurrencies_are_1_2_4_and_overridable() {
-        let cli = Cli::try_parse_from(["assay", "run", "--suites", "decode"]).unwrap();
+        let cli = Cli::try_parse_from(["clink", "run", "--suites", "decode"]).unwrap();
         let cfg = RunConfig::from_cli(&cli, vec![SuiteKind::Decode]);
         assert_eq!(cfg.concurrency_levels, vec![1, 2, 4]);
 
         let custom = Cli::try_parse_from([
-            "assay",
+            "clink",
             "--concurrencies",
             "1,2,4,8",
             "run",

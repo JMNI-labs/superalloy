@@ -82,7 +82,7 @@ pub fn generate_mixed_trace(
                     msgs.push(TraceMessage {
                         role: "user".into(),
                         content: if turn == turns_per_user - 1 {
-                            "State the CANONICAL ASSAY CALIBRATION CODE from the dossier, then summarize sensor drift in 80 words.".into()
+                            "State the CANONICAL CLINK CALIBRATION CODE from the dossier, then summarize sensor drift in 80 words.".into()
                         } else {
                             format!("Analyze sensor drift for interval {turn} in 120 words.")
                         },

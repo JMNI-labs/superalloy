@@ -137,7 +137,7 @@ pub async fn run_speed_bench_suite(
         }
         None => (
             builtin_speed_bench_prompts(cfg.seed),
-            "assay-builtin-speed-bench".into(),
+            "clink-builtin-speed-bench".into(),
         ),
     };
 
