@@ -26,6 +26,10 @@ pub enum BrokerRequest {
     Lookup {
         tokens: Vec<u32>,
         resident_consumed: u64,
+        #[serde(default)]
+        core_parameters: Vec<(String, f32)>,
+        #[serde(default)]
+        cache_salt: Option<String>,
     },
     Put {
         key: PrefixKey,

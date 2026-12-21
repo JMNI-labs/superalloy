@@ -1372,6 +1372,8 @@ fn parse_tool_kind(val: &Value) -> Result<i32, CrucibleError> {
             "call_block" => ToolParserKind::CallBlock,
             "atem" => ToolParserKind::Atem,
             "tml_json" => ToolParserKind::TmlJson,
+            "delimited_args_json" => ToolParserKind::DelimitedArgsJson,
+            "tagged_call_brace" => ToolParserKind::TaggedCallBrace,
             other => {
                 return Err(CrucibleError::Contract(format!(
                     "unknown ToolParserKind `{other}`"
@@ -1776,13 +1778,17 @@ fn parse_graph(obj: &serde_json::Map<String, Value>) -> Result<GraphContract, Cr
 
     let mut arg_bindings = parse_vec_opt(obj, "arg_bindings", parse_arg_binding)?;
     if arg_bindings.is_empty() {
-        if let Some(first_op) = obj
-            .get("ops")
-            .and_then(Value::as_array)
-            .and_then(|ops| ops.first())
-            .and_then(Value::as_object)
-        {
-            arg_bindings = parse_vec_opt(first_op, "bindings", parse_arg_binding)?;
+        if let Some(ops) = obj.get("ops").and_then(Value::as_array) {
+            for op in ops {
+                if let Some(op_obj) = op.as_object() {
+                    let op_bindings = parse_vec_opt(op_obj, "bindings", parse_arg_binding)?;
+                    for b in op_bindings {
+                        if !arg_bindings.contains(&b) {
+                            arg_bindings.push(b);
+                        }
+                    }
+                }
+            }
         }
     }
 

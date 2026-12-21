@@ -18,7 +18,7 @@ use superalloy_temper::HostStore;
 use tokio::sync::mpsc as tokio_mpsc;
 
 use crate::error::ForgeError;
-use crate::executor::{PipeliningContext, PoisonState, ProgramExecutor};
+use crate::executor::{PipeliningContext, PoisonState, ProgramExecutor, MAX_FRAME_STAGING_BYTES};
 use crate::frontend::{
     ChatTemplate, CompiledGrammar, MessageCut, NativeTokenizer, OutputStart, ParsedToolCall,
     StopConfig, StreamingOutputParser,
@@ -38,6 +38,8 @@ pub struct EngineConfig {
     pub policy: PolicyConfig,
     pub api_key: Option<String>,
     pub drain_timeout: Duration,
+    /// GPU fence completion timeout (M8; default 60 s for long prefills).
+    pub gpu_timeout: Duration,
     /// Optional primary serving alias advertised in `/v1/models` (canonical `model_id` remains accepted).
     pub served_model_name: Option<String>,
     /// Optional runtime draft-token cap (`Some(0)` disables speculation; `Some(k)` caps to `k`).
@@ -56,6 +58,9 @@ pub struct EngineConfig {
     pub prefix_cache_drain_on_shutdown: Option<Duration>,
     /// Optional shared prefix-cache pool address (`unix:PATH`, `HOST:PORT`, or `tls:HOST:PORT`).
     pub prefix_cache_pool: Option<String>,
+    /// Optional server-wide default overrides for contract-declared `core_parameters`
+    /// (validated against `ServingContract.core_parameters` at startup; overridden per request).
+    pub default_core_parameters: BTreeMap<String, f32>,
 }
 
 impl Default for EngineConfig {
@@ -65,6 +70,7 @@ impl Default for EngineConfig {
             policy: PolicyConfig::balanced(),
             api_key: None,
             drain_timeout: Duration::from_secs(5),
+            gpu_timeout: Duration::from_secs(60),
             served_model_name: None,
             mtp_draft_tokens: None,
             mtp_adaptive_verification: None,
@@ -74,9 +80,15 @@ impl Default for EngineConfig {
             prefix_cache_max_age: None,
             prefix_cache_drain_on_shutdown: None,
             prefix_cache_pool: None,
+            default_core_parameters: BTreeMap::new(),
         }
     }
 }
+
+/// Reserved staging headroom (1 MiB) below `MAX_FRAME_STAGING_BYTES` for non-image per-frame
+/// inputs (`frame_index`, `submission_sequence`, prompt tokens, page tables, grammar masks)
+/// so admitted vision requests can never overflow staging inside `executor.submit()`.
+const IMAGE_STAGING_HEADROOM_BYTES: usize = 1024 * 1024;
 
 /// Request submitted from an HTTP / SSE / WebSocket route into the P-core model worker.
 #[derive(Debug)]
@@ -87,6 +99,16 @@ pub struct InferenceRequest {
     pub max_output_tokens: usize,
     pub sampling: ResolvedSamplingRequest,
     pub core_parameters: Vec<(String, f32)>,
+    pub cache_salt: Option<String>,
+    pub skip_prefix_cache_write: bool,
+    pub thinking_token_budget: Option<usize>,
+    pub disable_tool_parsing: bool,
+    /// Optional registered tool names from the request's `tools` list for wire-format
+    /// tool-name normalization (exact > `#1291` doubled > `#1313` bare-recipient suffix).
+    pub registered_tool_names: Vec<String>,
+    /// Optional prompt-opened tool recipient name (for `RecipientHeaders` prompts ending
+    /// inside `<|start|>assistant to=<recipient><|message|>`).
+    pub initial_recipient: Option<String>,
     pub seed: u64,
     pub verbatim: bool,
     pub stops: StopConfig,
@@ -140,6 +162,7 @@ pub struct ModelInfo {
     pub sampling_defaults: DefaultSamplingParameters,
     pub frontend_contract: Option<FrontendContract>,
     pub core_parameters: Vec<CoreParameterSpec>,
+    pub default_core_parameters: BTreeMap<String, f32>,
 }
 
 impl ModelInfo {
@@ -184,6 +207,9 @@ struct ActiveStreamState {
     prompt_tokens: usize,
     cached_prompt_tokens: usize,
     completion_tokens: usize,
+    submitted_at: Instant,
+    first_token_at: Option<Instant>,
+    last_token_at: Option<Instant>,
     finished: bool,
 }
 
@@ -200,6 +226,7 @@ pub struct EngineHandle {
     next_request_id: Arc<AtomicU64>,
     tracked_ingress: Arc<AtomicU64>,
     ingress_limit: usize,
+    max_image_tensor_bytes: usize,
     api_key: Option<String>,
     worker_join: Arc<Mutex<Option<JoinHandle<()>>>>,
     drain_timeout: Duration,
@@ -245,6 +272,21 @@ impl EngineHandle {
             .unwrap_or(config.drain_timeout);
 
         let serving = model.serving_contract().clone();
+        validate_core_parameter_overrides(
+            &serving.core_parameters,
+            &config.default_core_parameters,
+        )?;
+        let effective_core_parameters: Vec<CoreParameterSpec> = serving
+            .core_parameters
+            .iter()
+            .cloned()
+            .map(|mut spec| {
+                if let Some(&override_val) = config.default_core_parameters.get(&spec.name) {
+                    spec.default_value = override_val;
+                }
+                spec
+            })
+            .collect();
         let max_active = model.sizing.effective_max_active as usize;
         let max_seq = serving.max_sequence_tokens as usize;
         let effective_max_ctx = model.sizing.effective_max_context as usize;
@@ -317,6 +359,7 @@ impl EngineHandle {
             sampling_defaults,
             frontend_contract: serving.frontend.clone(),
             core_parameters: serving.core_parameters.clone(),
+            default_core_parameters: config.default_core_parameters.clone(),
         });
 
         let poison = PoisonState::new();
@@ -344,9 +387,29 @@ impl EngineHandle {
             host_store,
         )?
         .with_prefix_cache_enabled(prefix_cache_enabled)
-        .with_core_parameter_specs(serving.core_parameters.clone())
+        .with_core_parameter_specs(effective_core_parameters)
         .with_eos_token_ids(eos_token_ids);
         let ingress_limit = scheduler.ingress_limit();
+        // C5: bound admitted image tensor payload against the staging ceiling (and any declared
+        // ImageTensor allocation) so oversized vision inputs fail with HTTP 400 instead of
+        // poisoning the worker.
+        let declared_image_cap = model
+            .programs()
+            .iter()
+            .flat_map(|p| p.contract.inputs.iter())
+            .filter(|b| ValueSource::try_from(b.source) == Ok(ValueSource::ImageTensor))
+            .filter_map(|b| {
+                model
+                    .allocation(b.allocation_id)
+                    .map(|a| a.buffer.len().saturating_sub(b.byte_offset as usize))
+            })
+            .max();
+        let staging_image_ceiling =
+            MAX_FRAME_STAGING_BYTES.saturating_sub(IMAGE_STAGING_HEADROOM_BYTES);
+        let max_image_tensor_bytes = declared_image_cap
+            .map(|c| c.min(staging_image_ceiling))
+            .unwrap_or(staging_image_ceiling);
+        let gpu_timeout_ms = (config.gpu_timeout.as_millis().max(1)) as u64;
         let device_ordinal = model.config.device_ordinal;
         let executor = ProgramExecutor::new(
             model,
@@ -383,6 +446,7 @@ impl EngineHandle {
                         worker_info,
                         worker_metrics,
                         worker_tracked,
+                        gpu_timeout_ms,
                     );
                 }));
                 if let Err(payload) = result {
@@ -409,6 +473,7 @@ impl EngineHandle {
             next_request_id: Arc::new(AtomicU64::new(1)),
             tracked_ingress,
             ingress_limit,
+            max_image_tensor_bytes,
             api_key: config.api_key,
             worker_join: Arc::new(Mutex::new(Some(handle))),
             drain_timeout: effective_drain_timeout,
@@ -445,7 +510,8 @@ impl EngineHandle {
         let _ = self.cmd_tx.send(WorkerCommand::InjectFault { reason: msg });
     }
 
-    /// Validate sampling temperature strictly (`temperature == 0.0` rejected with `HTTP 400`).
+    /// Validate all float sampling parameters strictly (`is_finite()`, `temperature > 0.0`,
+    /// valid `top_p`/`min_p`/`repetition_penalty`, returning `HTTP 400` on `NaN`/`Inf`, M1).
     pub fn resolve_sampling(
         &self,
         temperature: Option<f32>,
@@ -456,14 +522,14 @@ impl EngineHandle {
         presence_penalty: Option<f32>,
         frequency_penalty: Option<f32>,
     ) -> Result<ResolvedSamplingRequest, ForgeError> {
-        if let Some(t) = temperature {
-            if !t.is_finite() || t <= 0.0 {
-                return Err(ForgeError::InvalidRequest(
-                    "temperature must be finite and > 0.0 (temperature == 0.0 is unsupported)"
-                        .to_string(),
-                ));
-            }
-        }
+        validate_sampling_floats(
+            temperature,
+            top_p,
+            min_p,
+            repetition_penalty,
+            presence_penalty,
+            frequency_penalty,
+        )?;
         Ok(self.info.sampling_defaults.resolve_request(
             temperature,
             top_k,
@@ -476,12 +542,16 @@ impl EngineHandle {
     }
 
     /// Validate and resolve per-request `core_parameters` against the serving contract's
-    /// declared [`CoreParameterSpec`] table.
+    /// declared [`CoreParameterSpec`] table and server-wide `default_core_parameters` baseline.
     pub fn resolve_core_parameters(
         &self,
         requested: Option<&BTreeMap<String, f32>>,
     ) -> Result<Vec<(String, f32)>, ForgeError> {
-        resolve_core_parameters(&self.info.core_parameters, requested)
+        resolve_core_parameters_with_defaults(
+            &self.info.core_parameters,
+            &self.info.default_core_parameters,
+            requested,
+        )
     }
 
     /// Admit a request onto the bounded ingress queue (`<= queue_capacity + max_active`).
@@ -509,6 +579,16 @@ impl EngineHandle {
                 req.prompt_tokens.len(),
                 self.info.effective_max_context
             )));
+        }
+        // C5: reject oversized vision staging payloads cleanly with HTTP 400 before the worker!
+        if let Some(ref img_bytes) = req.image_tensor_bytes {
+            if img_bytes.len() > self.max_image_tensor_bytes {
+                return Err(ForgeError::InvalidRequest(format!(
+                    "packed image tensor size {} B exceeds staging limit {} B",
+                    img_bytes.len(),
+                    self.max_image_tensor_bytes
+                )));
+            }
         }
 
         // Atomic ingress bound check (`queue_capacity + max_active`).
@@ -554,6 +634,114 @@ impl EngineHandle {
     }
 }
 
+/// Validate all float sampling parameters for finiteness and domain bounds (M1).
+pub fn validate_sampling_floats(
+    temperature: Option<f32>,
+    top_p: Option<f32>,
+    min_p: Option<f32>,
+    repetition_penalty: Option<f32>,
+    presence_penalty: Option<f32>,
+    frequency_penalty: Option<f32>,
+) -> Result<(), ForgeError> {
+    if let Some(t) = temperature {
+        if !t.is_finite() || t <= 0.0 {
+            return Err(ForgeError::InvalidRequest(
+                "temperature must be finite and > 0.0 (temperature == 0.0 is unsupported)"
+                    .to_string(),
+            ));
+        }
+    }
+    if let Some(p) = top_p {
+        if !p.is_finite() || p <= 0.0 || p > 1.0 {
+            return Err(ForgeError::InvalidRequest(
+                "top_p must be finite and in (0.0, 1.0]".to_string(),
+            ));
+        }
+    }
+    if let Some(p) = min_p {
+        if !p.is_finite() || !(0.0..=1.0).contains(&p) {
+            return Err(ForgeError::InvalidRequest(
+                "min_p must be finite and in [0.0, 1.0]".to_string(),
+            ));
+        }
+    }
+    if let Some(rp) = repetition_penalty {
+        if !rp.is_finite() || rp <= 0.0 {
+            return Err(ForgeError::InvalidRequest(
+                "repetition_penalty must be finite and > 0.0".to_string(),
+            ));
+        }
+    }
+    if let Some(pp) = presence_penalty {
+        if !pp.is_finite() {
+            return Err(ForgeError::InvalidRequest(
+                "presence_penalty must be finite".to_string(),
+            ));
+        }
+    }
+    if let Some(fp) = frequency_penalty {
+        if !fp.is_finite() {
+            return Err(ForgeError::InvalidRequest(
+                "frequency_penalty must be finite".to_string(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Validate a map of `core_parameters` overrides (startup server defaults or per-request values)
+/// against `specs`:
+/// - Unknown parameter names return [`ForgeError::InvalidRequest`] (`HTTP 400`).
+/// - Non-finite or out-of-range (`< min_value || > max_value`) values return
+///   [`ForgeError::InvalidRequest`] (`HTTP 400`).
+pub fn validate_core_parameter_overrides(
+    specs: &[CoreParameterSpec],
+    overrides: &BTreeMap<String, f32>,
+) -> Result<(), ForgeError> {
+    for (name, &val) in overrides {
+        let Some(spec) = specs.iter().find(|s| s.name == *name) else {
+            return Err(ForgeError::InvalidRequest(format!(
+                "unknown core parameter `{name}`"
+            )));
+        };
+        if !val.is_finite() {
+            return Err(ForgeError::InvalidRequest(format!(
+                "core parameter `{name}` value must be finite"
+            )));
+        }
+        if val < spec.min_value || val > spec.max_value {
+            return Err(ForgeError::InvalidRequest(format!(
+                "core parameter `{name}` value {val} out of allowed range [{}, {}]",
+                spec.min_value, spec.max_value
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Validate and resolve `core_parameters` with precedence:
+/// per-request `requested` > server-wide `server_defaults` > contract `spec.default_value`.
+pub fn resolve_core_parameters_with_defaults(
+    specs: &[CoreParameterSpec],
+    server_defaults: &BTreeMap<String, f32>,
+    requested: Option<&BTreeMap<String, f32>>,
+) -> Result<Vec<(String, f32)>, ForgeError> {
+    validate_core_parameter_overrides(specs, server_defaults)?;
+    if let Some(req_map) = requested {
+        validate_core_parameter_overrides(specs, req_map)?;
+    }
+
+    let mut resolved = Vec::with_capacity(specs.len());
+    for spec in specs {
+        let val = requested
+            .and_then(|m| m.get(&spec.name).copied())
+            .or_else(|| server_defaults.get(&spec.name).copied())
+            .unwrap_or(spec.default_value);
+        resolved.push((spec.name.clone(), val));
+    }
+    Ok(resolved)
+}
+
 /// Validate requested `core_parameters` against `specs`:
 /// - Unknown parameter names return [`ForgeError::InvalidRequest`] (`HTTP 400`).
 /// - Non-finite or out-of-range (`< min_value || > max_value`) values return
@@ -563,35 +751,7 @@ pub fn resolve_core_parameters(
     specs: &[CoreParameterSpec],
     requested: Option<&BTreeMap<String, f32>>,
 ) -> Result<Vec<(String, f32)>, ForgeError> {
-    if let Some(req_map) = requested {
-        for (name, &val) in req_map {
-            let Some(spec) = specs.iter().find(|s| s.name == *name) else {
-                return Err(ForgeError::InvalidRequest(format!(
-                    "unknown core parameter `{name}`"
-                )));
-            };
-            if !val.is_finite() {
-                return Err(ForgeError::InvalidRequest(format!(
-                    "core parameter `{name}` value must be finite"
-                )));
-            }
-            if val < spec.min_value || val > spec.max_value {
-                return Err(ForgeError::InvalidRequest(format!(
-                    "core parameter `{name}` value {val} out of allowed range [{}, {}]",
-                    spec.min_value, spec.max_value
-                )));
-            }
-        }
-    }
-
-    let mut resolved = Vec::with_capacity(specs.len());
-    for spec in specs {
-        let val = requested
-            .and_then(|m| m.get(&spec.name).copied())
-            .unwrap_or(spec.default_value);
-        resolved.push((spec.name.clone(), val));
-    }
-    Ok(resolved)
+    resolve_core_parameters_with_defaults(specs, &BTreeMap::new(), requested)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -604,6 +764,7 @@ fn run_worker_loop(
     info: Arc<ModelInfo>,
     metrics: Arc<ForgeMetrics>,
     tracked_ingress: Arc<AtomicU64>,
+    gpu_timeout_ms: u64,
 ) {
     let start_instant = Instant::now();
     let mut streams: HashMap<u64, ActiveStreamState> = HashMap::new();
@@ -673,7 +834,11 @@ fn run_worker_loop(
                         req.stops,
                         req.initial_start,
                         Some(&tokenizer),
-                    );
+                    )
+                    .with_thinking_token_budget(req.thinking_token_budget)
+                    .with_tool_parsing_disabled(req.disable_tool_parsing)
+                    .with_registered_tool_names(req.registered_tool_names)
+                    .with_active_recipient(req.initial_recipient);
                     let sched_req = SchedulerRequest {
                         id: request_id,
                         prompt_tokens: req.prompt_tokens,
@@ -682,6 +847,8 @@ fn run_worker_loop(
                         seed: req.seed,
                         sampling: Some(req.sampling),
                         core_parameters: req.core_parameters,
+                        cache_salt: req.cache_salt,
+                        skip_prefix_cache_write: req.skip_prefix_cache_write,
                         constrained,
                         has_host_stops,
                         arrival_ns: now_ns,
@@ -700,6 +867,7 @@ fn run_worker_loop(
                     metrics
                         .tokens_prompt_total
                         .fetch_add(prompt_len as u64, Ordering::Relaxed);
+                    metrics.hist_prompt_tokens.observe(prompt_len as f64);
                     streams.insert(
                         request_id,
                         ActiveStreamState {
@@ -711,15 +879,18 @@ fn run_worker_loop(
                             prompt_tokens: prompt_len,
                             cached_prompt_tokens: 0,
                             completion_tokens: 0,
+                            submitted_at: Instant::now(),
+                            first_token_at: None,
+                            last_token_at: None,
                             finished: false,
                         },
                     );
                 }
                 WorkerCommand::Cancel { request_id } => {
+                    // M3: `tracked_ingress` is decremented via `scheduler.take_released_count()`
+                    // once the slot is actually released (never prematurely while in-flight!).
                     scheduler.cancel_request(request_id);
-                    if streams.remove(&request_id).is_some() {
-                        tracked_ingress.fetch_sub(1, Ordering::AcqRel);
-                    }
+                    streams.remove(&request_id);
                 }
                 WorkerCommand::InjectFault { reason } => {
                     executor.inject_fault(reason);
@@ -746,7 +917,10 @@ fn run_worker_loop(
                 metrics
                     .requests_failed_total
                     .fetch_add(1, Ordering::Relaxed);
-                tracked_ingress.fetch_sub(1, Ordering::AcqRel);
+            }
+            let released = scheduler.take_released_count();
+            if released > 0 {
+                tracked_ingress.fetch_sub(released, Ordering::AcqRel);
             }
             metrics.update_scheduler_snapshot(scheduler.metrics_snapshot());
             if shutting_down {
@@ -756,17 +930,40 @@ fn run_worker_loop(
             continue;
         }
 
-        // 3. Advance scheduler, apply any restored NVMe checkpoints to UMA buffers, grow pages.
+        // 3. Advance scheduler, write fetched NVMe checkpoints into UMA buffers BEFORE publishing
+        //    to `prefix_tree` and admitting waiters (C7), then grow decode pages.
         if let Err(e) = scheduler.advance_to(now_ns) {
             executor.inject_fault(format!("scheduler advance failed: {e}"));
             continue;
         }
-        for (_tid, payload, pages, snap) in scheduler.drain_ready_restores() {
-            for (pid, pbytes) in pages.iter().zip(payload.pages.iter()) {
-                let _ = executor.model_mut().write_kv_page_bytes(pid.0, pbytes);
+        let pending_restores = scheduler.drain_pending_temper_restores();
+        if !pending_restores.is_empty() {
+            for restore in pending_restores {
+                let mut write_ok = restore.pages.len() == restore.payload.pages.len();
+                if write_ok {
+                    for (pid, pbytes) in restore.pages.iter().zip(restore.payload.pages.iter()) {
+                        if executor.model_mut().write_kv_page_bytes(pid.0, pbytes).is_err() {
+                            write_ok = false;
+                            break;
+                        }
+                    }
+                }
+                if write_ok {
+                    if let Some(ref row_bytes) = restore.payload.row {
+                        if executor
+                            .model_mut()
+                            .write_state_row_bytes(restore.snapshot.0, row_bytes)
+                            .is_err()
+                        {
+                            write_ok = false;
+                        }
+                    }
+                }
+                let _ = scheduler.finish_temper_restore(restore, write_ok);
             }
-            if let Some(row_bytes) = payload.row {
-                let _ = executor.model_mut().write_state_row_bytes(snap.0, &row_bytes);
+            if let Err(e) = scheduler.try_admit_waiting() {
+                executor.inject_fault(format!("scheduler admit after restore failed: {e}"));
+                continue;
             }
         }
         let _ = scheduler.ensure_decode_page_growth();
@@ -842,7 +1039,7 @@ fn run_worker_loop(
                 || scheduler.plan().is_none()
                 || shutting_down)
         {
-            executor.wait_next_completion(10_000)
+            executor.wait_next_completion(gpu_timeout_ms)
         } else {
             executor.try_poll_completion()
         };
@@ -913,10 +1110,11 @@ fn run_worker_loop(
                         }
 
                         metrics.record_execution(
-                            crate::scheduler::policy::SelectionReason::Ordinary,
+                            scheduler.last_completed_reason(),
                             frame.timing.gpu_duration_ns.max(1),
                         );
 
+                        let step_now = Instant::now();
                         for burst in bursts {
                             let req_id = burst.handle.id;
                             let mut stream_finished = burst.finished;
@@ -932,11 +1130,39 @@ fn run_worker_loop(
 
                                 for &tok in &burst.tokens {
                                     let tok_bytes = tokenizer.decode_token_bytes(tok);
+                                    // C3: never ignore grammar advance errors — terminate cleanly!
                                     if let Some(g) = st.grammar.as_mut() {
-                                        let _ = g.advance_bytes(tok_bytes);
+                                        if let Err(e) = g.advance_bytes(tok_bytes) {
+                                            let _ = st.tx.send(StreamEvent::Error {
+                                                message: e.to_string(),
+                                                poisoned: false,
+                                            });
+                                            st.finished = true;
+                                            scheduler.cancel_request(req_id);
+                                            metrics
+                                                .requests_failed_total
+                                                .fetch_add(1, Ordering::Relaxed);
+                                            break;
+                                        }
                                     }
                                     match st.parser.push_token(tok, tok_bytes) {
                                         Ok(delta) => {
+                                            // `#548`: observe TTFT, prefill time, and ITL histograms.
+                                            if st.first_token_at.is_none() {
+                                                let ttft_s = step_now
+                                                    .saturating_duration_since(st.submitted_at)
+                                                    .as_secs_f64();
+                                                metrics.hist_ttft_seconds.observe(ttft_s);
+                                                metrics.hist_prefill_time_seconds.observe(ttft_s);
+                                                st.first_token_at = Some(step_now);
+                                            } else if let Some(prev) = st.last_token_at {
+                                                let itl_s = step_now
+                                                    .saturating_duration_since(prev)
+                                                    .as_secs_f64();
+                                                metrics.hist_itl_seconds.observe(itl_s);
+                                            }
+                                            st.last_token_at = Some(step_now);
+
                                             emitted_ids.push(tok);
                                             emitted_ts.push(now_epoch_ms);
                                             st.completion_tokens += 1;
@@ -971,6 +1197,9 @@ fn run_worker_loop(
                                             });
                                             st.finished = true;
                                             scheduler.cancel_request(req_id);
+                                            metrics
+                                                .requests_failed_total
+                                                .fetch_add(1, Ordering::Relaxed);
                                             break;
                                         }
                                     }
@@ -984,23 +1213,47 @@ fn run_worker_loop(
                                     }
                                 }
 
-                                if !out_content.is_empty()
-                                    || !out_reasoning.is_empty()
-                                    || !out_tools.is_empty()
-                                    || !emitted_ids.is_empty()
+                                if !st.finished
+                                    && (!out_content.is_empty()
+                                        || !out_reasoning.is_empty()
+                                        || !out_tools.is_empty()
+                                        || !emitted_ids.is_empty())
                                 {
                                     scheduler.published_output(burst.handle, burst.fence, done_ns);
-                                    let _ = st.tx.send(StreamEvent::Delta {
-                                        content: out_content,
-                                        reasoning: out_reasoning,
-                                        tool_calls: out_tools,
-                                        token_ids: emitted_ids,
-                                        token_timestamps_ms: emitted_ts,
-                                    });
+                                    // H8: cancel immediately if receiver dropped!
+                                    if st
+                                        .tx
+                                        .send(StreamEvent::Delta {
+                                            content: out_content,
+                                            reasoning: out_reasoning,
+                                            tool_calls: out_tools,
+                                            token_ids: emitted_ids,
+                                            token_timestamps_ms: emitted_ts,
+                                        })
+                                        .is_err()
+                                    {
+                                        st.finished = true;
+                                        scheduler.cancel_request(req_id);
+                                    }
                                 }
 
                                 if stream_finished && !st.finished {
                                     st.finished = true;
+                                    // `#548`: record decode time, TPOT, and output token count histograms.
+                                    metrics
+                                        .hist_output_tokens
+                                        .observe(st.completion_tokens as f64);
+                                    if let Some(t_first) = st.first_token_at {
+                                        let decode_s = step_now
+                                            .saturating_duration_since(t_first)
+                                            .as_secs_f64();
+                                        metrics.hist_decode_time_seconds.observe(decode_s);
+                                        if st.completion_tokens > 1 {
+                                            let tpot_s =
+                                                decode_s / ((st.completion_tokens - 1) as f64);
+                                            metrics.hist_tpot_seconds.observe(tpot_s);
+                                        }
+                                    }
                                     let _ = st.tx.send(StreamEvent::Done {
                                         finish_reason: finish_reason.unwrap_or(FinishReason::Stop),
                                         prompt_tokens: st.prompt_tokens,
@@ -1014,7 +1267,8 @@ fn run_worker_loop(
                             }
                         }
 
-                        // Prune completed streams and decrement ingress counter.
+                        // Prune completed streams; `tracked_ingress` is released strictly in sync
+                        // with actual scheduler slot retirement below (M3).
                         let done_ids: Vec<u64> = streams
                             .iter()
                             .filter(|(_, s)| s.finished)
@@ -1022,7 +1276,6 @@ fn run_worker_loop(
                             .collect();
                         for id in done_ids {
                             streams.remove(&id);
-                            tracked_ingress.fetch_sub(1, Ordering::AcqRel);
                         }
                     }
                     Err(e) => {
@@ -1038,6 +1291,10 @@ fn run_worker_loop(
             }
         }
 
+        let released = scheduler.take_released_count();
+        if released > 0 {
+            tracked_ingress.fetch_sub(released, Ordering::AcqRel);
+        }
         metrics.update_scheduler_snapshot(scheduler.metrics_snapshot());
 
         if shutting_down && scheduler.active_count() == 0 && executor.inflight_count() == 0 {
@@ -1137,16 +1394,28 @@ fn encode_value_source_bytes(
             if max_elems == 0 {
                 return None;
             }
-            let is_prefill_prog = src == ValueSource::PromptToken
-                && matches!(
+            // H4: handle both dedicated Prefill programs AND `ProgramKind::Mixed` with `prefill_row >= 0`
+            // so mixed prefill lanes receive their full `take`-token slice!
+            let prefill_lane = if src == ValueSource::PromptToken {
+                if matches!(
                     plan.kind,
                     ProgramKind::Prefill
                         | ProgramKind::TerminalPrefill
                         | ProgramKind::ScoredPrefill
-                )
-                && plan.lanes.len() == 1;
-            if is_prefill_prog {
-                let lane = &plan.lanes[0];
+                ) && plan.lanes.len() == 1
+                {
+                    plan.lanes.first()
+                } else if plan.kind == ProgramKind::Mixed && plan.prefill_row >= 0 {
+                    plan.lanes
+                        .get(plan.prefill_row as usize)
+                        .filter(|l| matches!(l.phase, PlannedPhase::Prefill { .. }))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if let Some(lane) = prefill_lane {
                 if let Some(view) = scheduler.active_request_stage_view(lane.request_id) {
                     let query_len = lane_query_len(lane, &view);
                     if max_elems >= query_len {
@@ -1180,12 +1449,21 @@ fn encode_value_source_bytes(
             if max_elems == 0 {
                 return None;
             }
-            let is_prefill_prog = matches!(
+            // H4: handle both dedicated Prefill programs AND `ProgramKind::Mixed` with `prefill_row >= 0`.
+            let prefill_lane = if matches!(
                 plan.kind,
                 ProgramKind::Prefill | ProgramKind::TerminalPrefill | ProgramKind::ScoredPrefill
-            ) && plan.lanes.len() == 1;
-            if is_prefill_prog {
-                let lane = &plan.lanes[0];
+            ) && plan.lanes.len() == 1
+            {
+                plan.lanes.first()
+            } else if plan.kind == ProgramKind::Mixed && plan.prefill_row >= 0 {
+                plan.lanes
+                    .get(plan.prefill_row as usize)
+                    .filter(|l| matches!(l.phase, PlannedPhase::Prefill { .. }))
+            } else {
+                None
+            };
+            if let Some(lane) = prefill_lane {
                 if let Some(view) = scheduler.active_request_stage_view(lane.request_id) {
                     let query_len = lane_query_len(lane, &view);
                     if max_elems >= query_len {
@@ -1563,6 +1841,8 @@ mod tests {
                 seed: 0xDEAD_BEEF_1234_5678,
                 sampling: Some(sampling),
                 core_parameters: Vec::new(),
+                cache_salt: None,
+                skip_prefix_cache_write: false,
                 constrained: false,
                 has_host_stops: false,
                 arrival_ns: 0,
@@ -1600,6 +1880,9 @@ mod tests {
                 prompt_tokens: 5,
                 cached_prompt_tokens: 0,
                 completion_tokens: 0,
+                submitted_at: Instant::now(),
+                first_token_at: None,
+                last_token_at: None,
                 finished: false,
             },
         );
@@ -1896,6 +2179,8 @@ mod tests {
                 seed: 99,
                 sampling: None,
                 core_parameters: Vec::new(),
+                cache_salt: None,
+                skip_prefix_cache_write: false,
                 constrained: false,
                 has_host_stops: false,
                 arrival_ns: 0,
@@ -2023,6 +2308,8 @@ mod tests {
                 seed: 111,
                 sampling: Some(s1),
                 core_parameters: Vec::new(),
+                cache_salt: None,
+                skip_prefix_cache_write: false,
                 constrained: false,
                 has_host_stops: false,
                 arrival_ns: 0,
@@ -2037,6 +2324,8 @@ mod tests {
                 seed: 222,
                 sampling: Some(s2),
                 core_parameters: Vec::new(),
+                cache_salt: None,
+                skip_prefix_cache_write: false,
                 constrained: false,
                 has_host_stops: false,
                 arrival_ns: 1,
@@ -2207,6 +2496,172 @@ mod tests {
     }
 
     #[test]
+    fn server_default_core_parameters_startup_validation_override_and_prefix_isolation() {
+        let specs = vec![
+            CoreParameterSpec {
+                name: "steering_scale".to_string(),
+                default_value: 0.0,
+                min_value: 0.0,
+                max_value: 1.0,
+                affects_prefix_cache: true,
+                parameter_index: 0,
+            },
+            CoreParameterSpec {
+                name: "alpha".to_string(),
+                default_value: 0.25,
+                min_value: -1.0,
+                max_value: 2.0,
+                affects_prefix_cache: false,
+                parameter_index: 1,
+            },
+        ];
+
+        // 1. Startup validation rejects unknown, non-finite, and out-of-range overrides.
+        let mut bad_unknown = BTreeMap::new();
+        bad_unknown.insert("missing_param".to_string(), 1.0);
+        assert!(validate_core_parameter_overrides(&specs, &bad_unknown).is_err());
+        assert!(validate_core_parameter_overrides(&[], &bad_unknown).is_err());
+
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -0.01, 1.01] {
+            let mut bad_val = BTreeMap::new();
+            bad_val.insert("steering_scale".to_string(), bad);
+            let err = validate_core_parameter_overrides(&specs, &bad_val).unwrap_err();
+            assert!(matches!(err, ForgeError::InvalidRequest(_)), "got {err:?}");
+        }
+
+        // 2. Valid server-wide defaults apply when request omits `core_parameters`.
+        let mut server_defaults = BTreeMap::new();
+        server_defaults.insert("steering_scale".to_string(), 1.0);
+        server_defaults.insert("alpha".to_string(), 0.75);
+        validate_core_parameter_overrides(&specs, &server_defaults).unwrap();
+
+        let omitted = resolve_core_parameters_with_defaults(&specs, &server_defaults, None).unwrap();
+        assert_eq!(
+            omitted,
+            vec![
+                ("steering_scale".to_string(), 1.0),
+                ("alpha".to_string(), 0.75),
+            ]
+        );
+
+        // 3. Per-request override replaces only the specified key; other keys keep server default.
+        let mut req_override = BTreeMap::new();
+        req_override.insert("steering_scale".to_string(), 0.0);
+        let overridden =
+            resolve_core_parameters_with_defaults(&specs, &server_defaults, Some(&req_override))
+                .unwrap();
+        assert_eq!(
+            overridden,
+            vec![
+                ("steering_scale".to_string(), 0.0),
+                ("alpha".to_string(), 0.75),
+            ]
+        );
+
+        // 4. Prefix-cache isolation between server-default (1.0) and per-request override (0.0).
+        let graphs = vec![
+            make_graph("terminal_prefill_128", ProgramKind::TerminalPrefill, 1, 128),
+            make_graph("decode_b4", ProgramKind::Decode, 4, 4),
+        ];
+        let effective_specs: Vec<CoreParameterSpec> = specs
+            .iter()
+            .cloned()
+            .map(|mut s| {
+                if let Some(&v) = server_defaults.get(&s.name) {
+                    s.default_value = v;
+                }
+                s
+            })
+            .collect();
+        let mut sched = UsefulWorkScheduler::new(
+            "unit-test-server-default-cache-isolation",
+            &graphs,
+            4,
+            256,
+            64,
+            1024,
+            256,
+            32,
+            5,
+            8,
+            16,
+            PolicyConfig::balanced(),
+            None,
+        )
+        .unwrap()
+        .with_core_parameter_specs(effective_specs);
+
+        let prompt: Vec<u32> = (20..84).collect(); // 64 tokens = 1 full page
+        let pages = sched.prefix_tree.pages.alloc(1).unwrap();
+        let snap = sched.prefix_tree.snapshots.alloc().unwrap();
+        // Publish checkpoint at server default (`steering_scale = 1.0`).
+        sched
+            .publish_checkpoint(
+                None,
+                &prompt,
+                &omitted,
+                pages,
+                snap,
+                superalloy_temper::RetentionRole::Message,
+            )
+            .unwrap();
+
+        let mut extended_prompt = prompt.clone();
+        extended_prompt.push(123);
+
+        // Request 1 omits `core_parameters` (resolved to server default 1.0) -> MUST HIT!
+        sched
+            .enqueue_request(SchedulerRequest {
+                id: 1,
+                prompt_tokens: extended_prompt.clone(),
+                message_cuts: Vec::new(),
+                max_output_tokens: 8,
+                seed: 1,
+                sampling: None,
+                core_parameters: omitted,
+                cache_salt: None,
+                skip_prefix_cache_write: false,
+                constrained: false,
+                has_host_stops: false,
+                arrival_ns: 0,
+            })
+            .unwrap();
+
+        // Request 2 overrides `steering_scale = 0.0` -> MUST MISS (isolated from 1.0 checkpoint)!
+        sched
+            .enqueue_request(SchedulerRequest {
+                id: 2,
+                prompt_tokens: extended_prompt,
+                message_cuts: Vec::new(),
+                max_output_tokens: 8,
+                seed: 2,
+                sampling: None,
+                core_parameters: overridden,
+                cache_salt: None,
+                skip_prefix_cache_write: false,
+                constrained: false,
+                has_host_stops: false,
+                arrival_ns: 1,
+            })
+            .unwrap();
+
+        sched.advance_to(100).unwrap();
+        let snap_metrics = sched.metrics_snapshot();
+        assert_eq!(snap_metrics.prefix_hits_total, 1);
+        assert_eq!(snap_metrics.prefix_misses_total, 1);
+        assert_eq!(sched.active_request_stage_view(1).unwrap().consumed_tokens, 64);
+        assert_eq!(sched.active_request_stage_view(2).unwrap().consumed_tokens, 0);
+        assert_eq!(
+            sched.active_request_stage_view(1).unwrap().core_parameters,
+            vec![1.0, 0.75]
+        );
+        assert_eq!(
+            sched.active_request_stage_view(2).unwrap().core_parameters,
+            vec![0.0, 0.75]
+        );
+    }
+
+    #[test]
     fn scheduler_prefix_cache_isolates_core_parameters_0_vs_1() {
         let graphs = vec![
             make_graph("terminal_prefill_128", ProgramKind::TerminalPrefill, 1, 128),
@@ -2281,6 +2736,8 @@ mod tests {
                     ("steering_scale".to_string(), 0.0),
                     ("alpha".to_string(), 1.5),
                 ],
+                cache_salt: None,
+                skip_prefix_cache_write: false,
                 constrained: false,
                 has_host_stops: false,
                 arrival_ns: 0,
@@ -2300,6 +2757,8 @@ mod tests {
                     ("steering_scale".to_string(), 1.0),
                     ("alpha".to_string(), 0.5),
                 ],
+                cache_salt: None,
+                skip_prefix_cache_write: false,
                 constrained: false,
                 has_host_stops: false,
                 arrival_ns: 1,
@@ -2374,6 +2833,8 @@ mod tests {
                     ("steering_scale".to_string(), 0.0),
                     ("alpha".to_string(), 0.25),
                 ],
+                cache_salt: None,
+                skip_prefix_cache_write: false,
                 constrained: false,
                 has_host_stops: false,
                 arrival_ns: 0,
@@ -2392,6 +2853,8 @@ mod tests {
                     ("steering_scale".to_string(), 1.0),
                     ("alpha".to_string(), 1.75),
                 ],
+                cache_salt: None,
+                skip_prefix_cache_write: false,
                 constrained: false,
                 has_host_stops: false,
                 arrival_ns: 1,
@@ -2494,5 +2957,74 @@ mod tests {
             .collect();
         assert_eq!(cp1, expected_p1);
         assert_eq!(&cp1[2..], &[0.0, 0.0]);
+    }
+
+    #[test]
+    fn h4_mixed_prefill_row_stages_full_take_token_slice_and_positions() {
+        let mut mixed = make_graph("mixed_b2_p8", ProgramKind::Mixed, 2, 1);
+        mixed.prefill_capacity = 8;
+        let graphs = vec![mixed];
+        let mut sched = UsefulWorkScheduler::new(
+            "unit-test-mixed-h4",
+            &graphs,
+            2,
+            128,
+            64,
+            1024,
+            256,
+            16,
+            3,
+            4,
+            8,
+            PolicyConfig::balanced(),
+            None,
+        )
+        .unwrap();
+        sched
+            .enqueue_request(SchedulerRequest {
+                id: 1,
+                prompt_tokens: vec![101, 102, 103, 104, 105],
+                message_cuts: Vec::new(),
+                max_output_tokens: 8,
+                seed: 1,
+                sampling: None,
+                core_parameters: Vec::new(),
+                cache_salt: None,
+                skip_prefix_cache_write: false,
+                constrained: false,
+                has_host_stops: false,
+                arrival_ns: 0,
+            })
+            .unwrap();
+        sched.advance_to(100).unwrap();
+        let plan = sched.plan().expect("Mixed plan");
+        assert_eq!(plan.kind, ProgramKind::Mixed);
+        assert_eq!(plan.prefill_row, 0);
+
+        let streams = HashMap::new();
+        let tok = NativeTokenizer::byte_fallback(300, vec![256]);
+        let pt = decode_i32s(
+            &encode_value_source_bytes(ValueSource::PromptToken, 0, 8 * 4, 2, &plan, &sched, &streams, &tok)
+                .unwrap(),
+        );
+        assert_eq!(pt, vec![101, 102, 103, 104, 105, 0, 0, 0]);
+        let pos = decode_i32s(
+            &encode_value_source_bytes(ValueSource::PromptPosition, 0, 8 * 4, 2, &plan, &sched, &streams, &tok)
+                .unwrap(),
+        );
+        assert_eq!(pos, vec![0, 1, 2, 3, 4, -1, -1, -1]);
+    }
+
+    #[test]
+    fn m1_validate_sampling_floats_rejects_nan_inf_and_oob() {
+        assert!(validate_sampling_floats(Some(0.7), Some(0.9), Some(0.05), Some(1.1), Some(0.0), Some(0.0)).is_ok());
+        assert!(validate_sampling_floats(Some(f32::NAN), None, None, None, None, None).is_err());
+        assert!(validate_sampling_floats(Some(f32::INFINITY), None, None, None, None, None).is_err());
+        assert!(validate_sampling_floats(None, Some(f32::NAN), None, None, None, None).is_err());
+        assert!(validate_sampling_floats(None, Some(1.5), None, None, None, None).is_err());
+        assert!(validate_sampling_floats(None, None, Some(f32::NEG_INFINITY), None, None, None).is_err());
+        assert!(validate_sampling_floats(None, None, None, Some(f32::NAN), None, None).is_err());
+        assert!(validate_sampling_floats(None, None, None, None, Some(f32::INFINITY), None).is_err());
+        assert!(validate_sampling_floats(None, None, None, None, None, Some(f32::NAN)).is_err());
     }
 }

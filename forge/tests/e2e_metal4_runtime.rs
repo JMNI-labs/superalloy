@@ -335,6 +335,15 @@ fn build_real_metal4_ingot(
             padding: 0,
             core_parameter_index: 0,
         },
+        ValueBinding {
+            allocation_id: 16,
+            byte_offset: 0,
+            source: ValueSource::CoreParameter as i32,
+            indexing: InputIndexing::ActiveRow as i32,
+            value_offset: 0,
+            padding: 0,
+            core_parameter_index: 0,
+        },
     ];
 
     let serving = ServingContract {
@@ -649,6 +658,15 @@ fn build_real_metal4_ingot(
         Allocation {
             id: 15,
             name: "retained.grammar_mask".to_string(),
+            storage_class: StorageClass::RetainedStorage as i32,
+            nbytes: 256,
+            alignment: 256,
+            sizing: None,
+            relocations: vec![],
+        },
+        Allocation {
+            id: 16,
+            name: "retained.core_parameters".to_string(),
             storage_class: StorageClass::RetainedStorage as i32,
             nbytes: 256,
             alignment: 256,
@@ -997,10 +1015,11 @@ fn scheduler_median9_ledgers_speculation_preemption_and_temper_integration() {
     ledgers.record_ordinary(600_000_000, 600_000_000); // 600 ms -> acceptance reaches 5 ms cap!
     assert!(ledgers.can_probe_acceptance());
     assert!(!ledgers.can_refresh_timing());
-    ledgers.record_ordinary(2_500_000_000, 2_500_000_000); // timing reaches 5 ms cap -> takes precedence!
+    ledgers.record_ordinary(2_500_000_000, 2_500_000_000); // timing reaches 5 ms cap; H3: acceptance probe is NOT starved!
     assert!(ledgers.can_refresh_timing());
-    assert!(!ledgers.can_probe_acceptance());
+    assert!(ledgers.can_probe_acceptance());
     ledgers.timing.start_episode();
+    assert!(!ledgers.can_probe_acceptance());
     ledgers.timing.finish_episode(12_000_000); // incurs -7 ms debt
     ledgers.on_idle(); // preserves debt, clears positive acceptance credit!
     assert!(ledgers.timing.credit_ns() < 0.0);
@@ -1132,6 +1151,8 @@ fn scheduler_median9_ledgers_speculation_preemption_and_temper_integration() {
             seed: 1,
             sampling: None,
             core_parameters: Vec::new(),
+            cache_salt: None,
+            skip_prefix_cache_write: false,
             constrained: false,
             has_host_stops: false,
             arrival_ns: 0,
@@ -1146,6 +1167,8 @@ fn scheduler_median9_ledgers_speculation_preemption_and_temper_integration() {
             seed: 2,
             sampling: None,
             core_parameters: Vec::new(),
+            cache_salt: None,
+            skip_prefix_cache_write: false,
             constrained: false,
             has_host_stops: false,
             arrival_ns: 1,
@@ -1160,6 +1183,8 @@ fn scheduler_median9_ledgers_speculation_preemption_and_temper_integration() {
             seed: 3,
             sampling: None,
             core_parameters: Vec::new(),
+            cache_salt: None,
+            skip_prefix_cache_write: false,
             constrained: false,
             has_host_stops: false,
             arrival_ns: 2,
@@ -2738,15 +2763,19 @@ async fn tier1_served_model_name_verify_weights_and_kv_limit_e2e() {
             memory_limit: Some(MemoryLimit::Fraction(0.8)),
             kv_cache_limit: KvCacheLimit::Context,
             max_concurrency_override: Some(1),
-            max_context_override: Some(512),
+            max_context_override: Some(256),
             verify_weights: true,
             ..ModelLoadConfig::default()
         },
     )
     .expect("NativeModel::load with Tier 1 limits and verify_weights");
     assert_eq!(model.sizing.effective_max_active, 1);
-    assert_eq!(model.sizing.effective_max_context, 512);
-    assert_eq!(model.sizing.total_kv_pages, (512u64.div_ceil(model.sizing.page_tokens)) as u32);
+    assert_eq!(model.sizing.effective_max_context, 256);
+    // H5: KvCacheLimit::Context allocates +1 output headroom page so full-context prompts pass admission.
+    assert_eq!(
+        model.sizing.total_kv_pages,
+        (256u64.div_ceil(model.sizing.page_tokens) + 1) as u32
+    );
 
     let tok = NativeTokenizer::from_authorized_core(&authorized, 512, vec![256]).unwrap();
     let tmpl = ChatTemplate::from_authorized_core(&authorized).unwrap();
@@ -2775,7 +2804,7 @@ async fn tier1_served_model_name_verify_weights_and_kv_limit_e2e() {
         serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
     assert_eq!(body["data"][0]["id"], "my-custom-alias");
     assert_eq!(body["data"][0]["canonical_model_id"], "org/synthetic-metal4-test");
-    assert_eq!(body["data"][0]["max_model_len"], 512);
+    assert_eq!(body["data"][0]["max_model_len"], 256);
     assert_eq!(body["data"][0]["max_concurrency"], 1);
     assert_eq!(body["data"][0]["speculative_method"], "none");
     assert_eq!(body["data"][0]["draft_tokens"], 0);
@@ -2878,6 +2907,33 @@ async fn tier1_served_model_name_verify_weights_and_kv_limit_e2e() {
         .await
         .unwrap();
     assert_eq!(r_bad.status(), StatusCode::BAD_REQUEST);
+
+    // 3. H5 E2E: under `KvCacheLimit::Context` with `max_model_len = 256`, a prompt of exact
+    //    length 256 tokens MUST pass admission and succeed (no off-by-one rejection!).
+    let r_exact_ctx = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/completions")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "model": "my-custom-alias",
+                        "prompt": "a".repeat(256),
+                        "max_tokens": 8
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        r_exact_ctx.status(),
+        StatusCode::OK,
+        "H5: exact max_model_len prompt must succeed under KvCacheLimit::Context"
+    );
 
     engine.shutdown_drain();
 }
@@ -3692,7 +3748,143 @@ async fn e2e_metal4_prompt_opened_think_and_multiturn_prefix_cache_hit() {
         "expected cache_read_input_tokens >= 64: {j4}"
     );
 
-    // Check Prometheus `/metrics` reports `superalloy_prefix_hits_total >= 3`!
+    // Turn 5 (/v1/messages SSE + array-of-blocks `system`): verifies Anthropic SSE lifecycle!
+    let r5 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/messages")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "system": [{"type": "text", "text": long_sys}],
+                        "messages": [{"role": "user", "content": "Stream me the answer"}],
+                        "stream": true,
+                        "max_tokens": 64
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r5.status(), StatusCode::OK);
+    let msg_sse = String::from_utf8(r5.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap();
+    assert!(msg_sse.contains("event: message_start"), "missing message_start: {msg_sse}");
+    assert!(msg_sse.contains("event: content_block_start"), "missing content_block_start: {msg_sse}");
+    assert!(msg_sse.contains("event: content_block_delta"), "missing content_block_delta: {msg_sse}");
+    assert!(msg_sse.contains("event: content_block_stop"), "missing content_block_stop: {msg_sse}");
+    assert!(msg_sse.contains("event: message_delta"), "missing message_delta: {msg_sse}");
+    assert!(msg_sse.contains("event: message_stop"), "missing message_stop: {msg_sse}");
+    assert!(msg_sse.contains("\"stop_reason\""), "missing stop_reason in message_delta: {msg_sse}");
+
+    // Turn 6 (POST /tokenize — prompt & messages): verifies #1037 endpoint!
+    let r_tok_prompt = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/tokenize")
+                .header("content-type", "application/json")
+                .body(Body::from(json!({"prompt": "Hello"}).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_tok_prompt.status(), StatusCode::OK);
+    let j_tok: Value = serde_json::from_slice(
+        &r_tok_prompt.into_body().collect().await.unwrap().to_bytes(),
+    )
+    .unwrap();
+    assert_eq!(j_tok["count"], 5);
+    assert_eq!(j_tok["tokens"].as_array().unwrap().len(), 5);
+
+    let r_tok_msgs = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/tokenize")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({"messages": [{"role": "user", "content": "Hi"}]}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_tok_msgs.status(), StatusCode::OK);
+    let j_tok_m: Value = serde_json::from_slice(
+        &r_tok_msgs.into_body().collect().await.unwrap().to_bytes(),
+    )
+    .unwrap();
+    assert!(j_tok_m["count"].as_u64().unwrap() > 2);
+
+    // Turn 7: Cache-Control: no-store (#1198) + cache_salt (#1141) + strict tool does NOT block `<think>` (C4)
+    // + invalid float sampling returns HTTP 400 (M1)!
+    let r_nostore = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header("content-type", "application/json")
+                .header("cache-control", "no-store")
+                .body(Body::from(
+                    json!({
+                        "messages": [
+                            {"role": "system", "content": long_sys},
+                            {"role": "user", "content": "Isolated salt test"}
+                        ],
+                        "cache_salt": "tenant-alpha",
+                        "tool_choice": "auto",
+                        "tools": [{
+                            "type": "function",
+                            "function": {
+                                "name": "lookup",
+                                "strict": true,
+                                "parameters": {"type": "object", "properties": {"q": {"type": "string"}}}
+                            }
+                        }],
+                        "max_tokens": 64
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_nostore.status(), StatusCode::OK);
+    let j_ns: Value = serde_json::from_slice(
+        &r_nostore.into_body().collect().await.unwrap().to_bytes(),
+    )
+    .unwrap();
+    // Strict tool did NOT compile raw JSON root grammar -> `<think>` still parsed cleanly!
+    assert_eq!(j_ns["choices"][0]["message"]["reasoning_content"], "step 1: add 2+2");
+    assert_eq!(j_ns["usage"]["prompt_tokens_details"]["cached_tokens"], 0);
+
+    let r_bad_sampling = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "messages": [{"role": "user", "content": "hi"}],
+                        "top_p": 1.5
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_bad_sampling.status(), StatusCode::BAD_REQUEST);
+
+    // Check Prometheus `/metrics` reports `superalloy_prefix_hits_total >= 3` AND all 7 vLLM-parity histograms!
     let rm = app
         .clone()
         .oneshot(Request::builder().uri("/metrics").body(Body::empty()).unwrap())
@@ -3706,6 +3898,17 @@ async fn e2e_metal4_prompt_opened_think_and_multiturn_prefix_cache_hit() {
         .and_then(|v| v.trim().parse().ok())
         .expect("superalloy_prefix_hits_total metric");
     assert!(hits >= 3, "expected prefix_hits_total >= 3, got {hits}\n{mtext}");
+    for hist in [
+        "superalloy_time_to_first_token_seconds_count",
+        "superalloy_time_per_output_token_seconds_count",
+        "superalloy_inter_token_latency_seconds_count",
+        "superalloy_request_prefill_time_seconds_count",
+        "superalloy_request_decode_time_seconds_count",
+        "superalloy_request_prompt_tokens_count",
+        "superalloy_request_generation_tokens_count",
+    ] {
+        assert!(mtext.contains(hist), "missing vLLM-parity histogram {hist} in /metrics");
+    }
 
     engine.shutdown_drain();
 }

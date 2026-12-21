@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use serde::Serialize;
 
-use crate::contract::{cache_geometry_fingerprint, resolve_completion_token_capacity};
+use crate::contract::{cache_geometry_fingerprint_for_ranks, resolve_completion_token_capacity};
 use crate::error::IngotError;
 use crate::proto::{
     CoreParameterSpec, DefaultSamplingParameters, DynamicCapacityGroup, EmbeddingTableDesc,
@@ -375,7 +375,10 @@ pub fn build_inspect_report_with_options(
                 contract.completion_token_capacity,
             ),
             vision_enabled: vision.is_vision_enabled(),
-            cache_geometry_fingerprint: hex::encode(cache_geometry_fingerprint(geo)),
+            cache_geometry_fingerprint: hex::encode(cache_geometry_fingerprint_for_ranks(
+                geo,
+                dep.deployment.tensor_parallel.max(1),
+            )),
             continuation_row_bytes: cont.row_bytes,
             state_rows_per_request: cont.state_rows_per_request,
             program_counts_by_kind: program_counts,

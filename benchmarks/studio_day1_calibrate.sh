@@ -120,6 +120,10 @@ done
 HW_MODEL="$(sysctl -n hw.model 2>/dev/null || echo "unknown")"
 HW_MEMSIZE_BYTES="$(sysctl -n hw.memsize 2>/dev/null || echo "0")"
 CPU_BRAND="$(sysctl -n machdep.cpu.brand_string 2>/dev/null || echo "Apple Silicon")"
+PROBED_GPU_CORES="$(ioreg -rc AGXAccelerator 2>/dev/null | awk -F= '/"gpu-core-count"/ {gsub(/[^0-9]/, "", $2); print $2; exit}' || true)"
+if [[ -z "${PROBED_GPU_CORES}" ]]; then
+    PROBED_GPU_CORES="0"
+fi
 MACOS_VERSION="$(sw_vers -productVersion 2>/dev/null || echo "27.2.1")"
 MACOS_BUILD="$(sw_vers -buildVersion 2>/dev/null || echo "unknown")"
 TIMESTAMP_UTC="$(date -u +"%Y%m%dT%H%M%SZ")"
@@ -170,10 +174,79 @@ fi
 
 HW_MEM_GIB="$("${PYTHON_BIN}" -c "import sys; print(f'{int(sys.argv[1]) / (1024**3):.1f}')" "${HW_MEMSIZE_BYTES}")"
 
+# Classify Apple Silicon chip/memory tier, die topology, occupancy floor, and recommended `--memory-limit`.
+TIER_PROBE_LINES="$("${PYTHON_BIN}" -c '
+import sys
+
+brand = sys.argv[1]
+mem_bytes = int(sys.argv[2])
+probed_cores = int(sys.argv[3]) if sys.argv[3].isdigit() else 0
+
+mem_gib = mem_bytes / (1024 ** 3) if mem_bytes > 0 else 0.0
+mem_gb_round = int(round(mem_gib))
+lower = brand.lower()
+
+if "m5 ultra" in lower:
+    num_dies = 4
+    if mem_gb_round <= 112:
+        chip_tier = "m5_ultra_96gb"
+        rec_limit = "-12G"
+        limit_gib = 12.0
+        default_cores = 64
+    elif mem_gb_round <= 384:
+        chip_tier = "m5_ultra_256gb"
+        rec_limit = "-24G"
+        limit_gib = 24.0
+        default_cores = 80
+    else:
+        chip_tier = "m5_ultra_512gb"
+        rec_limit = "-32G"
+        limit_gib = 32.0
+        default_cores = 80
+elif "m5 max" in lower:
+    num_dies = 2
+    chip_tier = f"m5_max_{mem_gb_round}gb"
+    limit_gib = 12.0 if mem_gb_round <= 96 else 16.0
+    rec_limit = f"-{int(limit_gib)}G"
+    default_cores = 40
+elif "m5 pro" in lower:
+    num_dies = 1
+    chip_tier = f"m5_pro_{mem_gb_round}gb"
+    limit_gib = 12.0 if mem_gb_round >= 64 else 8.0
+    rec_limit = f"-{int(limit_gib)}G"
+    default_cores = 20
+else:
+    num_dies = 4 if "ultra" in lower else (2 if "max" in lower else 1)
+    chip_tier = f"apple_silicon_{mem_gb_round}gb"
+    limit_gib = 32.0 if mem_gb_round > 384 else (24.0 if mem_gb_round > 128 else (12.0 if mem_gb_round >= 64 else 8.0))
+    rec_limit = f"-{int(limit_gib)}G"
+    default_cores = 80 if num_dies == 4 else (40 if num_dies == 2 else 20)
+
+num_gpu_cores = probed_cores if probed_cores > 0 else default_cores
+min_grid_tgs = max(num_gpu_cores * 2, num_dies * 32)
+budget_gib = max(1.0, mem_gib - limit_gib)
+
+print(chip_tier)
+print(num_gpu_cores)
+print(num_dies)
+print(min_grid_tgs)
+print(rec_limit)
+print(f"{budget_gib:.1f}")
+' "${CPU_BRAND}" "${HW_MEMSIZE_BYTES}" "${PROBED_GPU_CORES}")"
+
+CHIP_TIER="$(printf '%s\n' "${TIER_PROBE_LINES}" | sed -n '1p')"
+NUM_GPU_CORES="$(printf '%s\n' "${TIER_PROBE_LINES}" | sed -n '2p')"
+NUM_DIES="$(printf '%s\n' "${TIER_PROBE_LINES}" | sed -n '3p')"
+MIN_GRID_TGS="$(printf '%s\n' "${TIER_PROBE_LINES}" | sed -n '4p')"
+RECOMMENDED_MEMORY_LIMIT="$(printf '%s\n' "${TIER_PROBE_LINES}" | sed -n '5p')"
+RECOMMENDED_BUDGET_GIB="$(printf '%s\n' "${TIER_PROBE_LINES}" | sed -n '6p')"
+
 echo "=== superalloy Day-1 Apple Silicon Calibration ==="
 echo "  hw.model:       ${HW_MODEL}"
 echo "  cpu.brand:      ${CPU_BRAND}"
 echo "  hw.memsize:     ${HW_MEMSIZE_BYTES} bytes (${HW_MEM_GIB} GiB)"
+echo "  chip_tier:      ${CHIP_TIER} (${NUM_GPU_CORES} GPU cores, ${NUM_DIES} dies, min_grid_tgs=${MIN_GRID_TGS})"
+echo "  memory_limit:   recommended --memory-limit ${RECOMMENDED_MEMORY_LIMIT} (~${RECOMMENDED_BUDGET_GIB} GiB budget)"
 echo "  macOS:          ${MACOS_VERSION} (${MACOS_BUILD})"
 echo "  mode:           $([[ "${QUICK_MODE}" -eq 1 ]] && echo "quick" || echo "full")"
 echo "  out_dir:        ${OUT_DIR}"
@@ -199,6 +272,7 @@ cpu_brand = sys.argv[5]
 macos_version = sys.argv[6]
 macos_build = sys.argv[7]
 timestamp_utc = sys.argv[8]
+probed_gpu_cores = int(sys.argv[9]) if len(sys.argv) > 9 and sys.argv[9].isdigit() else 0
 
 if str(superalloy_root) not in sys.path:
     sys.path.insert(0, str(superalloy_root))
@@ -210,6 +284,50 @@ from smelt.preparation.tuning import (
     DeviceProfile,
     SubmissionPolicy,
 )
+
+def classify_apple_silicon_tier(name: str, mem_bytes: int, gpu_cores_hint: int = 0) -> dict:
+    mem_gib = mem_bytes / (1024 ** 3) if mem_bytes > 0 else 0.0
+    mem_gb_round = int(round(mem_gib))
+    lower = name.lower()
+    if "m5 ultra" in lower:
+        num_dies = 4
+        if mem_gb_round <= 112:
+            chip_tier = "m5_ultra_96gb"
+            limit_gib = 12.0
+            default_cores = 64
+        elif mem_gb_round <= 384:
+            chip_tier = "m5_ultra_256gb"
+            limit_gib = 24.0
+            default_cores = 80
+        else:
+            chip_tier = "m5_ultra_512gb"
+            limit_gib = 32.0
+            default_cores = 80
+    elif "m5 max" in lower:
+        num_dies = 2
+        chip_tier = f"m5_max_{mem_gb_round}gb"
+        limit_gib = 12.0 if mem_gb_round <= 96 else 16.0
+        default_cores = 40
+    elif "m5 pro" in lower:
+        num_dies = 1
+        chip_tier = f"m5_pro_{mem_gb_round}gb"
+        limit_gib = 12.0 if mem_gb_round >= 64 else 8.0
+        default_cores = 20
+    else:
+        num_dies = 4 if "ultra" in lower else (2 if "max" in lower else 1)
+        chip_tier = f"apple_silicon_{mem_gb_round}gb"
+        limit_gib = 32.0 if mem_gb_round > 384 else (24.0 if mem_gb_round > 128 else (12.0 if mem_gb_round >= 64 else 8.0))
+        default_cores = 80 if num_dies == 4 else (40 if num_dies == 2 else 20)
+    num_gpu_cores = gpu_cores_hint if gpu_cores_hint > 0 else default_cores
+    min_grid_tgs = max(num_gpu_cores * 2, num_dies * 32)
+    return {
+        "chip_tier": chip_tier,
+        "num_gpu_cores": num_gpu_cores,
+        "num_dies": num_dies,
+        "min_grid_tgs": min_grid_tgs,
+        "recommended_memory_limit": f"-{int(limit_gib)}G",
+        "recommended_memory_budget_gib": round(max(1.0, mem_gib - limit_gib), 1),
+    }
 
 def load_json_optional(path: Path) -> dict:
     if not path.is_file():
@@ -327,12 +445,25 @@ profile = DeviceProfile(
 )
 
 payload = profile.to_dict()
+tier_info = classify_apple_silicon_tier(
+    device_name,
+    hw_memsize,
+    int(metal_dev.get("gpu_core_count") or probed_gpu_cores or 0),
+)
+payload["chip_tier"] = tier_info["chip_tier"]
+payload["num_gpu_cores"] = tier_info["num_gpu_cores"]
+payload["num_dies"] = tier_info["num_dies"]
+payload["min_grid_tgs"] = tier_info["min_grid_tgs"]
+payload["recommended_memory_limit"] = tier_info["recommended_memory_limit"]
+payload["recommended_memory_budget_gib"] = tier_info["recommended_memory_budget_gib"]
 payload["bw_copy_gbps"] = profile.bw_copy_gbps
 payload["bw_write_gbps"] = profile.bw_write_gbps
 payload["calibration_meta"] = {
     "timestamp_utc": timestamp_utc,
     "physical_memory_bytes": hw_memsize,
     "macos_build": macos_build,
+    "chip_tier": tier_info["chip_tier"],
+    "recommended_memory_limit": tier_info["recommended_memory_limit"],
     "pqa8_kill_switch": w1_pqa8.get("pqa8_kill_switch"),
     "w2_4o6kv_present": bool(w2_4o6),
     "w3_moe_decode_gate": w3_moe.get("gpt_oss_decode_gate"),
@@ -378,9 +509,37 @@ if [[ "${DRY_RUN}" -eq 1 ]]; then
         echo "  [OPTIONAL] caffeinate: not available on this host"
     fi
 
-    # Verify embedded DeviceProfile synthesizer syntax & smelt import cleanly
-    "${PYTHON_BIN}" -c "import sys; sys.path.insert(0, sys.argv[1]); compile(sys.argv[2], '<device_profile_synthesizer>', 'exec'); from smelt.preparation.tuning import DeviceProfile; assert DeviceProfile().msl_version == 'MTLLanguageVersion4_1'" "${SUPERALLOY_ROOT}" "${SYNTH_SCRIPT}"
-    echo "  [OK]       DeviceProfile synthesizer syntax & smelt.preparation.tuning import verified"
+    # Verify embedded DeviceProfile synthesizer syntax, smelt import, and M5 Ultra 96/256/512 GB tier logic
+    "${PYTHON_BIN}" -c "
+import sys
+sys.path.insert(0, sys.argv[1])
+src = sys.argv[2]
+compile(src, '<device_profile_synthesizer>', 'exec')
+from smelt.preparation.tuning import DeviceProfile
+assert DeviceProfile().msl_version == 'MTLLanguageVersion4_1'
+
+# Verify M5 Ultra 96 GB / 256 GB / 512 GB tier classification deterministically
+ns = {}
+fn_start = src.index('def classify_apple_silicon_tier')
+fn_end = src.index('\ndef load_json_optional')
+exec(src[fn_start:fn_end], ns)
+classify = ns['classify_apple_silicon_tier']
+
+t96 = classify('Apple M5 Ultra', 96 * 1024**3, 64)
+assert t96 == {'chip_tier': 'm5_ultra_96gb', 'num_gpu_cores': 64, 'num_dies': 4, 'min_grid_tgs': 128, 'recommended_memory_limit': '-12G', 'recommended_memory_budget_gib': 84.0}, t96
+t96_80 = classify('Apple M5 Ultra', 96 * 1024**3, 80)
+assert t96_80['chip_tier'] == 'm5_ultra_96gb' and t96_80['min_grid_tgs'] == 160 and t96_80['recommended_memory_limit'] == '-12G', t96_80
+t256 = classify('Apple M5 Ultra', 256 * 1024**3, 80)
+assert t256 == {'chip_tier': 'm5_ultra_256gb', 'num_gpu_cores': 80, 'num_dies': 4, 'min_grid_tgs': 160, 'recommended_memory_limit': '-24G', 'recommended_memory_budget_gib': 232.0}, t256
+t512 = classify('Apple M5 Ultra', 512 * 1024**3, 80)
+assert t512 == {'chip_tier': 'm5_ultra_512gb', 'num_gpu_cores': 80, 'num_dies': 4, 'min_grid_tgs': 160, 'recommended_memory_limit': '-32G', 'recommended_memory_budget_gib': 480.0}, t512
+" "${SUPERALLOY_ROOT}" "${SYNTH_SCRIPT}"
+    echo "  [OK]       DeviceProfile synthesizer syntax, smelt import & M5 Ultra 96/256/512 GB tiers verified"
+    echo ""
+    echo "=== Mac Studio M5 Ultra Memory Tier Presets ==="
+    echo "  m5_ultra_96gb   :  96 GiB UMA -> --memory-limit -12G (~84 GiB budget)  | 4 dies | 64/80 GPU cores | min_grid_tgs=128/160"
+    echo "  m5_ultra_256gb  : 256 GiB UMA -> --memory-limit -24G (~232 GiB budget) | 4 dies | 80 GPU cores    | min_grid_tgs=160"
+    echo "  m5_ultra_512gb  : 512 GiB UMA -> --memory-limit -32G (~480 GiB budget) | 4 dies | 80 GPU cores    | min_grid_tgs=160"
 
     echo ""
     echo "=== Planned Serial Execution Steps ==="
@@ -412,7 +571,8 @@ if [[ "${SYNTHESIZE_ONLY}" -eq 1 ]]; then
         "${CPU_BRAND}" \
         "${MACOS_VERSION}" \
         "${MACOS_BUILD}" \
-        "${TIMESTAMP_UTC}"
+        "${TIMESTAMP_UTC}" \
+        "${PROBED_GPU_CORES}"
     exit 0
 fi
 
@@ -478,6 +638,7 @@ echo "Synthesizing calibrated DeviceProfile..."
     "${CPU_BRAND}" \
     "${MACOS_VERSION}" \
     "${MACOS_BUILD}" \
-    "${TIMESTAMP_UTC}"
+    "${TIMESTAMP_UTC}" \
+    "${PROBED_GPU_CORES}"
 
 echo "Day-1 calibration finished cleanly: ${OUT_DIR}/device_profile.json"

@@ -4,13 +4,18 @@ pub mod template;
 pub mod tokenizer;
 pub mod vision;
 
-pub use grammar::{validate_value_against_schema, CompiledGrammar};
+pub use grammar::{lower_pydantic_decimal_pattern, validate_value_against_schema, CompiledGrammar};
 pub use parser::{
-    detect_output_start, is_tml_contract, OutputStart, ParsedToolCall, ParserDelta, StopConfig,
-    StreamingOutputParser, MAX_STRING_STOPS, MAX_STRING_STOPS_TOTAL_BYTES, MAX_TOKEN_STOP_LEN,
-    MAX_TOKEN_STOP_SEQUENCES, MAX_TOOL_ENVELOPE_BYTES, MAX_TOTAL_TOOL_BYTES,
+    detect_output_start, detect_recipient_start_name, is_recipient_headers_contract,
+    is_tml_contract, normalize_atem_tool_name, OutputStart, ParsedToolCall, ParserDelta,
+    ResolvedToolFormat, StopConfig, StreamingOutputParser, MAX_STRING_STOPS,
+    MAX_STRING_STOPS_TOTAL_BYTES, MAX_TOKEN_STOP_LEN, MAX_TOKEN_STOP_SEQUENCES,
+    MAX_TOOL_ENVELOPE_BYTES, MAX_TOTAL_TOOL_BYTES,
 };
-pub use template::{ChatMessage, ChatTemplate, MessageCut, RenderedPrompt};
+pub use template::{
+    format_utc_strftime, ChatMessage, ChatPrefixCache, ChatTemplate, MessageCut, RenderedPrompt,
+    CHAT_PREFIX_CACHE_MAX_BYTES, CHAT_PREFIX_CACHE_MAX_ENTRIES,
+};
 pub use tokenizer::{read_verified_asset, NativeTokenizer};
 pub use vision::{
     apply_exif_orientation, decode_base64_bounded, decode_bmp, decode_image_bytes, decode_jpeg,

@@ -2,6 +2,7 @@
 //!
 //! Explicit CLI flags always override TOML values. Zero environment-variable behavior toggles.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
@@ -27,7 +28,7 @@ pub fn default_config_path() -> PathBuf {
 }
 
 /// Parsed `[server]`, `[paths]`, `[memory]`, `[scheduler]`, `[speculation]`, `[prefix_cache]`,
-/// and `[embedding_table]` defaults from `config.toml`.
+/// `[embedding_table]`, and `[core_parameters]` defaults from `config.toml`.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct SuperalloyConfig {
     // [server]
@@ -39,6 +40,9 @@ pub struct SuperalloyConfig {
     pub max_concurrency: Option<u32>,
     pub max_context: Option<u64>,
     pub device: Option<u32>,
+
+    // [core_parameters]
+    pub core_parameters: BTreeMap<String, f32>,
 
     // [paths]
     pub cache_dir: Option<PathBuf>,
@@ -129,6 +133,23 @@ impl SuperalloyConfig {
                 return Err(format!("line {line_no}: empty key or value"));
             }
 
+            if current_section == "core_parameters" && !raw_key.contains('.') {
+                let name = parse_toml_key_ident(raw_key)
+                    .map_err(|e| format!("line {line_no} (core_parameters): {e}"))?;
+                let val = parse_toml_f32(raw_val)
+                    .map_err(|e| format!("line {line_no} (core_parameters.{name}): {e}"))?;
+                cfg.core_parameters.insert(name, val);
+                continue;
+            }
+            if let Some(param_key) = strip_core_parameter_dotted_prefix(raw_key, &current_section) {
+                let name = parse_toml_key_ident(param_key)
+                    .map_err(|e| format!("line {line_no} (core_parameters): {e}"))?;
+                let val = parse_toml_f32(raw_val)
+                    .map_err(|e| format!("line {line_no} (core_parameters.{name}): {e}"))?;
+                cfg.core_parameters.insert(name, val);
+                continue;
+            }
+
             let full_key = if raw_key.contains('.') {
                 raw_key.to_ascii_lowercase()
             } else if current_section.is_empty() {
@@ -188,6 +209,11 @@ fn apply_kv(cfg: &mut SuperalloyConfig, key: &str, raw_val: &str) -> Result<(), 
         "server.device" | "device" => {
             let v = parse_toml_u64(raw_val)?;
             cfg.device = Some(u32::try_from(v).map_err(|_| format!("device {v} out of range"))?);
+        }
+        "server.core_parameters" | "core_parameters" => {
+            for (name, val) in parse_toml_inline_f32_table(raw_val)? {
+                cfg.core_parameters.insert(name, val);
+            }
         }
 
         "paths.core_cache" | "paths.cache_dir" | "cache_dir" => {
@@ -404,6 +430,76 @@ fn parse_toml_f64(raw: &str) -> Result<f64, String> {
         .map_err(|_| format!("expected number, got `{raw}`"))
 }
 
+fn parse_toml_f32(raw: &str) -> Result<f32, String> {
+    let cleaned = raw.trim().replace('_', "");
+    let v = cleaned
+        .parse::<f32>()
+        .map_err(|_| format!("expected finite float, got `{raw}`"))?;
+    if !v.is_finite() {
+        return Err(format!("expected finite float, got `{raw}`"));
+    }
+    Ok(v)
+}
+
+fn parse_toml_key_ident(raw: &str) -> Result<String, String> {
+    let raw = raw.trim();
+    let name = if raw.starts_with('"') || raw.starts_with('\'') {
+        parse_toml_string(raw)?
+    } else {
+        raw.to_string()
+    };
+    if name.trim().is_empty() {
+        return Err("core parameter name must not be empty".into());
+    }
+    Ok(name)
+}
+
+fn strip_core_parameter_dotted_prefix<'a>(raw_key: &'a str, current_section: &str) -> Option<&'a str> {
+    let lower = raw_key.to_ascii_lowercase();
+    if let Some(idx) = lower.strip_prefix("core_parameters.").map(|_| "core_parameters.".len()) {
+        return Some(&raw_key[idx..]);
+    }
+    if let Some(idx) = lower
+        .strip_prefix("server.core_parameters.")
+        .map(|_| "server.core_parameters.".len())
+    {
+        return Some(&raw_key[idx..]);
+    }
+    if current_section == "server" {
+        if let Some(idx) = lower.strip_prefix("core_parameters.").map(|_| "core_parameters.".len())
+        {
+            return Some(&raw_key[idx..]);
+        }
+    }
+    None
+}
+
+fn parse_toml_inline_f32_table(raw: &str) -> Result<Vec<(String, f32)>, String> {
+    let trimmed = raw.trim();
+    let inner = trimmed
+        .strip_prefix('{')
+        .and_then(|s| s.strip_suffix('}'))
+        .ok_or_else(|| format!("expected inline table `{{ key = value, ... }}`, got `{raw}`"))?
+        .trim();
+    if inner.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::new();
+    for entry in inner.split(',') {
+        let entry = entry.trim();
+        if entry.is_empty() {
+            continue;
+        }
+        let Some((k, v)) = entry.split_once('=') else {
+            return Err(format!("expected `key = value` inside inline table, got `{entry}`"));
+        };
+        let name = parse_toml_key_ident(k)?;
+        let val = parse_toml_f32(v)?;
+        out.push((name, val));
+    }
+    Ok(out)
+}
+
 fn expand_tilde(path: &str) -> PathBuf {
     if let Some(rest) = path.strip_prefix("~/") {
         if let Some(home) = std::env::var_os("HOME") {
@@ -462,6 +558,10 @@ mod tests {
             cache_size = "2GiB"
             resident_scales = true
             workers = 4
+
+            [core_parameters]
+            steering_scale = 1.0
+            alpha = -0.25
         "#;
 
         let cfg = SuperalloyConfig::parse_toml(toml).expect("parse toml");
@@ -501,6 +601,20 @@ mod tests {
         assert_eq!(cfg.embedding_table_cache_size, Some(2 << 30));
         assert_eq!(cfg.embedding_table_resident_scales, Some(true));
         assert_eq!(cfg.embedding_table_workers, Some(4));
+        assert_eq!(cfg.core_parameters.get("steering_scale").copied(), Some(1.0));
+        assert_eq!(cfg.core_parameters.get("alpha").copied(), Some(-0.25));
+
+        // Inline table & dotted forms also parse cleanly.
+        let inline_cfg = SuperalloyConfig::parse_toml(
+            "[server]\ncore_parameters = { steering_scale = 0.75, beta = 1.5 }\ncore_parameters.gamma = 0.5\n",
+        )
+        .expect("parse inline & dotted core_parameters");
+        assert_eq!(
+            inline_cfg.core_parameters.get("steering_scale").copied(),
+            Some(0.75)
+        );
+        assert_eq!(inline_cfg.core_parameters.get("beta").copied(), Some(1.5));
+        assert_eq!(inline_cfg.core_parameters.get("gamma").copied(), Some(0.5));
     }
 
     #[test]
@@ -508,6 +622,9 @@ mod tests {
         assert!(SuperalloyConfig::parse_toml("[memory]\nlimit = \"0G\"\n").is_err());
         assert!(SuperalloyConfig::parse_toml("[scheduler]\ncheckpoint_extra_work_fraction = 1.5\n").is_err());
         assert!(SuperalloyConfig::parse_toml("[embedding_table]\nworkers = 3\n").is_err());
+        assert!(SuperalloyConfig::parse_toml("[core_parameters]\nsteering_scale = nan\n").is_err());
+        assert!(SuperalloyConfig::parse_toml("[core_parameters]\nsteering_scale = inf\n").is_err());
+        assert!(SuperalloyConfig::parse_toml("[server]\ncore_parameters = { bad_entry }\n").is_err());
         assert!(SuperalloyConfig::parse_toml("unknown_key = 1\n").is_err());
     }
 }

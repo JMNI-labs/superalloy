@@ -8,6 +8,21 @@ use superalloy_ingot::{sha256_bytes, AuthorizedCore};
 
 use crate::error::ForgeError;
 
+/// Normalizer operation parsed from HuggingFace `tokenizer.json` (H10).
+#[derive(Debug, Clone)]
+enum NormalizerOp {
+    Replace { pattern: String, content: String },
+    Prepend(String),
+}
+
+/// Metaspace / SentencePiece configuration parsed from `tokenizer.json` (H10).
+#[derive(Debug, Clone)]
+struct MetaspaceConfig {
+    replacement: char,
+    prepend_first: bool,
+    prepend_always: bool,
+}
+
 /// Verified native tokenizer used by `forge`'s frontend and grammar engine.
 #[derive(Debug, Clone)]
 pub struct NativeTokenizer {
@@ -21,9 +36,12 @@ pub struct NativeTokenizer {
     /// Fast O(1) first-byte filter indicating whether any entry in `added_tokens_sorted` starts with `b`.
     added_first_byte: [bool; 256],
     byte_level: bool,
+    metaspace: Option<MetaspaceConfig>,
+    normalizers: Vec<NormalizerOp>,
     max_digit_run: usize,
     eos_token_ids: Vec<u32>,
-    /// Lookup from single byte `0..=255` to token ID for lossless byte fallback.
+    unk_token_id: Option<u32>,
+    /// Lookup from single byte `0..=255` to token ID for lossless byte fallback (`<0xNN>` or ByteLevel).
     byte_fallback_ids: [Option<u32>; 256],
 }
 
@@ -34,7 +52,11 @@ struct HfTokenizerJson {
     #[serde(default)]
     model: Option<HfModel>,
     #[serde(default)]
+    normalizer: Option<serde_json::Value>,
+    #[serde(default)]
     pre_tokenizer: Option<serde_json::Value>,
+    #[serde(default)]
+    decoder: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -49,6 +71,8 @@ struct HfModel {
     vocab: HashMap<String, u32>,
     #[serde(default)]
     merges: Vec<serde_json::Value>,
+    #[serde(default)]
+    unk_token: Option<String>,
 }
 
 impl NativeTokenizer {
@@ -95,8 +119,11 @@ impl NativeTokenizer {
             added_tokens_sorted: Vec::new(),
             added_first_byte: [false; 256],
             byte_level: false,
+            metaspace: None,
+            normalizers: Vec::new(),
             max_digit_run: 1,
             eos_token_ids,
+            unk_token_id: None,
             byte_fallback_ids,
         }
     }
@@ -140,6 +167,13 @@ impl NativeTokenizer {
             .unwrap_or_default();
         let byte_level = pre_tok_str.contains("ByteLevel");
         let max_digit_run = if pre_tok_str.contains("{1,3}") { 3 } else { 1 };
+        let normalizers = parse_normalizers(parsed.normalizer.as_ref());
+        let metaspace = parse_metaspace(
+            parsed.pre_tokenizer.as_ref(),
+            parsed.decoder.as_ref(),
+            &normalizers,
+        );
+        let metaspace_char = metaspace.as_ref().map(|m| m.replacement);
 
         let mut max_id = contract_vocab_size;
         if let Some(m) = &parsed.model {
@@ -158,8 +192,14 @@ impl NativeTokenizer {
 
         if let Some(m) = &parsed.model {
             for (tok_str, &id) in &m.vocab {
-                let raw = if byte_level {
+                let raw = if let Some(b) = parse_hex_byte_token(tok_str) {
+                    // SentencePiece `<0xNN>` ByteFallback token (H10).
+                    byte_fallback_ids[b as usize] = Some(id);
+                    vec![b]
+                } else if byte_level {
                     decode_byte_level(tok_str, &byte_decode)
+                } else if let Some(rep) = metaspace_char {
+                    tok_str.replace(rep, " ").into_bytes()
                 } else {
                     tok_str.as_bytes().to_vec()
                 };
@@ -181,6 +221,14 @@ impl NativeTokenizer {
             }
         }
         added_tokens_sorted.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.1.cmp(&b.1)));
+
+        let unk_token_id = parsed
+            .model
+            .as_ref()
+            .and_then(|m| m.unk_token.as_deref())
+            .and_then(|u| token_to_id.get(u).copied())
+            .or_else(|| token_to_id.get("<unk>").copied())
+            .or_else(|| token_to_id.get("[UNK]").copied());
 
         let mut bpe_ranks = HashMap::new();
         if let Some(m) = &parsed.model {
@@ -207,8 +255,11 @@ impl NativeTokenizer {
             added_tokens_sorted,
             added_first_byte,
             byte_level,
+            metaspace,
+            normalizers,
             max_digit_run,
             eos_token_ids,
+            unk_token_id,
             byte_fallback_ids,
         })
     }
@@ -261,13 +312,129 @@ impl NativeTokenizer {
     /// Encode UTF-8 text into token IDs (added-token splitting, ByteLevel pre-tokenization,
     /// BPE merges, and lossless byte fallback).
     pub fn encode(&self, text: &str) -> Vec<u32> {
+        self.encode_with_first_flag(text, true)
+    }
+
+    /// Encode a continuation suffix after an already-encoded prefix (`is_first_segment = false`),
+    /// preventing `Prepend` / `Metaspace(prepend_scheme="first")` normalizers from injecting a
+    /// duplicate leading marker mid-prompt.
+    pub fn encode_continuation(&self, suffix: &str) -> Vec<u32> {
+        self.encode_with_first_flag(suffix, false)
+    }
+
+    /// True when splitting `full_text` into `(prefix, suffix)` sits on a guaranteed non-merging
+    /// added/special-token boundary such that `prefix_tokens + encode_continuation(suffix)` is
+    /// guaranteed bit-identical to `encode(full_text)`.
+    pub fn is_non_merging_boundary(
+        &self,
+        prefix: &str,
+        prefix_tokens: &[u32],
+        suffix: &str,
+    ) -> bool {
+        if prefix.is_empty() || self.added_tokens_sorted.is_empty() {
+            return false;
+        }
+        if self.added_token_straddles(prefix, suffix) {
+            return false;
+        }
+        let ends_on_added = prefix_tokens.last().is_some_and(|&last_id| {
+            self.added_tokens_sorted
+                .iter()
+                .any(|(tok, id)| *id == last_id && prefix.ends_with(tok.as_str()))
+        });
+        if ends_on_added {
+            return true;
+        }
+        self.starts_with_added_token(suffix)
+    }
+
+    fn starts_with_added_token(&self, text: &str) -> bool {
+        let Some(&first) = text.as_bytes().first() else {
+            return false;
+        };
+        if !self.added_first_byte[first as usize] {
+            return false;
+        }
+        self.added_tokens_sorted
+            .iter()
+            .any(|(tok, _)| text.starts_with(tok.as_str()))
+    }
+
+    fn added_token_straddles(&self, prefix: &str, suffix: &str) -> bool {
+        let Some(&first_suffix) = suffix.as_bytes().first() else {
+            return false;
+        };
+        for (tok, _) in &self.added_tokens_sorted {
+            let tb = tok.as_bytes();
+            if tb.len() < 2 {
+                continue;
+            }
+            for k in 1..tb.len() {
+                if tb[k] == first_suffix
+                    && tok.is_char_boundary(k)
+                    && prefix.ends_with(&tok[..k])
+                    && suffix.starts_with(&tok[k..])
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Compute the cumulative source byte offset in `text` after each token in `tokens`,
+    /// accounting for synthetic leading bytes injected by `Prepend` / `Metaspace` normalizers
+    /// so message-cut alignment matches `prefix_text.len()` cleanly.
+    pub fn token_byte_ends(&self, text: &str, tokens: &[u32]) -> Vec<usize> {
+        let text_bytes = text.as_bytes();
+        let mut ends = Vec::with_capacity(tokens.len() + 1);
+        ends.push(0usize);
+
+        let may_prepend_space = self.metaspace.is_some()
+            || self.normalizers.iter().any(|op| {
+                matches!(op, NormalizerOp::Prepend(p) if p == "▁" || p == " ")
+            });
+        let custom_prepends: Vec<&[u8]> = self
+            .normalizers
+            .iter()
+            .filter_map(|op| match op {
+                NormalizerOp::Prepend(p) if !p.is_empty() && p != "▁" && p != " " => {
+                    Some(p.as_bytes())
+                }
+                _ => None,
+            })
+            .collect();
+
+        let mut src_pos = 0usize;
+        for &tid in tokens {
+            let tb = self.decode_token_bytes(tid);
+            let rem = text_bytes.get(src_pos..).unwrap_or(&[]);
+            if rem.starts_with(tb) {
+                src_pos += tb.len();
+            } else if may_prepend_space && tb.starts_with(b" ") && rem.starts_with(&tb[1..]) {
+                src_pos += tb.len() - 1;
+            } else if let Some(rest) = custom_prepends
+                .iter()
+                .find_map(|p| tb.strip_prefix(*p))
+                .filter(|rest| rem.starts_with(rest))
+            {
+                src_pos += rest.len();
+            } else {
+                src_pos = src_pos.saturating_add(tb.len());
+            }
+            ends.push(src_pos);
+        }
+        ends
+    }
+
+    fn encode_with_first_flag(&self, text: &str, mut is_first_seg: bool) -> Vec<u32> {
         if text.is_empty() {
             return Vec::new();
         }
 
         let mut out = Vec::new();
         if self.added_tokens_sorted.is_empty() {
-            self.encode_segment(text, &mut out);
+            self.encode_segment(text, is_first_seg, &mut out);
             return out;
         }
 
@@ -287,9 +454,10 @@ impl NativeTokenizer {
             }
             if let Some((len, id)) = matched {
                 if i > seg_start {
-                    self.encode_segment(&text[seg_start..i], &mut out);
+                    self.encode_segment(&text[seg_start..i], is_first_seg, &mut out);
                 }
                 out.push(id);
+                is_first_seg = false;
                 i += len;
                 seg_start = i;
             } else {
@@ -298,33 +466,83 @@ impl NativeTokenizer {
             }
         }
         if seg_start < bytes.len() {
-            self.encode_segment(&text[seg_start..], &mut out);
+            self.encode_segment(&text[seg_start..], is_first_seg, &mut out);
         }
         out
     }
 
-    fn encode_segment(&self, segment: &str, out: &mut Vec<u32>) {
+    #[inline]
+    fn fallback_byte_id(&self, b: u8) -> Option<u32> {
+        if let Some(id) = self.byte_fallback_ids[b as usize] {
+            return Some(id);
+        }
+        let hex_key = format!("<0x{b:02X}>");
+        if let Some(&id) = self.token_to_id.get(&hex_key) {
+            return Some(id);
+        }
+        self.unk_token_id
+    }
+
+    fn apply_normalizer(&self, segment: &str, is_first_segment: bool) -> String {
+        let mut s = segment.to_string();
+        for op in &self.normalizers {
+            match op {
+                NormalizerOp::Replace { pattern, content } => {
+                    if !pattern.is_empty() {
+                        s = s.replace(pattern.as_str(), content.as_str());
+                    }
+                }
+                NormalizerOp::Prepend(prefix) => {
+                    if is_first_segment && !s.is_empty() && !s.starts_with(prefix.as_str()) {
+                        s = format!("{prefix}{s}");
+                    }
+                }
+            }
+        }
+        if let Some(ms) = &self.metaspace {
+            let rep_str = ms.replacement.to_string();
+            s = s.replace(' ', &rep_str);
+            let should_prepend = (ms.prepend_always || (ms.prepend_first && is_first_segment))
+                && !s.is_empty()
+                && !s.starts_with(ms.replacement);
+            if should_prepend {
+                s.insert(0, ms.replacement);
+            }
+        }
+        s
+    }
+
+    fn encode_segment(&self, segment: &str, is_first_segment: bool, out: &mut Vec<u32>) {
         if segment.is_empty() {
             return;
         }
 
+        let normalized_owned;
+        let seg = if !self.normalizers.is_empty() || self.metaspace.is_some() {
+            normalized_owned = self.apply_normalizer(segment, is_first_segment);
+            normalized_owned.as_str()
+        } else {
+            segment
+        };
+
         if !self.bpe_ranks.is_empty() {
-            self.encode_bpe(segment, out);
+            self.encode_bpe(seg, out);
             return;
         }
 
-        // Greedy match on vocabulary strings, falling back to single-byte tokens.
-        let bytes = segment.as_bytes();
+        // Greedy match on vocabulary strings, falling back to `<0xNN>` / `byte_fallback_ids` / `unk_id`
+        // (NEVER raw `u32::from(b)` which corrupts into `<bos>`/`<eos>`!, H10).
+        let bytes = seg.as_bytes();
         let mut i = 0usize;
         while i < bytes.len() {
             let mut matched = None;
-            // Probe multi-byte UTF-8 substrings up to 32 bytes when starting on a char boundary.
-            if segment.is_char_boundary(i) {
-                let max_end = (i + 32).min(bytes.len());
+            // Probe multi-byte UTF-8 substrings up to 48 bytes when starting on a char boundary.
+            if seg.is_char_boundary(i) {
+                let max_end = (i + 48).min(bytes.len());
                 let mut end = max_end;
                 while end > i {
-                    if segment.is_char_boundary(end) {
-                        let sub = &segment[i..end];
+                    if seg.is_char_boundary(end) {
+                        let sub = &seg[i..end];
                         if let Some(&id) = self.token_to_id.get(sub) {
                             matched = Some((id, end - i));
                             break;
@@ -338,8 +556,9 @@ impl NativeTokenizer {
                 i += len;
             } else {
                 let b = bytes[i];
-                let id = self.byte_fallback_ids[b as usize].unwrap_or(u32::from(b));
-                out.push(id);
+                if let Some(id) = self.fallback_byte_id(b) {
+                    out.push(id);
+                }
                 i += 1;
             }
         }
@@ -353,7 +572,14 @@ impl NativeTokenizer {
             None
         };
 
-        for chunk in pretokenize_byte_level_with_digits(text, self.max_digit_run) {
+        let chunks: Vec<&str> = if self.metaspace.is_some() && !self.byte_level {
+            let rep = self.metaspace.as_ref().unwrap().replacement;
+            split_metaspace_chunks(text, rep)
+        } else {
+            pretokenize_byte_level_with_digits(text, self.max_digit_run)
+        };
+
+        for chunk in chunks {
             let mut pieces: Vec<String> = if self.byte_level {
                 chunk
                     .as_bytes()
@@ -406,16 +632,162 @@ impl NativeTokenizer {
                     out.push(id);
                 } else if let Some(rev) = byte_decode.as_ref() {
                     for b in decode_byte_level(&p, rev) {
-                        out.push(self.byte_fallback_ids[b as usize].unwrap_or(u32::from(b)));
+                        if let Some(id) = self.fallback_byte_id(b) {
+                            out.push(id);
+                        }
                     }
                 } else {
                     for &b in p.as_bytes() {
-                        out.push(self.byte_fallback_ids[b as usize].unwrap_or(u32::from(b)));
+                        if let Some(id) = self.fallback_byte_id(b) {
+                            out.push(id);
+                        }
                     }
                 }
             }
         }
     }
+}
+
+/// Parse `<0xNN>` SentencePiece ByteFallback token names into a raw byte value.
+fn parse_hex_byte_token(tok: &str) -> Option<u8> {
+    let inner = tok.strip_prefix("<0x")?.strip_suffix('>')?;
+    if inner.len() != 2 {
+        return None;
+    }
+    u8::from_str_radix(inner, 16).ok()
+}
+
+fn parse_normalizers(val: Option<&serde_json::Value>) -> Vec<NormalizerOp> {
+    let mut out = Vec::new();
+    let Some(v) = val else {
+        return out;
+    };
+    collect_normalizers(v, &mut out);
+    out
+}
+
+fn collect_normalizers(v: &serde_json::Value, out: &mut Vec<NormalizerOp>) {
+    let Some(ty) = v.get("type").and_then(|t| t.as_str()) else {
+        return;
+    };
+    match ty {
+        "Sequence" => {
+            if let Some(arr) = v.get("normalizers").and_then(|a| a.as_array()) {
+                for item in arr {
+                    collect_normalizers(item, out);
+                }
+            }
+        }
+        "Replace" => {
+            let pat = v
+                .get("pattern")
+                .and_then(|p| p.get("String").and_then(|s| s.as_str()).or_else(|| p.as_str()));
+            let content = v.get("content").and_then(|c| c.as_str());
+            if let (Some(p), Some(c)) = (pat, content) {
+                out.push(NormalizerOp::Replace {
+                    pattern: p.to_string(),
+                    content: c.to_string(),
+                });
+            }
+        }
+        "Prepend" => {
+            if let Some(p) = v.get("prepend").and_then(|p| p.as_str()) {
+                out.push(NormalizerOp::Prepend(p.to_string()));
+            }
+        }
+        _ => {}
+    }
+}
+
+fn find_metaspace_in_json(v: &serde_json::Value) -> Option<MetaspaceConfig> {
+    let ty = v.get("type").and_then(|t| t.as_str())?;
+    if ty == "Metaspace" {
+        let replacement = v
+            .get("replacement")
+            .and_then(|r| r.as_str())
+            .and_then(|s| s.chars().next())
+            .unwrap_or('▁');
+        let scheme = v
+            .get("prepend_scheme")
+            .and_then(|s| s.as_str());
+        let add_prefix = v
+            .get("add_prefix_space")
+            .and_then(|b| b.as_bool())
+            .unwrap_or(false);
+        let (prepend_first, prepend_always) = match scheme {
+            Some("always") => (true, true),
+            Some("first") => (true, false),
+            Some("never") => (false, false),
+            _ => (add_prefix, add_prefix),
+        };
+        return Some(MetaspaceConfig {
+            replacement,
+            prepend_first,
+            prepend_always,
+        });
+    }
+    if ty == "Sequence" {
+        for key in ["pretokenizers", "decoders"] {
+            if let Some(arr) = v.get(key).and_then(|a| a.as_array()) {
+                for item in arr {
+                    if let Some(ms) = find_metaspace_in_json(item) {
+                        return Some(ms);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn parse_metaspace(
+    pre_tok: Option<&serde_json::Value>,
+    decoder: Option<&serde_json::Value>,
+    normalizers: &[NormalizerOp],
+) -> Option<MetaspaceConfig> {
+    if let Some(ms) = pre_tok.and_then(find_metaspace_in_json) {
+        return Some(ms);
+    }
+    if let Some(mut ms) = decoder.and_then(find_metaspace_in_json) {
+        // Decoder-only Metaspace only controls space-marker decoding; never leak decoder
+        // prepend/strip flags into encoder normalization!
+        ms.prepend_first = false;
+        ms.prepend_always = false;
+        return Some(ms);
+    }
+    // SentencePiece-style Replace(" ", "▁") normalizer without explicit Metaspace pre_tokenizer.
+    for op in normalizers {
+        if let NormalizerOp::Replace { pattern, content } = op {
+            if pattern == " " {
+                if let Some(rep) = content.chars().next() {
+                    if rep == '▁' {
+                        return Some(MetaspaceConfig {
+                            replacement: rep,
+                            prepend_first: false,
+                            prepend_always: false,
+                        });
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn split_metaspace_chunks(text: &str, rep: char) -> Vec<&str> {
+    let mut chunks = Vec::new();
+    let mut start = 0usize;
+    let mut iter = text.char_indices().peekable();
+    while let Some((idx, ch)) = iter.next() {
+        if ch == rep && idx > start {
+            chunks.push(&text[start..idx]);
+            start = idx;
+        }
+    }
+    if start < text.len() {
+        chunks.push(&text[start..]);
+    }
+    chunks
 }
 
 /// Read and strictly verify the SHA-256 digest of a [`superalloy_ingot::proto::FrontendAsset`].
@@ -534,7 +906,7 @@ fn pretokenize_byte_level_with_digits(text: &str, max_digit_run: usize) -> Vec<&
             }
         }
 
-        // 3. Numeric digit run (1 digit for Qwen-style \p{N}, up to 3 digits for o200k-style \p{N}{1,3}).
+        // 3. Numeric digit run (1 digit for single-digit \p{N}, up to 3 digits for \p{N}{1,3}).
         if c0.is_numeric() {
             let mut end = c0_len;
             let mut count = 1usize;
@@ -826,5 +1198,119 @@ mod tests {
                 "round-trip mismatch for sample: {sample:?}"
             );
         }
+    }
+
+    #[test]
+    fn metaspace_sentencepiece_byte_fallback_and_no_raw_byte_id_corruption() {
+        // Build a SentencePiece-style tokenizer with Metaspace (`▁`),
+        // Normalizer (`Replace(" ", "▁")`), `<0xNN>` ByteFallback tokens, `<pad>=0`, `<eos>=1`, `<bos>=2`, `<unk>=3`.
+        let mut vocab = serde_json::Map::new();
+        vocab.insert("<pad>".into(), serde_json::json!(0));
+        vocab.insert("<eos>".into(), serde_json::json!(1));
+        vocab.insert("<bos>".into(), serde_json::json!(2));
+        vocab.insert("<unk>".into(), serde_json::json!(3));
+        // Put `<0x0A>` (newline) at id 100 and `<0xF0>..<0x9F>` bytes at 200+ (deliberately NOT raw byte IDs!).
+        for b in 0u8..=255u8 {
+            if b != 0x7F {
+                // Intentionally omit `<0x7F>` to test `<unk>` fallback without raw byte ID!
+                vocab.insert(format!("<0x{b:02X}>"), serde_json::json!(100 + u32::from(b)));
+            }
+        }
+        vocab.insert("▁Hello".into(), serde_json::json!(400));
+        vocab.insert("▁world".into(), serde_json::json!(401));
+        vocab.insert("!".into(), serde_json::json!(402));
+        vocab.insert("▁".into(), serde_json::json!(403));
+
+        let json = serde_json::json!({
+            "normalizer": {
+                "type": "Sequence",
+                "normalizers": [
+                    { "type": "Prepend", "prepend": "▁" },
+                    { "type": "Replace", "pattern": { "String": " " }, "content": "▁" }
+                ]
+            },
+            "pre_tokenizer": {
+                "type": "Metaspace",
+                "replacement": "▁",
+                "prepend_scheme": "never"
+            },
+            "decoder": {
+                "type": "Sequence",
+                "decoders": [
+                    { "type": "ByteFallback" },
+                    { "type": "Metaspace", "replacement": "▁" }
+                ]
+            },
+            "added_tokens": [
+                { "id": 500, "content": "[TOOL_CALLS]", "special": true },
+                { "id": 501, "content": "[THINK]", "special": true }
+            ],
+            "model": {
+                "type": "BPE",
+                "unk_token": "<unk>",
+                "vocab": vocab,
+                "merges": []
+            }
+        });
+        let tok = NativeTokenizer::from_tokenizer_json(
+            &serde_json::to_vec(&json).unwrap(),
+            510,
+            vec![1],
+        )
+        .unwrap();
+
+        let ids = tok.encode("Hello world!\n");
+        assert_eq!(ids, vec![400, 401, 402, 110]); // 110 == <0x0A>
+        assert_eq!(tok.decode_tokens(&ids), " Hello world!\n");
+
+        // Added special tokens work cleanly alongside Metaspace segments.
+        let ids_special = tok.encode("[THINK]Hello world[TOOL_CALLS]");
+        assert_eq!(ids_special[0], 501);
+        assert_eq!(*ids_special.last().unwrap(), 500);
+
+        // Byte 0x7F has no `<0x7F>` in vocab: MUST fall back to `<unk>` (3), NEVER raw `0x7F` (127)!
+        // Normalizer prepends `▁` (403) before `\x7F`, then `\x7F` maps cleanly to `<unk>` (3).
+        let unk_ids = tok.encode("\x7F");
+        assert_eq!(unk_ids, vec![403, 3], "missing byte fallback must map to <unk>, never raw byte value");
+        assert!(!unk_ids.contains(&127) && !unk_ids.contains(&1) && !unk_ids.contains(&2));
+    }
+
+    #[test]
+    fn decoder_only_metaspace_never_leaks_prepend_into_encoder() {
+        let mut vocab = serde_json::Map::new();
+        vocab.insert("Hello".into(), serde_json::json!(10));
+        vocab.insert("▁Hello".into(), serde_json::json!(11));
+        vocab.insert("▁world".into(), serde_json::json!(12));
+        let json = serde_json::json!({
+            "normalizer": {
+                "type": "Replace",
+                "pattern": { "String": " " },
+                "content": "▁"
+            },
+            "decoder": {
+                "type": "Metaspace",
+                "replacement": "▁",
+                "prepend_scheme": "always"
+            },
+            "added_tokens": [
+                { "id": 50, "content": "<|turn|>", "special": true }
+            ],
+            "model": {
+                "type": "BPE",
+                "vocab": vocab,
+                "merges": []
+            }
+        });
+        let tok = NativeTokenizer::from_tokenizer_json(
+            &serde_json::to_vec(&json).unwrap(),
+            64,
+            vec![],
+        )
+        .unwrap();
+        // Because `Metaspace` came from `decoder` (not `pre_tokenizer`), no leading `▁` is
+        // injected before `Hello` or after `<|turn|>`.
+        assert_eq!(tok.encode("Hello world"), vec![10, 12]);
+        assert_eq!(tok.encode("<|turn|>Hello world"), vec![50, 10, 12]);
+        assert_eq!(tok.encode_continuation("Hello world"), vec![10, 12]);
     }
 }

@@ -1,8 +1,13 @@
-//! Digest-verified `minijinja` chat-template renderer with exact message/prompt endpoint
-//! token-cut mapping (never splitting mid-BPE or mid-UTF-8).
+//! Digest-verified `minijinja` chat-template renderer with pre-compiled Jinja environment,
+//! real UTC `strftime_now`, O(N) token-boundary cut alignment, and bounded LRU `ChatPrefixCache`
+//! (H9 + upstream `#1242`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
 
+use blake2::digest::consts::U16;
+use blake2::{Blake2b, Digest};
 use minijinja::value::{from_args, Kwargs, ValueKind};
 use minijinja::{Environment, Error, ErrorKind, State, Value};
 use serde::{Deserialize, Serialize};
@@ -11,6 +16,13 @@ use superalloy_temper::RetentionRole;
 
 use crate::error::ForgeError;
 use crate::frontend::tokenizer::{read_verified_asset, NativeTokenizer};
+
+/// Maximum cached entries in [`ChatPrefixCache`] (`<= 16`, upstream `#1242`).
+pub const CHAT_PREFIX_CACHE_MAX_ENTRIES: usize = 16;
+/// Maximum total memory retained by [`ChatPrefixCache`] (`<= 32 MiB`, upstream `#1242`).
+pub const CHAT_PREFIX_CACHE_MAX_BYTES: usize = 32 * 1024 * 1024;
+/// Maximum message-boundary probes in `render_with_cuts_and_kwargs` to avoid O(M^2) work (H9).
+const MAX_MESSAGE_BOUNDARY_PROBES: usize = 16;
 
 const DEFAULT_CHAT_TEMPLATE: &str = r#"{% for message in messages %}<|im_start|>{{ message.role }}
 {{ message.content }}<|im_end|>
@@ -284,14 +296,114 @@ fn strip_hf_generation_tags(source: &str) -> String {
     out
 }
 
+/// Format current UTC wall-clock time using standard `strftime` specifiers (H9).
+pub fn format_utc_strftime(fmt: &str, unix_secs: u64) -> String {
+    let days = (unix_secs / 86_400) as i64;
+    let rem = unix_secs % 86_400;
+    let hour = rem / 3600;
+    let minute = (rem % 3600) / 60;
+    let second = rem % 60;
+
+    // Howard Hinnant civil-from-days algorithm (exact proleptic Gregorian calendar).
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64; // [0, 146096]
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365; // [0, 399]
+    let mut year = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100); // [0, 365]
+    let mp = (5 * doy + 2) / 153; // [0, 11]
+    let day = doy - (153 * mp + 2) / 5 + 1; // [1, 31]
+    let month = if mp < 10 { mp + 3 } else { mp - 9 }; // [1, 12]
+    if month <= 2 {
+        year += 1;
+    }
+
+    let is_leap = (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0);
+    const MONTH_DAYS: [u64; 12] = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+    let mut yearday = day;
+    for m in 0..(month as usize - 1) {
+        yearday += MONTH_DAYS[m];
+        if m == 1 && is_leap {
+            yearday += 1;
+        }
+    }
+    // 1970-01-01 was Thursday (4); Sunday = 0 .. Saturday = 6.
+    let weekday = ((days + 4).rem_euclid(7)) as usize;
+    const WEEKDAYS_FULL: [&str; 7] = [
+        "Sunday",
+        "Monday",
+        "Tuesday",
+        "Wednesday",
+        "Thursday",
+        "Friday",
+        "Saturday",
+    ];
+    const WEEKDAYS_SHORT: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+    const MONTHS_FULL: [&str; 12] = [
+        "January",
+        "February",
+        "March",
+        "April",
+        "May",
+        "June",
+        "July",
+        "August",
+        "September",
+        "October",
+        "November",
+        "December",
+    ];
+    const MONTHS_SHORT: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+
+    let mut out = String::with_capacity(fmt.len() + 16);
+    let mut chars = fmt.chars();
+    while let Some(c) = chars.next() {
+        if c != '%' {
+            out.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('Y') => out.push_str(&format!("{year:04}")),
+            Some('y') => out.push_str(&format!("{:02}", year.rem_euclid(100))),
+            Some('m') => out.push_str(&format!("{month:02}")),
+            Some('d') => out.push_str(&format!("{day:02}")),
+            Some('e') => out.push_str(&format!("{day:2}")),
+            Some('H') => out.push_str(&format!("{hour:02}")),
+            Some('M') => out.push_str(&format!("{minute:02}")),
+            Some('S') => out.push_str(&format!("{second:02}")),
+            Some('B') => out.push_str(MONTHS_FULL[(month - 1) as usize]),
+            Some('b') | Some('h') => out.push_str(MONTHS_SHORT[(month - 1) as usize]),
+            Some('A') => out.push_str(WEEKDAYS_FULL[weekday]),
+            Some('a') => out.push_str(WEEKDAYS_SHORT[weekday]),
+            Some('F') => out.push_str(&format!("{year:04}-{month:02}-{day:02}")),
+            Some('T') => out.push_str(&format!("{hour:02}:{minute:02}:{second:02}")),
+            Some('j') => out.push_str(&format!("{yearday:03}")),
+            Some('Z') => out.push_str("UTC"),
+            Some('%') => out.push('%'),
+            Some(other) => {
+                out.push('%');
+                out.push(other);
+            }
+            None => out.push('%'),
+        }
+    }
+    out
+}
+
 fn build_jinja_env() -> Environment<'static> {
     let mut env = Environment::new();
     env.set_unknown_method_callback(pycompat_unknown_method);
     env.add_function("raise_exception", |msg: String| -> Result<String, Error> {
         Err(Error::new(ErrorKind::InvalidOperation, msg))
     });
-    env.add_function("strftime_now", |_fmt: String| -> String {
-        "2026-12-16".to_string()
+    env.add_function("strftime_now", |fmt: String| -> String {
+        let secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        format_utc_strftime(&fmt, secs)
     });
     env.add_filter("tojson", |v: Value, kwargs: Kwargs| -> Result<String, Error> {
         let indent: Option<usize> = kwargs.get("indent")?;
@@ -375,10 +487,156 @@ pub struct RenderedPrompt {
     pub message_cuts: Vec<MessageCut>,
 }
 
-/// Verified chat-template renderer backed by `minijinja`.
+/// Bounded LRU cache of rendered & tokenized chat prompt prefixes (`<= 16` entries / `<= 32 MiB`,
+/// upstream `#1242`) so multi-turn conversations avoid re-tokenizing long history prefixes.
+#[derive(Debug)]
+pub struct ChatPrefixCache {
+    entries: Mutex<ChatPrefixCacheInner>,
+    max_entries: usize,
+    max_bytes: usize,
+}
+
+#[derive(Debug, Default)]
+struct ChatPrefixCacheInner {
+    lru: VecDeque<ChatPrefixCacheEntry>,
+    total_bytes: usize,
+}
+
+#[derive(Debug, Clone)]
+struct ChatPrefixCacheEntry {
+    key: [u8; 16],
+    text: String,
+    tokens: Vec<u32>,
+    cuts: Vec<MessageCut>,
+    approx_bytes: usize,
+}
+
+impl Default for ChatPrefixCache {
+    fn default() -> Self {
+        Self::new(CHAT_PREFIX_CACHE_MAX_ENTRIES, CHAT_PREFIX_CACHE_MAX_BYTES)
+    }
+}
+
+impl ChatPrefixCache {
+    pub fn new(max_entries: usize, max_bytes: usize) -> Self {
+        Self {
+            entries: Mutex::new(ChatPrefixCacheInner::default()),
+            max_entries: max_entries.min(CHAT_PREFIX_CACHE_MAX_ENTRIES).max(1),
+            max_bytes: max_bytes.min(CHAT_PREFIX_CACHE_MAX_BYTES).max(1024),
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.lock().map(|g| g.lru.len()).unwrap_or(0)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn total_bytes(&self) -> usize {
+        self.entries.lock().map(|g| g.total_bytes).unwrap_or(0)
+    }
+
+    fn compute_key(
+        prefix_text: &str,
+        tools: Option<&serde_json::Value>,
+        extra_kwargs: Option<&BTreeMap<String, serde_json::Value>>,
+    ) -> [u8; 16] {
+        type Blake2b128 = Blake2b<U16>;
+        let mut h = Blake2b128::new();
+        h.update((prefix_text.len() as u64).to_le_bytes());
+        h.update(prefix_text.as_bytes());
+        if let Some(t) = tools {
+            if let Ok(s) = serde_json::to_string(t) {
+                h.update(b"\x01");
+                h.update(s.as_bytes());
+            }
+        }
+        if let Some(kw) = extra_kwargs {
+            if let Ok(s) = serde_json::to_string(kw) {
+                h.update(b"\x02");
+                h.update(s.as_bytes());
+            }
+        }
+        let digest = h.finalize();
+        let mut out = [0u8; 16];
+        out.copy_from_slice(&digest);
+        out
+    }
+
+    /// Look up the longest cached entry whose rendered text is a strict prefix of `full_text`
+    /// (with matching tools & kwargs context), promoting it to MRU.
+    fn lookup_prefix(&self, full_text: &str) -> Option<(String, Vec<u32>, Vec<MessageCut>)> {
+        let mut guard = self.entries.lock().ok()?;
+        let mut best_idx: Option<usize> = None;
+        let mut best_len = 0usize;
+        for (i, entry) in guard.lru.iter().enumerate() {
+            if entry.text.len() <= full_text.len()
+                && entry.text.len() > best_len
+                && full_text.starts_with(entry.text.as_str())
+            {
+                best_len = entry.text.len();
+                best_idx = Some(i);
+            }
+        }
+        let idx = best_idx?;
+        let entry = guard.lru.remove(idx)?;
+        let res = (entry.text.clone(), entry.tokens.clone(), entry.cuts.clone());
+        guard.lru.push_back(entry);
+        Some(res)
+    }
+
+    fn insert(
+        &self,
+        text: String,
+        tokens: Vec<u32>,
+        cuts: Vec<MessageCut>,
+        tools: Option<&serde_json::Value>,
+        extra_kwargs: Option<&BTreeMap<String, serde_json::Value>>,
+    ) {
+        let approx_bytes = text
+            .len()
+            .saturating_add(tokens.len().saturating_mul(4))
+            .saturating_add(cuts.len().saturating_mul(std::mem::size_of::<MessageCut>()));
+        if approx_bytes > self.max_bytes {
+            return;
+        }
+        let key = Self::compute_key(&text, tools, extra_kwargs);
+        let Ok(mut guard) = self.entries.lock() else {
+            return;
+        };
+        if let Some(pos) = guard.lru.iter().position(|e| e.key == key) {
+            if let Some(old) = guard.lru.remove(pos) {
+                guard.total_bytes = guard.total_bytes.saturating_sub(old.approx_bytes);
+            }
+        }
+        while guard.lru.len() >= self.max_entries
+            || guard.total_bytes.saturating_add(approx_bytes) > self.max_bytes
+        {
+            let Some(evicted) = guard.lru.pop_front() else {
+                break;
+            };
+            guard.total_bytes = guard.total_bytes.saturating_sub(evicted.approx_bytes);
+        }
+        guard.total_bytes = guard.total_bytes.saturating_add(approx_bytes);
+        guard.lru.push_back(ChatPrefixCacheEntry {
+            key,
+            text,
+            tokens,
+            cuts,
+            approx_bytes,
+        });
+    }
+}
+
+/// Verified chat-template renderer backed by a pre-compiled `minijinja` environment
+/// and bounded HTTP [`ChatPrefixCache`] LRU (H9 + `#1242`).
 #[derive(Debug, Clone)]
 pub struct ChatTemplate {
     source: String,
+    env: Arc<Environment<'static>>,
+    prefix_cache: Arc<ChatPrefixCache>,
 }
 
 impl ChatTemplate {
@@ -400,12 +658,24 @@ impl ChatTemplate {
 
     pub fn new(source: String) -> Result<Self, ForgeError> {
         let normalized = strip_hf_generation_tags(&source);
-        // Validate template compiles upfront at load time.
+        // Compile template ONCE upfront (avoiding per-turn Jinja env recompilation, H9).
         let mut env = build_jinja_env();
-        env.add_template("chat", &normalized).map_err(|e| {
+        env.add_template_owned("chat", normalized.clone()).map_err(|e| {
             ForgeError::Frontend(format!("invalid chat template: {e}"))
         })?;
-        Ok(Self { source: normalized })
+        Ok(Self {
+            source: normalized,
+            env: Arc::new(env),
+            prefix_cache: Arc::new(ChatPrefixCache::default()),
+        })
+    }
+
+    pub fn source(&self) -> &str {
+        &self.source
+    }
+
+    pub fn prefix_cache(&self) -> &ChatPrefixCache {
+        &self.prefix_cache
     }
 
     pub fn render(
@@ -424,11 +694,9 @@ impl ChatTemplate {
         add_generation_prompt: bool,
         extra_kwargs: Option<&BTreeMap<String, serde_json::Value>>,
     ) -> Result<String, ForgeError> {
-        let mut env = build_jinja_env();
-        env.add_template("chat", &self.source).map_err(|e| {
-            ForgeError::Frontend(format!("chat template compile error: {e}"))
+        let tmpl = self.env.get_template("chat").map_err(|e| {
+            ForgeError::Frontend(format!("chat template lookup error: {e}"))
         })?;
-        let tmpl = env.get_template("chat").unwrap();
         let mut ctx_map: BTreeMap<String, Value> = BTreeMap::new();
         if let Some(kwargs) = extra_kwargs {
             for (k, v) in kwargs {
@@ -462,7 +730,8 @@ impl ChatTemplate {
     }
 
     /// Render messages with extra template keyword arguments (`enable_thinking`, `reasoning_effort`,
-    /// `preserve_thinking`, `chat_template_kwargs`, etc.) and compute exact token cuts.
+    /// `preserve_thinking`, `tool_choice`, `chat_template_kwargs`, etc.) and compute exact token
+    /// cuts in O(N) time without O(M^2) full BPE re-tokenization (H9 + `#1242`).
     pub fn render_with_cuts_and_kwargs(
         &self,
         messages: &[ChatMessage],
@@ -473,20 +742,62 @@ impl ChatTemplate {
     ) -> Result<RenderedPrompt, ForgeError> {
         let full_text =
             self.render_with_kwargs(messages, tools, add_generation_prompt, extra_kwargs)?;
-        let full_tokens = tokenizer.encode(&full_text);
+
+        // `#1242`: reuse cached tokenized prefix ONLY when `cached_text` ends (or `suffix`
+        // begins) on a guaranteed non-merging added/special-token boundary, encoding the suffix
+        // via `encode_continuation` so `full_tokens == tokenizer.encode(&full_text)` ALWAYS holds
+        // bit-identically!
+        let full_tokens = if let Some((cached_text, mut cached_toks, _cached_cuts)) =
+            self.prefix_cache.lookup_prefix(&full_text)
+        {
+            if cached_text.len() == full_text.len() {
+                cached_toks
+            } else {
+                let suffix = &full_text[cached_text.len()..];
+                if tokenizer.is_non_merging_boundary(&cached_text, &cached_toks, suffix) {
+                    let suffix_toks = tokenizer.encode_continuation(suffix);
+                    cached_toks.extend_from_slice(&suffix_toks);
+                    cached_toks
+                } else {
+                    tokenizer.encode(&full_text)
+                }
+            }
+        } else {
+            tokenizer.encode(&full_text)
+        };
+
+        // Precompute exact cumulative source byte end offset of every token in `full_tokens` in
+        // O(N) (accounting for synthetic leading bytes from `Prepend("▁")` / `Metaspace`) so
+        // message boundary probes align in O(log N) instead of O(M^2) BPE!
+        let tok_byte_ends = tokenizer.token_byte_ends(&full_text, &full_tokens);
+
+        // Cap boundary probes cleanly (always include message 1 [system], final anchor `messages.len()`,
+        // and the most recent message turns).
+        let probe_indices: Vec<usize> = if messages.len() <= MAX_MESSAGE_BOUNDARY_PROBES {
+            (1..=messages.len()).collect()
+        } else {
+            let mut idxs = Vec::with_capacity(MAX_MESSAGE_BOUNDARY_PROBES);
+            idxs.push(1);
+            let recent_start = messages.len() - (MAX_MESSAGE_BOUNDARY_PROBES - 2);
+            for p in recent_start..=messages.len() {
+                if p > 1 {
+                    idxs.push(p);
+                }
+            }
+            idxs
+        };
 
         let mut cuts: Vec<MessageCut> = Vec::new();
         let mut last_cut = 0usize;
+        let mut anchor_text_and_tok_len: Option<(String, usize)> = None;
 
-        for prefix_len in 1..=messages.len() {
+        for prefix_len in probe_indices {
             let prefix_text =
                 self.render_with_kwargs(&messages[..prefix_len], tools, false, extra_kwargs)?;
-            if full_text.starts_with(&prefix_text) {
-                let prefix_toks = tokenizer.encode(&prefix_text);
-                // Confirm exact token-prefix alignment (no BPE merge across boundary).
-                if prefix_toks.len() <= full_tokens.len()
-                    && full_tokens[..prefix_toks.len()] == prefix_toks[..]
-                    && prefix_toks.len() > last_cut
+            if !prefix_text.is_empty() && full_text.starts_with(&prefix_text) {
+                let tok_count = tok_byte_ends.partition_point(|&b| b < prefix_text.len());
+                if tok_byte_ends.get(tok_count) == Some(&prefix_text.len())
+                    && tok_count > last_cut
                 {
                     let role = if prefix_len == messages.len() {
                         RetentionRole::Anchor
@@ -494,10 +805,13 @@ impl ChatTemplate {
                         RetentionRole::Message
                     };
                     cuts.push(MessageCut {
-                        token_offset: prefix_toks.len(),
+                        token_offset: tok_count,
                         role,
                     });
-                    last_cut = prefix_toks.len();
+                    last_cut = tok_count;
+                    if prefix_len == messages.len() {
+                        anchor_text_and_tok_len = Some((prefix_text, tok_count));
+                    }
                 }
             }
         }
@@ -507,6 +821,19 @@ impl ChatTemplate {
                 token_offset: full_tokens.len(),
                 role: RetentionRole::Endpoint,
             });
+        }
+
+        // Populate bounded LRU ChatPrefixCache with the clean message anchor (or full prompt).
+        if let Some((anchor_text, anchor_tok_len)) = anchor_text_and_tok_len {
+            if !anchor_text.is_empty() && anchor_tok_len <= full_tokens.len() {
+                self.prefix_cache.insert(
+                    anchor_text,
+                    full_tokens[..anchor_tok_len].to_vec(),
+                    cuts.clone(),
+                    tools,
+                    extra_kwargs,
+                );
+            }
         }
 
         Ok(RenderedPrompt {
@@ -668,5 +995,231 @@ TOOLS={{ tools | tojson(sort_keys=true, separators=(",", ":")) }}
             .expect("render with kwargs");
         assert!(out.contains("<think>greet user</think>Hello!"));
         assert!(out.ends_with("<|im_start|>assistant\n<think>[effort=high]"));
+    }
+
+    #[test]
+    fn strftime_now_formats_real_utc_and_prefix_cache_enforces_lru_bounds() {
+        // 2026-07-04 15:30:45 UTC (Saturday) -> unix timestamp = 1783179045
+        assert_eq!(
+            format_utc_strftime("%Y-%m-%d %H:%M:%S %A %B %Z", 1_783_179_045),
+            "2026-07-04 15:30:45 Saturday July UTC"
+        );
+        // Verify live template `strftime_now` returns real current year (>= 2026) and valid YYYY-MM-DD.
+        let tmpl = ChatTemplate::new("Date={{ strftime_now('%Y-%m-%d') }}".to_string()).unwrap();
+        let rendered = tmpl.render(&[], None, false).unwrap();
+        assert!(rendered.starts_with("Date=20"), "got {rendered}");
+        assert_eq!(rendered.len(), "Date=2026-01-01".len());
+
+        // Verify ChatPrefixCache enforces <= 16 entries and <= 32 MiB bounds.
+        let cache = ChatPrefixCache::new(CHAT_PREFIX_CACHE_MAX_ENTRIES, CHAT_PREFIX_CACHE_MAX_BYTES);
+        for i in 0..32usize {
+            cache.insert(format!("prefix_{i}_text"), vec![i as u32; 16], vec![], None, None);
+        }
+        assert!(cache.len() <= CHAT_PREFIX_CACHE_MAX_ENTRIES);
+        assert!(cache.total_bytes() <= CHAT_PREFIX_CACHE_MAX_BYTES);
+
+        // Multi-turn ChatTemplate prefix reuse yields identical tokens to cold encode.
+        let chat_tmpl = ChatTemplate::new(DEFAULT_CHAT_TEMPLATE.to_string()).unwrap();
+        let tok = NativeTokenizer::byte_fallback(300, vec![256]);
+        let mut msgs = vec![
+            ChatMessage {
+                role: "system".into(),
+                content: "You are helpful.".into(),
+                reasoning_content: None,
+                name: None,
+                tool_call_id: None,
+                tool_calls: None,
+            },
+            ChatMessage {
+                role: "user".into(),
+                content: "Turn 1".into(),
+                reasoning_content: None,
+                name: None,
+                tool_call_id: None,
+                tool_calls: None,
+            },
+        ];
+        let r1 = chat_tmpl.render_with_cuts(&msgs, None, true, &tok).unwrap();
+        assert_eq!(r1.tokens, tok.encode(&r1.text));
+        assert!(chat_tmpl.prefix_cache().len() >= 1);
+
+        msgs.push(ChatMessage {
+            role: "assistant".into(),
+            content: "Reply 1".into(),
+            reasoning_content: None,
+            name: None,
+            tool_call_id: None,
+            tool_calls: None,
+        });
+        msgs.push(ChatMessage {
+            role: "user".into(),
+            content: "Turn 2".into(),
+            reasoning_content: None,
+            name: None,
+            tool_call_id: None,
+            tool_calls: None,
+        });
+        let r2 = chat_tmpl.render_with_cuts(&msgs, None, true, &tok).unwrap();
+        assert_eq!(r2.tokens, tok.encode(&r2.text));
+    }
+
+    #[test]
+    fn prepend_metaspace_bpe_preserves_cuts_prefix_cache_parity_and_no_spurious_marker() {
+        // Build a Prepend("▁") + Replace(" ", "▁") + Metaspace BPE tokenizer with special tokens.
+        let mut vocab = serde_json::Map::new();
+        for b in 0u8..=255u8 {
+            vocab.insert(format!("<0x{b:02X}>"), serde_json::json!(10 + u32::from(b)));
+        }
+        let extra = [
+            "▁", "a", "b", "c", "d", "e", "f", "g", "h", "i", "l", "m", "n", "o", "p", "r", "s",
+            "t", "u", "v", "w", "y", "1", "2", ":", "\n", "H", "R", "S", "T", "U", "Y", "▁s",
+            "▁sy", "▁sys", "▁syst", "▁syste", "▁system", "▁u", "▁us", "▁use", "▁user", "us",
+            "use", "user", "as", "ass", "assi", "assis", "assist", "assista", "assistan",
+            "assistant", "Hi", "▁Hi", "Tu", "Tur", "Turn", "▁Turn", "Re", "Rep", "Repl", "Reply",
+            "▁Reply", "▁1", "▁2",
+        ];
+        for (i, sym) in extra.iter().enumerate() {
+            vocab.insert((*sym).to_string(), serde_json::json!(300 + i as u32));
+        }
+        let merges = serde_json::json!([
+            ["▁", "s"], ["▁s", "y"], ["▁sy", "s"], ["▁sys", "t"], ["▁syst", "e"], ["▁syste", "m"],
+            ["▁", "u"], ["▁u", "s"], ["▁us", "e"], ["▁use", "r"],
+            ["u", "s"], ["us", "e"], ["use", "r"],
+            ["a", "s"], ["as", "s"], ["ass", "i"], ["assi", "s"], ["assis", "t"], ["assist", "a"], ["assista", "n"], ["assistan", "t"],
+            ["H", "i"], ["▁", "H"], ["▁H", "i"],
+            ["T", "u"], ["Tu", "r"], ["Tur", "n"], ["▁", "T"], ["▁T", "u"], ["▁Tu", "r"], ["▁Tur", "n"],
+            ["R", "e"], ["Re", "p"], ["Rep", "l"], ["Repl", "y"],
+            ["▁", "1"], ["▁", "2"]
+        ]);
+        let json = serde_json::json!({
+            "normalizer": {
+                "type": "Sequence",
+                "normalizers": [
+                    { "type": "Prepend", "prepend": "▁" },
+                    { "type": "Replace", "pattern": { "String": " " }, "content": "▁" }
+                ]
+            },
+            "pre_tokenizer": {
+                "type": "Metaspace",
+                "replacement": "▁",
+                "prepend_scheme": "never"
+            },
+            "decoder": {
+                "type": "Sequence",
+                "decoders": [
+                    { "type": "ByteFallback" },
+                    { "type": "Metaspace", "replacement": "▁", "prepend_scheme": "always" }
+                ]
+            },
+            "added_tokens": [
+                { "id": 500, "content": "<|im_start|>", "special": true },
+                { "id": 501, "content": "<|im_end|>", "special": true }
+            ],
+            "model": {
+                "type": "BPE",
+                "vocab": vocab,
+                "merges": merges
+            }
+        });
+        let tok = NativeTokenizer::from_tokenizer_json(
+            &serde_json::to_vec(&json).unwrap(),
+            512,
+            vec![501],
+        )
+        .unwrap();
+        let metaspace_id = tok.encode("▁")[0];
+
+        // Case 1: Template starting with plain text (so Prepend("▁") injects a synthetic leading
+        // space byte on token 0) and ending each turn with `<|im_end|>`.
+        let tmpl_src = r#"{% for message in messages %}{{ message.role }}: {{ message.content }}<|im_end|>{% endfor %}{% if add_generation_prompt %}assistant: {% endif %}"#;
+        let tmpl = ChatTemplate::new(tmpl_src.to_string()).unwrap();
+
+        let mut msgs = vec![
+            ChatMessage {
+                role: "system".into(),
+                content: "Hi".into(),
+                reasoning_content: None,
+                name: None,
+                tool_call_id: None,
+                tool_calls: None,
+            },
+            ChatMessage {
+                role: "user".into(),
+                content: "Turn 1".into(),
+                reasoning_content: None,
+                name: None,
+                tool_call_id: None,
+                tool_calls: None,
+            },
+        ];
+        let r1 = tmpl.render_with_cuts(&msgs, None, true, &tok).unwrap();
+        assert_eq!(r1.tokens, tok.encode(&r1.text));
+        assert!(
+            r1.message_cuts.iter().any(|c| c.role == RetentionRole::Message),
+            "Prepend(▁) tokenizer must preserve Message cuts: {:?}",
+            r1.message_cuts
+        );
+        assert!(
+            r1.message_cuts.iter().any(|c| c.role == RetentionRole::Anchor),
+            "Prepend(▁) tokenizer must preserve Anchor cuts: {:?}",
+            r1.message_cuts
+        );
+        assert_eq!(tmpl.prefix_cache().len(), 1);
+
+        // Turn 2 hits ChatPrefixCache at `<|im_end|>` boundary and encodes suffix with
+        // `encode_continuation` -> MUST match cold `tok.encode(&r2.text)` bit-identically with
+        // NO spurious `▁` injected after `<|im_end|>`!
+        msgs.push(ChatMessage {
+            role: "assistant".into(),
+            content: "Reply 1".into(),
+            reasoning_content: None,
+            name: None,
+            tool_call_id: None,
+            tool_calls: None,
+        });
+        msgs.push(ChatMessage {
+            role: "user".into(),
+            content: "Turn 2".into(),
+            reasoning_content: None,
+            name: None,
+            tool_call_id: None,
+            tool_calls: None,
+        });
+        let r2 = tmpl.render_with_cuts(&msgs, None, true, &tok).unwrap();
+        assert_eq!(
+            r2.tokens,
+            tok.encode(&r2.text),
+            "cached prefix + encode_continuation must match cold encode bit-identically"
+        );
+        // Verify no spurious `▁` token immediately follows `<|im_end|>` (501).
+        for win in r2.tokens.windows(2) {
+            if win[0] == 501 {
+                assert_ne!(
+                    win[1], metaspace_id,
+                    "no spurious ▁ token may follow special token <|im_end|>"
+                );
+                assert!(
+                    !tok.decode_token_bytes(win[1]).starts_with(b" "),
+                    "no spurious leading space may follow special token <|im_end|>"
+                );
+            }
+        }
+        assert!(r2.message_cuts.iter().any(|c| c.role == RetentionRole::Message));
+        assert!(r2.message_cuts.iter().any(|c| c.role == RetentionRole::Anchor));
+
+        // Case 2: Template WITHOUT special tokens at boundary (prefix ends in plain text)
+        // must safely fall back to cold `tok.encode(&full_text)` so BPE never diverges.
+        let plain_tmpl = ChatTemplate::new(
+            r#"{% for m in messages %}{{ m.role }}: {{ m.content }}
+{% endfor %}{% if add_generation_prompt %}assistant: {% endif %}"#
+                .to_string(),
+        )
+        .unwrap();
+        let p1 = plain_tmpl.render_with_cuts(&msgs[..2], None, true, &tok).unwrap();
+        assert_eq!(p1.tokens, tok.encode(&p1.text));
+        let p2 = plain_tmpl.render_with_cuts(&msgs, None, true, &tok).unwrap();
+        assert_eq!(p2.tokens, tok.encode(&p2.text));
+        assert!(p2.message_cuts.iter().any(|c| c.role == RetentionRole::Message));
+        assert!(p2.message_cuts.iter().any(|c| c.role == RetentionRole::Anchor));
     }
 }

@@ -188,4 +188,97 @@ mod tests {
         drop(client_c);
         broker2.shutdown().expect("broker2 shutdown");
     }
+
+    #[test]
+    fn concurrent_clients_unique_req_ids_and_core_parameters_salted_lookup() {
+        let dir = temp_dir("conc");
+        let _cleanup = TempCleanup(dir.clone());
+
+        let root_dir = dir.join("root");
+        let socket_path = dir.join("t.sock");
+        let id = OffloadIdentity::derive("org/concurrent-model", StateMode::Ordinary);
+        let geo = sample_geometry();
+
+        let tokens: Vec<u32> = (0..128).map(|i| i * 9 + 2).collect();
+        let params_a = [("steering_scale", 1.0f32)];
+        let params_b = [("steering_scale", 0.0f32)];
+        let hist_a = PrefixHistory::with_core_parameters(id, &tokens, &params_a);
+        let hist_b = PrefixHistory::with_core_parameters(id, &tokens, &params_b);
+        let key_a = hist_a.key_at(128).unwrap();
+        let bucket_a = hist_a.bucket_digest_at(128).unwrap();
+        let key_b = hist_b.key_at(128).unwrap();
+        let bucket_b = hist_b.bucket_digest_at(128).unwrap();
+
+        let page_len = geo.total_page_bytes() as usize;
+        let row_len = geo.total_row_bytes() as usize;
+        let pages_a = vec![vec![0xAAu8; page_len], vec![0xABu8; page_len]];
+        let pages_b = vec![vec![0xBBu8; page_len], vec![0xBCu8; page_len]];
+        let row_a = vec![0x11u8; row_len];
+        let row_b = vec![0x22u8; row_len];
+
+        let mut broker = TemperBroker::start(BrokerConfig {
+            pool_name: "concurrent-pool".to_string(),
+            root_dir,
+            socket_path: socket_path.clone(),
+            disk_limit_bytes: 64 * 1024 * 1024,
+            shutdown_drain_timeout: Duration::from_secs(5),
+        })
+        .expect("start broker");
+
+        let mut seed_client =
+            TemperClient::connect(&socket_path, "seed", id, geo.clone()).unwrap();
+        assert!(seed_client.put(key_a, &[], bucket_a, &pages_a, &row_a).unwrap().0);
+        assert!(seed_client.put(key_b, &[], bucket_b, &pages_b, &row_b).unwrap().0);
+        drop(seed_client);
+
+        // Two concurrent clients fetch records with the SAME consumed_tokens (128) under
+        // different core_parameters simultaneously -> unique req_ids & zero dropped events!
+        let sock1 = socket_path.clone();
+        let geo1 = geo.clone();
+        let tok1 = tokens.clone();
+        let expected_pages_a = pages_a.clone();
+        let expected_row_a = row_a.clone();
+        let t1 = std::thread::spawn(move || {
+            let mut c = TemperClient::connect(&sock1, "c1", id, geo1).unwrap();
+            for _ in 0..8 {
+                let hit = c
+                    .lookup_with_options(&tok1, 0, &[("steering_scale", 1.0)], None)
+                    .unwrap()
+                    .expect("hit A");
+                assert_eq!(hit.key, key_a);
+                let payload = c.get(&hit).unwrap();
+                assert_eq!(payload.pages, expected_pages_a);
+                assert_eq!(payload.row.as_deref(), Some(expected_row_a.as_slice()));
+            }
+        });
+
+        let sock2 = socket_path.clone();
+        let geo2 = geo.clone();
+        let tok2 = tokens.clone();
+        let expected_pages_b = pages_b.clone();
+        let expected_row_b = row_b.clone();
+        let t2 = std::thread::spawn(move || {
+            let mut c = TemperClient::connect(&sock2, "c2", id, geo2).unwrap();
+            for _ in 0..8 {
+                let hit = c
+                    .lookup_with_options(&tok2, 0, &[("steering_scale", 0.0)], None)
+                    .unwrap()
+                    .expect("hit B");
+                assert_eq!(hit.key, key_b);
+                let payload = c.get(&hit).unwrap();
+                assert_eq!(payload.pages, expected_pages_b);
+                assert_eq!(payload.row.as_deref(), Some(expected_row_b.as_slice()));
+            }
+        });
+
+        t1.join().expect("client 1 thread");
+        t2.join().expect("client 2 thread");
+
+        // Unsalted lookup must miss both core_parameters-salted records.
+        let mut c3 = TemperClient::connect(&socket_path, "c3", id, geo).unwrap();
+        assert!(c3.lookup(&tokens, 0).unwrap().is_none());
+        drop(c3);
+
+        broker.shutdown().expect("broker shutdown");
+    }
 }

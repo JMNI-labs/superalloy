@@ -210,16 +210,17 @@ class PackedPqa8:
     """Canonical QServe two-level progressive ``W4A8`` (``PQA8``) weight tensor.
 
     Level-1 maps each row ``n`` into protective ``[-119, 119]`` via FP32 ``s1[n]``.
-    Level-2 stores per-group ``s2: uint8[N, padded_groups]`` and ``z2: uint8[N, padded_groups]``
-    (in ``0..15``) with packed ``UINT4`` nibbles ``q_u4: uint8[N, S_elems // 2]``
+    Level-2 stores per-group ``s2: uint8[N, num_groups]`` and ``z2: uint8[N, num_groups]``
+    (in ``0..15``, where ``num_groups = ceil(K / group_size)`` matching ``grain``)
+    with packed ``UINT4`` nibbles ``q_u4: uint8[N, S_elems // 2]``
     (low nibble = even ``k``, high nibble = odd ``k``, zero-padded ``[K..S_elems)``).
     Unpack ``(int(q_u4) - int(z2)) * int(s2)`` is guaranteed to stay within ``[-119, 119]``
     (and therefore never overflows ``int8_t`` ``[-127, 127]``).
     """
 
     q_u4: np.ndarray  # uint8 [N, S_elems // 2]
-    s2: np.ndarray  # uint8 [N, S_elems // group_size]
-    z2: np.ndarray  # uint8 [N, S_elems // group_size]
+    s2: np.ndarray  # uint8 [N, num_groups]
+    z2: np.ndarray  # uint8 [N, num_groups]
     s1: np.ndarray  # float32 [N]
     n_rows: int
     k_logical: int
@@ -229,18 +230,38 @@ class PackedPqa8:
     padded_groups: int
 
 
-def _level2_pqa8_search(w_s8_groups: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+def _level2_pqa8_search(
+    w_s8_groups: np.ndarray,
+    *,
+    valid_mask: np.ndarray | None = None,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Vectorized integer min-max search yielding exact ``(q_u4, s2, z2)`` with unpack in ``[-119, 119]``."""
     # w_s8_groups: int32 [N, G, group_size], values strictly in [-119, 119]
     n_rows, num_groups, group_size = w_s8_groups.shape
-    w_min = np.min(w_s8_groups, axis=-1)  # int32 [N, G]
-    w_max = np.max(w_s8_groups, axis=-1)  # int32 [N, G]
+    if valid_mask is None:
+        mask = np.ones((n_rows, num_groups, group_size), dtype=bool)
+    else:
+        mask = np.broadcast_to(
+            np.asarray(valid_mask, dtype=bool), (n_rows, num_groups, group_size)
+        )
+
+    has_valid = np.any(mask, axis=-1)  # bool [N, G]
+    w_min = np.where(
+        has_valid,
+        np.min(np.where(mask, w_s8_groups, PQA8_PROTECTIVE_MAX + 1), axis=-1),
+        0,
+    )  # int32 [N, G]
+    w_max = np.where(
+        has_valid,
+        np.max(np.where(mask, w_s8_groups, -PQA8_PROTECTIVE_MAX - 1), axis=-1),
+        0,
+    )  # int32 [N, G]
     span = w_max - w_min
 
     # Minimum integer scale to cover [w_min, w_max] with q in [0, 15] and z2 in [0, 15]:
     # span <= 15*s2, max(0, w_max) <= 15*s2, max(0, -w_min) <= 15*s2.
     req_span = np.maximum(span, np.maximum(np.maximum(w_max, 0), np.maximum(-w_min, 0)))
-    is_zero = req_span == 0
+    is_zero = (~has_valid) | (req_span == 0)
     s2_base = np.where(is_zero, 1, (req_span + 14) // 15)  # ceil(req_span / 15) in [1, 16]
 
     best_err = np.full((n_rows, num_groups), np.iinfo(np.int64).max, dtype=np.int64)
@@ -270,9 +291,9 @@ def _level2_pqa8_search(w_s8_groups: np.ndarray) -> tuple[np.ndarray, np.ndarray
 
             s2_f = s2_c.astype(np.float64)[..., None]
             q_raw = np.rint(w_s8_groups.astype(np.float64) / s2_f).astype(np.int32) + z2_c[..., None]
-            q_c = np.clip(q_raw, q_lo, q_hi)
+            q_c = np.where(mask, np.clip(q_raw, q_lo, q_hi), 0)
             recon = (q_c - z2_c[..., None]) * s2_c[..., None]
-            diff = w_s8_groups - recon
+            diff = np.where(mask, w_s8_groups - recon, 0)
             err = np.sum(diff.astype(np.int64) * diff.astype(np.int64), axis=-1)
 
             improved = (~is_zero) & (err < best_err)
@@ -282,10 +303,10 @@ def _level2_pqa8_search(w_s8_groups: np.ndarray) -> tuple[np.ndarray, np.ndarray
                 best_z2 = np.where(improved, z2_c, best_z2)
                 best_q = np.where(improved[..., None], q_c, best_q)
 
-    # Zero groups map cleanly to s2=0, z2=0, q=0.
+    # Zero groups and masked padding tail map cleanly to s2=0, z2=0, q=0.
     best_s2 = np.where(is_zero, 0, best_s2)
     best_z2 = np.where(is_zero, 0, best_z2)
-    best_q = np.where(is_zero[..., None], 0, best_q)
+    best_q = np.where(is_zero[..., None] | (~mask), 0, best_q)
     return best_q.astype(np.uint8), best_s2.astype(np.uint8), best_z2.astype(np.uint8)
 
 
@@ -295,12 +316,13 @@ def pack_pqa8(weight_f32: np.ndarray, *, group_size: int = 128) -> PackedPqa8:
     n_rows, k_logical = arr.shape
     if group_size not in (64, 128):
         raise ValueError(f"PQA8 requires group_size in (64, 128), got {group_size}")
-    if k_logical % group_size != 0:
-        raise ValueError(f"PQA8 requires K ({k_logical}) divisible by group_size ({group_size})")
+    if k_logical % 32 != 0:
+        raise ValueError(f"PQA8 requires K ({k_logical}) divisible by 32")
 
     s_elems = align_up(k_logical, 256)
-    num_groups = k_logical // group_size
+    num_groups = (k_logical + group_size - 1) // group_size
     padded_groups = s_elems // group_size
+    grouped_elems = num_groups * group_size
 
     # Level-1: per-channel FP32 scale s1[N] mapping weights into [-119, 119].
     amax = np.max(np.abs(arr), axis=1)
@@ -313,22 +335,28 @@ def pack_pqa8(weight_f32: np.ndarray, *, group_size: int = 128) -> PackedPqa8:
         0,
     ).astype(np.int32)
 
+    w_s8_grouped = np.zeros((n_rows, grouped_elems), dtype=np.int32)
+    w_s8_grouped[:, :k_logical] = w_s8
+
     # Level-2: per-group integer min-max search into UINT4 q_u4 + uint8 s2, z2.
-    q_groups, s2_valid, z2_valid = _level2_pqa8_search(w_s8.reshape(n_rows, num_groups, group_size))
+    # Mask non-existent zero-padding tail [k_logical : grouped_elems] so it never
+    # biases per-group min/max bounds or squared-error scoring.
+    valid_mask = (np.arange(grouped_elems, dtype=np.int64) < k_logical).reshape(
+        1, num_groups, group_size
+    )
+    q_groups, s2_valid, z2_valid = _level2_pqa8_search(
+        w_s8_grouped.reshape(n_rows, num_groups, group_size),
+        valid_mask=valid_mask,
+    )
 
     padded_q = np.zeros((n_rows, s_elems), dtype=np.uint8)
-    padded_q[:, :k_logical] = q_groups.reshape(n_rows, k_logical)
+    padded_q[:, :k_logical] = q_groups.reshape(n_rows, grouped_elems)[:, :k_logical]
     q_u4 = pack_nibbles_even_low(padded_q)
-
-    s2_padded = np.zeros((n_rows, padded_groups), dtype=np.uint8)
-    z2_padded = np.zeros((n_rows, padded_groups), dtype=np.uint8)
-    s2_padded[:, :num_groups] = s2_valid
-    z2_padded[:, :num_groups] = z2_valid
 
     return PackedPqa8(
         q_u4=q_u4,
-        s2=s2_padded,
-        z2=z2_padded,
+        s2=np.ascontiguousarray(s2_valid, dtype=np.uint8),
+        z2=np.ascontiguousarray(z2_valid, dtype=np.uint8),
         s1=s1_f32,
         n_rows=n_rows,
         k_logical=k_logical,
@@ -347,13 +375,21 @@ def unpack_pqa8_int8(packed: PackedPqa8, *, include_padding: bool = False) -> np
         raise ValueError(
             f"PackedPqa8 s_elems ({packed.s_elems}) != align_up(K={packed.k_logical}, 256)"
         )
+    expected_num_groups = (packed.k_logical + packed.group_size - 1) // packed.group_size
+    if packed.num_groups != expected_num_groups:
+        raise ValueError(
+            f"PackedPqa8 num_groups ({packed.num_groups}) != ceil(K={packed.k_logical} / {packed.group_size})"
+        )
     if packed.q_u4.shape != (packed.n_rows, packed.s_elems // 2):
         raise ValueError(f"Invalid PackedPqa8 q_u4 shape {packed.q_u4.shape}")
-    if packed.s2.shape != (packed.n_rows, packed.padded_groups) or packed.z2.shape != (
+    if packed.s2.shape != (packed.n_rows, packed.num_groups) or packed.z2.shape != (
         packed.n_rows,
-        packed.padded_groups,
+        packed.num_groups,
     ):
-        raise ValueError(f"Invalid PackedPqa8 s2/z2 shapes: {packed.s2.shape}, {packed.z2.shape}")
+        raise ValueError(
+            f"Invalid PackedPqa8 s2/z2 shapes: {packed.s2.shape}, {packed.z2.shape} "
+            f"(expected {(packed.n_rows, packed.num_groups)})"
+        )
     if np.any(packed.z2 > 15):
         raise ValueError("PackedPqa8 z2 values must lie in [0, 15]")
 
@@ -361,17 +397,12 @@ def unpack_pqa8_int8(packed: PackedPqa8, *, include_padding: bool = False) -> np
     if packed.s_elems > packed.k_logical:
         if np.any(nibbles[:, packed.k_logical :] != 0):
             raise ValueError("Non-zero padding nibbles found in PackedPqa8 tail [K..S_elems)")
-        if np.any(packed.s2[:, packed.num_groups :] != 0) or np.any(
-            packed.z2[:, packed.num_groups :] != 0
-        ):
-            raise ValueError("Non-zero padding s2/z2 entries found in PackedPqa8 scale tail")
 
-    q_blocks = nibbles.reshape(packed.n_rows, packed.padded_groups, packed.group_size).astype(
+    valid_nib = nibbles[:, : packed.k_logical].astype(np.int32)
+    group_idx = np.arange(packed.k_logical, dtype=np.int64) // packed.group_size
+    w_int = (valid_nib - packed.z2[:, group_idx].astype(np.int32)) * packed.s2[:, group_idx].astype(
         np.int32
     )
-    w_int = (q_blocks - packed.z2.astype(np.int32)[..., None]) * packed.s2.astype(np.int32)[
-        ..., None
-    ]
     if np.any(w_int < -127) or np.any(w_int > 127):
         raise ValueError(
             f"PQA8 integer unpack overflowed int8_t [-127, 127]: "
@@ -382,10 +413,11 @@ def unpack_pqa8_int8(packed: PackedPqa8, *, include_padding: bool = False) -> np
             f"PQA8 integer unpack exceeded protective range [-119, 119]: "
             f"min={int(w_int.min())}, max={int(w_int.max())}"
         )
-    flat = w_int.reshape(packed.n_rows, packed.s_elems).astype(np.int8)
     if include_padding:
-        return flat
-    return flat[:, : packed.k_logical].copy()
+        out = np.zeros((packed.n_rows, packed.s_elems), dtype=np.int8)
+        out[:, : packed.k_logical] = w_int.astype(np.int8)
+        return out
+    return np.ascontiguousarray(w_int, dtype=np.int8)
 
 
 def dequantize_pqa8(packed: PackedPqa8) -> np.ndarray:
@@ -486,8 +518,8 @@ class PackedQa8:
     """Canonical signed ``INT4`` affine ``QA8`` weight tensor (``w = S * q_s + B'``)."""
 
     packed: np.ndarray  # uint8 [N, S_elems // 2] (4-bit two's-complement nibbles)
-    scales: np.ndarray  # float64 [N, S_elems // group_size]
-    biases: np.ndarray  # float64 [N, S_elems // group_size] (B' = B + 8 * S)
+    scales: np.ndarray  # float64 [N, num_groups] (matching grain GrainQa8Params.num_groups)
+    biases: np.ndarray  # float64 [N, num_groups] (B' = B + 8 * S)
     n_rows: int
     k_logical: int
     s_elems: int
@@ -542,15 +574,10 @@ def pack_qa8_from_signed_nibbles(
     padded_nib = np.zeros((n_rows, s_elems), dtype=np.uint8)
     padded_nib[:, :k_logical] = q_nib & np.uint8(0x0F)
 
-    padded_s = np.zeros((n_rows, padded_groups), dtype=np.float64)
-    padded_b = np.zeros((n_rows, padded_groups), dtype=np.float64)
-    padded_s[:, :num_groups] = s
-    padded_b[:, :num_groups] = b
-
     return PackedQa8(
         packed=pack_nibbles_even_low(padded_nib),
-        scales=padded_s,
-        biases=padded_b,
+        scales=np.ascontiguousarray(s, dtype=np.float64),
+        biases=np.ascontiguousarray(b, dtype=np.float64),
         n_rows=n_rows,
         k_logical=k_logical,
         s_elems=s_elems,
@@ -611,21 +638,25 @@ def pack_qa8_signed(weight_f32: np.ndarray, *, group_size: int = 64) -> PackedQa
 def dequantize_qa8_signed(packed: PackedQa8) -> np.ndarray:
     """Exact FP64 dequantization of ``PackedQa8`` (``w = S * q_s + B'``)."""
     nibbles = unpack_nibbles_even_low(packed.packed)
+    if packed.scales.shape != (packed.n_rows, packed.num_groups) or packed.biases.shape != (
+        packed.n_rows,
+        packed.num_groups,
+    ):
+        raise ValueError(
+            f"Invalid PackedQa8 scales/biases shapes: {packed.scales.shape}, {packed.biases.shape} "
+            f"(expected {(packed.n_rows, packed.num_groups)})"
+        )
     if packed.s_elems > packed.k_logical:
         if np.any(nibbles[:, packed.k_logical :] != 0):
             raise ValueError("Non-zero padding nibbles found in PackedQa8 tail [K..S_elems)")
-        if np.any(packed.scales[:, packed.num_groups :] != 0.0) or np.any(
-            packed.biases[:, packed.num_groups :] != 0.0
-        ):
-            raise ValueError("Non-zero padding scales/biases found in PackedQa8 tail")
 
-    q_signed = nibbles.astype(np.int16)
+    q_signed = nibbles[:, : packed.k_logical].astype(np.int16)
     q_signed = np.where(q_signed >= 8, q_signed - 16, q_signed).astype(np.float64)
-    blocks = q_signed.reshape(packed.n_rows, packed.padded_groups, packed.group_size)
+    blocks = q_signed.reshape(packed.n_rows, packed.num_groups, packed.group_size)
     out = (blocks * packed.scales[..., None] + packed.biases[..., None]).reshape(
-        packed.n_rows, packed.s_elems
+        packed.n_rows, packed.k_logical
     )
-    return out[:, : packed.k_logical].astype(np.float64, copy=False)
+    return np.ascontiguousarray(out, dtype=np.float64)
 
 
 # ---------------------------------------------------------------------------

@@ -12,6 +12,7 @@ pub mod export;
 #[cfg(feature = "qualification")]
 pub mod qualification;
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
@@ -320,59 +321,67 @@ fn compile_mtl4_archive(
 /// Ed25519 `ProtectedCore`, and return exact digest & path metadata.
 /// Raw read-only slice backed by a pinned `PyBuffer<u8>` or owned `Vec<u8>` that outlives
 /// `py.detach(...)` during `export_ingot`.
-#[derive(Copy, Clone)]
-struct PinnedSlice {
-    ptr: *const u8,
-    len: usize,
+/// Payload byte backing for `export_ingot` while the GIL is released via `py.detach`:
+/// - Read-only C-contiguous Python buffers (`bytes`, read-only `memoryview`) are borrowed
+///   zero-copy behind a pinned `PyBuffer<u8>`.
+/// - Writable buffers (`bytearray`, writable `memoryview`, `numpy.ndarray`) are safely copied
+///   into `Cow::Owned` BEFORE releasing the GIL so concurrent Python threads cannot race.
+enum PinnedBytes {
+    Borrowed { ptr: *const u8, len: usize },
+    Owned(Vec<u8>),
 }
 
-// SAFETY: The backing `PyBuffer<u8>` (locked by Python's buffer protocol) or `Vec<u8>` stays
-// pinned and immutable on the calling stack until after `py.detach(...)` completes.
-unsafe impl Send for PinnedSlice {}
-unsafe impl Sync for PinnedSlice {}
+// SAFETY: `Borrowed` points into a read-only `PyBuffer<u8>` pinned on the caller's stack for the
+// entire duration of `py.detach(...)`; `Owned` is uniquely owned.
+unsafe impl Send for PinnedBytes {}
+unsafe impl Sync for PinnedBytes {}
 
-impl PinnedSlice {
+impl PinnedBytes {
     #[inline]
-    unsafe fn as_slice<'a>(self) -> &'a [u8] {
-        if self.len == 0 {
-            &[]
-        } else {
-            // SAFETY: Caller guarantees the backing buffer is valid and immutable for `'a`.
-            unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
+    unsafe fn as_cow(&self) -> Cow<'_, [u8]> {
+        match self {
+            PinnedBytes::Borrowed { ptr, len } => {
+                if *len == 0 {
+                    Cow::Borrowed(&[])
+                } else {
+                    // SAFETY: Backing read-only `PyBuffer<u8>` stays pinned & immutable.
+                    Cow::Borrowed(unsafe { std::slice::from_raw_parts(*ptr, *len) })
+                }
+            }
+            PinnedBytes::Owned(v) => Cow::Borrowed(v.as_slice()),
         }
     }
 }
 
 fn pin_py_bytes_dict(
+    py: Python<'_>,
     dict: &Bound<'_, PyDict>,
     pinned_bufs: &mut Vec<PyBuffer<u8>>,
-    owned_fallbacks: &mut Vec<Vec<u8>>,
-) -> PyResult<BTreeMap<String, PinnedSlice>> {
-    let mut map: BTreeMap<String, PinnedSlice> = BTreeMap::new();
+) -> PyResult<BTreeMap<String, PinnedBytes>> {
+    let mut map: BTreeMap<String, PinnedBytes> = BTreeMap::new();
     for (k, v) in dict.iter() {
         let name: String = k.extract()?;
         if let Ok(buf) = PyBuffer::<u8>::get(&v) {
             if buf.is_c_contiguous() && buf.item_size() == 1 {
-                let len = buf.len_bytes();
-                let ptr = if len == 0 {
-                    std::ptr::NonNull::<u8>::dangling().as_ptr()
+                if buf.readonly() {
+                    let len = buf.len_bytes();
+                    let ptr = if len == 0 {
+                        std::ptr::NonNull::<u8>::dangling().as_ptr()
+                    } else {
+                        buf.buf_ptr() as *const u8
+                    };
+                    pinned_bufs.push(buf);
+                    map.insert(name, PinnedBytes::Borrowed { ptr, len });
                 } else {
-                    buf.buf_ptr() as *const u8
-                };
-                pinned_bufs.push(buf);
-                map.insert(name, PinnedSlice { ptr, len });
+                    // Writable buffer: copy while holding the GIL before `py.detach`!
+                    let copied = buf.to_vec(py)?;
+                    map.insert(name, PinnedBytes::Owned(copied));
+                }
                 continue;
             }
         }
         let bytes: Vec<u8> = v.extract()?;
-        let len = bytes.len();
-        let ptr = if len == 0 {
-            std::ptr::NonNull::<u8>::dangling().as_ptr()
-        } else {
-            bytes.as_ptr()
-        };
-        owned_fallbacks.push(bytes);
-        map.insert(name, PinnedSlice { ptr, len });
+        map.insert(name, PinnedBytes::Owned(bytes));
     }
     Ok(map)
 }
@@ -393,15 +402,14 @@ fn export_ingot(
     frontend_assets: Option<&Bound<'_, PyDict>>,
     speculative: Option<&Bound<'_, PyAny>>,
 ) -> PyResult<Py<PyAny>> {
-    // Pin Python `bytes`/`bytearray`/`memoryview` buffers zero-copy so exporting a 30+ GiB
-    // model never allocates a duplicate Rust copy.
+    // Pin read-only Python buffers zero-copy (`bytes` / read-only `memoryview`) and copy writable
+    // buffers (`bytearray` / writable `memoryview`) before releasing the GIL.
     let mut pinned_bufs: Vec<PyBuffer<u8>> = Vec::with_capacity(payloads.len());
-    let mut owned_fallbacks: Vec<Vec<u8>> = Vec::new();
-    let payload_ptrs = pin_py_bytes_dict(payloads, &mut pinned_bufs, &mut owned_fallbacks)?;
+    let payload_entries = pin_py_bytes_dict(py, payloads, &mut pinned_bufs)?;
 
-    let asset_ptrs: Option<BTreeMap<String, PinnedSlice>> = match frontend_assets {
+    let asset_entries: Option<BTreeMap<String, PinnedBytes>> = match frontend_assets {
         Some(adict) => {
-            let m = pin_py_bytes_dict(adict, &mut pinned_bufs, &mut owned_fallbacks)?;
+            let m = pin_py_bytes_dict(py, adict, &mut pinned_bufs)?;
             if m.is_empty() { None } else { Some(m) }
         }
         None => None,
@@ -421,15 +429,24 @@ fn export_ingot(
     let arch_path = archive_path.map(PathBuf::from);
     let out_path = PathBuf::from(output_path);
     let report = py.detach(|| {
-        // SAFETY: `pinned_bufs` and `owned_fallbacks` remain alive and unmodified until
-        // after `py.detach` returns.
-        let payload_slices: BTreeMap<String, &[u8]> = payload_ptrs
+        // SAFETY: `pinned_bufs` and `payload_entries`/`asset_entries` remain alive and unmodified
+        // until after `py.detach` returns.
+        let payload_cows: BTreeMap<String, Cow<'_, [u8]>> = payload_entries
             .iter()
-            .map(|(k, ps)| (k.clone(), unsafe { ps.as_slice() }))
+            .map(|(k, pb)| (k.clone(), unsafe { pb.as_cow() }))
             .collect();
-        let asset_slices: Option<BTreeMap<String, &[u8]>> = asset_ptrs.as_ref().map(|m| {
+        let payload_slices: BTreeMap<String, &[u8]> = payload_cows
+            .iter()
+            .map(|(k, c)| (k.clone(), c.as_ref()))
+            .collect();
+        let asset_cows: Option<BTreeMap<String, Cow<'_, [u8]>>> = asset_entries.as_ref().map(|m| {
             m.iter()
-                .map(|(k, ps)| (k.clone(), unsafe { ps.as_slice() }))
+                .map(|(k, pb)| (k.clone(), unsafe { pb.as_cow() }))
+                .collect()
+        });
+        let asset_slices: Option<BTreeMap<String, &[u8]>> = asset_cows.as_ref().map(|m| {
+            m.iter()
+                .map(|(k, c)| (k.clone(), c.as_ref()))
                 .collect()
         });
         export_ingot_native_slices(
@@ -446,7 +463,6 @@ fn export_ingot(
         )
     })?;
     drop(pinned_bufs);
-    drop(owned_fallbacks);
     serialize_to_py(py, &report)
 }
 
@@ -1447,5 +1463,65 @@ mod tests {
             Some(&bad_spec),
         )
         .is_err());
+    }
+
+    #[test]
+    fn export_deduplicates_arg_bindings_across_all_ops() {
+        let dir = temp_dir("multi_op_bindings");
+        let _cleanup = Cleanup(dir.clone());
+
+        let mut val: serde_json::Value = serde_json::from_str(&sample_contract_json()).unwrap();
+        // Remove top-level arg_bindings and place overlapping bindings across ops[0] and ops[1].
+        val["graphs"][0].as_object_mut().unwrap().remove("arg_bindings");
+        val["graphs"][0]["ops"] = serde_json::json!([
+            {
+                "bindings": [
+                    { "slot": 0, "allocation_id": 1, "byte_offset": 0 },
+                    { "slot": 1, "allocation_id": 2, "byte_offset": 0 }
+                ]
+            },
+            {
+                "bindings": [
+                    { "slot": 1, "allocation_id": 2, "byte_offset": 0 },
+                    { "slot": 2, "allocation_id": 3, "byte_offset": 0 }
+                ]
+            }
+        ]);
+
+        let (sk_hex, pk_hex) = generate_ed25519_keypair_native().unwrap();
+        let mut payloads = BTreeMap::new();
+        payloads.insert("w.scale".to_string(), vec![0x44u8; 16_384]);
+        let packed = dir.join("multi_op.safetensors");
+        export_ingot_native(
+            &val.to_string(),
+            &payloads,
+            None,
+            &packed,
+            "packed",
+            Some(&sk_hex),
+            Some("superalloy-test"),
+            None,
+            None,
+        )
+        .expect("export multi-op bindings");
+
+        let mut trust = superalloy_ingot::PublisherTrustStore::new();
+        let pk_bytes: [u8; 32] = hex::decode(&pk_hex).unwrap().try_into().unwrap();
+        trust
+            .add_profile(superalloy_ingot::PublisherProfile {
+                name: "test".to_string(),
+                namespace: "superalloy-test".to_string(),
+                public_key: pk_bytes,
+                development: true,
+            })
+            .unwrap();
+        let verified = superalloy_ingot::VerifiedCore::open(&packed, &trust).unwrap();
+        let contract = verified.deployments[0].deployment.contract.as_ref().unwrap();
+        let bindings = &contract.graphs[0].arg_bindings;
+        // Deduplicated across ops[0] and ops[1]: slots 0, 1, 2 (3 unique bindings, not 2 or 4).
+        assert_eq!(bindings.len(), 3);
+        assert_eq!(bindings[0].slot, 0);
+        assert_eq!(bindings[1].slot, 1);
+        assert_eq!(bindings[2].slot, 2);
     }
 }

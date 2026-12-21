@@ -11,7 +11,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
 
-use clap::{Args, Parser, Subcommand, ValueEnum};
+use clap::{ArgAction, Args, Parser, Subcommand, ValueEnum};
 use superalloy::{
     build_ingot_inspect_report, default_cache_dir, default_trust_path,
     inspect_ingot_json_with_options, inspect_unverified_claim, parse_public_key, run_doctor,
@@ -85,6 +85,26 @@ fn parse_embedding_workers(value: &str) -> Result<usize, String> {
         "8" => Ok(8),
         _ => Err("embedding table workers must be 1, 2, 4, or 8".into()),
     }
+}
+
+fn parse_core_parameter_arg(raw: &str) -> Result<(String, f32), String> {
+    let Some((key, val_str)) = raw.split_once('=') else {
+        return Err(format!(
+            "expected KEY=VALUE for --core-parameter, got `{raw}`"
+        ));
+    };
+    let key = key.trim();
+    if key.is_empty() {
+        return Err("core parameter name must not be empty".into());
+    }
+    let val_trimmed = val_str.trim();
+    let val = val_trimmed.parse::<f32>().map_err(|_| {
+        format!("invalid float value `{val_trimmed}` for core parameter `{key}`")
+    })?;
+    if !val.is_finite() {
+        return Err(format!("core parameter `{key}` value must be finite"));
+    }
+    Ok((key.to_owned(), val))
 }
 
 #[derive(Debug, Parser)]
@@ -211,6 +231,16 @@ struct RunArgs {
     /// Metal device ordinal (`0` = system default GPU).
     #[arg(long, value_name = "N", help_heading = "Serving options")]
     device: Option<u32>,
+
+    /// Override a contract-declared core parameter server default (`KEY=VALUE`, repeatable; e.g. `--core-parameter steering_scale=1.0`).
+    #[arg(
+        long = "core-parameter",
+        action = ArgAction::Append,
+        value_name = "KEY=VALUE",
+        value_parser = parse_core_parameter_arg,
+        help_heading = "Serving options"
+    )]
+    core_parameter: Vec<(String, f32)>,
 
     /// Favor token throughput or balance it with output cadence [default: balanced].
     #[arg(long, value_enum, help_heading = "Scheduler options")]
@@ -685,6 +715,11 @@ fn resolve_run_config(
 
     cfg.api_key = resolve_api_key(args.api_key.as_ref(), args.api_key_file.as_ref(), file_cfg)?;
 
+    cfg.core_parameters = file_cfg.core_parameters.clone();
+    for (name, val) in &args.core_parameter {
+        cfg.core_parameters.insert(name.clone(), *val);
+    }
+
     let host = args
         .host
         .or(file_cfg.host)
@@ -708,8 +743,18 @@ fn format_startup_summary(info: &ModelInfo, addr: SocketAddr) -> String {
     } else {
         "fixed"
     };
+    let cp_suffix = if info.default_core_parameters.is_empty() {
+        String::new()
+    } else {
+        let pairs: Vec<String> = info
+            .default_core_parameters
+            .iter()
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect();
+        format!(" | core_parameters={}", pairs.join(","))
+    };
     format!(
-        "superalloy serving `{}` (model={}, alias={}) on http://{addr} | max_ctx={} | kv={} pages x {} tok = {} tokens (mode={}, mem={}) | spec={} (draft_tokens={}, {}) | max_concurrency={}",
+        "superalloy serving `{}` (model={}, alias={}) on http://{addr} | max_ctx={} | kv={} pages x {} tok = {} tokens (mode={}, mem={}) | spec={} (draft_tokens={}, {}) | max_concurrency={}{cp_suffix}",
         info.primary_model_id(),
         info.model_id,
         alias_display,
@@ -1215,6 +1260,10 @@ mod tests {
             "--poison-scratch",
             "--max-context",
             "8192",
+            "--core-parameter",
+            "steering_scale=1.0",
+            "--core-parameter",
+            "alpha=-0.5",
         ])
         .expect("parse full run command");
 
@@ -1245,6 +1294,13 @@ mod tests {
         assert_eq!(run.embedding_table_workers, Some(4));
         assert_eq!(run.hosts, vec!["mac1", "mac2"]);
         assert!(run.stage_only);
+        assert_eq!(
+            run.core_parameter,
+            vec![
+                ("steering_scale".to_string(), 1.0),
+                ("alpha".to_string(), -0.5),
+            ]
+        );
 
         // Inspect Tier 2 flags + plain/json conflict.
         let cli_insp = Cli::try_parse_from([
@@ -1353,5 +1409,59 @@ mod tests {
         assert_eq!(cfg.prefix_cache_drain_on_shutdown, None);
         // Empty --api-key-file overrides [server].api_key to None!
         assert_eq!(cfg.api_key, None);
+    }
+
+    #[test]
+    fn cli_core_parameter_repeatable_merges_over_toml_and_rejects_malformed() {
+        let toml = r#"
+            [core_parameters]
+            steering_scale = 0.25
+            alpha = 0.5
+        "#;
+        let file_cfg = SuperalloyConfig::parse_toml(toml).unwrap();
+
+        // Repeated CLI flags: later `--core-parameter` overrides earlier & TOML per key,
+        // while preserving untouched TOML keys (`alpha`).
+        let cli = Cli::try_parse_from([
+            "superalloy",
+            "run",
+            "/tmp/core.safetensors",
+            "--core-parameter",
+            "steering_scale=0.5",
+            "--core-parameter",
+            "steering_scale=1.0",
+            "--core-parameter",
+            "beta=0.75",
+        ])
+        .expect("parse repeatable --core-parameter");
+        let Command::Run(run) = cli.command else {
+            panic!("expected Run");
+        };
+        let (cfg, _) = resolve_run_config(&run, &file_cfg, PublisherTrustStore::new()).unwrap();
+        assert_eq!(cfg.core_parameters.get("steering_scale").copied(), Some(1.0));
+        assert_eq!(cfg.core_parameters.get("alpha").copied(), Some(0.5));
+        assert_eq!(cfg.core_parameters.get("beta").copied(), Some(0.75));
+
+        // Malformed `--core-parameter` arguments are rejected at CLI parse time.
+        for bad in [
+            "steering_scale",
+            "=1.0",
+            "steering_scale=not_a_float",
+            "steering_scale=NaN",
+            "steering_scale=inf",
+            "steering_scale=-inf",
+        ] {
+            assert!(
+                Cli::try_parse_from([
+                    "superalloy",
+                    "run",
+                    "/tmp/core.safetensors",
+                    "--core-parameter",
+                    bad,
+                ])
+                .is_err(),
+                "expected `{bad}` to be rejected"
+            );
+        }
     }
 }

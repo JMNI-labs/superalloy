@@ -125,6 +125,7 @@ def test_sidecar_module_is_pure_numpy_with_zero_env_toggles() -> None:
 def test_supported_sidecar_formats_whitelist_exact() -> None:
     assert SUPPORTED_SIDECAR_FORMATS == frozenset(
         {
+            "jmni-cobalt-duo-steering-sidecar",
             "jmni-cortex-duo-steering-sidecar",
             "warmind-qwen4-duo-steering-sidecar",
             "flare-runtime-steering-v1",

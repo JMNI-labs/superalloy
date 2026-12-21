@@ -1,8 +1,8 @@
 //! Speculative prefix-survival estimation (`helios/src/scheduler/speculation.rs`).
 //!
 //! - Population prior begins at `0.5^d` for draft depth `d >= 1` and updates with EMA weight `1/64`.
-//! - Per-request survival profiles start with weight `2.0`, cap at `128.0`, and age with a
-//!   half-life of `128` generated tokens.
+//! - Per-request survival profiles start with weight `2.0`, cap at `40.0`, and age with a
+//!   half-life of `32` generated tokens (`#1241`).
 //! - Supports both binary accepted/rejected observations and exact `completion_speculative_survival`
 //!   cumulative probabilities.
 
@@ -12,10 +12,10 @@ pub const MAX_DRAFT_DEPTH: usize = 16;
 pub const POPULATION_EMA_WEIGHT: f64 = 1.0 / 64.0;
 /// Initial per-request prior weight (`2.0`).
 pub const INITIAL_WEIGHT: f64 = 2.0;
-/// Maximum per-request accumulated weight (`128.0`).
-pub const MAX_WEIGHT: f64 = 128.0;
-/// Aging half-life in generated tokens (`128`).
-pub const HALF_LIFE_TOKENS: f64 = 128.0;
+/// Maximum per-request accumulated weight (`40.0`, upstream `#1241`).
+pub const MAX_WEIGHT: f64 = 40.0;
+/// Aging half-life in generated tokens (`32`, upstream `#1241`).
+pub const HALF_LIFE_TOKENS: f64 = 32.0;
 
 /// Apply adaptive verification survival exponent `alpha` (`< 1.0` favors longer speculative prefixes).
 #[inline]
@@ -124,7 +124,18 @@ impl AcceptanceProfile {
             .unwrap_or(INITIAL_WEIGHT)
     }
 
-    /// Age accumulated weights by `generated_delta` committed output tokens (`half-life = 128`).
+    /// Monotonically non-increasing prefix survival mean up to `depth_idx`.
+    #[inline]
+    pub fn monotonic_mean(&self, depth_idx: usize) -> f64 {
+        let end = depth_idx.min(MAX_DRAFT_DEPTH.saturating_sub(1));
+        let mut m = 1.0f64;
+        for d in 0..=end {
+            m = m.min(self.means[d].clamp(0.0, 1.0));
+        }
+        m
+    }
+
+    /// Age accumulated weights by `generated_delta` committed output tokens (`half-life = 32`).
     pub fn age(&mut self, generated_delta: u64) {
         if generated_delta == 0 {
             return;
@@ -136,15 +147,18 @@ impl AcceptanceProfile {
     }
 
     /// Expected emitted tokens for verification width `W >= 1`:
-    /// `1 + sum_{d=0..W-1} s_d^alpha`, capped by `max_emit`.
+    /// `1 + sum_{d=0..W-1} s_d^alpha` with monotonically non-increasing `s_d`, capped by `max_emit`.
     pub fn expected_output(&self, width: usize, alpha: f64, max_emit: usize) -> f64 {
         if width == 0 || max_emit == 0 {
             return 0.0;
         }
         let mut expected = 1.0;
         let drafts = (width - 1).min(MAX_DRAFT_DEPTH);
+        let mut prev_mean = 1.0f64;
         for d in 0..drafts {
-            expected += survival_score(self.means[d], alpha);
+            let eff = self.means[d].clamp(0.0, 1.0).min(prev_mean);
+            prev_mean = eff;
+            expected += survival_score(eff, alpha);
         }
         expected.min(max_emit as f64)
     }
@@ -250,5 +264,26 @@ mod tests {
         );
         assert!((survival_score(0.25, 0.5) - 0.5).abs() < 1e-12);
         assert!((survival_score(0.25, 1.0) - 0.25).abs() < 1e-12);
+    }
+
+    #[test]
+    fn fast_aging_half_life_32_and_weight_cap_40() {
+        assert!((HALF_LIFE_TOKENS - 32.0).abs() < 1e-9);
+        assert!((MAX_WEIGHT - 40.0).abs() < 1e-9);
+
+        let mut pop = PopulationPrior::new();
+        let mut prof = AcceptanceProfile::from_population(&pop);
+        for _ in 0..100 {
+            prof.observe_binary(1, 0, false, &mut pop);
+        }
+        assert!(
+            (prof.weight(0) - 40.0).abs() < 1e-9,
+            "weight must cap at MAX_WEIGHT=40.0"
+        );
+        // Aging by 32 tokens halves the accumulated weight from 40.0 -> 20.0.
+        prof.age(32);
+        assert!((prof.weight(0) - 20.0).abs() < 1e-9);
+        // Deep unobserved depth cannot inflate expected_output above collapsed depth-0 mean.
+        assert!(prof.monotonic_mean(4) <= prof.monotonic_mean(0));
     }
 }

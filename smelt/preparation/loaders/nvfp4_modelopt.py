@@ -28,6 +28,7 @@ from smelt.preparation.loaders.quant_pack import (
     dequantize_fp4_e2m1,
     pack_nibbles_even_low,
     quantize_fp4_e2m1,
+    ue8m0_to_fp64,
     unpack_nibbles_even_low,
 )
 from smelt.preparation.loaders.safetensors_hf import (
@@ -490,7 +491,7 @@ class Nvfp4LayerSpec:
 
 @dataclass(frozen=True, slots=True)
 class Mxfp8LayerSpec:
-    """Validated ``MXFP8`` (``F8_E4M3`` + ``UE8M0`` block-32) layer in main or sidecar shard."""
+    """Validated ``MXFP8`` (``F8_E4M3`` + ``UE8M0`` or ``F8_E4M3`` block-32) layer in main or sidecar shard."""
 
     prefix: str
     weight_name: str
@@ -499,6 +500,7 @@ class Mxfp8LayerSpec:
     block_size: int = MXFP8_GROUP_SIZE
     source_file: Path | None = None
     is_sidecar: bool = False
+    scale_dtype: str = "U8"
 
 
 @dataclass(frozen=True, slots=True)
@@ -520,8 +522,8 @@ def _find_csf_scale_prefix(
     tensor_set: set[str],
     csf_encoding: str | None,
 ) -> tuple[str | None, str | None]:
-    """Locate CSF scale tensors for ``prefix`` under ``.weight_scale``, ``.scale``, or bare prefix."""
-    candidates = (f"{prefix}.weight_scale", f"{prefix}.scale", prefix)
+    """Locate CSF scale tensors for ``prefix`` under ``.weight_scale``, ``_scale``, ``.scale``, or bare prefix."""
+    candidates = (f"{prefix}.weight_scale", f"{prefix}_scale", f"{prefix}.scale", prefix)
     if csf_encoding in (None, CSF_ENCODING_32X2_V1):
         for cand in candidates:
             if f"{cand}.csf32_bases" in tensor_set:
@@ -805,6 +807,7 @@ class Nvfp4ModelOptLoader:
                     block_size=MXFP8_GROUP_SIZE,
                     source_file=meta.file_path,
                     is_sidecar=is_sidecar,
+                    scale_dtype=s_meta.dtype,
                 )
 
     def _discover_sidecar_precision_groups(self) -> None:
@@ -894,7 +897,7 @@ class Nvfp4ModelOptLoader:
         )
 
     def dequantize_mxfp8_layer_fp64(self, prefix: str) -> np.ndarray:
-        """Exact FP64 dequantization of an ``MXFP8`` (``F8_E4M3`` + ``UE8M0`` g32) layer."""
+        """Exact FP64 dequantization of an ``MXFP8`` (``F8_E4M3`` + ``U8``/``F8_E4M3`` g32) layer."""
         if prefix not in self._mxfp8_layers:
             raise KeyError(f"MXFP8 layer {prefix!r} not found in {self.root}")
         spec = self._mxfp8_layers[prefix]
@@ -904,9 +907,17 @@ class Nvfp4ModelOptLoader:
         else:
             w_u8 = self._hf.get_tensor(spec.weight_name, as_float32=False)
             s_u8 = self._hf.get_tensor(spec.scale_name, as_float32=False)
-        w_f64 = e4m3_to_fp64(w_u8).reshape(*spec.shape[:-1], spec.shape[-1] // MXFP8_GROUP_SIZE, MXFP8_GROUP_SIZE)
-        # UE8M0 unbiased exponent: 2^(e - 127)
-        s_f64 = np.exp2(s_u8.astype(np.float64) - 127.0)
+        w_f64 = e4m3_to_fp64(w_u8).reshape(
+            *spec.shape[:-1], spec.shape[-1] // MXFP8_GROUP_SIZE, MXFP8_GROUP_SIZE
+        )
+        if spec.scale_dtype == "U8":
+            s_f64 = ue8m0_to_fp64(s_u8)
+        elif spec.scale_dtype == "F8_E4M3":
+            s_f64 = e4m3_to_fp64(s_u8)
+        else:
+            raise CheckpointContractError(
+                f"Unsupported MXFP8 scale_dtype {spec.scale_dtype!r} for layer {prefix!r}"
+            )
         return np.ascontiguousarray((w_f64 * s_f64[..., None]).reshape(spec.shape), dtype=np.float64)
 
     def _load_layer_scales(self, spec: Nvfp4LayerSpec) -> tuple[np.ndarray, bool]:

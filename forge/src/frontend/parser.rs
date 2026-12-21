@@ -54,6 +54,20 @@ const TML_CONTROL_MARKERS: [&str; 14] = [
     TML_BEGIN,
 ];
 
+// Recipient-header frame control markers (`ReasoningParserKind::RecipientHeaders`).
+const RH_START: &str = "<|start|>";
+const RH_MESSAGE: &str = "<|message|>";
+const RH_EOM: &str = "<|eom|>";
+const RH_EOT: &str = "<|eot|>";
+const RH_END_OF_TEXT: &str = "<|end_of_text|>";
+
+const ATEM_CALL_OPEN: &str = "<atem:call";
+const ATEM_CALL_CLOSE: &str = "</atem:call>";
+const ATEM_INVOKE_OPEN: &str = "<atem:invoke";
+const ATEM_INVOKE_CLOSE: &str = "</atem:invoke>";
+const ATEM_PARAM_OPEN: &str = "<atem:parameter";
+const ATEM_PARAM_CLOSE: &str = "</atem:parameter>";
+
 /// Initial parser state detected from the rendered prompt tail and frontend contract.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum OutputStart {
@@ -62,9 +76,39 @@ pub enum OutputStart {
     Reasoning,
     TmlFrame,
     TmlHeader,
+    /// Non-model TML header (`<|message_user|>`, `<|message_system|>`, `<|message_tool|>`),
+    /// starting with `model: false` (H7).
+    TmlNonModelHeader,
     TmlContent,
     TmlReasoning,
     TmlTool,
+    /// Recipient-header frame boundary awaiting `<|start|>`.
+    RecipientFrame,
+    /// Prompt ended inside an open `<|start|>assistant...` header awaiting `<|message|>`.
+    RecipientHeader,
+    /// Prompt opened `<|start|>assistant<|message|>` or `<|start|>assistant to=user<|message|>`.
+    RecipientContent,
+    /// Prompt opened `<|start|>assistant to=self<|message|>`.
+    RecipientReasoning,
+    /// Prompt opened `<|start|>assistant to=<tool><|message|>`.
+    RecipientTool,
+}
+
+/// Resolved tool-call wire format supported by [`StreamingOutputParser`] (H7 + `#1205`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResolvedToolFormat {
+    XmlFunctionCall,
+    ArgumentTags,
+    JsonToolCall,
+    CallBlock,
+    Dsml,
+    /// `<atem:invoke name="..."><atem:parameter name="...">...</atem:parameter></atem:invoke>` (`kind == 7`).
+    Atem,
+    TmlJson,
+    /// Bracketed `[TOOL_CALLS]` / `[CALL_ID]` / `[ARGS]` delimited JSON format (`kind == 9`).
+    DelimitedArgsJson,
+    /// Tagged `<|tool_call>call:NAME{...}<tool_call|>` brace format (`kind == 10`).
+    TaggedCallBrace,
 }
 
 /// True when `contract` uses TMLv0 control-token framing (either `TmlJson` tools or
@@ -83,9 +127,107 @@ pub fn is_tml_contract(contract: &FrontendContract) -> bool {
     tool_tml || reason_tml
 }
 
+/// True when `contract` uses `RecipientHeaders` (`ReasoningParserKind::RecipientHeaders == 5`)
+/// framing (`<|start|>assistant [to=<recipient>]<|message|>...<|eom|>` / `<|eot|>`).
+pub fn is_recipient_headers_contract(contract: &FrontendContract) -> bool {
+    contract
+        .reasoning
+        .as_ref()
+        .and_then(|r| ReasoningParserKind::try_from(r.kind).ok())
+        == Some(ReasoningParserKind::RecipientHeaders)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ParsedRecipientHeader {
+    is_assistant: bool,
+    recipient: Option<String>,
+}
+
+fn parse_recipient_header(header: &str, assume_assistant: bool) -> ParsedRecipientHeader {
+    let trimmed = header.trim();
+    if trimmed.is_empty() {
+        return ParsedRecipientHeader {
+            is_assistant: assume_assistant,
+            recipient: None,
+        };
+    }
+    let mut tokens = trimmed.split_whitespace();
+    let Some(first) = tokens.next() else {
+        return ParsedRecipientHeader {
+            is_assistant: assume_assistant,
+            recipient: None,
+        };
+    };
+
+    let mut is_assistant = assume_assistant;
+    let mut recipient: Option<String> = None;
+
+    if let Some(rec) = first.strip_prefix("to=") {
+        if !rec.is_empty() {
+            recipient = Some(rec.to_string());
+        }
+        is_assistant = true;
+    } else if first == "assistant" {
+        is_assistant = true;
+    } else if matches!(first, "user" | "system" | "developer" | "tool" | "ipython") {
+        is_assistant = false;
+    }
+
+    for tok in tokens {
+        if let Some(rec) = tok.strip_prefix("to=") {
+            if !rec.is_empty() {
+                recipient = Some(rec.to_string());
+            }
+        }
+    }
+
+    ParsedRecipientHeader {
+        is_assistant,
+        recipient,
+    }
+}
+
+/// Detect the active tool recipient name if `rendered_text` ends inside a prompt-opened
+/// `<|start|>assistant to=<recipient><|message|>` tool frame.
+pub fn detect_recipient_start_name(
+    contract: Option<&FrontendContract>,
+    rendered_text: &str,
+) -> Option<String> {
+    let fc = contract?;
+    if !is_recipient_headers_contract(fc) {
+        return None;
+    }
+    let start_pos = rendered_text.rfind(RH_START)?;
+    let after_start = &rendered_text[start_pos + RH_START.len()..];
+    if after_start.contains(RH_EOM)
+        || after_start.contains(RH_EOT)
+        || after_start.contains(RH_END_OF_TEXT)
+    {
+        return None;
+    }
+    if let Some(r) = &fc.reasoning {
+        if r.terminal_markers
+            .iter()
+            .any(|m| !m.is_empty() && after_start.contains(m.as_str()))
+        {
+            return None;
+        }
+    }
+    let msg_pos = after_start.find(RH_MESSAGE)?;
+    let parsed = parse_recipient_header(&after_start[..msg_pos], false);
+    if !parsed.is_assistant {
+        return None;
+    }
+    match parsed.recipient.as_deref() {
+        None | Some("") | Some("user") | Some("self") => None,
+        Some(other) => Some(other.to_string()),
+    }
+}
+
 fn tml_start_for_marker(marker: &str) -> OutputStart {
     match marker {
-        TML_MODEL | TML_USER | TML_SYSTEM | TML_TOOL => OutputStart::TmlHeader,
+        TML_MODEL => OutputStart::TmlHeader,
+        TML_USER | TML_SYSTEM | TML_TOOL => OutputStart::TmlNonModelHeader,
         TML_THINK => OutputStart::TmlReasoning,
         TML_JSON_CALL => OutputStart::TmlTool,
         TML_TEXT | TML_TEXT_CALL | TML_TOOL_ERROR | TML_XML | TML_IMAGE => OutputStart::TmlContent,
@@ -133,6 +275,44 @@ pub fn detect_output_start(
             .max_by_key(|&(pos, _)| pos)
             .map(|(_, m)| m);
         return last_marker.map_or(OutputStart::TmlFrame, tml_start_for_marker);
+    }
+
+    if is_recipient_headers_contract(fc) {
+        let Some(start_pos) = rendered_text.rfind(RH_START) else {
+            return OutputStart::RecipientFrame;
+        };
+        let after_start = &rendered_text[start_pos + RH_START.len()..];
+        let mut frame_closed = after_start.contains(RH_EOM)
+            || after_start.contains(RH_EOT)
+            || after_start.contains(RH_END_OF_TEXT);
+        if !frame_closed {
+            if let Some(r) = &fc.reasoning {
+                frame_closed = r
+                    .terminal_markers
+                    .iter()
+                    .any(|m| !m.is_empty() && after_start.contains(m.as_str()));
+            }
+        }
+        if frame_closed {
+            return OutputStart::RecipientFrame;
+        }
+        let Some(msg_pos) = after_start.find(RH_MESSAGE) else {
+            let parsed = parse_recipient_header(after_start, false);
+            return if parsed.is_assistant {
+                OutputStart::RecipientHeader
+            } else {
+                OutputStart::RecipientFrame
+            };
+        };
+        let parsed = parse_recipient_header(&after_start[..msg_pos], false);
+        if !parsed.is_assistant {
+            return OutputStart::RecipientFrame;
+        }
+        return match parsed.recipient.as_deref() {
+            None | Some("") | Some("user") => OutputStart::RecipientContent,
+            Some("self") => OutputStart::RecipientReasoning,
+            Some(_) => OutputStart::RecipientTool,
+        };
     }
 
     if let Some(r) = &fc.reasoning {
@@ -273,6 +453,23 @@ enum ParserMode {
     Reasoning,
     Tool,
     Tml,
+    RecipientHeaders,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RecipientChannel {
+    Content,
+    Reasoning,
+    Tool,
+    Skip,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RecipientMode {
+    Frame,
+    Header { assume_assistant: bool },
+    Body { channel: RecipientChannel },
+    Closed,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -313,14 +510,33 @@ pub struct StreamingOutputParser {
     reasoning_close_id: Option<u32>,
     reasoning_wrapping_newlines: usize,
     trim_leading_newlines: usize,
-    tool_kind: Option<ToolParserKind>,
+    tool_format: Option<ResolvedToolFormat>,
     tool_open: Option<String>,
     tool_close: Option<String>,
+    disable_tool_parsing: bool,
+    // Thinking token budget (`#1264`)
+    thinking_token_budget: Option<usize>,
+    reasoning_tokens_emitted: usize,
+    thinking_budget_exhausted: bool,
+    /// Prefix bytes of `text_pending` that arrived during in-budget reasoning tokens and
+    /// were only held back as potential marker/stop prefixes before budget was exceeded.
+    reasoning_in_budget_pending: usize,
     // TMLv0 state
     tml_mode: TmlMode,
     tml_control_tokens: Vec<(u32, &'static str)>,
     tml_header_buf: String,
     tml_header_name: Option<String>,
+    // RecipientHeaders state
+    rh_mode: RecipientMode,
+    rh_control_tokens: Vec<(u32, String)>,
+    rh_text_markers: Vec<String>,
+    rh_terminal_markers: Vec<String>,
+    rh_header_buf: String,
+    active_recipient: Option<String>,
+    rh_inline_atem: bool,
+    atem_in_call_wrapper: bool,
+    /// Optional registered tool names for exact > `#1291` doubled > `#1313` bare-recipient suffix resolution.
+    registered_tool_names: Vec<String>,
     // Shared buffering & stop config
     stops: StopConfig,
     /// Trailing incomplete UTF-8 byte sequence (0..=3 bytes) awaiting completion.
@@ -352,7 +568,7 @@ impl StreamingOutputParser {
         let mut reasoning_open_id = None;
         let mut reasoning_close_id = None;
         let mut reasoning_wrapping_newlines = 0usize;
-        let mut tool_kind = None;
+        let mut tool_format = None;
         let mut tool_open = None;
         let mut tool_close = None;
         let mut tml_control_tokens = Vec::new();
@@ -361,6 +577,7 @@ impl StreamingOutputParser {
             initial_start,
             OutputStart::TmlFrame
                 | OutputStart::TmlHeader
+                | OutputStart::TmlNonModelHeader
                 | OutputStart::TmlContent
                 | OutputStart::TmlReasoning
                 | OutputStart::TmlTool
@@ -377,17 +594,24 @@ impl StreamingOutputParser {
                 }
             }
             let tml_mode = match initial_start {
-                OutputStart::TmlFrame => TmlMode::Frame,
-                OutputStart::TmlHeader => TmlMode::Header { model: true },
-                OutputStart::TmlContent | OutputStart::Content => TmlMode::Body {
-                    kind: TmlBodyKind::Text,
-                    model: true,
-                },
-                OutputStart::TmlReasoning | OutputStart::Reasoning => TmlMode::Body {
+                OutputStart::TmlFrame | OutputStart::RecipientFrame => TmlMode::Frame,
+                OutputStart::TmlHeader | OutputStart::RecipientHeader => {
+                    TmlMode::Header { model: true }
+                }
+                OutputStart::TmlNonModelHeader => TmlMode::Header { model: false },
+                OutputStart::TmlContent | OutputStart::Content | OutputStart::RecipientContent => {
+                    TmlMode::Body {
+                        kind: TmlBodyKind::Text,
+                        model: true,
+                    }
+                }
+                OutputStart::TmlReasoning
+                | OutputStart::Reasoning
+                | OutputStart::RecipientReasoning => TmlMode::Body {
                     kind: TmlBodyKind::Thinking,
                     model: true,
                 },
-                OutputStart::TmlTool => TmlMode::Body {
+                OutputStart::TmlTool | OutputStart::RecipientTool => TmlMode::Body {
                     kind: TmlBodyKind::Call,
                     model: true,
                 },
@@ -400,13 +624,146 @@ impl StreamingOutputParser {
                 reasoning_close_id: None,
                 reasoning_wrapping_newlines: 0,
                 trim_leading_newlines: 0,
-                tool_kind: Some(ToolParserKind::TmlJson),
+                tool_format: Some(ResolvedToolFormat::TmlJson),
                 tool_open: None,
                 tool_close: None,
+                disable_tool_parsing: false,
+                thinking_token_budget: None,
+                reasoning_tokens_emitted: 0,
+                thinking_budget_exhausted: false,
+                reasoning_in_budget_pending: 0,
                 tml_mode,
                 tml_control_tokens,
                 tml_header_buf: String::new(),
                 tml_header_name: None,
+                rh_mode: RecipientMode::Frame,
+                rh_control_tokens: Vec::new(),
+                rh_text_markers: Vec::new(),
+                rh_terminal_markers: Vec::new(),
+                rh_header_buf: String::new(),
+                active_recipient: None,
+                rh_inline_atem: false,
+                atem_in_call_wrapper: false,
+                registered_tool_names: Vec::new(),
+                stops,
+                utf8_pending: Vec::with_capacity(4),
+                text_pending: String::new(),
+                recent_tokens: Vec::new(),
+                tool_buf: String::new(),
+                total_tool_bytes: 0,
+                tool_call_count: 0,
+                stopped: false,
+            };
+        }
+
+        let is_rh_start = matches!(
+            initial_start,
+            OutputStart::RecipientFrame
+                | OutputStart::RecipientHeader
+                | OutputStart::RecipientContent
+                | OutputStart::RecipientReasoning
+                | OutputStart::RecipientTool
+        );
+        let use_rh = !verbatim && (is_rh_start || contract.is_some_and(is_recipient_headers_contract));
+
+        if use_rh {
+            let mut rh_terminal_markers =
+                vec![RH_EOT.to_string(), RH_END_OF_TEXT.to_string()];
+            if let Some(r) = contract.and_then(|fc| fc.reasoning.as_ref()) {
+                reasoning_wrapping_newlines = r.wrapping_newlines as usize;
+                for tm in &r.terminal_markers {
+                    if !tm.is_empty()
+                        && tm != RH_EOM
+                        && tm != RH_START
+                        && tm != RH_MESSAGE
+                        && !rh_terminal_markers.iter().any(|x| x == tm)
+                    {
+                        rh_terminal_markers.push(tm.clone());
+                    }
+                }
+            }
+            let mut all_markers = vec![
+                RH_START.to_string(),
+                RH_MESSAGE.to_string(),
+                RH_EOM.to_string(),
+            ];
+            for tm in &rh_terminal_markers {
+                if !all_markers.iter().any(|x| x == tm) {
+                    all_markers.push(tm.clone());
+                }
+            }
+            let mut rh_control_tokens = Vec::new();
+            let mut rh_text_markers = Vec::new();
+            for m in all_markers {
+                if let Some(id) = tokenizer.and_then(|tok| tok.single_token_id(&m)) {
+                    rh_control_tokens.push((id, m));
+                } else {
+                    rh_text_markers.push(m);
+                }
+            }
+            let rh_tool_format = contract
+                .and_then(|fc| fc.tools.as_ref())
+                .and_then(|t| ToolParserKind::try_from(t.kind).ok())
+                .map(|kind| match kind {
+                    ToolParserKind::Atem => ResolvedToolFormat::Atem,
+                    ToolParserKind::Dsml => ResolvedToolFormat::Dsml,
+                    ToolParserKind::XmlFunctionCall => ResolvedToolFormat::XmlFunctionCall,
+                    ToolParserKind::ArgumentTags => ResolvedToolFormat::ArgumentTags,
+                    ToolParserKind::CallBlock => ResolvedToolFormat::CallBlock,
+                    ToolParserKind::DelimitedArgsJson => ResolvedToolFormat::DelimitedArgsJson,
+                    ToolParserKind::TaggedCallBrace => ResolvedToolFormat::TaggedCallBrace,
+                    _ => ResolvedToolFormat::Atem,
+                })
+                .or(Some(ResolvedToolFormat::Atem));
+            let rh_mode = match initial_start {
+                OutputStart::RecipientFrame => RecipientMode::Frame,
+                OutputStart::RecipientHeader => RecipientMode::Header {
+                    assume_assistant: true,
+                },
+                OutputStart::RecipientReasoning | OutputStart::Reasoning => RecipientMode::Body {
+                    channel: RecipientChannel::Reasoning,
+                },
+                OutputStart::RecipientTool => RecipientMode::Body {
+                    channel: RecipientChannel::Tool,
+                },
+                _ => RecipientMode::Body {
+                    channel: RecipientChannel::Content,
+                },
+            };
+            let trim_leading = if matches!(rh_mode, RecipientMode::Body { .. }) {
+                reasoning_wrapping_newlines
+            } else {
+                0
+            };
+            return Self {
+                mode: ParserMode::RecipientHeaders,
+                reasoning_open: None,
+                reasoning_close: None,
+                reasoning_open_id: None,
+                reasoning_close_id: None,
+                reasoning_wrapping_newlines,
+                trim_leading_newlines: trim_leading,
+                tool_format: rh_tool_format,
+                tool_open: None,
+                tool_close: None,
+                disable_tool_parsing: false,
+                thinking_token_budget: None,
+                reasoning_tokens_emitted: 0,
+                thinking_budget_exhausted: false,
+                reasoning_in_budget_pending: 0,
+                tml_mode: TmlMode::Frame,
+                tml_control_tokens: Vec::new(),
+                tml_header_buf: String::new(),
+                tml_header_name: None,
+                rh_mode,
+                rh_control_tokens,
+                rh_text_markers,
+                rh_terminal_markers,
+                rh_header_buf: String::new(),
+                active_recipient: None,
+                rh_inline_atem: false,
+                atem_in_call_wrapper: false,
+                registered_tool_names: Vec::new(),
                 stops,
                 utf8_pending: Vec::with_capacity(4),
                 text_pending: String::new(),
@@ -444,17 +801,43 @@ impl StreamingOutputParser {
                     }
                 }
                 if let Some(t) = &fc.tools {
-                    let kind =
-                        ToolParserKind::try_from(t.kind).unwrap_or(ToolParserKind::Unspecified);
-                    if kind != ToolParserKind::Unspecified {
-                        tool_kind = Some(kind);
-                        let (open, close) = match kind {
-                            ToolParserKind::CallBlock => ("<call>", "</call>"),
-                            ToolParserKind::Dsml => ("<dsml:invoke>", "</dsml:invoke>"),
-                            _ => ("<tool_call>", "</tool_call>"),
+                    let resolved = match ToolParserKind::try_from(t.kind).ok() {
+                        Some(ToolParserKind::XmlFunctionCall) => {
+                            Some(ResolvedToolFormat::XmlFunctionCall)
+                        }
+                        Some(ToolParserKind::ArgumentTags) => {
+                            Some(ResolvedToolFormat::ArgumentTags)
+                        }
+                        Some(ToolParserKind::Dsml) => Some(ResolvedToolFormat::Dsml),
+                        Some(ToolParserKind::Atem) => Some(ResolvedToolFormat::Atem),
+                        Some(ToolParserKind::CallBlock) => Some(ResolvedToolFormat::CallBlock),
+                        Some(ToolParserKind::TmlJson) => Some(ResolvedToolFormat::TmlJson),
+                        Some(ToolParserKind::DelimitedArgsJson) => {
+                            Some(ResolvedToolFormat::DelimitedArgsJson)
+                        }
+                        Some(ToolParserKind::TaggedCallBrace) => {
+                            Some(ResolvedToolFormat::TaggedCallBrace)
+                        }
+                        Some(ToolParserKind::Xtml | ToolParserKind::MinimaxXml) => {
+                            Some(ResolvedToolFormat::JsonToolCall)
+                        }
+                        Some(ToolParserKind::Unspecified) | None => None,
+                    };
+                    if let Some(fmt) = resolved {
+                        tool_format = Some(fmt);
+                        let (open, close): (&str, Option<&str>) = match fmt {
+                            ResolvedToolFormat::CallBlock => ("<call>", Some("</call>")),
+                            // H7: match `<dsml:invoke ...>` with attributes!
+                            ResolvedToolFormat::Dsml => ("<dsml:invoke", Some("</dsml:invoke>")),
+                            ResolvedToolFormat::Atem => (ATEM_INVOKE_OPEN, Some(ATEM_INVOKE_CLOSE)),
+                            ResolvedToolFormat::DelimitedArgsJson => ("[TOOL_CALLS]", None),
+                            ResolvedToolFormat::TaggedCallBrace => {
+                                ("<|tool_call>", Some("<tool_call|>"))
+                            }
+                            _ => ("<tool_call>", Some("</tool_call>")),
                         };
                         tool_open = Some(open.to_string());
-                        tool_close = Some(close.to_string());
+                        tool_close = close.map(str::to_string);
                     }
                 }
             }
@@ -476,13 +859,27 @@ impl StreamingOutputParser {
             reasoning_close_id,
             reasoning_wrapping_newlines,
             trim_leading_newlines,
-            tool_kind,
+            tool_format,
             tool_open,
             tool_close,
+            disable_tool_parsing: false,
+            thinking_token_budget: None,
+            reasoning_tokens_emitted: 0,
+            thinking_budget_exhausted: false,
+            reasoning_in_budget_pending: 0,
             tml_mode: TmlMode::Frame,
             tml_control_tokens,
             tml_header_buf: String::new(),
             tml_header_name: None,
+            rh_mode: RecipientMode::Frame,
+            rh_control_tokens: Vec::new(),
+            rh_text_markers: Vec::new(),
+            rh_terminal_markers: Vec::new(),
+            rh_header_buf: String::new(),
+            active_recipient: None,
+            rh_inline_atem: false,
+            atem_in_call_wrapper: false,
+            registered_tool_names: Vec::new(),
             stops,
             utf8_pending: Vec::with_capacity(4),
             text_pending: String::new(),
@@ -494,8 +891,173 @@ impl StreamingOutputParser {
         }
     }
 
+    /// Configure an explicit reasoning token cap (`#1264`), enforced even when the template
+    /// begins in `OutputStart::Content` and the model emits `<think>`/`[THINK]` dynamically.
+    pub fn with_thinking_token_budget(mut self, budget: Option<usize>) -> Self {
+        self.thinking_token_budget = budget;
+        if budget == Some(0) {
+            self.thinking_budget_exhausted = true;
+        }
+        self
+    }
+
+    /// Suppress all tool-call tag parsing (e.g. when `tool_choice == "none"`),
+    /// emitting any tool markup verbatim as regular content.
+    pub fn with_tool_parsing_disabled(mut self, disabled: bool) -> Self {
+        self.disable_tool_parsing = disabled;
+        if disabled {
+            self.tool_format = None;
+            self.tool_open = None;
+            self.tool_close = None;
+        }
+        self
+    }
+
+    /// Provide registered tool names from the active request schema so wire-format
+    /// tool-name normalizers (exact match > doubled bare-tool `#1291` > bare-recipient
+    /// method suffix `#1313`) resolve accurately.
+    pub fn with_registered_tool_names(mut self, names: Vec<String>) -> Self {
+        self.registered_tool_names = names;
+        self
+    }
+
+    /// Seed the initial `active_recipient` when the prompt itself opened a
+    /// `RecipientHeaders` tool frame (`<|start|>assistant to=<recipient><|message|>`).
+    pub fn with_active_recipient(mut self, recipient: Option<String>) -> Self {
+        self.active_recipient = recipient;
+        self
+    }
+
+    /// Override the resolved tool format directly (useful for delimited / tagged brace format tests).
+    pub fn with_tool_format(mut self, fmt: ResolvedToolFormat) -> Self {
+        self.tool_format = Some(fmt);
+        let (open, close): (&str, Option<&str>) = match fmt {
+            ResolvedToolFormat::CallBlock => ("<call>", Some("</call>")),
+            ResolvedToolFormat::Dsml => ("<dsml:invoke", Some("</dsml:invoke>")),
+            ResolvedToolFormat::Atem => (ATEM_INVOKE_OPEN, Some(ATEM_INVOKE_CLOSE)),
+            ResolvedToolFormat::DelimitedArgsJson => ("[TOOL_CALLS]", None),
+            ResolvedToolFormat::TaggedCallBrace => ("<|tool_call>", Some("<tool_call|>")),
+            _ => ("<tool_call>", Some("</tool_call>")),
+        };
+        self.tool_open = Some(open.to_string());
+        self.tool_close = close.map(str::to_string);
+        self
+    }
+
     pub fn is_stopped(&self) -> bool {
         self.stopped
+    }
+
+    pub fn in_reasoning_mode(&self) -> bool {
+        self.mode == ParserMode::Reasoning
+            || matches!(
+                self.tml_mode,
+                TmlMode::Body {
+                    kind: TmlBodyKind::Thinking,
+                    model: true
+                }
+            )
+            || (self.mode == ParserMode::RecipientHeaders
+                && matches!(
+                    self.rh_mode,
+                    RecipientMode::Body {
+                        channel: RecipientChannel::Reasoning
+                    }
+                ))
+    }
+
+    pub fn reasoning_tokens_emitted(&self) -> usize {
+        self.reasoning_tokens_emitted
+    }
+
+    pub fn thinking_budget_exhausted(&self) -> bool {
+        self.thinking_budget_exhausted
+    }
+
+    fn note_reasoning_token(&mut self) {
+        if let Some(budget) = self.thinking_token_budget {
+            if self.reasoning_tokens_emitted >= budget {
+                self.thinking_budget_exhausted = true;
+            } else {
+                self.reasoning_tokens_emitted += 1;
+                if self.reasoning_tokens_emitted >= budget {
+                    self.thinking_budget_exhausted = true;
+                }
+            }
+        } else {
+            self.reasoning_tokens_emitted += 1;
+        }
+    }
+
+    fn charge_active_reasoning_token(&mut self) {
+        if let Some(budget) = self.thinking_token_budget {
+            if self.reasoning_tokens_emitted >= budget {
+                if budget > 0 && self.reasoning_tokens_emitted == budget {
+                    self.reasoning_in_budget_pending = self.text_pending.len();
+                }
+                self.thinking_budget_exhausted = true;
+                self.reasoning_tokens_emitted = self.reasoning_tokens_emitted.saturating_add(1);
+            } else {
+                self.note_reasoning_token();
+            }
+        } else {
+            self.note_reasoning_token();
+        }
+    }
+
+    fn post_check_dynamic_reasoning_entry(
+        &mut self,
+        was_thinking: bool,
+        was_already_exhausted: bool,
+        delta: &mut ParserDelta,
+    ) {
+        if was_thinking {
+            return;
+        }
+        let entered_with_text = !delta.reasoning.is_empty()
+            || (self.in_reasoning_mode() && !self.text_pending.is_empty());
+        if !entered_with_text {
+            return;
+        }
+        if was_already_exhausted {
+            self.thinking_budget_exhausted = true;
+            self.reasoning_tokens_emitted = self.reasoning_tokens_emitted.saturating_add(1);
+            delta.reasoning.clear();
+        } else {
+            self.note_reasoning_token();
+            if self.thinking_token_budget == Some(0) {
+                delta.reasoning.clear();
+            }
+        }
+    }
+
+    fn push_reasoning_text(&mut self, delta: &mut ParserDelta, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        if let Some(budget) = self.thinking_token_budget {
+            if budget == 0 {
+                self.reasoning_in_budget_pending = 0;
+                return;
+            }
+            if self.thinking_budget_exhausted && self.reasoning_tokens_emitted > budget {
+                if self.reasoning_in_budget_pending > 0 {
+                    let mut allow = self.reasoning_in_budget_pending.min(text.len());
+                    while allow > 0 && !text.is_char_boundary(allow) {
+                        allow -= 1;
+                    }
+                    if allow > 0 {
+                        delta.reasoning.push_str(&text[..allow]);
+                    }
+                    self.reasoning_in_budget_pending =
+                        self.reasoning_in_budget_pending.saturating_sub(text.len());
+                }
+                return;
+            }
+        }
+        self.reasoning_in_budget_pending =
+            self.reasoning_in_budget_pending.saturating_sub(text.len());
+        delta.reasoning.push_str(text);
     }
 
     /// Push one generated token (`token_id`, raw `token_bytes`) into the byte-level state machine.
@@ -521,6 +1083,16 @@ impl StreamingOutputParser {
             }
             for seq in &self.stops.token_stops {
                 if self.recent_tokens.ends_with(seq) {
+                    // H7: flush held-back UTF-8 & text_pending before stopping on token_stops!
+                    self.flush_utf8_lossy_into_pending();
+                    if self.mode == ParserMode::Tml {
+                        self.drain_tml_pending(&mut delta, true)?;
+                    } else if self.mode == ParserMode::RecipientHeaders {
+                        self.drain_rh_pending(&mut delta, true)?;
+                        self.flush_atem_tool_buf(&mut delta);
+                    } else {
+                        self.drain_pending(&mut delta, true)?;
+                    }
                     self.stopped = true;
                     delta.matched_stop = true;
                     return Ok(delta);
@@ -530,7 +1102,49 @@ impl StreamingOutputParser {
 
         // 2. TMLv0 streaming state machine.
         if self.mode == ParserMode::Tml {
-            return self.push_token_tml(token_id, token_bytes, delta);
+            let was_thinking = matches!(
+                self.tml_mode,
+                TmlMode::Body {
+                    kind: TmlBodyKind::Thinking,
+                    model: true
+                }
+            );
+            let was_already_exhausted = self
+                .thinking_token_budget
+                .is_some_and(|b| self.reasoning_tokens_emitted >= b);
+            let is_tml_ctrl = self
+                .tml_control_tokens
+                .iter()
+                .any(|&(id, _)| id == token_id);
+            if was_thinking && !is_tml_ctrl {
+                self.charge_active_reasoning_token();
+            }
+            let mut delta = self.push_token_tml(token_id, token_bytes, delta)?;
+            self.post_check_dynamic_reasoning_entry(was_thinking, was_already_exhausted, &mut delta);
+            return Ok(delta);
+        }
+
+        // 2b. RecipientHeaders (`<|start|>assistant [to=<recipient>]<|message|>...<|eom|>`) state machine.
+        if self.mode == ParserMode::RecipientHeaders {
+            let was_thinking = matches!(
+                self.rh_mode,
+                RecipientMode::Body {
+                    channel: RecipientChannel::Reasoning
+                }
+            );
+            let was_already_exhausted = self
+                .thinking_token_budget
+                .is_some_and(|b| self.reasoning_tokens_emitted >= b);
+            let is_rh_ctrl = self
+                .rh_control_tokens
+                .iter()
+                .any(|(id, _)| *id == token_id);
+            if was_thinking && !is_rh_ctrl {
+                self.charge_active_reasoning_token();
+            }
+            let mut delta = self.push_token_rh(token_id, token_bytes, delta)?;
+            self.post_check_dynamic_reasoning_entry(was_thinking, was_already_exhausted, &mut delta);
+            return Ok(delta);
         }
 
         // 3. Single-token reasoning delimiter gating (so subword spellings of `</think>` or
@@ -541,6 +1155,7 @@ impl StreamingOutputParser {
             if !self.stopped {
                 self.mode = ParserMode::Reasoning;
                 self.trim_leading_newlines = self.reasoning_wrapping_newlines;
+                self.reasoning_in_budget_pending = 0;
             }
             return Ok(delta);
         }
@@ -550,11 +1165,20 @@ impl StreamingOutputParser {
                 self.text_pending.pop();
             }
             self.drain_pending(&mut delta, true)?;
+            self.reasoning_in_budget_pending = 0;
             if !self.stopped {
                 self.mode = ParserMode::Content;
                 self.trim_leading_newlines = self.reasoning_wrapping_newlines;
             }
             return Ok(delta);
+        }
+
+        let was_in_reasoning = self.mode == ParserMode::Reasoning;
+        let was_already_exhausted = self
+            .thinking_token_budget
+            .is_some_and(|b| self.reasoning_tokens_emitted >= b);
+        if was_in_reasoning {
+            self.charge_active_reasoning_token();
         }
 
         // 4. Retraction-free incremental UTF-8 decode: buffer incomplete trailing multi-byte
@@ -568,6 +1192,9 @@ impl StreamingOutputParser {
 
         // 5. Process state transitions, markers, and string stops.
         self.drain_pending(&mut delta, false)?;
+        // `#1264`: if a token opened reasoning dynamically from Content and carried reasoning text
+        // in the same token, charge its reasoning token budget too!
+        self.post_check_dynamic_reasoning_entry(was_in_reasoning, was_already_exhausted, &mut delta);
         Ok(delta)
     }
 
@@ -587,11 +1214,501 @@ impl StreamingOutputParser {
                 }
             }
             self.tml_header_buf.clear();
+            self.reasoning_in_budget_pending = 0;
             self.tml_mode = TmlMode::Closed;
             return Ok(delta);
         }
+        if self.mode == ParserMode::RecipientHeaders {
+            self.drain_rh_pending(&mut delta, true)?;
+            if matches!(
+                self.rh_mode,
+                RecipientMode::Body {
+                    channel: RecipientChannel::Tool
+                }
+            ) || self.rh_inline_atem
+            {
+                self.flush_atem_tool_buf(&mut delta);
+            }
+            self.rh_header_buf.clear();
+            self.active_recipient = None;
+            self.rh_inline_atem = false;
+            self.atem_in_call_wrapper = false;
+            self.reasoning_in_budget_pending = 0;
+            self.rh_mode = RecipientMode::Closed;
+            return Ok(delta);
+        }
         self.drain_pending(&mut delta, true)?;
+        self.reasoning_in_budget_pending = 0;
         Ok(delta)
+    }
+
+    fn is_rh_terminal_marker(&self, marker: &str) -> bool {
+        self.rh_terminal_markers.iter().any(|m| m == marker)
+    }
+
+    fn push_token_rh(
+        &mut self,
+        token_id: u32,
+        token_bytes: &[u8],
+        mut delta: ParserDelta,
+    ) -> Result<ParserDelta, ForgeError> {
+        if self.rh_mode == RecipientMode::Closed {
+            self.stopped = true;
+            return Ok(delta);
+        }
+
+        if let Some(marker) = self
+            .rh_control_tokens
+            .iter()
+            .find(|(id, _)| *id == token_id)
+            .map(|(_, m)| m.clone())
+        {
+            self.flush_utf8_lossy_into_pending();
+            self.drain_rh_pending(&mut delta, true)?;
+            if self.stopped {
+                return Ok(delta);
+            }
+            self.apply_rh_marker(&marker, &mut delta)?;
+            return Ok(delta);
+        }
+
+        self.utf8_pending.extend_from_slice(token_bytes);
+        let decoded = drain_valid_utf8_prefix(&mut self.utf8_pending);
+        if decoded.is_empty() {
+            return Ok(delta);
+        }
+        self.text_pending.push_str(&decoded);
+        self.drain_rh_pending(&mut delta, false)?;
+        Ok(delta)
+    }
+
+    fn apply_rh_marker(
+        &mut self,
+        marker: &str,
+        delta: &mut ParserDelta,
+    ) -> Result<(), ForgeError> {
+        if self.rh_mode == RecipientMode::Closed {
+            self.stopped = true;
+            return Ok(());
+        }
+
+        // Internal frame boundary (`<|eom|>`): NEVER terminal EOS! Checked BEFORE
+        // `is_rh_terminal_marker` for defense-in-depth even if a contract mislists it.
+        if marker == RH_EOM {
+            if matches!(
+                self.rh_mode,
+                RecipientMode::Body {
+                    channel: RecipientChannel::Tool
+                }
+            ) || self.rh_inline_atem
+            {
+                self.flush_atem_tool_buf(delta);
+            }
+            self.rh_header_buf.clear();
+            self.active_recipient = None;
+            self.rh_inline_atem = false;
+            self.atem_in_call_wrapper = false;
+            self.reasoning_in_budget_pending = 0;
+            self.rh_mode = RecipientMode::Frame;
+            return Ok(());
+        }
+
+        // Terminal end-of-turn markers (`<|eot|>`, `<|end_of_text|>`, or configured terminals).
+        if self.is_rh_terminal_marker(marker) {
+            if matches!(
+                self.rh_mode,
+                RecipientMode::Body {
+                    channel: RecipientChannel::Tool
+                }
+            ) || self.rh_inline_atem
+            {
+                self.flush_atem_tool_buf(delta);
+            }
+            self.rh_header_buf.clear();
+            self.active_recipient = None;
+            self.rh_inline_atem = false;
+            self.atem_in_call_wrapper = false;
+            self.reasoning_in_budget_pending = 0;
+            self.rh_mode = RecipientMode::Closed;
+            self.stopped = true;
+            delta.matched_stop = true;
+            return Ok(());
+        }
+
+        if marker == RH_START {
+            if matches!(
+                self.rh_mode,
+                RecipientMode::Body {
+                    channel: RecipientChannel::Tool
+                }
+            ) || self.rh_inline_atem
+            {
+                self.flush_atem_tool_buf(delta);
+            }
+            self.rh_header_buf.clear();
+            self.active_recipient = None;
+            self.rh_inline_atem = false;
+            self.atem_in_call_wrapper = false;
+            self.reasoning_in_budget_pending = 0;
+            self.rh_mode = RecipientMode::Header {
+                assume_assistant: false,
+            };
+            return Ok(());
+        }
+
+        if marker == RH_MESSAGE {
+            match self.rh_mode {
+                RecipientMode::Header { assume_assistant } => {
+                    let raw_hdr = std::mem::take(&mut self.rh_header_buf);
+                    let parsed = parse_recipient_header(&raw_hdr, assume_assistant);
+                    self.rh_inline_atem = false;
+                    if !parsed.is_assistant {
+                        self.active_recipient = None;
+                        self.rh_mode = RecipientMode::Body {
+                            channel: RecipientChannel::Skip,
+                        };
+                    } else {
+                        match parsed.recipient.as_deref() {
+                            None | Some("") | Some("user") => {
+                                self.active_recipient = None;
+                                self.trim_leading_newlines = self.reasoning_wrapping_newlines;
+                                self.rh_mode = RecipientMode::Body {
+                                    channel: RecipientChannel::Content,
+                                };
+                            }
+                            Some("self") => {
+                                self.active_recipient = None;
+                                self.trim_leading_newlines = self.reasoning_wrapping_newlines;
+                                self.rh_mode = RecipientMode::Body {
+                                    channel: RecipientChannel::Reasoning,
+                                };
+                            }
+                            Some(rec) => {
+                                self.active_recipient = Some(rec.to_string());
+                                self.tool_buf.clear();
+                                self.rh_mode = RecipientMode::Body {
+                                    channel: RecipientChannel::Tool,
+                                };
+                            }
+                        }
+                    }
+                }
+                RecipientMode::Frame => {
+                    self.active_recipient = None;
+                    self.trim_leading_newlines = self.reasoning_wrapping_newlines;
+                    self.rh_mode = RecipientMode::Body {
+                        channel: RecipientChannel::Content,
+                    };
+                }
+                RecipientMode::Body { .. } | RecipientMode::Closed => {}
+            }
+            return Ok(());
+        }
+
+        Ok(())
+    }
+
+    /// Emit a slice of decoded text according to the current `RecipientMode`.
+    /// Never mutates `self.text_pending`: if exiting inline ATEM leaves trailing text in the
+    /// same slice, returns `Ok(Some(remainder))` for the caller (`drain_rh_pending`) to re-queue
+    /// before consuming any subsequent control marker.
+    fn emit_rh_text_for_mode(
+        &mut self,
+        text: &str,
+        delta: &mut ParserDelta,
+    ) -> Result<Option<String>, ForgeError> {
+        if text.is_empty() {
+            return Ok(None);
+        }
+        match self.rh_mode {
+            RecipientMode::Closed => {}
+            RecipientMode::Frame => {
+                // Ignore inter-frame whitespace (e.g. `\n` between `<|eom|>` and `<|start|>`).
+                let trimmed = text.trim_start();
+                if !trimmed.is_empty() {
+                    self.rh_mode = RecipientMode::Body {
+                        channel: RecipientChannel::Content,
+                    };
+                    delta.content.push_str(trimmed);
+                }
+            }
+            RecipientMode::Header { .. } => {
+                if self.rh_header_buf.len() + text.len() > MAX_TOOL_ENVELOPE_BYTES {
+                    return Err(ForgeError::Frontend(format!(
+                        "recipient header exceeds 1 MiB limit ({MAX_TOOL_ENVELOPE_BYTES} B)"
+                    )));
+                }
+                self.rh_header_buf.push_str(text);
+            }
+            RecipientMode::Body { channel } => match channel {
+                RecipientChannel::Skip => {}
+                RecipientChannel::Reasoning => {
+                    let s = self.consume_leading_newlines_slice(text);
+                    self.push_reasoning_text(delta, s);
+                }
+                RecipientChannel::Content => {
+                    let s = self.consume_leading_newlines_slice(text);
+                    if self.rh_inline_atem {
+                        self.append_tool_bytes(s)?;
+                        if self.atem_in_call_wrapper {
+                            if let Some(close_pos) = self.tool_buf.find(ATEM_CALL_CLOSE) {
+                                let after_close = close_pos + ATEM_CALL_CLOSE.len();
+                                let remainder = self.tool_buf[after_close..].to_string();
+                                self.tool_buf.truncate(after_close);
+                                self.flush_atem_tool_buf(delta);
+                                self.rh_inline_atem = false;
+                                self.atem_in_call_wrapper = false;
+                                if !remainder.is_empty() {
+                                    return Ok(Some(remainder));
+                                }
+                            } else {
+                                self.drain_atem_tool_buf(delta);
+                            }
+                        } else if let Some((_, end, _, _)) = extract_next_atem_invoke(&self.tool_buf) {
+                            let remainder = self.tool_buf[end..].to_string();
+                            self.tool_buf.truncate(end);
+                            self.drain_atem_tool_buf(delta);
+                            self.tool_buf.clear();
+                            self.rh_inline_atem = false;
+                            if !remainder.is_empty() {
+                                return Ok(Some(remainder));
+                            }
+                        }
+                    } else {
+                        delta.content.push_str(s);
+                    }
+                }
+                RecipientChannel::Tool => {
+                    if self.disable_tool_parsing {
+                        delta.content.push_str(text);
+                    } else {
+                        self.append_tool_bytes(text)?;
+                        self.drain_atem_tool_buf(delta);
+                    }
+                }
+            },
+        }
+        Ok(None)
+    }
+
+    fn consume_leading_newlines_slice<'a>(&mut self, mut text: &'a str) -> &'a str {
+        while self.trim_leading_newlines > 0 && !text.is_empty() {
+            if let Some(rest) = text.strip_prefix('\n') {
+                text = rest;
+                self.trim_leading_newlines -= 1;
+                self.reasoning_in_budget_pending =
+                    self.reasoning_in_budget_pending.saturating_sub(1);
+            } else {
+                self.trim_leading_newlines = 0;
+            }
+        }
+        text
+    }
+
+    fn drain_rh_pending(
+        &mut self,
+        delta: &mut ParserDelta,
+        eof: bool,
+    ) -> Result<(), ForgeError> {
+        loop {
+            if self.text_pending.is_empty() || self.rh_mode == RecipientMode::Closed {
+                if self.rh_mode == RecipientMode::Closed {
+                    self.text_pending.clear();
+                    self.reasoning_in_budget_pending = 0;
+                }
+                break;
+            }
+
+            let in_tool = !self.disable_tool_parsing
+                && (matches!(
+                    self.rh_mode,
+                    RecipientMode::Body {
+                        channel: RecipientChannel::Tool
+                    }
+                ) || self.rh_inline_atem);
+
+            // Active text markers depend on current RecipientMode.
+            let earliest_ctrl: Option<(usize, String)> = self
+                .rh_text_markers
+                .iter()
+                .filter(|m| match self.rh_mode {
+                    RecipientMode::Body { .. } => m.as_str() != RH_MESSAGE,
+                    RecipientMode::Header { .. } | RecipientMode::Frame => true,
+                    RecipientMode::Closed => false,
+                })
+                .filter_map(|m| self.text_pending.find(m.as_str()).map(|p| (p, m.clone())))
+                .min_by_key(|(p, _)| *p);
+
+            // Check inline `<atem:invoke` / `<atem:call` when inside Content body.
+            let inline_atem_pos = if !self.disable_tool_parsing
+                && self.tool_format == Some(ResolvedToolFormat::Atem)
+                && matches!(
+                    self.rh_mode,
+                    RecipientMode::Body {
+                        channel: RecipientChannel::Content
+                    }
+                )
+                && !self.rh_inline_atem
+            {
+                find_atem_open_in_str(&self.text_pending)
+            } else {
+                None
+            };
+
+            // Check string stops when NOT inside a Tool body (consistent with H7).
+            if !in_tool {
+                if let Some((stop_pos, stop_len, stop_str)) = self.find_earliest_string_stop() {
+                    let ctrl_earlier = earliest_ctrl
+                        .as_ref()
+                        .is_some_and(|(cp, _)| *cp <= stop_pos);
+                    let atem_earlier = inline_atem_pos.is_some_and(|ap| ap <= stop_pos);
+                    if !ctrl_earlier && !atem_earlier {
+                        let before = self.text_pending[..stop_pos].to_string();
+                        self.text_pending.drain(..stop_pos + stop_len);
+                        let _ = self.emit_rh_text_for_mode(&before, delta)?;
+                        self.reasoning_in_budget_pending = 0;
+                        self.stopped = true;
+                        delta.matched_stop = true;
+                        delta.matched_stop_text = Some(stop_str);
+                        return Ok(());
+                    }
+                }
+            }
+
+            // If inline ATEM starts strictly before any control marker in Content body, enter inline ATEM mode.
+            if let Some(atem_pos) = inline_atem_pos {
+                let ctrl_earlier = earliest_ctrl
+                    .as_ref()
+                    .is_some_and(|(cp, _)| *cp <= atem_pos);
+                if !ctrl_earlier {
+                    if atem_pos > 0 {
+                        let before: String = self.text_pending.drain(..atem_pos).collect();
+                        let _ = self.emit_rh_text_for_mode(&before, delta)?;
+                    }
+                    self.tool_buf.clear();
+                    self.rh_inline_atem = true;
+                    self.atem_in_call_wrapper = self.text_pending.starts_with(ATEM_CALL_OPEN);
+                    continue;
+                }
+            }
+
+            if let Some((pos, marker)) = earliest_ctrl {
+                if pos > 0 {
+                    let before: String = self.text_pending.drain(..pos).collect();
+                    if let Some(remainder) = self.emit_rh_text_for_mode(&before, delta)? {
+                        // Exiting inline ATEM left trailing text before `marker` (still at byte 0
+                        // of `self.text_pending`). Re-queue `remainder` ahead of `marker` so
+                        // string stops, subsequent inline ATEM tags, and `marker` itself are
+                        // processed cleanly on valid UTF-8 boundaries.
+                        self.text_pending.insert_str(0, &remainder);
+                        continue;
+                    }
+                }
+                self.text_pending.drain(..marker.len());
+                self.reasoning_in_budget_pending =
+                    self.reasoning_in_budget_pending.saturating_sub(marker.len());
+                self.apply_rh_marker(&marker, delta)?;
+                if self.stopped {
+                    return Ok(());
+                }
+                continue;
+            }
+
+            let hold = if eof {
+                0
+            } else {
+                let mut h = if in_tool {
+                    0
+                } else {
+                    self.longest_stop_prefix_suffix()
+                };
+                for m in &self.rh_text_markers {
+                    let active = match self.rh_mode {
+                        RecipientMode::Body { .. } => m.as_str() != RH_MESSAGE,
+                        RecipientMode::Header { .. } | RecipientMode::Frame => true,
+                        RecipientMode::Closed => false,
+                    };
+                    if active {
+                        h = h.max(longest_partial_marker_suffix(&self.text_pending, m));
+                    }
+                }
+                if !self.disable_tool_parsing
+                    && self.tool_format == Some(ResolvedToolFormat::Atem)
+                    && matches!(
+                        self.rh_mode,
+                        RecipientMode::Body {
+                            channel: RecipientChannel::Content
+                        }
+                    )
+                    && !self.rh_inline_atem
+                {
+                    h = h.max(longest_atem_open_holdback(&self.text_pending));
+                }
+                h
+            };
+            let emit_len = self.text_pending.len().saturating_sub(hold);
+            if emit_len == 0 {
+                break;
+            }
+            let chunk: String = self.text_pending.drain(..emit_len).collect();
+            if let Some(remainder) = self.emit_rh_text_for_mode(&chunk, delta)? {
+                self.text_pending.insert_str(0, &remainder);
+                continue;
+            }
+            break;
+        }
+        Ok(())
+    }
+
+    fn drain_atem_tool_buf(&mut self, delta: &mut ParserDelta) {
+        while let Some((start, end, raw_name, arguments)) = extract_next_atem_invoke(&self.tool_buf) {
+            if start > 0 {
+                let prefix = strip_atem_call_wrappers(&self.tool_buf[..start]);
+                let trimmed = prefix.trim();
+                if !trimmed.is_empty() && !matches!(
+                    self.rh_mode,
+                    RecipientMode::Body {
+                        channel: RecipientChannel::Tool
+                    }
+                ) {
+                    delta.content.push_str(trimmed);
+                }
+            }
+            let name = normalize_atem_tool_name(
+                &raw_name,
+                self.active_recipient.as_deref(),
+                &self.registered_tool_names,
+            );
+            let index = self.tool_call_count;
+            self.tool_call_count += 1;
+            delta.tool_calls.push(ParsedToolCall {
+                index,
+                id: format!("call_{index}"),
+                name,
+                arguments,
+            });
+            self.tool_buf.drain(..end);
+        }
+    }
+
+    fn flush_atem_tool_buf(&mut self, delta: &mut ParserDelta) {
+        if self.tool_buf.is_empty() {
+            return;
+        }
+        if self.disable_tool_parsing {
+            let raw = std::mem::take(&mut self.tool_buf);
+            delta.content.push_str(&raw);
+            return;
+        }
+        self.drain_atem_tool_buf(delta);
+        if self.tool_buf.is_empty() {
+            return;
+        }
+        let rem = std::mem::take(&mut self.tool_buf);
+        let stripped = strip_atem_call_wrappers(&rem);
+        if !stripped.trim().is_empty() {
+            delta.content.push_str(stripped.trim());
+        }
     }
 
     fn flush_utf8_lossy_into_pending(&mut self) {
@@ -710,6 +1827,7 @@ impl StreamingOutputParser {
                         self.finalize_tml_tool_call(delta);
                     }
                     self.tml_header_name = None;
+                    self.reasoning_in_budget_pending = 0;
                     if marker == TML_TURN_END {
                         self.tml_mode = TmlMode::Closed;
                         self.stopped = true;
@@ -738,7 +1856,7 @@ impl StreamingOutputParser {
             return Ok(());
         }
         match kind {
-            TmlBodyKind::Thinking => delta.reasoning.push_str(text),
+            TmlBodyKind::Thinking => self.push_reasoning_text(delta, text),
             TmlBodyKind::Text | TmlBodyKind::Visible => delta.content.push_str(text),
             TmlBodyKind::Call => self.append_tool_bytes(text)?,
         }
@@ -787,6 +1905,7 @@ impl StreamingOutputParser {
             if self.text_pending.is_empty() || self.tml_mode == TmlMode::Closed {
                 if self.tml_mode == TmlMode::Closed {
                     self.text_pending.clear();
+                    self.reasoning_in_budget_pending = 0;
                 }
                 break;
             }
@@ -796,6 +1915,7 @@ impl StreamingOutputParser {
                 let before = self.text_pending[..pos].to_string();
                 self.text_pending.drain(..pos + stop_len);
                 self.emit_tml_text_for_mode(&before, delta)?;
+                self.reasoning_in_budget_pending = 0;
                 self.stopped = true;
                 delta.matched_stop = true;
                 delta.matched_stop_text = Some(stop_str);
@@ -817,6 +1937,8 @@ impl StreamingOutputParser {
                         self.emit_tml_text_for_mode(&before, delta)?;
                     }
                     self.text_pending.drain(..marker.len());
+                    self.reasoning_in_budget_pending =
+                        self.reasoning_in_budget_pending.saturating_sub(marker.len());
                     self.apply_tml_marker(marker, delta)?;
                     if self.stopped {
                         return Ok(());
@@ -864,6 +1986,10 @@ impl StreamingOutputParser {
         if trimmed.is_empty() {
             return;
         }
+        if self.disable_tool_parsing {
+            delta.content.push_str(&raw);
+            return;
+        }
         if let Ok(serde_json::Value::Object(obj)) = serde_json::from_str::<serde_json::Value>(trimmed)
         {
             let name_opt = obj.get("name").and_then(|v| v.as_str());
@@ -899,6 +2025,8 @@ impl StreamingOutputParser {
             if self.text_pending.starts_with('\n') {
                 self.text_pending.remove(0);
                 self.trim_leading_newlines -= 1;
+                self.reasoning_in_budget_pending =
+                    self.reasoning_in_budget_pending.saturating_sub(1);
             } else {
                 self.trim_leading_newlines = 0;
             }
@@ -911,19 +2039,17 @@ impl StreamingOutputParser {
                 break;
             }
 
-            // Check string stop sequences first (in any non-tool mode or verbatim).
-            if let Some((pos, stop_len, stop_str)) = self.find_earliest_string_stop() {
-                let before = self.text_pending[..pos].to_string();
-                self.text_pending.drain(..pos + stop_len);
-                self.emit_text_for_mode(&before, delta)?;
-                self.stopped = true;
-                delta.matched_stop = true;
-                delta.matched_stop_text = Some(stop_str);
-                return Ok(());
-            }
-
             match self.mode {
                 ParserMode::Verbatim => {
+                    if let Some((pos, stop_len, stop_str)) = self.find_earliest_string_stop() {
+                        let before = self.text_pending[..pos].to_string();
+                        self.text_pending.drain(..pos + stop_len);
+                        delta.content.push_str(&before);
+                        self.stopped = true;
+                        delta.matched_stop = true;
+                        delta.matched_stop_text = Some(stop_str);
+                        return Ok(());
+                    }
                     let hold = if eof { 0 } else { self.longest_stop_prefix_suffix() };
                     let emit_len = self.text_pending.len().saturating_sub(hold);
                     if emit_len == 0 {
@@ -938,7 +2064,7 @@ impl StreamingOutputParser {
                     if self.text_pending.is_empty() {
                         break;
                     }
-                    // Check earliest reasoning_open (text-only when not single-token gated) or tool_open marker.
+                    // H7: compare earliest byte offset across mode markers AND string stops!
                     let r_pos = if self.reasoning_open_id.is_none() {
                         self.reasoning_open
                             .as_deref()
@@ -946,21 +2072,43 @@ impl StreamingOutputParser {
                     } else {
                         None
                     };
-                    let t_pos = self
-                        .tool_open
-                        .as_deref()
-                        .and_then(|m| self.text_pending.find(m).map(|p| (p, m.len(), false)));
-                    let earliest = match (r_pos, t_pos) {
+                    let t_pos = self.find_tool_open_in_pending().map(|(p, l)| (p, l, false));
+                    let earliest_marker = match (r_pos, t_pos) {
                         (Some(a), Some(b)) => Some(if a.0 <= b.0 { a } else { b }),
                         (Some(a), None) => Some(a),
                         (None, Some(b)) => Some(b),
                         (None, None) => None,
                     };
+                    let earliest_stop = self.find_earliest_string_stop();
 
-                    if let Some((pos, mlen, is_reasoning)) = earliest {
+                    if let Some((stop_pos, stop_len, stop_str)) = earliest_stop {
+                        let marker_is_earlier = earliest_marker
+                            .map(|(mpos, _, _)| mpos <= stop_pos)
+                            .unwrap_or(false);
+                        if !marker_is_earlier {
+                            let before = self.text_pending[..stop_pos].to_string();
+                            self.text_pending.drain(..stop_pos + stop_len);
+                            delta.content.push_str(&before);
+                            self.stopped = true;
+                            delta.matched_stop = true;
+                            delta.matched_stop_text = Some(stop_str);
+                            return Ok(());
+                        }
+                    }
+
+                    if let Some((pos, mlen, is_reasoning)) = earliest_marker {
                         if pos > 0 {
                             let before: String = self.text_pending.drain(..pos).collect();
                             delta.content.push_str(&before);
+                        }
+                        if !is_reasoning && self.tool_format == Some(ResolvedToolFormat::Atem) {
+                            // Keep `<atem:invoke` / `<atem:call` tag prefix in `tool_buf` so the
+                            // ATEM extractor handles both single `<atem:invoke>` and `<atem:call>` wrappers.
+                            self.tool_buf.clear();
+                            self.atem_in_call_wrapper =
+                                self.text_pending.starts_with(ATEM_CALL_OPEN);
+                            self.mode = ParserMode::Tool;
+                            continue;
                         }
                         self.text_pending.drain(..mlen);
                         self.mode = if is_reasoning {
@@ -983,8 +2131,15 @@ impl StreamingOutputParser {
                                 h = h.max(longest_partial_marker_suffix(&self.text_pending, m));
                             }
                         }
-                        if let Some(m) = &self.tool_open {
+                        if self.tool_format == Some(ResolvedToolFormat::Atem) {
+                            h = h.max(longest_atem_open_holdback(&self.text_pending));
+                        } else if let Some(m) = &self.tool_open {
                             h = h.max(longest_partial_marker_suffix(&self.text_pending, m));
+                            if self.tool_format == Some(ResolvedToolFormat::Dsml)
+                                && self.text_pending.ends_with(m.as_str())
+                            {
+                                h = h.max(m.len());
+                            }
                         }
                         h
                     };
@@ -1002,8 +2157,18 @@ impl StreamingOutputParser {
                         break;
                     }
                     if self.reasoning_close_id.is_some() {
-                        // Single-token gated: close delimiter is matched strictly on token ID
-                        // in `push_token`, so literal `</think>` text remains reasoning!
+                        // Single-token gated: check string stops before emitting text.
+                        if let Some((stop_pos, stop_len, stop_str)) = self.find_earliest_string_stop()
+                        {
+                            let before = self.text_pending[..stop_pos].to_string();
+                            self.text_pending.drain(..stop_pos + stop_len);
+                            self.push_reasoning_text(delta, &before);
+                            self.reasoning_in_budget_pending = 0;
+                            self.stopped = true;
+                            delta.matched_stop = true;
+                            delta.matched_stop_text = Some(stop_str);
+                            return Ok(());
+                        }
                         let hold = if eof {
                             0
                         } else {
@@ -1018,19 +2183,36 @@ impl StreamingOutputParser {
                             break;
                         }
                         let chunk: String = self.text_pending.drain(..emit_len).collect();
-                        delta.reasoning.push_str(&chunk);
+                        self.push_reasoning_text(delta, &chunk);
                         break;
                     }
                     if let Some(close) = self.reasoning_close.clone() {
-                        if let Some(pos) = self.text_pending.find(&close) {
+                        let close_pos = self.text_pending.find(&close);
+                        let stop_opt = self.find_earliest_string_stop();
+                        // H7: compare earliest byte offset between `</think>` and string stops!
+                        if let Some((stop_pos, stop_len, stop_str)) = stop_opt {
+                            let close_is_earlier = close_pos.is_some_and(|cp| cp <= stop_pos);
+                            if !close_is_earlier {
+                                let before = self.text_pending[..stop_pos].to_string();
+                                self.text_pending.drain(..stop_pos + stop_len);
+                                self.push_reasoning_text(delta, &before);
+                                self.reasoning_in_budget_pending = 0;
+                                self.stopped = true;
+                                delta.matched_stop = true;
+                                delta.matched_stop_text = Some(stop_str);
+                                return Ok(());
+                            }
+                        }
+                        if let Some(pos) = close_pos {
                             if pos > 0 {
                                 let mut before: String = self.text_pending.drain(..pos).collect();
                                 if self.reasoning_wrapping_newlines > 0 && before.ends_with('\n') {
                                     before.pop();
                                 }
-                                delta.reasoning.push_str(&before);
+                                self.push_reasoning_text(delta, &before);
                             }
                             self.text_pending.drain(..close.len());
+                            self.reasoning_in_budget_pending = 0;
                             self.mode = ParserMode::Content;
                             self.trim_leading_newlines = self.reasoning_wrapping_newlines;
                             continue;
@@ -1055,13 +2237,69 @@ impl StreamingOutputParser {
                             break;
                         }
                         let chunk: String = self.text_pending.drain(..emit_len).collect();
-                        delta.reasoning.push_str(&chunk);
+                        self.push_reasoning_text(delta, &chunk);
                         break;
                     } else {
                         self.mode = ParserMode::Content;
                     }
                 }
                 ParserMode::Tool => {
+                    // H7: string stops are strictly suppressed inside `ParserMode::Tool`!
+                    if self.tool_format == Some(ResolvedToolFormat::Atem) {
+                        let chunk: String = std::mem::take(&mut self.text_pending);
+                        self.append_tool_bytes(&chunk)?;
+                        if self.atem_in_call_wrapper {
+                            if let Some(close_pos) = self.tool_buf.find(ATEM_CALL_CLOSE) {
+                                let after_close = close_pos + ATEM_CALL_CLOSE.len();
+                                let remainder = self.tool_buf[after_close..].to_string();
+                                self.tool_buf.truncate(after_close);
+                                self.flush_atem_tool_buf(delta);
+                                self.atem_in_call_wrapper = false;
+                                self.text_pending = remainder;
+                                self.mode = ParserMode::Content;
+                                continue;
+                            }
+                            self.drain_atem_tool_buf(delta);
+                        } else if let Some((_, end, _, _)) = extract_next_atem_invoke(&self.tool_buf) {
+                            let remainder = self.tool_buf[end..].to_string();
+                            self.tool_buf.truncate(end);
+                            self.drain_atem_tool_buf(delta);
+                            self.tool_buf.clear();
+                            self.text_pending = remainder;
+                            self.mode = ParserMode::Content;
+                            continue;
+                        }
+                        if eof && !self.tool_buf.is_empty() {
+                            self.flush_atem_tool_buf(delta);
+                            self.atem_in_call_wrapper = false;
+                            self.mode = ParserMode::Content;
+                        }
+                        break;
+                    }
+                    if self.tool_format == Some(ResolvedToolFormat::DelimitedArgsJson) {
+                        let chunk: String = std::mem::take(&mut self.text_pending);
+                        self.append_tool_bytes(&chunk)?;
+                        if let Some((calls, remainder)) = try_extract_delimited_args_json(&self.tool_buf, &mut self.tool_call_count) {
+                            delta.tool_calls.extend(calls);
+                            self.tool_buf.clear();
+                            self.text_pending = remainder;
+                            self.mode = ParserMode::Content;
+                            continue;
+                        }
+                        if eof && !self.tool_buf.is_empty() {
+                            if let Some((calls, remainder)) = try_extract_delimited_args_json(&self.tool_buf, &mut self.tool_call_count) {
+                                delta.tool_calls.extend(calls);
+                                if !remainder.is_empty() {
+                                    delta.content.push_str(&remainder);
+                                }
+                            } else {
+                                delta.content.push_str(&self.tool_buf);
+                            }
+                            self.tool_buf.clear();
+                            self.mode = ParserMode::Content;
+                        }
+                        break;
+                    }
                     if let Some(close) = self.tool_close.clone() {
                         if let Some(pos) = self.text_pending.find(&close) {
                             let body: String = self.text_pending.drain(..pos).collect();
@@ -1097,22 +2335,39 @@ impl StreamingOutputParser {
                     self.drain_tml_pending(delta, eof)?;
                     break;
                 }
+                ParserMode::RecipientHeaders => {
+                    self.drain_rh_pending(delta, eof)?;
+                    break;
+                }
             }
         }
         Ok(())
     }
 
-    fn emit_text_for_mode(&mut self, text: &str, delta: &mut ParserDelta) -> Result<(), ForgeError> {
-        if text.is_empty() {
-            return Ok(());
+    fn find_tool_open_in_pending(&self) -> Option<(usize, usize)> {
+        if self.tool_format == Some(ResolvedToolFormat::Atem) {
+            return find_atem_open_in_str(&self.text_pending).map(|p| (p, 0));
         }
-        match self.mode {
-            ParserMode::Verbatim | ParserMode::Content => delta.content.push_str(text),
-            ParserMode::Reasoning => delta.reasoning.push_str(text),
-            ParserMode::Tool => self.append_tool_bytes(text)?,
-            ParserMode::Tml => self.emit_tml_text_for_mode(text, delta)?,
+        let open = self.tool_open.as_deref()?;
+        if self.tool_format == Some(ResolvedToolFormat::Dsml) {
+            let mut search_from = 0usize;
+            while let Some(rel) = self.text_pending[search_from..].find(open) {
+                let pos = search_from + rel;
+                let after = pos + open.len();
+                if let Some(next_ch) = self.text_pending[after..].chars().next() {
+                    if next_ch == '>' || next_ch.is_ascii_whitespace() {
+                        return Some((pos, open.len()));
+                    }
+                    search_from = after;
+                } else {
+                    // Wait for the next char after `<dsml:invoke` to confirm tag boundary.
+                    return None;
+                }
+            }
+            None
+        } else {
+            self.text_pending.find(open).map(|p| (p, open.len()))
         }
-        Ok(())
     }
 
     fn append_tool_bytes(&mut self, s: &str) -> Result<(), ForgeError> {
@@ -1152,14 +2407,23 @@ impl StreamingOutputParser {
             Some((n, args))
         };
 
-        let (name, arguments) = if self.tool_kind == Some(ToolParserKind::XmlFunctionCall) {
-            parse_xml_function_call(&raw)
+        let (name, arguments) = match self.tool_format {
+            Some(ResolvedToolFormat::Dsml) => parse_dsml_invoke(&raw)
                 .or_else(|| parse_json(&raw))
-                .unwrap_or_else(|| ("function".to_string(), raw))
-        } else {
-            parse_json(&raw)
+                .unwrap_or_else(|| ("function".to_string(), raw)),
+            Some(ResolvedToolFormat::TaggedCallBrace) => parse_tagged_call_brace(&raw)
+                .or_else(|| parse_json(&raw))
+                .unwrap_or_else(|| ("function".to_string(), raw)),
+            Some(ResolvedToolFormat::XmlFunctionCall) => parse_xml_function_call(&raw)
+                .or_else(|| parse_json(&raw))
+                .unwrap_or_else(|| ("function".to_string(), raw)),
+            Some(ResolvedToolFormat::ArgumentTags) => parse_argument_tags(&raw)
+                .or_else(|| parse_json(&raw))
+                .unwrap_or_else(|| ("function".to_string(), raw)),
+            _ => parse_json(&raw)
                 .or_else(|| parse_xml_function_call(&raw))
-                .unwrap_or_else(|| ("function".to_string(), raw))
+                .or_else(|| parse_argument_tags(&raw))
+                .unwrap_or_else(|| ("function".to_string(), raw)),
         };
 
         ParsedToolCall {
@@ -1189,6 +2453,603 @@ impl StreamingOutputParser {
         }
         max_h
     }
+}
+
+/// Find the byte index of the closing `>` of an XML opening tag starting at `s` (respecting quotes).
+fn find_xml_tag_end(s: &str) -> Option<usize> {
+    let mut quote: Option<u8> = None;
+    for (i, b) in s.bytes().enumerate() {
+        if let Some(q) = quote {
+            if b == q {
+                quote = None;
+            }
+        } else if b == b'"' || b == b'\'' {
+            quote = Some(b);
+        } else if b == b'>' {
+            return Some(i);
+        }
+    }
+    None
+}
+
+fn find_xml_tag_open(haystack: &str, tag: &str) -> Option<usize> {
+    let mut search_from = 0usize;
+    while let Some(rel) = haystack[search_from..].find(tag) {
+        let pos = search_from + rel;
+        let after = pos + tag.len();
+        if let Some(next_ch) = haystack[after..].chars().next() {
+            if next_ch == '>' || next_ch == '/' || next_ch.is_ascii_whitespace() {
+                return Some(pos);
+            }
+            search_from = after;
+        } else {
+            return None;
+        }
+    }
+    None
+}
+
+fn find_atem_open_in_str(s: &str) -> Option<usize> {
+    match (
+        find_xml_tag_open(s, ATEM_CALL_OPEN),
+        find_xml_tag_open(s, ATEM_INVOKE_OPEN),
+    ) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    }
+}
+
+fn longest_atem_open_holdback(s: &str) -> usize {
+    let mut h = longest_partial_marker_suffix(s, ATEM_INVOKE_OPEN)
+        .max(longest_partial_marker_suffix(s, ATEM_CALL_OPEN));
+    if s.ends_with(ATEM_INVOKE_OPEN) {
+        h = h.max(ATEM_INVOKE_OPEN.len());
+    }
+    if s.ends_with(ATEM_CALL_OPEN) {
+        h = h.max(ATEM_CALL_OPEN.len());
+    }
+    h
+}
+
+fn strip_atem_call_wrappers(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut cursor = s;
+    while !cursor.is_empty() {
+        let open_pos = find_xml_tag_open(cursor, ATEM_CALL_OPEN);
+        let close_pos = cursor.find(ATEM_CALL_CLOSE);
+        match (open_pos, close_pos) {
+            (Some(op), Some(cp)) if op <= cp => {
+                out.push_str(&cursor[..op]);
+                let after = &cursor[op + ATEM_CALL_OPEN.len()..];
+                if let Some(gt) = find_xml_tag_end(after) {
+                    cursor = &after[gt + 1..];
+                } else {
+                    out.push_str(&cursor[op..]);
+                    break;
+                }
+            }
+            (Some(op), None) => {
+                out.push_str(&cursor[..op]);
+                let after = &cursor[op + ATEM_CALL_OPEN.len()..];
+                if let Some(gt) = find_xml_tag_end(after) {
+                    cursor = &after[gt + 1..];
+                } else {
+                    out.push_str(&cursor[op..]);
+                    break;
+                }
+            }
+            (_, Some(cp)) => {
+                out.push_str(&cursor[..cp]);
+                cursor = &cursor[cp + ATEM_CALL_CLOSE.len()..];
+            }
+            (None, None) => {
+                out.push_str(cursor);
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// Normalize an ATEM tool invocation name with strict precedence:
+/// 1. Exact match against `registered_tools` (when non-empty).
+/// 2. Upstream PR `#1291`: doubled bare-tool names (`bash.bash` -> `bash`, `search.search` -> `search`)
+///    when the bare name matches a registered tool or active recipient (or when no registered tools list is provided).
+/// 3. Upstream PR `#1313`: bare-recipient method suffix (`to=bash` + `bash.exec` -> `bash`)
+///    when the frame header explicitly bound a bare tool recipient (no `.` in `recipient`) and
+///    `emitted` is `<recipient>.<single_segment>`, resolved to `<recipient>` only when:
+///    - `<recipient>` is registered (or no registered tools list is provided and `recipient != "functions"`),
+///    - no registered tool shares the `<recipient>.` namespace (e.g. `bash.run`), and
+///    - `<single_segment>` is not itself another distinct registered tool (e.g. `grep`).
+pub fn normalize_atem_tool_name(
+    emitted: &str,
+    active_recipient: Option<&str>,
+    registered_tools: &[String],
+) -> String {
+    let emitted = emitted.trim();
+    if emitted.is_empty() {
+        return "function".to_string();
+    }
+    let has_registered = !registered_tools.is_empty();
+    let is_registered = |candidate: &str| registered_tools.iter().any(|t| t == candidate);
+
+    // 1. Exact match always wins when registered tools are known.
+    if has_registered && is_registered(emitted) {
+        return emitted.to_string();
+    }
+
+    // 2. Upstream PR `#1291`: doubled bare-tool name (`X.X` -> `X`).
+    if let Some((lhs, rhs)) = emitted.split_once('.') {
+        if !lhs.is_empty() && lhs == rhs && !lhs.contains('.') && !rhs.contains('.') {
+            let matches_recipient = active_recipient == Some(lhs);
+            if (!has_registered) || is_registered(lhs) || matches_recipient {
+                return lhs.to_string();
+            }
+        }
+    }
+
+    // 3. Upstream PR `#1313`: bare-recipient method suffix (`to=bash` + `bash.exec` -> `bash`).
+    if let Some(recipient) = active_recipient {
+        let recipient = recipient.trim();
+        if !recipient.is_empty() && !recipient.contains('.') {
+            if let Some(suffix) = emitted
+                .strip_prefix(recipient)
+                .and_then(|rest| rest.strip_prefix('.'))
+            {
+                if !suffix.is_empty() && !suffix.contains('.') {
+                    if has_registered {
+                        let recipient_ns = format!("{recipient}.");
+                        let has_namespaced_sibling = registered_tools
+                            .iter()
+                            .any(|t| t.starts_with(&recipient_ns));
+                        if is_registered(recipient)
+                            && !has_namespaced_sibling
+                            && !is_registered(suffix)
+                        {
+                            return recipient.to_string();
+                        }
+                    } else if recipient != "functions" {
+                        return recipient.to_string();
+                    }
+                }
+            }
+        }
+    }
+
+    emitted.to_string()
+}
+
+/// Extract the next complete `<atem:invoke ...>...</atem:invoke>` (or self-closing
+/// `<atem:invoke .../>`) invocation from `buf`.
+/// Complete invocations lacking a `name` attribute are skipped so malformed tags never stall
+/// `tool_buf` ahead of subsequent valid invocations.
+/// Returns `(start_byte, end_byte, raw_name, arguments_json)`.
+fn extract_next_atem_invoke(buf: &str) -> Option<(usize, usize, String, String)> {
+    let mut search_from = 0usize;
+    while let Some(rel_start) = find_xml_tag_open(&buf[search_from..], ATEM_INVOKE_OPEN) {
+        let start = search_from + rel_start;
+        let after_open = &buf[start + ATEM_INVOKE_OPEN.len()..];
+        let gt = find_xml_tag_end(after_open)?;
+        let header_raw = &after_open[..gt];
+        let self_closing = header_raw.trim_end().ends_with('/');
+        let header_attrs = header_raw.trim_end().trim_end_matches('/');
+        let body_start = start + ATEM_INVOKE_OPEN.len() + gt + 1;
+
+        if self_closing {
+            if let Some(name) = extract_xml_attr(header_attrs, "name") {
+                return Some((start, body_start, name, "{}".to_string()));
+            }
+            search_from = body_start;
+            continue;
+        }
+
+        let body_rest = &buf[body_start..];
+        let close_rel = body_rest.find(ATEM_INVOKE_CLOSE)?;
+        let body = &body_rest[..close_rel];
+        let end = body_start + close_rel + ATEM_INVOKE_CLOSE.len();
+
+        let Some(name) = extract_xml_attr(header_attrs, "name") else {
+            search_from = end;
+            continue;
+        };
+
+        let mut args = serde_json::Map::new();
+        let mut cursor = body;
+        while let Some(p_start) = find_xml_tag_open(cursor, ATEM_PARAM_OPEN) {
+            let after_p = &cursor[p_start + ATEM_PARAM_OPEN.len()..];
+            let Some(p_gt) = find_xml_tag_end(after_p) else {
+                break;
+            };
+            let p_hdr_raw = &after_p[..p_gt];
+            let p_self_closing = p_hdr_raw.trim_end().ends_with('/');
+            let p_attrs = p_hdr_raw.trim_end().trim_end_matches('/');
+            if p_self_closing {
+                if let Some(key) = extract_xml_attr(p_attrs, "name") {
+                    args.insert(key, serde_json::Value::String(String::new()));
+                }
+                cursor = &after_p[p_gt + 1..];
+                continue;
+            }
+            let val_rest = &after_p[p_gt + 1..];
+            let Some(v_end) = val_rest.find(ATEM_PARAM_CLOSE) else {
+                break;
+            };
+            let val_str = &val_rest[..v_end];
+            if let Some(key) = extract_xml_attr(p_attrs, "name") {
+                let force_str = extract_xml_attr(p_attrs, "string")
+                    .map(|v| v.eq_ignore_ascii_case("true"))
+                    .unwrap_or(false);
+                let json_val = if force_str {
+                    serde_json::Value::String(val_str.to_string())
+                } else {
+                    serde_json::from_str::<serde_json::Value>(val_str.trim())
+                        .unwrap_or_else(|_| serde_json::Value::String(val_str.to_string()))
+                };
+                args.insert(key, json_val);
+            }
+            cursor = &val_rest[v_end + ATEM_PARAM_CLOSE.len()..];
+        }
+
+        return Some((start, end, name, serde_json::Value::Object(args).to_string()));
+    }
+    None
+}
+
+/// Parse DSML invoke payload:
+/// ` name="get_weather"><dsml:parameter name="city" string="true">Paris</dsml:parameter>`
+fn parse_dsml_invoke(raw: &str) -> Option<(String, String)> {
+    let gt = raw.find('>')?;
+    let header_attrs = &raw[..gt];
+    let name = extract_xml_attr(header_attrs, "name")?;
+    let mut cursor = &raw[gt + 1..];
+    let mut args = serde_json::Map::new();
+    while let Some(p_start) = cursor.find("<dsml:parameter") {
+        let after_tag = &cursor[p_start + "<dsml:parameter".len()..];
+        let Some(tag_end) = after_tag.find('>') else {
+            break;
+        };
+        let attrs = &after_tag[..tag_end];
+        let val_rest = &after_tag[tag_end + 1..];
+        let Some(v_end) = val_rest.find("</dsml:parameter>") else {
+            break;
+        };
+        let val_str = &val_rest[..v_end];
+        if let Some(key) = extract_xml_attr(attrs, "name") {
+            let force_str = extract_xml_attr(attrs, "string")
+                .map(|v| v.eq_ignore_ascii_case("true"))
+                .unwrap_or(false);
+            let json_val = if force_str {
+                serde_json::Value::String(val_str.to_string())
+            } else {
+                serde_json::from_str::<serde_json::Value>(val_str.trim())
+                    .unwrap_or_else(|_| serde_json::Value::String(val_str.to_string()))
+            };
+            args.insert(key, json_val);
+        }
+        cursor = &val_rest[v_end + "</dsml:parameter>".len()..];
+    }
+    Some((name, serde_json::Value::Object(args).to_string()))
+}
+
+fn extract_xml_attr(attrs: &str, key: &str) -> Option<String> {
+    for (quote, pat) in [('"', format!("{key}=\"")), ('\'', format!("{key}='"))] {
+        let mut search_from = 0usize;
+        while let Some(rel) = attrs[search_from..].find(&pat) {
+            let idx = search_from + rel;
+            if idx == 0 || attrs.as_bytes()[idx - 1].is_ascii_whitespace() {
+                let rest = &attrs[idx + pat.len()..];
+                if let Some(end) = rest.find(quote) {
+                    return Some(rest[..end].to_string());
+                }
+                break;
+            }
+            search_from = idx + pat.len();
+        }
+    }
+    None
+}
+
+/// Find the byte end offset (exclusive) of a balanced JSON object `{...}` or array `[...]`.
+fn find_balanced_json_end(s: &str) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let first = *bytes.first()?;
+    let (open, close) = match first {
+        b'{' => (b'{', b'}'),
+        b'[' => (b'[', b']'),
+        _ => return None,
+    };
+    let mut depth = 0usize;
+    let mut in_str = false;
+    let mut escaped = false;
+    for (i, &b) in bytes.iter().enumerate() {
+        if in_str {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_str = false;
+            }
+            continue;
+        }
+        match b {
+            b'"' => in_str = true,
+            c if c == open => depth += 1,
+            c if c == close => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Some(i + 1);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Parse bracketed `DELIMITED_ARGS_JSON` after `[TOOL_CALLS]`:
+/// - `NAME[CALL_ID]ID[ARGS]{...}`
+/// - `NAME[ARGS]{...}`
+/// - `[{"name": "...", "arguments": {...}}]`
+fn try_extract_delimited_args_json(
+    buf: &str,
+    tool_call_count: &mut usize,
+) -> Option<(Vec<ParsedToolCall>, String)> {
+    let trimmed_start = buf.trim_start();
+    // JSON array form: `[TOOL_CALLS][{"name":...}]`
+    if trimmed_start.starts_with('[') && !trimmed_start.starts_with("[ARGS]") && !trimmed_start.starts_with("[CALL_ID]") {
+        let end = find_balanced_json_end(trimmed_start)?;
+        let json_slice = &trimmed_start[..end];
+        let rem = trimmed_start[end..].to_string();
+        let val = serde_json::from_str::<serde_json::Value>(json_slice).ok()?;
+        let arr = val.as_array()?;
+        let mut calls = Vec::with_capacity(arr.len());
+        for item in arr {
+            let name = item
+                .get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("function")
+                .to_string();
+            let id = item
+                .get("id")
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("call_{}", *tool_call_count));
+            let args = match item.get("arguments").or_else(|| item.get("args")) {
+                Some(serde_json::Value::String(s)) => s.clone(),
+                Some(other) => other.to_string(),
+                None => "{}".to_string(),
+            };
+            let idx = *tool_call_count;
+            *tool_call_count += 1;
+            calls.push(ParsedToolCall {
+                index: idx,
+                id,
+                name,
+                arguments: args,
+            });
+        }
+        return Some((calls, rem));
+    }
+
+    // Delimited form: `NAME([CALL_ID]ID)?[ARGS]{...}`
+    let args_marker = "[ARGS]";
+    let args_idx = trimmed_start.find(args_marker)?;
+    let header = &trimmed_start[..args_idx];
+    let after_args = trimmed_start[args_idx + args_marker.len()..].trim_start();
+    let json_end = find_balanced_json_end(after_args)?;
+    let json_slice = &after_args[..json_end];
+    let rem = after_args[json_end..].to_string();
+
+    let (name, custom_id) = if let Some(cid_idx) = header.find("[CALL_ID]") {
+        let n = header[..cid_idx].trim();
+        let id = header[cid_idx + "[CALL_ID]".len()..].trim();
+        (n.to_string(), (!id.is_empty()).then(|| id.to_string()))
+    } else {
+        (header.trim().to_string(), None)
+    };
+    let idx = *tool_call_count;
+    *tool_call_count += 1;
+    let call = ParsedToolCall {
+        index: idx,
+        id: custom_id.unwrap_or_else(|| format!("call_{idx}")),
+        name: if name.is_empty() {
+            "function".to_string()
+        } else {
+            name
+        },
+        arguments: json_slice.to_string(),
+    };
+    Some((vec![call], rem))
+}
+
+/// Parse tagged-call brace payload inside `<|tool_call>...<tool_call|>`:
+/// `call:NAME{...}` supporting both standard JSON and `<|"|>` string delimiters +
+/// unquoted object keys (`call:get_weather{city:<|"|>Paris<|"|>,days:3}`).
+fn parse_tagged_call_brace(raw: &str) -> Option<(String, String)> {
+    let trimmed = raw.trim();
+    let rest = trimmed.strip_prefix("call:")?;
+    let brace = rest.find('{')?;
+    let name = rest[..brace].trim().to_string();
+    if name.is_empty() {
+        return None;
+    }
+    let body = rest[brace..].trim();
+    if let Ok(v) = serde_json::from_str::<serde_json::Value>(body) {
+        return Some((name, v.to_string()));
+    }
+    // Convert `<|"|>` string delimiters and unquoted keys into valid UTF-8 JSON.
+    let normalized = normalize_delimited_call_args(body);
+    let args = serde_json::from_str::<serde_json::Value>(&normalized)
+        .map(|v| v.to_string())
+        .unwrap_or(normalized);
+    Some((name, args))
+}
+
+fn normalize_delimited_call_args(raw: &str) -> String {
+    const DELIM: &str = "<|\"|>";
+    let mut out = String::with_capacity(raw.len() + 16);
+    let bytes = raw.as_bytes();
+    let mut i = 0usize;
+    let mut in_delim_str = false;
+    let mut in_json_str = false;
+    let mut escaped = false;
+    let mut expect_key = false;
+
+    while i < bytes.len() {
+        if in_delim_str {
+            if raw[i..].starts_with(DELIM) {
+                out.push('"');
+                in_delim_str = false;
+                i += DELIM.len();
+                continue;
+            }
+            let ch = raw[i..].chars().next().expect("valid UTF-8 char boundary");
+            match ch {
+                '"' => {
+                    out.push_str("\\\"");
+                    i += 1;
+                }
+                '\\' => {
+                    let next_ch = raw[i + 1..].chars().next();
+                    if let Some(esc @ ('"' | '\\' | '/' | 'b' | 'f' | 'n' | 'r' | 't' | 'u')) =
+                        next_ch
+                    {
+                        out.push('\\');
+                        out.push(esc);
+                        i += 1 + esc.len_utf8();
+                    } else {
+                        out.push_str("\\\\");
+                        i += 1;
+                    }
+                }
+                '\n' => {
+                    out.push_str("\\n");
+                    i += 1;
+                }
+                '\r' => {
+                    out.push_str("\\r");
+                    i += 1;
+                }
+                '\t' => {
+                    out.push_str("\\t");
+                    i += 1;
+                }
+                _ => {
+                    out.push(ch);
+                    i += ch.len_utf8();
+                }
+            }
+            continue;
+        }
+
+        if in_json_str {
+            let ch = raw[i..].chars().next().expect("valid UTF-8 char boundary");
+            out.push(ch);
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_json_str = false;
+            }
+            i += ch.len_utf8();
+            continue;
+        }
+
+        if raw[i..].starts_with(DELIM) {
+            in_delim_str = true;
+            expect_key = false;
+            out.push('"');
+            i += DELIM.len();
+            continue;
+        }
+
+        let b = bytes[i];
+        if b == b'"' {
+            in_json_str = true;
+            expect_key = false;
+            out.push('"');
+            i += 1;
+            continue;
+        }
+        if b == b'{' || b == b',' {
+            expect_key = true;
+            out.push(b as char);
+            i += 1;
+            continue;
+        }
+        if b == b':' {
+            expect_key = false;
+            out.push(':');
+            i += 1;
+            continue;
+        }
+        if expect_key && (b.is_ascii_alphabetic() || b == b'_') {
+            let start = i;
+            while i < bytes.len()
+                && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'-')
+            {
+                i += 1;
+            }
+            let ident = &raw[start..i];
+            let mut look = i;
+            while look < bytes.len() && bytes[look].is_ascii_whitespace() {
+                look += 1;
+            }
+            if look < bytes.len() && bytes[look] == b':' {
+                out.push('"');
+                out.push_str(ident);
+                out.push('"');
+                expect_key = false;
+            } else {
+                out.push_str(ident);
+            }
+            continue;
+        }
+        let ch = raw[i..].chars().next().expect("valid UTF-8 char boundary");
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+/// Parse argument-tag tool payload format:
+/// `NAME\n<arg_key>K</arg_key>\n<arg_value>V</arg_value>...`.
+fn parse_argument_tags(raw: &str) -> Option<(String, String)> {
+    let trimmed = raw.trim();
+    let first_key = trimmed.find("<arg_key>")?;
+    let name = trimmed[..first_key].trim().to_string();
+    if name.is_empty() {
+        return None;
+    }
+    let mut args = serde_json::Map::new();
+    let mut cursor = &trimmed[first_key..];
+    while let Some(k_start) = cursor.find("<arg_key>") {
+        let after_k = &cursor[k_start + "<arg_key>".len()..];
+        let Some(k_end) = after_k.find("</arg_key>") else {
+            break;
+        };
+        let key = after_k[..k_end].trim().to_string();
+        let after_k_close = &after_k[k_end + "</arg_key>".len()..];
+        let Some(v_start) = after_k_close.find("<arg_value>") else {
+            break;
+        };
+        let after_v = &after_k_close[v_start + "<arg_value>".len()..];
+        let Some(v_end) = after_v.find("</arg_value>") else {
+            break;
+        };
+        let val_str = after_v[..v_end].trim();
+        let json_val = serde_json::from_str::<serde_json::Value>(val_str)
+            .unwrap_or_else(|_| serde_json::Value::String(val_str.to_string()));
+        if !key.is_empty() {
+            args.insert(key, json_val);
+        }
+        cursor = &after_v[v_end + "</arg_value>".len()..];
+    }
+    Some((name, serde_json::Value::Object(args).to_string()))
 }
 
 /// Parse XML function-call tool payload format:
@@ -1495,5 +3356,899 @@ mod tests {
         let parsed: serde_json::Value = serde_json::from_str(&tools[0].arguments).unwrap();
         assert_eq!(parsed["city"], "Paris");
         assert_eq!(parsed["days"], 3);
+    }
+
+    #[test]
+    fn dsml_delimited_args_tagged_call_brace_and_argument_tags_parsers() {
+        let make_tool_fc = |kind: ToolParserKind| FrontendContract {
+            tools: Some(ToolParser {
+                kind: kind as i32,
+                wrapping_newlines: 0,
+                tag_separator: String::new(),
+            }),
+            reasoning: None,
+            image_preprocessor: None,
+            image_layout: None,
+            position_dimensions: 1,
+            assistant_marker: String::new(),
+            message_end_markers: vec![],
+        };
+
+        // 1. DSML with attributes & typed parameters
+        let dsml_fc = make_tool_fc(ToolParserKind::Dsml);
+        let mut p = StreamingOutputParser::from_contract(
+            Some(&dsml_fc),
+            false,
+            StopConfig::default(),
+            OutputStart::Content,
+            None,
+        );
+        let dsml_stream = r#"Checking:<dsml:invoke name="get_weather"><dsml:parameter name="city" string="true">Paris</dsml:parameter><dsml:parameter name="days" string="false">3</dsml:parameter></dsml:invoke>"#;
+        let mut tools = Vec::new();
+        let mut content = String::new();
+        for &b in dsml_stream.as_bytes() {
+            let d = p.push_token(u32::from(b), &[b]).unwrap();
+            content.push_str(&d.content);
+            tools.extend(d.tool_calls);
+        }
+        let tail = p.finish().unwrap();
+        content.push_str(&tail.content);
+        tools.extend(tail.tool_calls);
+        assert_eq!(content, "Checking:");
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0].name, "get_weather");
+        let args: serde_json::Value = serde_json::from_str(&tools[0].arguments).unwrap();
+        assert_eq!(args["city"], "Paris");
+        assert_eq!(args["days"], 3);
+
+        // 2. DelimitedArgsJson (`[TOOL_CALLS]name[CALL_ID]id[ARGS]{...}`) via ToolParserKind enum
+        let delim_fc = make_tool_fc(ToolParserKind::DelimitedArgsJson);
+        let mut pm = StreamingOutputParser::from_contract(
+            Some(&delim_fc),
+            false,
+            StopConfig::default(),
+            OutputStart::Content,
+            None,
+        );
+        let m_stream = r#"[TOOL_CALLS]lookup[CALL_ID]abc123[ARGS]{"q":"metal 4"}done"#;
+        let mut m_tools = Vec::new();
+        let mut m_content = String::new();
+        for &b in m_stream.as_bytes() {
+            let d = pm.push_token(u32::from(b), &[b]).unwrap();
+            m_content.push_str(&d.content);
+            m_tools.extend(d.tool_calls);
+        }
+        let tail = pm.finish().unwrap();
+        m_content.push_str(&tail.content);
+        m_tools.extend(tail.tool_calls);
+        assert_eq!(m_tools.len(), 1);
+        assert_eq!(m_tools[0].name, "lookup");
+        assert_eq!(m_tools[0].id, "abc123");
+        assert_eq!(m_tools[0].arguments, r#"{"q":"metal 4"}"#);
+        assert_eq!(m_content, "done");
+
+        // 3. TaggedCallBrace (`<|tool_call>call:NAME{...}<tool_call|>`) with UTF-8 + embedded quotes
+        let brace_fc = make_tool_fc(ToolParserKind::TaggedCallBrace);
+        let mut pg = StreamingOutputParser::from_contract(
+            Some(&brace_fc),
+            false,
+            StopConfig::default(),
+            OutputStart::Content,
+            None,
+        );
+        let g_stream = r#"<|tool_call>call:translate{cafe:<|"|>Café<|"|>,city:<|"|>東京<|"|>,quote:<|"|>He said "hi"<|"|>,days:5}<tool_call|>"#;
+        let mut g_tools = Vec::new();
+        for &b in g_stream.as_bytes() {
+            let d = pg.push_token(u32::from(b), &[b]).unwrap();
+            g_tools.extend(d.tool_calls);
+        }
+        g_tools.extend(pg.finish().unwrap().tool_calls);
+        assert_eq!(g_tools.len(), 1);
+        assert_eq!(g_tools[0].name, "translate");
+        let g_args: serde_json::Value = serde_json::from_str(&g_tools[0].arguments).unwrap();
+        assert_eq!(g_args["cafe"], "Café");
+        assert_eq!(g_args["city"], "東京");
+        assert_eq!(g_args["quote"], r#"He said "hi""#);
+        assert_eq!(g_args["days"], 5);
+
+        // 4. ArgumentTags (`<tool_call>NAME\n<arg_key>...</arg_key><arg_value>...</arg_value></tool_call>`)
+        let arg_tags_fc = make_tool_fc(ToolParserKind::ArgumentTags);
+        let mut pa = StreamingOutputParser::from_contract(
+            Some(&arg_tags_fc),
+            false,
+            StopConfig::default(),
+            OutputStart::Content,
+            None,
+        );
+        let a_stream = "<tool_call>get_weather\n<arg_key>city</arg_key>\n<arg_value>Kyoto</arg_value>\n<arg_key>days</arg_key>\n<arg_value>2</arg_value>\n</tool_call>";
+        let mut a_tools = Vec::new();
+        for &b in a_stream.as_bytes() {
+            let d = pa.push_token(u32::from(b), &[b]).unwrap();
+            a_tools.extend(d.tool_calls);
+        }
+        a_tools.extend(pa.finish().unwrap().tool_calls);
+        assert_eq!(a_tools.len(), 1);
+        assert_eq!(a_tools[0].name, "get_weather");
+        let a_args: serde_json::Value = serde_json::from_str(&a_tools[0].arguments).unwrap();
+        assert_eq!(a_args["city"], "Kyoto");
+        assert_eq!(a_args["days"], 2);
+    }
+
+    #[test]
+    fn disable_tool_parsing_suppresses_tagged_and_tml_tool_calls() {
+        let fc = tagged_xml_contract(0);
+        let mut p = StreamingOutputParser::from_contract(
+            Some(&fc),
+            false,
+            StopConfig::default(),
+            OutputStart::Content,
+            None,
+        )
+        .with_tool_parsing_disabled(true);
+        let raw = r#"<tool_call>{"name":"echo","arguments":{"x":1}}</tool_call>"#;
+        let d = p.push_token(1, raw.as_bytes()).unwrap();
+        let tail = p.finish().unwrap();
+        assert!(d.tool_calls.is_empty() && tail.tool_calls.is_empty());
+        assert_eq!(format!("{}{}", d.content, tail.content), raw);
+
+        // TMLv0 with tool parsing disabled emits invocation payload as content.
+        let tml_fc = tml_contract();
+        let mut pt = StreamingOutputParser::from_contract(
+            Some(&tml_fc),
+            false,
+            StopConfig::default(),
+            OutputStart::TmlTool,
+            None,
+        )
+        .with_tool_parsing_disabled(true);
+        let body = r#"{"name":"lookup","args":{"q":"rust"}}"#;
+        let d1 = pt.push_token(1, body.as_bytes()).unwrap();
+        let d2 = pt.finish().unwrap();
+        assert!(d1.tool_calls.is_empty() && d2.tool_calls.is_empty());
+        assert_eq!(format!("{}{}", d1.content, d2.content), body);
+    }
+
+    #[test]
+    fn drain_pending_orders_markers_before_later_stops_suppresses_tool_stops_and_flushes_token_stops() {
+        let fc = tagged_xml_contract(0);
+        // 1. `thought</think>answerSTOP` pushed in one token: `</think>` MUST win before `STOP`!
+        let stops = StopConfig::new(vec![vec![999]], vec!["STOP".to_string()]).unwrap();
+        let mut p = StreamingOutputParser::from_contract(
+            Some(&fc),
+            false,
+            stops.clone(),
+            OutputStart::Reasoning,
+            None,
+        );
+        let d = p.push_token(1, b"thought</think>answerSTOPtail").unwrap();
+        assert_eq!(d.reasoning, "thought");
+        assert_eq!(d.content, "answer");
+        assert!(d.matched_stop);
+
+        // 2. String stop inside `ParserMode::Tool` is suppressed so tool call completes cleanly!
+        let mut p_tool = StreamingOutputParser::from_contract(
+            Some(&fc),
+            false,
+            stops.clone(),
+            OutputStart::Content,
+            None,
+        );
+        let d = p_tool
+            .push_token(1, br#"<tool_call>{"name":"echo","arguments":{"s":"STOP"}}</tool_call>ok"#)
+            .unwrap();
+        assert!(!d.matched_stop);
+        assert_eq!(d.tool_calls.len(), 1);
+        assert_eq!(d.content, "ok");
+
+        // 3. Token stop flushes held-back partial-marker `text_pending` ("hi <") before stopping!
+        let mut p_tok = StreamingOutputParser::from_contract(
+            Some(&fc),
+            false,
+            stops,
+            OutputStart::Content,
+            None,
+        );
+        let d1 = p_tok.push_token(1, b"hi <").unwrap();
+        assert_eq!(d1.content, "hi "); // `<` held back as partial `<tool_call>`
+        let d2 = p_tok.push_token(999, b"EOS").unwrap();
+        assert!(d2.matched_stop);
+        assert_eq!(d2.content, "<", "held-back text_pending must flush before token stop");
+
+        // 4. TML_USER starts with `model: false` (non-model header does not emit visible text).
+        assert_eq!(tml_start_for_marker(TML_USER), OutputStart::TmlNonModelHeader);
+        assert_eq!(tml_start_for_marker(TML_SYSTEM), OutputStart::TmlNonModelHeader);
+        assert_eq!(tml_start_for_marker(TML_TOOL), OutputStart::TmlNonModelHeader);
+        assert_eq!(tml_start_for_marker(TML_MODEL), OutputStart::TmlHeader);
+    }
+
+    #[test]
+    fn thinking_token_budget_enforced_from_content_start_with_dynamic_think_open() {
+        let fc = tagged_xml_contract(0);
+        // Starts in OutputStart::Content (NOT Reasoning!), model emits `<think>` itself, budget = 3 tokens.
+        let mut p = StreamingOutputParser::from_contract(
+            Some(&fc),
+            false,
+            StopConfig::default(),
+            OutputStart::Content,
+            None,
+        )
+        .with_thinking_token_budget(Some(3));
+
+        let mut reasoning = String::new();
+        let mut content = String::new();
+        let pieces: &[&[u8]] = &[
+            b"<think>",
+            b"t1 ",
+            b"t2 ",
+            b"t3 ",
+            b"t4_over_budget ",
+            b"t5_over_budget",
+            b"</think>",
+            b"Final answer.",
+        ];
+        for (i, piece) in pieces.iter().enumerate() {
+            let d = p.push_token(i as u32 + 10, piece).unwrap();
+            reasoning.push_str(&d.reasoning);
+            content.push_str(&d.content);
+        }
+        let tail = p.finish().unwrap();
+        reasoning.push_str(&tail.reasoning);
+        content.push_str(&tail.content);
+
+        assert!(p.thinking_budget_exhausted());
+        assert_eq!(reasoning, "t1 t2 t3 ");
+        assert_eq!(content, "Final answer.");
+    }
+
+    fn recipient_headers_atem_contract() -> FrontendContract {
+        FrontendContract {
+            tools: Some(ToolParser {
+                kind: ToolParserKind::Atem as i32,
+                wrapping_newlines: 0,
+                tag_separator: String::new(),
+            }),
+            reasoning: Some(ReasoningParser {
+                kind: ReasoningParserKind::RecipientHeaders as i32,
+                open: String::new(),
+                close: String::new(),
+                wrapping_newlines: 0,
+                terminal_markers: vec![],
+            }),
+            image_preprocessor: None,
+            image_layout: None,
+            position_dimensions: 1,
+            assistant_marker: "<|start|>assistant".to_string(),
+            message_end_markers: vec!["<|eom|>".to_string(), "<|eot|>".to_string()],
+        }
+    }
+
+    /// Helper: feed raw UTF-8 bytes in varying 1..=3-byte chunks (splitting UTF-8 sequences and XML tags!).
+    fn push_chunked_1_to_3(
+        parser: &mut StreamingOutputParser,
+        stream: &str,
+    ) -> (String, String, Vec<ParsedToolCall>, bool) {
+        let bytes = stream.as_bytes();
+        let mut reasoning = String::new();
+        let mut content = String::new();
+        let mut tools = Vec::new();
+        let mut matched_stop = false;
+        let mut idx = 0usize;
+        let mut step = 0usize;
+        while idx < bytes.len() {
+            let chunk_len = (step % 3) + 1;
+            let end = (idx + chunk_len).min(bytes.len());
+            let d = parser
+                .push_token(1000 + step as u32, &bytes[idx..end])
+                .unwrap();
+            reasoning.push_str(&d.reasoning);
+            content.push_str(&d.content);
+            tools.extend(d.tool_calls);
+            matched_stop |= d.matched_stop;
+            idx = end;
+            step += 1;
+        }
+        let tail = parser.finish().unwrap();
+        reasoning.push_str(&tail.reasoning);
+        content.push_str(&tail.content);
+        tools.extend(tail.tool_calls);
+        matched_stop |= tail.matched_stop;
+        (reasoning, content, tools, matched_stop)
+    }
+
+    #[test]
+    fn recipient_headers_prompt_opened_self_to_bash_pr1313_to_user_eot_chunked() {
+        let fc = recipient_headers_atem_contract();
+        let tok = NativeTokenizer::from_byte_table(400, &[], vec![399]);
+
+        // Prompt ends inside `<|start|>assistant to=self<|message|>` -> RecipientReasoning.
+        let prompt = "<|start|>user<|message|>List files<|eot|><|start|>assistant to=self<|message|>";
+        let start = detect_output_start(Some(&fc), prompt, &[], &tok);
+        assert_eq!(start, OutputStart::RecipientReasoning);
+
+        // Prompt ending in `<|start|>assistant<|message|>` or `to=user` -> RecipientContent.
+        assert_eq!(
+            detect_output_start(Some(&fc), "<|start|>assistant<|message|>", &[], &tok),
+            OutputStart::RecipientContent
+        );
+        assert_eq!(
+            detect_output_start(Some(&fc), "<|start|>assistant to=user<|message|>", &[], &tok),
+            OutputStart::RecipientContent
+        );
+        assert_eq!(
+            detect_output_start(Some(&fc), "<|start|>assistant", &[], &tok),
+            OutputStart::RecipientHeader
+        );
+        let prompt_tool = "<|start|>assistant to=bash<|message|>";
+        assert_eq!(
+            detect_output_start(Some(&fc), prompt_tool, &[], &tok),
+            OutputStart::RecipientTool
+        );
+        assert_eq!(
+            detect_recipient_start_name(Some(&fc), prompt_tool).as_deref(),
+            Some("bash")
+        );
+
+        let mut parser = StreamingOutputParser::from_contract(
+            Some(&fc),
+            false,
+            StopConfig::default(),
+            start,
+            None,
+        )
+        .with_registered_tool_names(vec!["bash".to_string(), "search".to_string()]);
+
+        // Multi-frame stream: prompt-opened `to=self` reasoning -> `<|eom|>` (non-terminal!) ->
+        // `to=bash` with `<atem:invoke name="bash.exec">` (`#1313`) -> `<|eom|>` ->
+        // `to=user` final answer -> `<|eot|>` (terminal!).
+        let stream = concat!(
+            "Need to inspect workspace café 東京.",
+            "<|eom|>",
+            "<|start|>assistant to=bash<|message|>",
+            "<atem:call>\n",
+            "  <atem:invoke name=\"bash.exec\">\n",
+            "    <atem:parameter name=\"cmd\">ls -la /tmp</atem:parameter>\n",
+            "    <atem:parameter name=\"timeout\">30</atem:parameter>\n",
+            "    <atem:parameter name=\"code\" string=\"true\">42</atem:parameter>\n",
+            "    <atem:parameter name=\"dry_run\">false</atem:parameter>\n",
+            "  </atem:invoke>\n",
+            "</atem:call>",
+            "<|eom|>\n",
+            "<|start|>assistant to=user<|message|>",
+            "Listed files in 日本語 🚀.",
+            "<|eot|>TRAILING_IGNORED"
+        );
+
+        let (reasoning, content, tools, matched_stop) = push_chunked_1_to_3(&mut parser, stream);
+
+        assert!(matched_stop);
+        assert!(parser.is_stopped());
+        assert_eq!(reasoning, "Need to inspect workspace café 東京.");
+        assert_eq!(content, "Listed files in 日本語 🚀.");
+        assert!(!content.contains("TRAILING_IGNORED"));
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0].name, "bash", "PR #1313 must resolve bash.exec -> bash");
+        let args: serde_json::Value = serde_json::from_str(&tools[0].arguments).unwrap();
+        assert_eq!(args["cmd"], "ls -la /tmp");
+        assert_eq!(args["timeout"], 30);
+        assert_eq!(args["code"], "42");
+        assert!(args["code"].is_string(), "string=\"true\" must keep numeric literal as JSON string");
+        assert_eq!(args["dry_run"], false);
+    }
+
+    #[test]
+    fn atem_pr1291_doubled_bare_tool_and_pr1313_precedence_rules() {
+        // Exact match beats #1291 and #1313.
+        assert_eq!(
+            normalize_atem_tool_name(
+                "bash.exec",
+                Some("bash"),
+                &["bash".to_string(), "bash.exec".to_string()]
+            ),
+            "bash.exec"
+        );
+        assert_eq!(
+            normalize_atem_tool_name(
+                "search.search",
+                Some("search"),
+                &["search.search".to_string()]
+            ),
+            "search.search"
+        );
+
+        // PR #1291: doubled bare-tool name (`search.search` -> `search`, `bash.bash` -> `bash`).
+        assert_eq!(
+            normalize_atem_tool_name("search.search", Some("functions"), &["search".to_string()]),
+            "search"
+        );
+        assert_eq!(
+            normalize_atem_tool_name("bash.bash", Some("bash"), &["other".to_string()]),
+            "bash"
+        );
+        // Unregistered doubled name with unrelated recipient stays untouched when registered list is non-empty.
+        assert_eq!(
+            normalize_atem_tool_name("foo.foo", Some("functions"), &["search".to_string()]),
+            "foo.foo"
+        );
+
+        // PR #1313: bare-recipient single-segment suffix (`to=bash` + `bash.exec` -> `bash`).
+        assert_eq!(
+            normalize_atem_tool_name("bash.exec", Some("bash"), &["bash".to_string()]),
+            "bash"
+        );
+        assert_eq!(
+            normalize_atem_tool_name(
+                "bash.exec",
+                Some("bash"),
+                &["bash".to_string(), "grep".to_string()]
+            ),
+            "bash"
+        );
+        // PR #1313 negative guard 1: do NOT collapse if ANY registered tool shares `<recipient>.` namespace.
+        assert_eq!(
+            normalize_atem_tool_name(
+                "bash.exec",
+                Some("bash"),
+                &["bash".to_string(), "bash.run".to_string()]
+            ),
+            "bash.exec"
+        );
+        // PR #1313 negative guard 2: do NOT collapse if `<suffix>` is itself another distinct registered tool.
+        assert_eq!(
+            normalize_atem_tool_name(
+                "bash.grep",
+                Some("bash"),
+                &["bash".to_string(), "grep".to_string()]
+            ),
+            "bash.grep"
+        );
+        // PR #1291 doubled bare tool (`bash.bash` -> `bash`) still normalizes when other tools exist.
+        assert_eq!(
+            normalize_atem_tool_name(
+                "bash.bash",
+                Some("bash"),
+                &["bash".to_string(), "grep".to_string()]
+            ),
+            "bash"
+        );
+        // Empty registered tools fallback still normalizes bare recipient `bash.exec` -> `bash`,
+        // but does NOT rewrite `functions.get_weather` -> `functions` or multi-segment `bash.a.b`!
+        assert_eq!(normalize_atem_tool_name("bash.exec", Some("bash"), &[]), "bash");
+        assert_eq!(
+            normalize_atem_tool_name("functions.get_weather", Some("functions"), &[]),
+            "functions.get_weather"
+        );
+        assert_eq!(
+            normalize_atem_tool_name("bash.a.b", Some("bash"), &["bash".to_string()]),
+            "bash.a.b"
+        );
+        // Non-bare recipient (contains `.`) is not rewritten by #1313.
+        assert_eq!(
+            normalize_atem_tool_name("ns.tool.run", Some("ns.tool"), &[]),
+            "ns.tool.run"
+        );
+
+        // End-to-end streaming test with multiple invocations + #1291 doubled `search.search` + self-closing tag.
+        let fc = recipient_headers_atem_contract();
+        let mut parser = StreamingOutputParser::from_contract(
+            Some(&fc),
+            false,
+            StopConfig::default(),
+            OutputStart::RecipientFrame,
+            None,
+        )
+        .with_registered_tool_names(vec!["search".to_string(), "ping".to_string()]);
+
+        let stream = concat!(
+            "<|start|>assistant to=functions<|message|>",
+            "<atem:invoke name=\"search.search\">",
+            "<atem:parameter name=\"q\">superalloy metal 4</atem:parameter>",
+            "<atem:parameter name=\"limit\">5</atem:parameter>",
+            "<atem:parameter name=\"tags\">[\"gpu\",\"nax\"]</atem:parameter>",
+            "<atem:parameter name=\"id\" string=\"true\">007</atem:parameter>",
+            "</atem:invoke>",
+            "<atem:invoke name=\"ping\"/>",
+            "<|eom|>",
+            "<|start|>assistant<|message|>All done.<|end_of_text|>"
+        );
+
+        let (reasoning, content, tools, matched_stop) = push_chunked_1_to_3(&mut parser, stream);
+        assert!(matched_stop);
+        assert!(reasoning.is_empty());
+        assert_eq!(content, "All done.");
+        assert_eq!(tools.len(), 2);
+        assert_eq!(tools[0].name, "search");
+        let args0: serde_json::Value = serde_json::from_str(&tools[0].arguments).unwrap();
+        assert_eq!(args0["q"], "superalloy metal 4");
+        assert_eq!(args0["limit"], 5);
+        assert_eq!(args0["tags"], serde_json::json!(["gpu", "nax"]));
+        assert_eq!(args0["id"], "007");
+        assert_eq!(tools[1].name, "ping");
+        assert_eq!(tools[1].arguments, "{}");
+    }
+
+    #[test]
+    fn recipient_headers_single_token_gating_and_disable_tool_parsing() {
+        let fc = recipient_headers_atem_contract();
+        let tok = NativeTokenizer::from_byte_table(
+            400,
+            &[
+                (310, RH_START.as_bytes()),
+                (311, RH_MESSAGE.as_bytes()),
+                (312, RH_EOM.as_bytes()),
+                (313, RH_EOT.as_bytes()),
+                (314, RH_END_OF_TEXT.as_bytes()),
+            ],
+            vec![313, 314],
+        );
+
+        // 1. Single-token control gating: literal `<|eom|>` spelled as byte subwords inside
+        //    reasoning must NOT close the frame; only real token 312 closes the frame!
+        let mut p = StreamingOutputParser::from_contract(
+            Some(&fc),
+            false,
+            StopConfig::default(),
+            OutputStart::RecipientReasoning,
+            Some(&tok),
+        );
+        let mut reasoning = String::new();
+        let mut content = String::new();
+        for &b in b"Literal <|eom|> stays in reasoning." {
+            let d = p.push_token(u32::from(b), &[b]).unwrap();
+            reasoning.push_str(&d.reasoning);
+            content.push_str(&d.content);
+        }
+        assert!(p.in_reasoning_mode());
+        let _ = p.push_token(312, RH_EOM.as_bytes()).unwrap();
+        assert!(!p.in_reasoning_mode());
+        assert!(!p.is_stopped(), "<|eom|> must NOT stop generation");
+        let _ = p.push_token(310, RH_START.as_bytes()).unwrap();
+        for &b in b"assistant to=user" {
+            let _ = p.push_token(u32::from(b), &[b]).unwrap();
+        }
+        let _ = p.push_token(311, RH_MESSAGE.as_bytes()).unwrap();
+        for &b in b"Visible answer" {
+            let d = p.push_token(u32::from(b), &[b]).unwrap();
+            content.push_str(&d.content);
+        }
+        let d_eot = p.push_token(313, RH_EOT.as_bytes()).unwrap();
+        assert!(d_eot.matched_stop);
+        assert!(p.is_stopped());
+        assert_eq!(reasoning, "Literal <|eom|> stays in reasoning.");
+        assert_eq!(content, "Visible answer");
+
+        // 2. `disable_tool_parsing = true` suppresses ATEM parsing in RecipientHeaders & standalone ATEM.
+        let mut p_disabled = StreamingOutputParser::from_contract(
+            Some(&fc),
+            false,
+            StopConfig::default(),
+            OutputStart::RecipientFrame,
+            None,
+        )
+        .with_tool_parsing_disabled(true);
+        let raw_tool_body = "<atem:invoke name=\"bash.exec\"><atem:parameter name=\"cmd\">pwd</atem:parameter></atem:invoke>";
+        let stream = format!("<|start|>assistant to=bash<|message|>{raw_tool_body}<|eom|><|eot|>");
+        let (_, disabled_content, disabled_tools, disabled_stop) =
+            push_chunked_1_to_3(&mut p_disabled, &stream);
+        assert!(disabled_stop);
+        assert!(disabled_tools.is_empty());
+        assert_eq!(disabled_content, raw_tool_body);
+
+        // 3. Standalone ToolParserKind::Atem (without RecipientHeaders) works with `<atem:call>` & `disable_tool_parsing`.
+        let standalone_fc = FrontendContract {
+            tools: Some(ToolParser {
+                kind: ToolParserKind::Atem as i32,
+                wrapping_newlines: 0,
+                tag_separator: String::new(),
+            }),
+            reasoning: None,
+            image_preprocessor: None,
+            image_layout: None,
+            position_dimensions: 1,
+            assistant_marker: String::new(),
+            message_end_markers: vec![],
+        };
+        let mut p_standalone = StreamingOutputParser::from_contract(
+            Some(&standalone_fc),
+            false,
+            StopConfig::default(),
+            OutputStart::Content,
+            None,
+        )
+        .with_registered_tool_names(vec!["search".to_string()]);
+        let standalone_stream = "Checking: <atem:call><atem:invoke name=\"search.search\"><atem:parameter name=\"q\">hi</atem:parameter></atem:invoke></atem:call> done.";
+        let (_, sc, st, _) = push_chunked_1_to_3(&mut p_standalone, standalone_stream);
+        assert_eq!(sc, "Checking:  done.");
+        assert_eq!(st.len(), 1);
+        assert_eq!(st[0].name, "search");
+        assert_eq!(st[0].arguments, r#"{"q":"hi"}"#);
+    }
+
+    #[test]
+    fn recipient_headers_eom_never_terminates_even_if_listed_in_terminal_markers() {
+        let mut fc = recipient_headers_atem_contract();
+        fc.reasoning.as_mut().unwrap().terminal_markers =
+            vec!["<|eom|>".to_string(), "<|eot|>".to_string()];
+
+        // 1. Text-fallback mode: `<|eom|>` MUST transition to Frame without stopping; `<|eot|>` stops.
+        let mut p = StreamingOutputParser::from_contract(
+            Some(&fc),
+            false,
+            StopConfig::default(),
+            OutputStart::RecipientFrame,
+            None,
+        );
+        let d1 = p
+            .push_token(1, b"<|start|>assistant to=self<|message|>thinking<|eom|>")
+            .unwrap();
+        assert!(!d1.matched_stop, "<|eom|> must never set matched_stop");
+        assert!(!p.is_stopped(), "<|eom|> must never stop generation");
+        assert_eq!(d1.reasoning, "thinking");
+
+        let d2 = p
+            .push_token(2, b"<|start|>assistant<|message|>final answer<|eot|>IGNORED")
+            .unwrap();
+        assert!(d2.matched_stop, "<|eot|> must terminate generation");
+        assert!(p.is_stopped());
+        assert_eq!(d2.content, "final answer");
+
+        // 2. Single-token control gating mode: same guarantee.
+        let tok = NativeTokenizer::from_byte_table(
+            400,
+            &[
+                (310, RH_START.as_bytes()),
+                (311, RH_MESSAGE.as_bytes()),
+                (312, RH_EOM.as_bytes()),
+                (313, RH_EOT.as_bytes()),
+            ],
+            vec![313],
+        );
+        let mut p_tok = StreamingOutputParser::from_contract(
+            Some(&fc),
+            false,
+            StopConfig::default(),
+            OutputStart::RecipientReasoning,
+            Some(&tok),
+        );
+        let d_t = p_tok.push_token(40, b"step").unwrap();
+        assert_eq!(d_t.reasoning, "step");
+        let d_eom = p_tok.push_token(312, RH_EOM.as_bytes()).unwrap();
+        assert!(!d_eom.matched_stop);
+        assert!(!p_tok.is_stopped());
+        let _ = p_tok.push_token(310, RH_START.as_bytes()).unwrap();
+        let _ = p_tok.push_token(41, b"assistant").unwrap();
+        let _ = p_tok.push_token(311, RH_MESSAGE.as_bytes()).unwrap();
+        let d_ans = p_tok.push_token(42, b"done").unwrap();
+        assert_eq!(d_ans.content, "done");
+        let d_eot = p_tok.push_token(313, RH_EOT.as_bytes()).unwrap();
+        assert!(d_eot.matched_stop);
+        assert!(p_tok.is_stopped());
+    }
+
+    #[test]
+    fn recipient_headers_inline_atem_utf8_single_chunk_no_panic() {
+        let fc = recipient_headers_atem_contract();
+        let mut parser = StreamingOutputParser::from_contract(
+            Some(&fc),
+            false,
+            StopConfig::default(),
+            OutputStart::RecipientFrame,
+            None,
+        );
+
+        let chunk = "<|start|>assistant<|message|><atem:invoke name=\"ping\"/> 日本語<|eom|><|start|>assistant<|message|>ok<|eot|>";
+        let delta = parser.push_token(1, chunk.as_bytes()).unwrap();
+        let tail = parser.finish().unwrap();
+
+        let content = format!("{}{}", delta.content, tail.content);
+        let mut tools = delta.tool_calls;
+        tools.extend(tail.tool_calls);
+
+        assert!(delta.matched_stop);
+        assert!(parser.is_stopped());
+        assert_eq!(content, " 日本語ok");
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0].name, "ping");
+        assert_eq!(tools[0].arguments, "{}");
+
+        // Also verify `<atem:call>...</atem:call>` followed by multi-byte UTF-8 and a second inline
+        // `<atem:invoke>` before `<|eom|>` in a single chunk.
+        let mut parser2 = StreamingOutputParser::from_contract(
+            Some(&fc),
+            false,
+            StopConfig::default(),
+            OutputStart::RecipientFrame,
+            None,
+        );
+        let chunk2 = "<|start|>assistant<|message|><atem:call><atem:invoke name=\"a\"/></atem:call> 東京 <atem:invoke name=\"b\"/> 漢字<|eom|><|start|>assistant<|message|>fin<|eot|>";
+        let d2 = parser2.push_token(1, chunk2.as_bytes()).unwrap();
+        assert!(d2.matched_stop);
+        assert_eq!(d2.content, " 東京  漢字fin");
+        assert_eq!(d2.tool_calls.len(), 2);
+        assert_eq!(d2.tool_calls[0].name, "a");
+        assert_eq!(d2.tool_calls[1].name, "b");
+    }
+
+    #[test]
+    fn extract_xml_attr_requires_attribute_boundary() {
+        assert_eq!(extract_xml_attr("filename=\"a.txt\"", "name"), None);
+        assert_eq!(extract_xml_attr("filename='a.txt'", "name"), None);
+        assert_eq!(
+            extract_xml_attr("filename=\"a.txt\" name=\"real\"", "name"),
+            Some("real".to_string())
+        );
+        assert_eq!(
+            extract_xml_attr("name=\"at_start\"", "name"),
+            Some("at_start".to_string())
+        );
+        assert_eq!(extract_xml_attr("is_string=\"true\"", "string"), None);
+        assert_eq!(extract_xml_attr("is_string='true'", "string"), None);
+        assert_eq!(
+            extract_xml_attr("is_string=\"true\" string=\"false\"", "string"),
+            Some("false".to_string())
+        );
+        assert_eq!(
+            extract_xml_attr(" name=\"count\" is_string=\"true\"", "string"),
+            None
+        );
+
+        // End-to-end ATEM parameter check: `is_string="true"` must NOT coerce numeric 42 to string.
+        let buf = "<atem:invoke filename=\"wrong\" name=\"calc\"><atem:parameter name=\"n\" is_string=\"true\">42</atem:parameter><atem:parameter name=\"s\" is_string=\"false\" string=\"true\">42</atem:parameter></atem:invoke>";
+        let (_, _, name, args_json) = extract_next_atem_invoke(buf).unwrap();
+        assert_eq!(name, "calc");
+        let args: serde_json::Value = serde_json::from_str(&args_json).unwrap();
+        assert_eq!(args["n"], 42);
+        assert!(args["n"].is_number());
+        assert_eq!(args["s"], "42");
+        assert!(args["s"].is_string());
+    }
+
+    #[test]
+    fn extract_next_atem_invoke_skips_nameless_invokes_without_stalling() {
+        // Direct extractor tests: self-closing and paired invokes missing `name` are skipped.
+        let buf = concat!(
+            "<atem:invoke filename=\"a.txt\"/>",
+            "<atem:invoke foo=\"bar\"><atem:parameter name=\"x\">1</atem:parameter></atem:invoke>",
+            "<atem:invoke name=\"ping\"/>",
+            "<atem:invoke name=\"search\"><atem:parameter name=\"q\">ok</atem:parameter></atem:invoke>"
+        );
+        let (s1, e1, n1, a1) = extract_next_atem_invoke(buf).unwrap();
+        assert_eq!(n1, "ping");
+        assert_eq!(a1, "{}");
+        assert!(s1 > 0);
+        let (_, _, n2, a2) = extract_next_atem_invoke(&buf[e1..]).unwrap();
+        assert_eq!(n2, "search");
+        assert_eq!(a2, r#"{"q":"ok"}"#);
+
+        // End-to-end streaming test inside RecipientHeaders Tool channel.
+        let fc = recipient_headers_atem_contract();
+        let mut parser = StreamingOutputParser::from_contract(
+            Some(&fc),
+            false,
+            StopConfig::default(),
+            OutputStart::RecipientFrame,
+            None,
+        );
+        let stream = format!(
+            "<|start|>assistant to=functions<|message|>{buf}<|eom|><|start|>assistant<|message|>done<|eot|>"
+        );
+        let (_, content, tools, matched_stop) = push_chunked_1_to_3(&mut parser, &stream);
+        assert!(matched_stop);
+        assert_eq!(content, "done");
+        assert_eq!(tools.len(), 2);
+        assert_eq!(tools[0].name, "ping");
+        assert_eq!(tools[0].arguments, "{}");
+        assert_eq!(tools[1].name, "search");
+        assert_eq!(tools[1].arguments, r#"{"q":"ok"}"#);
+    }
+
+    #[test]
+    fn recipient_headers_thinking_token_budget_dynamic_entry_and_boundary_flush() {
+        let fc = recipient_headers_atem_contract();
+
+        // 1. Dynamic entry into `to=self` in a single token charges budget, and held-back
+        //    in-budget text (`<`) is flushed when an over-budget reasoning token arrives.
+        let mut p = StreamingOutputParser::from_contract(
+            Some(&fc),
+            false,
+            StopConfig::default(),
+            OutputStart::RecipientFrame,
+            None,
+        )
+        .with_thinking_token_budget(Some(2));
+
+        let d1 = p
+            .push_token(1, b"<|start|>assistant to=self<|message|>t1 ")
+            .unwrap();
+        assert_eq!(d1.reasoning, "t1 ");
+        assert_eq!(p.reasoning_tokens_emitted(), 1);
+        assert!(!p.thinking_budget_exhausted());
+
+        let d2 = p.push_token(2, b"t2<").unwrap();
+        assert_eq!(d2.reasoning, "t2");
+        assert_eq!(p.reasoning_tokens_emitted(), 2);
+        assert!(p.thinking_budget_exhausted());
+
+        let d3 = p.push_token(3, b" over_budget").unwrap();
+        assert_eq!(
+            d3.reasoning, "<",
+            "held-back in-budget '<' must flush while newly arrived over-budget text is suppressed"
+        );
+
+        let d4 = p
+            .push_token(4, b" still_over<|eom|><|start|>assistant<|message|>Final.<|eot|>")
+            .unwrap();
+        assert_eq!(d4.reasoning, "");
+        assert_eq!(d4.content, "Final.");
+        assert!(d4.matched_stop);
+
+        // 2. Held-back partial marker across the budget boundary that completes `<|eom|>`
+        //    must match as `<|eom|>` without leaking `<|` into reasoning!
+        let mut p2 = StreamingOutputParser::from_contract(
+            Some(&fc),
+            false,
+            StopConfig::default(),
+            OutputStart::RecipientFrame,
+            None,
+        )
+        .with_thinking_token_budget(Some(2));
+        let mut r2 = String::new();
+        let mut c2 = String::new();
+        for (i, tok) in [
+            b"<|start|>assistant to=self<|message|>a ".as_slice(),
+            b"b<|".as_slice(),
+            b"eom|><|start|>assistant<|message|>Answer<|eot|>".as_slice(),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let d = p2.push_token(i as u32 + 10, tok).unwrap();
+            r2.push_str(&d.reasoning);
+            c2.push_str(&d.content);
+        }
+        assert_eq!(r2, "a b");
+        assert_eq!(c2, "Answer");
+        assert!(p2.is_stopped());
+
+        // 3. Budget = 0 suppresses reasoning even on single-token dynamic entry.
+        let mut p3 = StreamingOutputParser::from_contract(
+            Some(&fc),
+            false,
+            StopConfig::default(),
+            OutputStart::RecipientFrame,
+            None,
+        )
+        .with_thinking_token_budget(Some(0));
+        let d_zero = p3
+            .push_token(
+                1,
+                b"<|start|>assistant to=self<|message|>secret<|eom|><|start|>assistant<|message|>Visible<|eot|>",
+            )
+            .unwrap();
+        assert_eq!(d_zero.reasoning, "");
+        assert_eq!(d_zero.content, "Visible");
+        assert!(p3.thinking_budget_exhausted());
+
+        // 4. Subsequent `to=self` block after budget exhaustion never leaks reasoning text.
+        let mut p4 = StreamingOutputParser::from_contract(
+            Some(&fc),
+            false,
+            StopConfig::default(),
+            OutputStart::RecipientFrame,
+            None,
+        )
+        .with_thinking_token_budget(Some(1));
+        let d4a = p4
+            .push_token(1, b"<|start|>assistant to=self<|message|>one<|eom|>")
+            .unwrap();
+        assert_eq!(d4a.reasoning, "one");
+        assert_eq!(p4.reasoning_tokens_emitted(), 1);
+        let d4b = p4
+            .push_token(
+                2,
+                b"<|start|>assistant to=self<|message|>leaked<|eom|><|start|>assistant<|message|>ok<|eot|>",
+            )
+            .unwrap();
+        assert_eq!(d4b.reasoning, "");
+        assert_eq!(d4b.content, "ok");
     }
 }
