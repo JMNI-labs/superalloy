@@ -228,6 +228,7 @@ pub struct EngineHandle {
     draining: Arc<AtomicBool>,
     next_request_id: Arc<AtomicU64>,
     tracked_ingress: Arc<AtomicU64>,
+    sampling_temperature_clamped_total: Arc<AtomicU64>,
     ingress_limit: usize,
     max_image_tensor_bytes: usize,
     api_key: Option<String>,
@@ -253,6 +254,14 @@ impl EngineHandle {
         }
         if let Some(ref pool) = config.prefix_cache_pool {
             parse_pool_address(pool).map_err(ForgeError::InvalidRequest)?;
+        }
+        if let Some(max_age) = config.prefix_cache_max_age {
+            if !max_age.is_zero() {
+                return Err(ForgeError::InvalidRequest(format!(
+                    "prefix_cache_max_age ({max_age:?}) is not yet wired to EngineHandle's HostStore; \
+                     configure DiskStore::with_max_age directly or omit --prefix-cache-max-age"
+                )));
+            }
         }
         if let Some(alpha) = config.mtp_adaptive_verification_alpha {
             if !alpha.is_finite() || alpha <= 0.0 {
@@ -479,6 +488,7 @@ impl EngineHandle {
             draining,
             next_request_id: Arc::new(AtomicU64::new(1)),
             tracked_ingress,
+            sampling_temperature_clamped_total: Arc::new(AtomicU64::new(0)),
             ingress_limit,
             max_image_tensor_bytes,
             api_key: config.api_key,
@@ -517,8 +527,18 @@ impl EngineHandle {
         let _ = self.cmd_tx.send(WorkerCommand::InjectFault { reason: msg });
     }
 
-    /// Validate all float sampling parameters strictly (`is_finite()`, `temperature > 0.0`,
-    /// valid `top_p`/`min_p`/`repetition_penalty`, returning `HTTP 400` on `NaN`/`Inf`, M1).
+    /// Total number of requests whose finite `temperature` was clamped into the core's
+    /// declared inclusive range (or fixed default > 0.0 when range-free).
+    #[inline]
+    pub fn sampling_temperature_clamped_total(&self) -> u64 {
+        self.sampling_temperature_clamped_total
+            .load(Ordering::Relaxed)
+    }
+
+    /// Validate all float sampling parameters (`is_finite()`, `temperature >= 0.0`,
+    /// valid `top_p`/`min_p`/`repetition_penalty`, returning `HTTP 400` on `NaN`/`Inf`/`< 0.0`).
+    /// Finite `temperature == 0.0` (or any finite value outside the core's declared range)
+    /// is clamped to the core's inclusive range (`min > 0.0`, or fixed default `> 0.0`).
     pub fn resolve_sampling(
         &self,
         temperature: Option<f32>,
@@ -537,7 +557,7 @@ impl EngineHandle {
             presence_penalty,
             frequency_penalty,
         )?;
-        Ok(self.info.sampling_defaults.resolve_request(
+        let resolved = self.info.sampling_defaults.resolve_request(
             temperature,
             top_k,
             top_p,
@@ -545,7 +565,14 @@ impl EngineHandle {
             repetition_penalty,
             presence_penalty,
             frequency_penalty,
-        ))
+        );
+        if let Some(req_t) = temperature {
+            if req_t != resolved.temperature {
+                self.sampling_temperature_clamped_total
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        Ok(resolved)
     }
 
     /// Validate and resolve per-request `core_parameters` against the serving contract's
@@ -651,11 +678,10 @@ pub fn validate_sampling_floats(
     frequency_penalty: Option<f32>,
 ) -> Result<(), ForgeError> {
     if let Some(t) = temperature {
-        if !t.is_finite() || t <= 0.0 {
-            return Err(ForgeError::InvalidRequest(
-                "temperature must be finite and > 0.0 (temperature == 0.0 is unsupported)"
-                    .to_string(),
-            ));
+        if !t.is_finite() || t < 0.0 {
+            return Err(ForgeError::InvalidRequest(format!(
+                "temperature must be finite and >= 0.0 (got {t})"
+            )));
         }
     }
     if let Some(p) = top_p {
@@ -3184,6 +3210,9 @@ mod tests {
     #[test]
     fn m1_validate_sampling_floats_rejects_nan_inf_and_oob() {
         assert!(validate_sampling_floats(Some(0.7), Some(0.9), Some(0.05), Some(1.1), Some(0.0), Some(0.0)).is_ok());
+        // Finite temperature == 0.0 is accepted so resolve_sampling clamps it into the core's positive range.
+        assert!(validate_sampling_floats(Some(0.0), Some(0.9), Some(0.05), Some(1.1), Some(0.0), Some(0.0)).is_ok());
+        assert!(validate_sampling_floats(Some(-0.1), None, None, None, None, None).is_err());
         assert!(validate_sampling_floats(Some(f32::NAN), None, None, None, None, None).is_err());
         assert!(validate_sampling_floats(Some(f32::INFINITY), None, None, None, None, None).is_err());
         assert!(validate_sampling_floats(None, Some(f32::NAN), None, None, None, None).is_err());
