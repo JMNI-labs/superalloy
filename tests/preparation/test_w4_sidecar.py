@@ -128,9 +128,9 @@ def test_supported_sidecar_formats_whitelist_exact() -> None:
             "jmni-cobalt-duo-steering-sidecar",
             "jmni-cortex-duo-steering-sidecar",
             "warmind-qwen4-duo-steering-sidecar",
-            "flare-runtime-steering-v1",
-            "flare-runtime-steering-v2",
-            "flare-runtime-steering-v3",
+            "alloy-runtime-steering-v1",
+            "alloy-runtime-steering-v2",
+            "alloy-runtime-steering-v3",
         }
     )
     for fmt in SUPPORTED_SIDECAR_FORMATS:
@@ -199,13 +199,13 @@ def test_load_and_roundtrip_deepseek_rank1_v1_with_and_without_gain(tmp_path: Pa
     gain0 = np.linspace(0.992, 1.008, hidden, dtype=np.float32)
 
     sidecar = SteeringSidecar(
-        format_name="flare-runtime-steering-v1",
+        format_name="alloy-runtime-steering-v1",
         kind=SIDECAR_KIND_DEEPSEEK_RANK1,
         layers={
             0: DeepSeekRank1Layer(layer_index=0, alpha=3.35, direction=u0, attn_row_gain=gain0),
             3: DeepSeekRank1Layer(layer_index=3, alpha=2.85, direction=u3, attn_row_gain=None),
         },
-        metadata={"format": "flare-runtime-steering-v1", "recipe": "deepseek41"},
+        metadata={"format": "alloy-runtime-steering-v1", "recipe": "deepseek41"},
     )
 
     # Test BF16 wire encoding (production WARMIND-1214 / jmni-cortex format)
@@ -218,7 +218,7 @@ def test_load_and_roundtrip_deepseek_rank1_v1_with_and_without_gain(tmp_path: Pa
     assert meta_map["layers.0.alpha"].dtype == "F32"
 
     loaded_bf16 = load_steering_sidecar(bf16_path)
-    assert loaded_bf16.format_name == "flare-runtime-steering-v1"
+    assert loaded_bf16.format_name == "alloy-runtime-steering-v1"
     assert loaded_bf16.kind == SIDECAR_KIND_DEEPSEEK_RANK1
     assert loaded_bf16.hidden_size == hidden
     l0 = loaded_bf16.layers[0]
@@ -254,7 +254,7 @@ def test_load_and_roundtrip_oblique_v2_scalar_and_vector_strength(tmp_path: Path
     rb_pre = rng.standard_normal((2, d_read_pre)).astype(np.float32)
 
     sidecar = SteeringSidecar(
-        format_name="flare-runtime-steering-v2",
+        format_name="alloy-runtime-steering-v2",
         kind=SIDECAR_KIND_OBLIQUE_V2,
         layers={
             1: ObliqueV2Layer(
@@ -276,12 +276,12 @@ def test_load_and_roundtrip_oblique_v2_scalar_and_vector_strength(tmp_path: Path
                 read_basis=rb_pre,
             ),
         },
-        metadata={"format": "flare-runtime-steering-v2", "schema_version": "2"},
+        metadata={"format": "alloy-runtime-steering-v2", "schema_version": "2"},
     )
     out_path = write_sidecar_safetensors(tmp_path / "oblique_v2.safetensors", sidecar)
     loaded = load_steering_sidecar(out_path)
 
-    assert loaded.format_name == "flare-runtime-steering-v2"
+    assert loaded.format_name == "alloy-runtime-steering-v2"
     assert loaded.kind == SIDECAR_KIND_OBLIQUE_V2
     assert loaded.hidden_size == hidden
     assert loaded.layer_indices() == (1, 2, 4)
@@ -302,7 +302,7 @@ def test_load_and_roundtrip_attn_lora_v3(tmp_path: Path) -> None:
     r_o = 32  # upper boundary r == 32
 
     sidecar = SteeringSidecar(
-        format_name="flare-runtime-steering-v3",
+        format_name="alloy-runtime-steering-v3",
         kind=SIDECAR_KIND_ATTN_LORA_V3,
         layers={
             7: AttnLoraV3Layer(
@@ -321,13 +321,13 @@ def test_load_and_roundtrip_attn_lora_v3(tmp_path: Path) -> None:
                 },
             )
         },
-        metadata={"format": "flare-runtime-steering-v3", "schema_version": "3"},
+        metadata={"format": "alloy-runtime-steering-v3", "schema_version": "3"},
     )
     out_path = write_sidecar_safetensors(
         tmp_path / "attn_lora_v3.safetensors", sidecar, lora_dtype="F32"
     )
     loaded = load_steering_sidecar(out_path)
-    assert loaded.format_name == "flare-runtime-steering-v3"
+    assert loaded.format_name == "alloy-runtime-steering-v3"
     assert loaded.kind == SIDECAR_KIND_ATTN_LORA_V3
     l7 = loaded.layers[7]
     assert isinstance(l7, AttnLoraV3Layer)
@@ -347,7 +347,7 @@ def test_load_and_roundtrip_attn_lora_v3(tmp_path: Path) -> None:
         {},
         {"format": ""},
         {"format": "unknown-steering-sidecar-v99"},
-        {"format": "flare-runtime-steering-v4"},
+        {"format": "alloy-runtime-steering-v4"},
     ],
 )
 def test_unknown_or_missing_format_fails_closed(tmp_path: Path, bad_meta: dict[str, str]) -> None:
@@ -424,7 +424,7 @@ def test_deepseek_non_unit_direction_and_nonpositive_gain_fail_closed(tmp_path: 
             "layers.0.alpha": ("F32", (), alpha.tobytes()),
             "layers.0.direction": ("F32", bad_u.shape, bad_u.tobytes()),
         },
-        metadata={"format": "flare-runtime-steering-v1"},
+        metadata={"format": "alloy-runtime-steering-v1"},
     )
     with pytest.raises(SidecarValidationError, match="not unit-norm"):
         load_steering_sidecar(p1)
@@ -440,7 +440,7 @@ def test_deepseek_non_unit_direction_and_nonpositive_gain_fail_closed(tmp_path: 
             "layers.0.direction": ("BF16", good_u.shape, f32_to_bf16_u16(good_u).tobytes()),
             "layers.0.attn_row_gain": ("F32", bad_gain.shape, bad_gain.tobytes()),
         },
-        metadata={"format": "flare-runtime-steering-v1"},
+        metadata={"format": "alloy-runtime-steering-v1"},
     )
     with pytest.raises(SidecarValidationError, match="strictly positive"):
         load_steering_sidecar(p2)
@@ -553,7 +553,7 @@ def test_deepseek_rank1_non_unit_gain_fails_closed_under_q_rotation() -> None:
     non_unit_gain = np.linspace(0.992, 1.008, hidden, dtype=np.float32)
 
     sidecar = SteeringSidecar(
-        format_name="flare-runtime-steering-v1",
+        format_name="alloy-runtime-steering-v1",
         kind=SIDECAR_KIND_DEEPSEEK_RANK1,
         layers={
             3: DeepSeekRank1Layer(
@@ -564,7 +564,7 @@ def test_deepseek_rank1_non_unit_gain_fails_closed_under_q_rotation() -> None:
                 direction_fp64=u,
             )
         },
-        metadata={"format": "flare-runtime-steering-v1"},
+        metadata={"format": "alloy-runtime-steering-v1"},
     )
     with pytest.raises(SidecarRotationConflictError, match="attn_row_gain") as exc_info:
         compose_sidecar_with_rotation(sidecar, q)
@@ -581,7 +581,7 @@ def test_deepseek_rank1_unit_or_absent_gain_rotates_exact_fp64(use_unit_gain: bo
     gain = np.ones(hidden, dtype=np.float32) if use_unit_gain else None
 
     sidecar = SteeringSidecar(
-        format_name="flare-runtime-steering-v1",
+        format_name="alloy-runtime-steering-v1",
         kind=SIDECAR_KIND_DEEPSEEK_RANK1,
         layers={
             0: DeepSeekRank1Layer(
@@ -592,7 +592,7 @@ def test_deepseek_rank1_unit_or_absent_gain_rotates_exact_fp64(use_unit_gain: bo
                 direction_fp64=u,
             )
         },
-        metadata={"format": "flare-runtime-steering-v1"},
+        metadata={"format": "alloy-runtime-steering-v1"},
     )
 
     rotated = compose_sidecar_with_rotation(sidecar, q)
@@ -615,7 +615,7 @@ def test_oblique_v2_and_attn_lora_v3_offline_fp64_q_rotation_exact() -> None:
     s_vec = np.array([1.7, 3.8], dtype=np.float32)
 
     v2 = SteeringSidecar(
-        format_name="flare-runtime-steering-v2",
+        format_name="alloy-runtime-steering-v2",
         kind=SIDECAR_KIND_OBLIQUE_V2,
         layers={
             0: ObliqueV2Layer(
@@ -635,7 +635,7 @@ def test_oblique_v2_and_attn_lora_v3_offline_fp64_q_rotation_exact() -> None:
                 read_basis_fp64=rb_pre,
             ),
         },
-        metadata={"format": "flare-runtime-steering-v2"},
+        metadata={"format": "alloy-runtime-steering-v2"},
     )
     v2_rot = compose_sidecar_with_rotation(v2, q)
     x = rng.standard_normal((6, hidden))
@@ -656,7 +656,7 @@ def test_oblique_v2_and_attn_lora_v3_offline_fp64_q_rotation_exact() -> None:
     a_f64 = rng.standard_normal((rank, hidden))
     b_f64 = rng.standard_normal((hidden, rank))
     v3 = SteeringSidecar(
-        format_name="flare-runtime-steering-v3",
+        format_name="alloy-runtime-steering-v3",
         kind=SIDECAR_KIND_ATTN_LORA_V3,
         layers={
             2: AttnLoraV3Layer(
@@ -672,12 +672,29 @@ def test_oblique_v2_and_attn_lora_v3_offline_fp64_q_rotation_exact() -> None:
                 },
             )
         },
-        metadata={"format": "flare-runtime-steering-v3"},
+        metadata={"format": "alloy-runtime-steering-v3"},
     )
     v3_rot = compose_sidecar_with_rotation(v3, q)
     y3_unrot = v3.apply_layer(2, x, 0.9, proj="o_proj", use_fp64=True)
     y3_rot = v3_rot.apply_layer(2, x @ q.T, 0.9, proj="o_proj", use_fp64=True)
     assert float(np.max(np.abs(y3_rot - (y3_unrot @ q.T)))) < 1e-12
+
+
+def test_legacy_sidecar_format_alias_loads_as_canonical(tmp_path: Path) -> None:
+    basis = np.eye(2, 16, dtype=np.float32)
+    strength = np.array(1.0, dtype=np.float32)
+    path = _write_raw_safetensors(
+        tmp_path / "legacy_v2.safetensors",
+        {
+            "layers.0.basis": ("F32", basis.shape, basis.tobytes()),
+            "layers.0.strength": ("F32", (), strength.tobytes()),
+        },
+        metadata={"format": "flare-runtime-steering-v2"},
+    )
+    loaded = load_steering_sidecar(path)
+    assert loaded.format_name == "alloy-runtime-steering-v2"
+    assert loaded.kind == SIDECAR_KIND_OBLIQUE_V2
+    assert loaded.metadata["format"] == "alloy-runtime-steering-v2"
 
 
 def test_non_orthogonal_q_fails_closed() -> None:

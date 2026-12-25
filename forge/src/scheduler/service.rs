@@ -1,4 +1,4 @@
-//! Request service rates and linear utility-gradient prices (`helios/src/scheduler/service.rs`).
+//! Request service rates and linear utility-gradient prices.
 //!
 //! For a request with smoothed token rate `x` (tokens/ms) and delivery rate `z` (deliveries/ms):
 //! - prefill token price: `1 + f / x`

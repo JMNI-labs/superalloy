@@ -21,7 +21,7 @@ pub const MAX_STRING_STOPS: usize = 4;
 /// Maximum total bytes across all configured string stop sequences (4 KiB).
 pub const MAX_STRING_STOPS_TOTAL_BYTES: usize = 4096;
 
-// TMLv0 control-token markers (Hyperflare `helios/src/output/tml.rs`).
+// TMLv0 control-token markers.
 const TML_MODEL: &str = "<|message_model|>";
 const TML_USER: &str = "<|message_user|>";
 const TML_SYSTEM: &str = "<|message_system|>";

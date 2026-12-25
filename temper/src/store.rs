@@ -98,7 +98,7 @@ impl From<DiskStoreStats> for StoreStats {
     }
 }
 
-/// Core host prefix-cache store trait mirroring Hyperflare's `selene::HostStore`.
+/// Core host prefix-cache store trait for `temper`.
 pub trait HostStore: Send {
     fn lookup(&mut self, history: &PrefixHistory, resident_consumed: u64) -> Option<HostHit>;
     fn store(&mut self, offer: StoreOffer) -> Result<StoreOutcome, TemperError>;

@@ -1,5 +1,4 @@
-//! Speculative round cohort selection & GPU causal confidence frontier allocation
-//! (`helios/src/scheduler/rounds.rs`).
+//! Speculative round cohort selection & GPU causal confidence frontier allocation.
 //!
 //! - Supports both fixed host `QueryLength` allocation (summing `<= P`) and adaptive
 //!   `SpeculativePrefixLimit` causal frontier allocation using FP64 joint prefix probabilities

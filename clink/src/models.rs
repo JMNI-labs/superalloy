@@ -10,7 +10,6 @@ pub const TOOL_NAME: &str = "clink";
 pub const CORPUS_VERSION: &str = "clink-corpus-v1";
 
 /// `forge` `GET /metrics` (Prometheus exposition 0.0.4 or JSON fallback) point-in-time snapshot.
-/// Accepts both `superalloy_*` and legacy `helios_*` metric names.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ForgeMetrics {
@@ -58,7 +57,7 @@ pub struct ForgeMetrics {
 
 impl ForgeMetrics {
     /// Returns the primary monotonic GPU step counter consistent with [`ForgeMetricsDelta::between`]:
-    /// explicit `verify_steps` (legacy `helios`) > `scheduler_executions_total` (live `forge`) >
+    /// explicit `verify_steps` > `scheduler_executions_total` (live `forge`) >
     /// `speculative_steps` (fallback for servers/mocks without scheduler execution counters).
     pub fn effective_steps_counter(&self) -> u64 {
         if self.verify_steps > 0 {

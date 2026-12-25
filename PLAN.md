@@ -1,7 +1,7 @@
-# superalloy — 1:1 Hyperflare Architecture for Apple Silicon (Metal 4)
+# superalloy — Native Metal 4 Architecture for Apple Silicon
 
 Updated 2026-12-16 (M0 & M1 Complete; Dec 16 Quantization, Canary Ladder, CSF & DUO Sidecar Strategy Integrated). Reconciles `research/SYNC-2026-12.md`, `research/m0-m5pro-roofline.md`, `research/m1-stage0-qualification.json`, and `research/mac-quantization-strategy/report.md` with:
-1. Full 1:1 architectural, runtime-ABI, and feature parity with **`NVIDIA/hyperflare-inference`** (through `#979`), **`local-inference-lab/hyperflare-recipes`** (through `#324`), and **`local-inference-lab/flashinfer`** (through `#339`) under **`superalloy`'s materials-engineering taxonomy**.
+1. Full native architectural, runtime-ABI, and feature coverage across **`superalloy`**, **`alloys`**, and **`grain`** under **`superalloy`'s materials-engineering taxonomy**.
 2. Silicon-verified **macOS 27.2.1 Metal 4 + MSL 4.1 (`MTLLanguageVersion4_1`) SDK** contracts on the local testbed (**Apple M5 Pro, 20-core GPU, 64 GB unified memory**), including native multi-plane `MTLTensor` & inline `tensor_blockwise` `UE8M0` block-32 scales (**OCP MXFP4 / MXFP8**), `<metal_packed_numeric>` hardware `pack`/`unpack` intrinsics, `MPPTensorOpsMatMul2d` (`FP4×FP4`, `FP16×FP4`, `FP8×FP8`, `FP16×FP8`, `INT8×INT4`, `BF16×INT4`, `INT8×INT2`), and zero-source / zero-JIT fat `MTL4Archive` pipeline loading.
 3. Adversarial corrections from `research/metal-kernel-review/VERDICT.md`, numerical range/stride laws verified on M5 Pro hardware, and unambiguous M0/M1 specifications ready for immediate implementation.
 
@@ -9,7 +9,7 @@ Updated 2026-12-16 (M0 & M1 Complete; Dec 16 Quantization, Canary Ladder, CSF & 
 
 ## 1. Mission & Performance Envelope
 
-Build a native Apple Silicon inference engine that reproduces **Hyperflare's complete design, invariants, feature set, and optimization discipline 1:1** on Metal 4—beating every existing Mac engine (oMLX, Splash, TensorFold, MLX-Serve, vLLM-Metal, llama.cpp, inferd) on **prefill, decode, concurrency, memory efficiency, and flat long-context decode**.
+Build a native Apple Silicon inference engine with strict **ownership separation, static prepared contracts, and hardware-verified optimization discipline** on Metal 4—beating every existing Mac engine (oMLX, Splash, TensorFold, MLX-Serve, vLLM-Metal, llama.cpp, inferd) on **prefill, decode, concurrency, memory efficiency, and flat long-context decode**.
 
 ### Sustained Long-Context Gate (Per Release, Same Binary)
 
@@ -29,21 +29,21 @@ Five invariants enforce the flat curve (each measured per context length, never 
 
 ## 2. Materials-Engineering Architecture, 3-Repo Split & Invariants
 
-Hyperflare's core insight is **ownership and contract separation**: *Python prepares; Rust serves; native GPU code executes prepared contracts with zero steady-state allocation or compilation.* Every subsystem maps 1:1 to its Hyperflare counterpart:
+`superalloy`'s core insight is **ownership and contract separation**: *Python prepares; Rust serves; native GPU code executes prepared contracts with zero steady-state allocation or compilation.* Every subsystem has a single clear responsibility:
 
-| `superalloy` Component | Repo | Hyperflare Equivalent | Language | Responsibility |
-|---|---|---|---|---|
-| **`superalloy`** (`superalloy` / `superalloy-cli`) | `superalloy` | `flare` / `flare-cli` | **Rust** | Application library & CLI (`run`, `export`, `inspect`, `sign`, `trust`, `doctor`, `models`, `lattice`), parallel HTTP/2 Hub downloads, hardlinked `.verified` core cache, publisher trust store. |
-| **`smelt`** (`smelt/`) | `superalloy` | `ignition` | **Python 3.12+** | Recipe-free preparation orchestrator: planning, checkpoint inspection, kernel autotuning, `CoreStorage` lifetime planning, MSL 4.1 compilation via `MTL4Compiler`, `MTL4Archive` serialization, static `Program` capture, signed `ingot` export, and the 13 `forge`-ABI interface modules. |
-| **`alloys`** (`alloys/`) | `alloys` | `hyperflare-recipes` | **Python 3.12+** | Official model recipes (math, checkpoint mapping, `ContinuationPool` layouts, controllers, speculative wiring, model-card sampling defaults), reusable Metal 4 operator compositions (`alloys/components/`), references, and qualification suites (`qualify/`). |
-| **`crucible`** (`crucible/`) | `superalloy` | `heliopause` | **Rust (PyO3)** | CPython extension (`superalloy_crucible`): preparation storage allocator, `MTL4Compiler` / `MTL4Archive` bundler, constructive LCM 16 KiB payload assembler, Ed25519 core signer, and `qualification`-gated native replay diagnostics. |
-| **`ingot`** (`ingot/`) | `superalloy` | `runtime_core` / `core` | **Rust + Protobuf** | Signed 16 KiB-aligned `.safetensors` runtime core format (directory & packed forms), versioned Protobuf `ServingContract` / `PreparedContract` validator, payload descriptors, symbolic relocations, and embedded `MTL4Archive` fat binaries. |
-| **`forge`** (`forge/`) | `superalloy` | `helios` | **Rust** | Zero-Python serving runtime: contract loader, GDSF-clock `PrefixCheckpointCache` + `ContinuationPool`, useful-work scheduler, double-buffered replay executor, byte-exact streaming parser, `llguidance` tool grammars, Axum HTTP/SSE/WebSocket frontend. |
-| **`quench`** (`quench/`) | `superalloy` | `helios` CUDA driver shim | **ObjC++20 / C-ABI + Rust** | Narrow (~1.5k LOC) static HAL wrapping macOS 27 `MTLDevice`, `MTL4CommandQueue`, `MTL4CommandAllocator`, `MTL4CommandBuffer`, `MTL4ComputeCommandEncoder`, `MTL4ArgumentTable`, `MTL4Compiler`, `MTL4PipelineDataSetSerializer`, `MTL4Archive`, `MTLTensor`, `MTLResidencySet`, `MTLSharedEvent`, and `MTL4CounterHeap`. Batched C-ABI step encoding with zero per-dispatch FFI overhead. |
-| **`grain`** (`grain/`) | `grain` | `flashinfer` / `b12x` | **MSL 4.1 + MPP + Python** | Leaf GPU kernel library: MSL 4.1 & `MetalPerformancePrimitives` (`matmul2d`, `tensor_blockwise`, `<metal_packed_numeric>`), kernel parameter ABI headers, Python specialization catalog, and standalone 4-artifact `metal-kernel` gate harness. |
-| **`temper`** (`temper/` + `temper-mgr/`) | `superalloy` | `selene` / `selene-manager` | **Rust** | Tiered prefix-cache store: zero-copy unified-RAM retention + content-addressed `F_NOCACHE` NVMe disk tier + optional cross-process shared pool (`temper-mgr`). Zero Metal dependency inside `temper`. |
-| **`flux`** (`flux/`) | `superalloy` | `eos` | **Rust** | Host OS primitives (`mmap`, `fcntl(F_NOCACHE)`, `preadv`, `flock`, `mlock`, QoS / P-core thread pinning, `recommendedMaxWorkingSetSize` probing, clean page-cache release). |
-| **`lattice`** (`lattice/`) | `superalloy` | `orbit` + `roce` | **Rust** | Multi-Mac signed-grant control plane and Thunderbolt 5 RDMA / JACCL collective transport (TP2/TP4). |
+| `superalloy` Component | Repo | Language | Responsibility |
+|---|---|---|---|
+| **`superalloy`** (`superalloy` / `superalloy-cli`) | `superalloy` | **Rust** | Application library & CLI (`run`, `export`, `inspect`, `sign`, `trust`, `doctor`, `models`, `lattice`), parallel HTTP/2 Hub downloads, hardlinked `.verified` core cache, publisher trust store. |
+| **`smelt`** (`smelt/`) | `superalloy` | **Python 3.12+** | Recipe-free preparation orchestrator: planning, checkpoint inspection, kernel autotuning, `CoreStorage` lifetime planning, MSL 4.1 compilation via `MTL4Compiler`, `MTL4Archive` serialization, static `Program` capture, signed `ingot` export, and the 13 `forge`-ABI interface modules. |
+| **`alloys`** (`alloys/`) | `alloys` | **Python 3.12+** | Official model recipes (math, checkpoint mapping, `ContinuationPool` layouts, controllers, speculative wiring, model-card sampling defaults), reusable Metal 4 operator compositions (`alloys/components/`), references, and qualification suites (`qualify/`). |
+| **`crucible`** (`crucible/`) | `superalloy` | **Rust (PyO3)** | CPython extension (`superalloy_crucible`): preparation storage allocator, `MTL4Compiler` / `MTL4Archive` bundler, constructive LCM 16 KiB payload assembler, Ed25519 core signer, and `qualification`-gated native replay diagnostics. |
+| **`ingot`** (`ingot/`) | `superalloy` | **Rust + Protobuf** | Signed 16 KiB-aligned `.safetensors` runtime core format (directory & packed forms), versioned Protobuf `ServingContract` / `PreparedContract` validator, payload descriptors, symbolic relocations, and embedded `MTL4Archive` fat binaries. |
+| **`forge`** (`forge/`) | `superalloy` | **Rust** | Zero-Python serving runtime: contract loader, GDSF-clock `PrefixCheckpointCache` + `ContinuationPool`, useful-work scheduler, double-buffered replay executor, byte-exact streaming parser, `llguidance` tool grammars, Axum HTTP/SSE/WebSocket frontend. |
+| **`quench`** (`quench/`) | `superalloy` | **ObjC++20 / C-ABI + Rust** | Narrow (~1.5k LOC) static HAL wrapping macOS 27 `MTLDevice`, `MTL4CommandQueue`, `MTL4CommandAllocator`, `MTL4CommandBuffer`, `MTL4ComputeCommandEncoder`, `MTL4ArgumentTable`, `MTL4Compiler`, `MTL4PipelineDataSetSerializer`, `MTL4Archive`, `MTLTensor`, `MTLResidencySet`, `MTLSharedEvent`, and `MTL4CounterHeap`. Batched C-ABI step encoding with zero per-dispatch FFI overhead. |
+| **`grain`** (`grain/`) | `grain` | **MSL 4.1 + MPP + Python** | Leaf GPU kernel library: MSL 4.1 & `MetalPerformancePrimitives` (`matmul2d`, `tensor_blockwise`, `<metal_packed_numeric>`), kernel parameter ABI headers, Python specialization catalog, and standalone 4-artifact `metal-kernel` gate harness. |
+| **`temper`** (`temper/` + `temper-mgr/`) | `superalloy` | **Rust** | Tiered prefix-cache store: zero-copy unified-RAM retention + content-addressed `F_NOCACHE` NVMe disk tier + optional cross-process shared pool (`temper-mgr`). Zero Metal dependency inside `temper`. |
+| **`flux`** (`flux/`) | `superalloy` | **Rust** | Host OS primitives (`mmap`, `fcntl(F_NOCACHE)`, `preadv`, `flock`, `mlock`, QoS / P-core thread pinning, `recommendedMaxWorkingSetSize` probing, clean page-cache release). |
+| **`lattice`** (`lattice/`) | `superalloy` | **Rust** | Multi-Mac signed-grant control plane and Thunderbolt 5 RDMA / JACCL collective transport (TP2/TP4). |
 
 ### Three-Repository Acyclic Dependency DAG & Boundary Enforcement
 
@@ -57,15 +57,15 @@ grain (leaf: MSL 4.1 + MPP kernels, C-ABI param headers, Python catalog, 4-artif
               exposes recipe-enabled CLI by passing Recipe tuples to smelt.cli.main(recipes=...))
 ```
 
-Enforced in CI by `superalloy/tests/preparation/test_core_boundary.py` (1:1 mirror of Hyperflare's `test_core_boundary.py`):
+Enforced in CI by `superalloy/tests/preparation/test_core_boundary.py`:
 1. **`grain` imports neither `superalloy` nor `alloys`.** Its 4-artifact gate harness compiles and runs kernels directly against `Metal.framework` so kernel verification never forms a cycle with `smelt` or `quench`.
 2. **`smelt` never imports `alloys` or `qualify`**, contains no `smelt/recipes/` directory, and implements no plugin discovery framework.
 3. **`smelt/components/` contains strictly the 13 `forge`-ABI runtime interface modules** (plus `__init__.py`):
-   `capacity`, `collectives`, `completion`, `engram`, `grain_sampling` (mirroring `flashinfer_sampling`), `logprobs`, `ngram_delivery`, `readiness`, `sampling`, `state`, `state_transfer`, `vision_delivery`, `vision_state`.
+   `capacity`, `collectives`, `completion`, `engram`, `grain_sampling`, `logprobs`, `ngram_delivery`, `readiness`, `sampling`, `state`, `state_transfer`, `vision_delivery`, `vision_state`.
    All model operators (projections, MoE, attention, MLA, QSA, GDN, PLE, mHC, RoPE, norms, speculative drafting) live in `alloys/components/`.
 4. **Rust crates (`forge`, `ingot`, `crucible`, `quench`, `temper`, `flux`, `lattice`, `superalloy`) contain zero references to `alloys` or recipe names.**
 
-### Non-Negotiable Architectural Invariants (1:1 Hyperflare Fidelity)
+### Non-Negotiable Architectural Invariants
 
 1. **Zero Python at serving time.** `superalloy run INGOT` links `forge` + `ingot` + `quench` + `temper` + `flux` + `lattice` only—no `libpython`, no `MTL4Compiler`, no shader source strings. Diagnostic `smelt debug-serve [--direct [--eager]]` (using `crucible`'s `qualification` feature for native in-process replay, or `--direct` for Python scheduling) exists solely for fault isolation and qualification—never for serving or comparative benchmarks.
 2. **`PreparedContract` is validated data, never a policy switch.** No `supports_*` / `can_*` booleans, model-name enums, callbacks, or per-model branches inside `forge`. Tool parsers, reasoning parsers, image preprocessors, and image layouts use four independent typed enum selectors (enum `0` = unspecified, rejected) that never select scheduling, cache policy, text packing, or completion rules.
@@ -109,9 +109,9 @@ Verified directly against `/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk` 
 
 ---
 
-## 4. Complete 1:1 Hyperflare Feature, ABI & PR Parity Checklist
+## 4. Complete Feature, ABI & Subsystem Checklist
 
-Every major mechanism from `NVIDIA/hyperflare-inference` (`#470`–`#979`), `hyperflare-recipes` (`#18`–`#324`), and `flashinfer` (`#105`–`#339`) mapped onto `superalloy`:
+Core mechanisms across `superalloy`, `alloys`, and `grain`:
 
 ### A. Preparation, Program Catalog & Execution Transport (`smelt` → `ingot` → `forge` + `quench`)
 - **Complete 11-Kind Prepared `Program` Catalog + Startup Tuning Producers:**
@@ -166,9 +166,9 @@ Every major mechanism from `NVIDIA/hyperflare-inference` (`#470`–`#979`), `hyp
 
 ### D. Kernel & Precision Optimizations (`grain`)
 1. **Zero-Copy 10-Entry Rotated Ring Verify & 3-Launch Batched Verify Commits (`#120`).**
-2. **Native 4-Bit `4o6kv` KV Cache (`flashinfer#339`, `recipes#278`, `#276`):** Block-16 `E2M1 + E4M3` 4-or-6 L1-MAE quantization on K & V inside MSL 4.1 attention registers via `<metal_packed_numeric>` hardware `pack`/`unpack` (`-43.75%` KV bytes, `+75%` live KV capacity, lower long-context KL than FP8).
+2. **Native 4-Bit `4o6kv` KV Cache:** Block-16 `E2M1 + E4M3` 4-or-6 L1-MAE quantization on K & V inside MSL 4.1 attention registers via `<metal_packed_numeric>` hardware `pack`/`unpack` (`-43.75%` KV bytes, `+75%` live KV capacity, lower long-context KL than FP8).
 3. **Independent `paged_kv_write` + Adaptive Split-KV 7-Mode Paged/Sparse Attention (`#290`):** Separate capture-safe KV-write dispatch (`slot = page * page_size + offset`; negative slots suppress writes on padded rows; required because Metal has no grid-wide barrier), followed by row decode (`M=1`), 4-page-grouped `attn_mpp` (`M=2..8`) + base-2 online softmax split-KV combine, `attn_shared` chunk tiles (`M=9..256`, zero KV gather), and fused NAX flash / sparse MLA / QSA prefill (`M>=256`) with fused MRoPE KV write (`#226`), fused QSA output gate (`#206`), and fused inv-RoPE WO epilogue (`#269`).
-4. **Per-M & Per-Chip Precision Dispatch:** Decode/verify (`M <= M_cross`, measured per chip in M0; `M ≈ 31` on M5) uses bandwidth-optimal `W4A16` (`qmv` / split-K tiled GEMV with `bfloat` activations); prefill (`M > M_cross`) uses the measured fastest hardware `matmul2d` path per format (`MXFP4`/`MXFP8` `UE8M0` or `QA8` `int8_t × int4b_format`), single-copy MoE FC2 fused scatter-add (`flashinfer#145`), `situ_experts`, and autotuned expanded-vs-inline CSF (`#96`, `#185`).
+4. **Per-M & Per-Chip Precision Dispatch:** Decode/verify (`M <= M_cross`, measured per chip in M0; `M ≈ 31` on M5) uses bandwidth-optimal `W4A16` (`qmv` / split-K tiled GEMV with `bfloat` activations); prefill (`M > M_cross`) uses the measured fastest hardware `matmul2d` path per format (`MXFP4`/`MXFP8` `UE8M0` or `QA8` `int8_t × int4b_format`), single-copy MoE FC2 fused scatter-add, `situ_experts`, and autotuned expanded-vs-inline CSF (`#96`, `#185`).
 5. **Opt-In Quality-Gated Precision Levers:** `--target-head-quantization mxfp8` (`#40`, `#240`), `--draft-head-quantization mxfp4|nvfp4`, `--mxfp4-w4a4` (only if KL-qualified), exact BF16/FP16 K/V projections and MoE routers, fused hyperconnections/mHC (`#170`, `#324`), fused GDN/KDA/sconv commit (`#166`, `#266`).
 
 ---
@@ -191,7 +191,7 @@ Measured Apple10 NAX rooflines (`research/m0-m5pro-roofline.md`, `research/mac-q
 | **KV Cache** | **`4o6kv` (4-bit)**, **FP8 (`E4M3`)/INT8**, **BF16** | **4.5 / 8.5 / 16 bpw** | Custom MSL 4.1 in-register pack/unpack inside `paged_kv_write` and paged/QSA/MLA attention using `<metal_packed_numeric>` + `4/6` L1-MAE selector + base-2 online FP32 softmax. | `4o6kv` (`-43.75%` KV bytes; `Qwen4` only `6.25 KiB/tok` = `0.78 GiB` @ 128k) for QSA/GQA/MLA; FP8/INT8 & BF16 fallback. |
 
 ### `jmni-cortex` & `WARMIND` DUO Sidecar Contract (M2 Week 4)
-- **Wire Compatibility:** `smelt` whitelists `"jmni-cortex-duo-steering-sidecar"` and `"warmind-qwen4-duo-steering-sidecar"` alongside `flare-runtime-steering-v1/v2/v3`, leaves scalar `strength >= 0` uncapped (supporting `orth4c` overshoot `~4.6`), and implements `#505` `CoreParameter` (`VALUE_SOURCE_CORE_PARAMETER = 43`, BLAKE2b prefix-hash salting, bit-exact `s == 0.0` copy) plus `#475/#802` `CheckpointOverlay`.
+- **Wire Compatibility:** `smelt` whitelists `"jmni-cobalt-duo-steering-sidecar"`, `"jmni-cortex-duo-steering-sidecar"`, and `"warmind-qwen4-duo-steering-sidecar"` alongside `"alloy-runtime-steering-v1/v2/v3"`, leaves scalar `strength >= 0` uncapped (supporting `orth4c` overshoot `~4.6`), and implements `#505` `CoreParameter` (`VALUE_SOURCE_CORE_PARAMETER = 43`, BLAKE2b prefix-hash salting, bit-exact `s == 0.0` copy) plus `#475/#802` `CheckpointOverlay`.
 - **Rotation Composition:** Under orthogonal rotation $Q$ (`PQA8`/`W8A8`), `qwen_rank2` / `v2` / `v3` compose algebraically via offline FP64 pre-rotation ($\tilde{B}_L = B_L Q^\top$, zero runtime FWHT); fail closed if non-unit `deepseek_rank1` `attn_row_gain` meets a $Q$-rotated residual stream. Target `< 0.5%` fused decode overhead (`subspace_steer.metal` + fused `residual_rmsnorm` epilogue).
 
 ---
@@ -255,7 +255,7 @@ grain/
 ```
 
 #### Repo 2: `superalloy` (Core Engine Repo)
-Independent Rust crates sharing `--target-dir superalloy-cli/target` (mirroring Hyperflare's no-workspace per-crate `Cargo.lock` discipline, or workspace-free explicit manifests) plus recipe-free Python `smelt`:
+Independent Rust crates sharing `--target-dir superalloy-cli/target` (workspace-free per-crate `Cargo.lock` discipline with explicit manifests) plus recipe-free Python `smelt`:
 ```text
 superalloy/
   pyproject.toml                     # Python package `smelt` (depends on `grain`, `superalloy_crucible`, `torch`, `transformers`, `safetensors`)

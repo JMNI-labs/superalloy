@@ -1,20 +1,20 @@
 # Working on `superalloy`
 
-`superalloy` is a native Metal 4 inference engine for Apple silicon reproducing `NVIDIA/hyperflare-inference`'s architecture, invariants, and optimization discipline under a materials-engineering taxonomy.
+`superalloy` is a native Metal 4 inference engine for Apple silicon built around a materials-engineering taxonomy, strict ownership boundaries, and static prepared contracts.
 
 ## Architecture (3-Repo Acyclic DAG: `grain` ← `superalloy` ← `alloys`)
 
-- **`superalloy`** (`superalloy/`, `superalloy-cli/`) — Rust app library and `superalloy` CLI (`flare` / `flare-cli`).
-- **`smelt`** (`smelt/`) — Recipe-free Python preparation, checkpoint loaders, and export (`ignition`).
-- **`alloys`** ([`nero-/alloys`](https://github.com/nero-/alloys)) — Python model recipes, reusable operator compositions, FP64 references, and qualification drivers (`hyperflare-recipes`).
-- **`crucible`** (`crucible/`) — Rust PyO3 zero-copy prep bridge, deterministic allocator, LCM assembler, and signer (`heliopause`).
+- **`superalloy`** (`superalloy/`, `superalloy-cli/`) — Rust app library and `superalloy` CLI.
+- **`smelt`** (`smelt/`) — Recipe-free Python preparation, checkpoint loaders, and export.
+- **`alloys`** ([`nero-/alloys`](https://github.com/nero-/alloys)) — Python model recipes, reusable operator compositions, FP64 references, and qualification drivers.
+- **`crucible`** (`crucible/`) — Rust PyO3 zero-copy prep bridge, deterministic allocator, LCM assembler, and signer.
 - **`ingot`** (`ingot/`) — Signed 16 KiB-aligned `.safetensors` runtime core + Protobuf `PreparedContract` + embedded `MTL4Archive` (`runtime_core`).
-- **`forge`** (`forge/`) — Pure Rust, zero-Python serving runtime: useful-work scheduler, `ContinuationPool`, GDSF-clock prefix cache, replay loop, streaming parser, HTTP/SSE frontend (`helios`).
+- **`forge`** (`forge/`) — Pure Rust, zero-Python serving runtime: useful-work scheduler, `ContinuationPool`, GDSF-clock prefix cache, replay loop, streaming parser, HTTP/SSE frontend.
 - **`quench`** (`quench/`) — Thin ObjC++20 / C-ABI Metal 4 HAL (`MTLDevice`, `MTL4CommandQueue`, `MTL4CommandBuffer`, `MTLTensor`, `MTL4Archive`, `MTLResidencySet`).
-- **`grain`** ([`nero-/grain`](https://github.com/nero-/grain)) — MSL 4.1 (`MTLLanguageVersion4_1`) + `MetalPerformancePrimitives` GPU kernel library (`flashinfer` / `b12x`).
-- **`temper`** (`temper/`, `temper-mgr/`) — Unified-memory-native tiered prefix cache + `F_NOCACHE` NVMe SSD tier (`selene` / `selene-manager`).
+- **`grain`** ([`nero-/grain`](https://github.com/nero-/grain)) — MSL 4.1 (`MTLLanguageVersion4_1`) + `MetalPerformancePrimitives` GPU kernel library.
+- **`temper`** (`temper/`, `temper-mgr/`) — Unified-memory-native tiered prefix cache + `F_NOCACHE` NVMe SSD tier.
 - **`flux`** (`flux/`) — Host OS primitives: `mmap`, `F_NOCACHE`, locks, P-core pinning (`eos`).
-- **`lattice`** (`lattice/`) — Multi-Mac signed-grant control plane and TB5 RDMA/JACCL transport (`orbit` + `roce`).
+- **`lattice`** (`lattice/`) — Multi-Mac signed-grant control plane and TB5 RDMA/JACCL transport.
 - **`control`** (`control/`) — `superalloy-ctl` single-host Apple silicon model controller and curses TUI (replaces `llama-swap`).
 - **`clink`** (`clink/`) — Standalone Rust benchmark and Apple silicon hardware telemetry observatory.
 
