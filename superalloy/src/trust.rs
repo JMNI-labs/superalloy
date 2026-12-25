@@ -135,8 +135,9 @@ fn atomic_write_private_file(path: &Path, data: &[u8]) -> Result<(), SuperalloyE
         drop(f);
         set_private_file_perms(&tmp)?;
         fs::rename(&tmp, path)?;
-        if let Ok(dir) = fs::File::open(parent_dir) {
-            let _ = dir.sync_all();
+        #[cfg(unix)]
+        {
+            fs::File::open(parent_dir)?.sync_all()?;
         }
         Ok(())
     })();

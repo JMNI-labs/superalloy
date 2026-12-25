@@ -439,7 +439,13 @@ def main(
             print(f"smelt export: {exc}", file=sys.stderr)
             return 2
 
-        output_existed = Path(parsed.output).exists()
+        raw_out = Path(parsed.output)
+        out_format = IngotOutputFormat(parsed.format)
+        candidate_paths = {raw_out}
+        if out_format == IngotOutputFormat.PACKED and raw_out.suffix != ".safetensors":
+            candidate_paths.add(raw_out.with_suffix(".safetensors"))
+        pre_existing_outputs = {p.resolve() for p in candidate_paths if p.exists()}
+
         exporter = RuntimeCoreExporter(
             device=device,
             poison_guard_bytes=parsed.poison_guard_bytes,
@@ -461,7 +467,7 @@ def main(
             arm_name=parsed.arm,
             build_fn=_build_fn,
             output_path=parsed.output,
-            output_format=IngotOutputFormat(parsed.format),
+            output_format=out_format,
             checkpoint_path=parsed.checkpoint,
             signing_key_hex=signing_key_hex,
             publisher_id=parsed.publisher_id,
@@ -476,8 +482,8 @@ def main(
                     passphrase_file=parsed.passphrase_file,
                 )
             except RuntimeError as exc:
-                if not output_existed:
-                    out_p = Path(result.output_path)
+                out_p = Path(result.output_path)
+                if out_p.resolve() not in pre_existing_outputs:
                     if out_p.is_dir():
                         shutil.rmtree(out_p, ignore_errors=True)
                     elif out_p.exists():

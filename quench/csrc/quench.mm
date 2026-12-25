@@ -1639,12 +1639,6 @@ extern "C" QuenchStatus quench_archive_load_pipeline(
             pso = [arch->cache_archive newComputePipelineStateWithDescriptor:pdesc error:&cache_pso_err];
             if (pso != nil) {
                 arch->used_fallback_cache = true;
-                FallbackCachedSpec hit_spec{
-                    std::string(fn_name),
-                    archive_label ? std::string(archive_label) : std::string(),
-                    req_threads_x,
-                    support_icb,
-                };
                 if (arch->fallback_compiler != nil) {
                     // Fallback serializer is already active on this archive; also capture this
                     // PSO so flushing the updated cache does not drop previously cached entries.
@@ -1653,7 +1647,12 @@ extern "C" QuenchStatus quench_archive_load_pipeline(
                                                                      compilerTaskOptions:nil
                                                                                    error:&rec_err];
                 } else {
-                    arch->cache_hit_specs.push_back(std::move(hit_spec));
+                    arch->cache_hit_specs.push_back(FallbackCachedSpec{
+                        std::string(fn_name),
+                        archive_label ? std::string(archive_label) : std::string(),
+                        req_threads_x,
+                        support_icb,
+                    });
                 }
                 auto* handle = new QuenchPipeline();
                 handle->pipeline = pso;

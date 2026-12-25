@@ -288,6 +288,45 @@ def test_export_signing_rejects_invalid_combinations(tmp_path: Path, capsys: pyt
     assert not new_out.exists()
     assert "wrong passphrase" in capsys.readouterr().err
 
+    # 5b. Failed deferred `superalloy sign` preserves pre-existing suffix-rewritten packed output.
+    existing_packed = tmp_path / "existing_core.safetensors"
+    existing_packed.write_bytes(b"pre-existing")
+    packed_res = SimpleNamespace(
+        output_path=existing_packed,
+        output_format=SimpleNamespace(value="packed"),
+        program_count=1,
+        scratch_peak_bytes=0,
+        contract_sha256="f" * 64,
+        to_dict=lambda: {"ok": True},
+    )
+    with (
+        patch.object(smelt_cli.RuntimeCoreExporter, "export", return_value=packed_res),
+        patch("smelt.cli.main.shutil.which", return_value="/usr/local/bin/superalloy"),
+        patch(
+            "smelt.cli.main.subprocess.run",
+            return_value=MagicMock(returncode=1, stderr="sign failed", stdout=""),
+        ),
+    ):
+        rc = smelt_cli.main(
+            [
+                "export",
+                "--recipe",
+                "dummy_recipe",
+                "--format",
+                "packed",
+                "--output",
+                str(tmp_path / "existing_core"),  # no .safetensors suffix!
+                "--signing-key",
+                str(enc_key),
+                "--passphrase-file",
+                str(pass_file),
+            ],
+            recipes=(_fake_recipe(),),
+        )
+    assert rc == 2
+    assert existing_packed.exists()
+    assert "sign failed" in capsys.readouterr().err
+
     # 6. Malformed hex seed reports invalid seed (not FileNotFoundError).
     rc = smelt_cli.main(
         [
