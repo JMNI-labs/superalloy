@@ -86,7 +86,9 @@ pub struct SerializedProgram {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SerializedProgramBundle {
     pub version: u32,
+    #[serde(default)]
     pub pipelines: Vec<PipelineSpec>,
+    #[serde(default)]
     pub programs: Vec<SerializedProgram>,
 }
 
@@ -97,5 +99,43 @@ impl SerializedProgramBundle {
 
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, serde_json::Error> {
         serde_json::from_slice(bytes)
+    }
+
+    /// Validate that `version == PROGRAM_BUNDLE_VERSION`.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.version != PROGRAM_BUNDLE_VERSION {
+            return Err(format!(
+                "unsupported SerializedProgramBundle version {} (expected {PROGRAM_BUNDLE_VERSION})",
+                self.version
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bundle_forward_compat_defaults_and_version_check() {
+        // Minimal v1 JSON omitting optional/defaulted fields deserializes cleanly.
+        let minimal = br#"{"version":1,"pipelines":[{"fn_name":"k","archive_label":"lbl"}]}"#;
+        let bundle = SerializedProgramBundle::from_bytes(minimal).expect("minimal v1 bundle");
+        assert!(bundle.validate().is_ok());
+        assert_eq!(bundle.pipelines[0].req_threads_x, 0);
+        assert!(!bundle.pipelines[0].support_icb);
+        assert!(bundle.programs.is_empty());
+
+        // Unknown future fields are ignored for forward-compat.
+        let with_extra = br#"{"version":1,"future_field":true,"pipelines":[],"programs":[]}"#;
+        let bundle2 = SerializedProgramBundle::from_bytes(with_extra).expect("extra field bundle");
+        assert!(bundle2.validate().is_ok());
+
+        // Version mismatch produces a clear error.
+        let bad_ver = br#"{"version":99,"pipelines":[],"programs":[]}"#;
+        let bundle3 = SerializedProgramBundle::from_bytes(bad_ver).expect("bad version json");
+        let err = bundle3.validate().expect_err("version 99 must fail");
+        assert!(err.contains("99") && err.contains("expected 1"));
     }
 }

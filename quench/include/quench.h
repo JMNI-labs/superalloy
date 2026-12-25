@@ -249,6 +249,11 @@ QuenchStatus quench_archive_open(
     QuenchDevice* dev,
     const char* verified_file_path,
     QuenchArchive** out);
+QuenchStatus quench_archive_open_with_cache(
+    QuenchDevice* dev,
+    const char* verified_file_path,
+    const char* fallback_cache_path,
+    QuenchArchive** out);
 QuenchStatus quench_archive_load_pipeline(
     QuenchArchive* arch,
     const char* fn_name,
@@ -256,6 +261,9 @@ QuenchStatus quench_archive_load_pipeline(
     uint32_t req_threads_x,
     bool support_icb,
     QuenchPipeline** out);
+QuenchStatus quench_archive_flush_fallback_cache(QuenchArchive* arch);
+uint32_t     quench_archive_fallback_compiled_count(const QuenchArchive* arch);
+bool         quench_archive_used_fallback_cache(const QuenchArchive* arch);
 void         quench_archive_destroy(QuenchArchive* arch);
 
 uint32_t     quench_pipeline_max_total_threads(const QuenchPipeline* pso);

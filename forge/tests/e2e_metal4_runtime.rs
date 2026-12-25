@@ -1436,7 +1436,8 @@ async fn e2e_real_metal4_http_sse_ws_grammar_poison_and_drain() {
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
 
-    // 4. temperature == 0.0 -> 400 Bad Request
+    // 4. temperature == 0.0 clamps into the core's declared positive range (HTTP 200),
+    //    while temperature < 0.0 is strictly rejected with 400 Bad Request.
     let resp = app
         .clone()
         .oneshot(
@@ -1448,7 +1449,30 @@ async fn e2e_real_metal4_http_sse_ws_grammar_poison_and_drain() {
                 .body(Body::from(
                     json!({
                         "messages": [{"role": "user", "content": "hi"}],
-                        "temperature": 0.0
+                        "temperature": 0.0,
+                        "max_tokens": 4
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(engine.sampling_temperature_clamped_total() >= 1);
+
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header("authorization", "Bearer secret-token")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "messages": [{"role": "user", "content": "hi"}],
+                        "temperature": -0.1
                     })
                     .to_string(),
                 ))

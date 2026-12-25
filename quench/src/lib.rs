@@ -319,6 +319,34 @@ impl Device {
         })
     }
 
+    pub fn open_archive_with_cache(
+        &self,
+        path: impl AsRef<Path>,
+        fallback_cache_path: impl AsRef<Path>,
+    ) -> Result<Archive, QuenchError> {
+        let s = path.as_ref().to_str().ok_or_else(|| {
+            QuenchError::InvalidArg("archive path is not valid UTF-8".to_string())
+        })?;
+        let cs = fallback_cache_path.as_ref().to_str().ok_or_else(|| {
+            QuenchError::InvalidArg("fallback_cache_path is not valid UTF-8".to_string())
+        })?;
+        let c_path = c_string(s, "archive_path")?;
+        let c_cache = c_string(cs, "fallback_cache_path")?;
+        let mut ptr: *mut QuenchArchive = ptr::null_mut();
+        let st = unsafe {
+            ffi::quench_archive_open_with_cache(
+                self.raw.as_ptr(),
+                c_path.as_ptr(),
+                c_cache.as_ptr(),
+                &mut ptr,
+            )
+        };
+        QuenchError::from_status(st)?;
+        Ok(Archive {
+            raw: NonNull::new(ptr).unwrap(),
+        })
+    }
+
     pub fn create_icb(
         &self,
         max_commands: u32,
@@ -1042,6 +1070,22 @@ impl Archive {
         Ok(Pipeline {
             raw: NonNull::new(ptr).unwrap(),
         })
+    }
+
+    /// Atomically flush any host-specialized pipelines compiled via the `air64` fallback path.
+    pub fn flush_fallback_cache(&self) -> Result<(), QuenchError> {
+        let st = unsafe { ffi::quench_archive_flush_fallback_cache(self.raw.as_ptr()) };
+        QuenchError::from_status(st)
+    }
+
+    /// Number of pipelines compiled on the host via `air64` → `MTL4Compiler` fallback.
+    pub fn fallback_compiled_count(&self) -> u32 {
+        unsafe { ffi::quench_archive_fallback_compiled_count(self.raw.as_ptr()) }
+    }
+
+    /// True if at least one pipeline was satisfied from the local disk fallback archive cache.
+    pub fn used_fallback_cache(&self) -> bool {
+        unsafe { ffi::quench_archive_used_fallback_cache(self.raw.as_ptr()) }
     }
 }
 
@@ -1786,5 +1830,167 @@ mod tests {
             })
             .expect("valid INT8 128B-strided tensor must succeed");
         assert_ne!(t_ok.resource_id(), 0);
+    }
+
+    #[test]
+    fn archive_fast_path_and_air64_fallback_cache_roundtrip() {
+        let dev = Device::open(0).expect("device");
+        let queue = dev.create_queue("arch_fb.queue").unwrap();
+        let alloc = dev.create_allocator("arch_fb.alloc").unwrap();
+        let cb = dev.create_command_buffer("arch_fb.cb").unwrap();
+        let ev = dev.create_shared_event(0).unwrap();
+
+        let msl = r#"
+            #include <metal_stdlib>
+            using namespace metal;
+            kernel void add_constant(
+                device uint* data [[buffer(0)]],
+                uint tid [[thread_position_in_grid]])
+            {
+                data[tid] += 42u;
+            }
+            kernel void add_constant_fallback(
+                device uint* data [[buffer(0)]],
+                uint tid [[thread_position_in_grid]])
+            {
+                data[tid] += 99u;
+            }
+        "#;
+
+        // Build a fat .mtl4archive whose embedded air64 library contains BOTH kernels,
+        // while the precompiled applegpu binary slice contains ONLY `add_constant`.
+        // This faithfully simulates a binary slice miss (GPU sub-arch / macOS update)
+        // on real Metal 4 hardware without depending on an external `xcrun metal` CLI.
+        let fat_path = temp_file("fast_path_mtl4archive");
+        let cache_unused = temp_file("fast_path_cache_unused");
+        let fb_cache = temp_file("fallback_cache").with_extension("mtl4archive");
+        let _c1 = Cleanup(fat_path.clone());
+        let _c2 = Cleanup(cache_unused.clone());
+        let _c3 = Cleanup(fb_cache.clone());
+        {
+            let comp = dev.create_compiler(true).unwrap();
+            let lib = comp.compile_library(msl, None).unwrap();
+            let _pso = comp
+                .build_pipeline(&lib, "add_constant", "add_constant_lbl", 64, false)
+                .unwrap();
+            comp.flush_archive(&fat_path).unwrap();
+        }
+
+        // (a) Fast-path MTL4Archive load (matching GPU + matching OS): zero JIT, zero cache hit.
+        {
+            let arch = dev.open_archive_with_cache(&fat_path, &cache_unused).unwrap();
+            let pso = arch
+                .load_pipeline("add_constant", "add_constant_lbl", 64, false)
+                .expect("fast-path archive load");
+            assert_eq!(arch.fallback_compiled_count(), 0);
+            assert!(!arch.used_fallback_cache());
+            assert!(!cache_unused.exists());
+
+            let mut buf = dev.alloc_buffer(64 * 4).unwrap();
+            buf.write_slice(&vec![1u32; 64]).unwrap();
+            let res = dev.create_residency_set(4, "arch_fast.res").unwrap();
+            res.add_buffers(&[&buf]).unwrap();
+            res.add_pipelines(&[&pso]).unwrap();
+            res.commit().unwrap();
+            queue.add_residency_set(&res).unwrap();
+
+            let mut prog = Program::new();
+            prog.push_dispatch(
+                0,
+                [1, 1, 1],
+                [64, 1, 1],
+                0,
+                BarrierMode::None,
+                &[ArgBinding::buffer(0, &buf, 0)],
+            );
+            queue
+                .submit_program(&alloc, &[&cb], 0, &[&pso], &prog, None, Some((&ev, 1)), None)
+                .unwrap();
+            ev.wait(1, 5_000).unwrap();
+            let got: Vec<u32> = buf.read_vec(64).unwrap();
+            assert!(got.iter().all(|&v| v == 43));
+            queue.remove_residency_set(&res).unwrap();
+        }
+
+        // (b) Missing binary slice specialization (descriptor requests `req_threads_x = 128`
+        //     and `support_icb = true`, while archive only contains the `(64, false)` binary slice):
+        //     Open #1 compiles via air64 -> MTL4Compiler and persists host archive atomically.
+        {
+            let arch = dev.open_archive_with_cache(&fat_path, &fb_cache).unwrap();
+            let pso = arch
+                .load_pipeline("add_constant", "add_constant_128_lbl", 128, true)
+                .expect("air64 fallback compile");
+            assert_eq!(arch.fallback_compiled_count(), 1);
+            assert!(!arch.used_fallback_cache());
+            arch.flush_fallback_cache().expect("flush fallback cache");
+            assert!(fb_cache.exists());
+
+            alloc.reset().unwrap();
+            let mut buf = dev.alloc_buffer(128 * 4).unwrap();
+            buf.write_slice(&vec![10u32; 128]).unwrap();
+            let res = dev.create_residency_set(4, "arch_fb1.res").unwrap();
+            res.add_buffers(&[&buf]).unwrap();
+            res.add_pipelines(&[&pso]).unwrap();
+            res.commit().unwrap();
+            queue.add_residency_set(&res).unwrap();
+
+            let mut prog = Program::new();
+            prog.push_dispatch(
+                0,
+                [1, 1, 1],
+                [128, 1, 1],
+                0,
+                BarrierMode::None,
+                &[ArgBinding::buffer(0, &buf, 0)],
+            );
+            queue
+                .submit_program(&alloc, &[&cb], 0, &[&pso], &prog, None, Some((&ev, 2)), None)
+                .unwrap();
+            ev.wait(2, 5_000).unwrap();
+            let got: Vec<u32> = buf.read_vec(128).unwrap();
+            assert!(got.iter().all(|&v| v == 52));
+            queue.remove_residency_set(&res).unwrap();
+
+            // Missing function returns a clean error instead of aborting.
+            assert!(arch
+                .load_pipeline("does_not_exist", "missing_lbl", 64, false)
+                .is_err());
+        }
+
+        // (c) Open #2: zero fallback compiles, served straight from local disk cache!
+        {
+            let arch = dev.open_archive_with_cache(&fat_path, &fb_cache).unwrap();
+            let pso = arch
+                .load_pipeline("add_constant", "add_constant_128_lbl", 128, true)
+                .expect("air64 cache reload");
+            assert_eq!(arch.fallback_compiled_count(), 0);
+            assert!(arch.used_fallback_cache());
+
+            alloc.reset().unwrap();
+            let mut buf = dev.alloc_buffer(128 * 4).unwrap();
+            buf.write_slice(&vec![100u32; 128]).unwrap();
+            let res = dev.create_residency_set(4, "arch_fb2.res").unwrap();
+            res.add_buffers(&[&buf]).unwrap();
+            res.add_pipelines(&[&pso]).unwrap();
+            res.commit().unwrap();
+            queue.add_residency_set(&res).unwrap();
+
+            let mut prog = Program::new();
+            prog.push_dispatch(
+                0,
+                [1, 1, 1],
+                [128, 1, 1],
+                0,
+                BarrierMode::None,
+                &[ArgBinding::buffer(0, &buf, 0)],
+            );
+            queue
+                .submit_program(&alloc, &[&cb], 0, &[&pso], &prog, None, Some((&ev, 3)), None)
+                .unwrap();
+            ev.wait(3, 5_000).unwrap();
+            let got: Vec<u32> = buf.read_vec(128).unwrap();
+            assert!(got.iter().all(|&v| v == 142));
+            queue.remove_residency_set(&res).unwrap();
+        }
     }
 }

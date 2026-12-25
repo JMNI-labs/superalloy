@@ -3,9 +3,16 @@
 
 #include "quench.h"
 
+#include <CommonCrypto/CommonDigest.h>
+#include <sys/sysctl.h>
+#include <unistd.h>
+
+#include <atomic>
+#include <cctype>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <iomanip>
 #include <sstream>
 #include <string>
 #include <unordered_set>
@@ -268,8 +275,19 @@ struct QuenchLibrary {
 };
 
 struct QuenchArchive {
+    id<MTLDevice> device;
     id<MTLLibrary> library;
     id<MTL4Archive> archive;
+    std::string source_path;
+    std::string explicit_cache_path;
+    std::string resolved_cache_path;
+    bool cache_tried;
+    id<MTL4Archive> cache_archive;
+    id<MTL4Compiler> fallback_compiler;
+    id<MTL4PipelineDataSetSerializer> fallback_serializer;
+    bool fallback_dirty;
+    bool used_fallback_cache;
+    uint32_t fallback_compiled_count;
 };
 
 struct QuenchPipeline {
@@ -1360,14 +1378,138 @@ extern "C" void quench_compiler_destroy(QuenchCompiler* comp) {
     }
 }
 
-extern "C" QuenchStatus quench_archive_open(
+static std::atomic<uint64_t> g_archive_tmp_seq{0};
+
+static std::string sanitize_cache_token(const std::string& raw) {
+    std::string out;
+    out.reserve(raw.size());
+    for (unsigned char c : raw) {
+        if (std::isalnum(c) || c == '-' || c == '_') {
+            out.push_back(static_cast<char>(std::tolower(c)));
+        } else if (c == ' ' || c == '.' || c == '/') {
+            if (!out.empty() && out.back() != '-') {
+                out.push_back('-');
+            }
+        }
+    }
+    while (!out.empty() && out.back() == '-') {
+        out.pop_back();
+    }
+    return out.empty() ? "unknown" : out;
+}
+
+static std::string host_macos_build_id() {
+    char buf[64] = {0};
+    size_t len = sizeof(buf) - 1;
+    if (sysctlbyname("kern.osversion", buf, &len, nullptr, 0) == 0 && len > 0) {
+        return sanitize_cache_token(std::string(buf));
+    }
+    NSString* ver = NSProcessInfo.processInfo.operatingSystemVersionString;
+    return ver ? sanitize_cache_token(std::string(ver.UTF8String)) : "unknown";
+}
+
+static bool sha256_file_hex(const std::string& path, std::string& out_hex) {
+    std::ifstream ifs(path, std::ios::binary);
+    if (!ifs.is_open()) {
+        return false;
+    }
+    CC_SHA256_CTX ctx;
+    CC_SHA256_Init(&ctx);
+    char chunk[65536];
+    while (ifs) {
+        ifs.read(chunk, sizeof(chunk));
+        std::streamsize n = ifs.gcount();
+        if (n > 0) {
+            CC_SHA256_Update(&ctx, chunk, static_cast<CC_LONG>(n));
+        }
+    }
+    unsigned char digest[CC_SHA256_DIGEST_LENGTH];
+    CC_SHA256_Final(digest, &ctx);
+    std::ostringstream oss;
+    oss << std::hex << std::setfill('0');
+    for (int i = 0; i < CC_SHA256_DIGEST_LENGTH; ++i) {
+        oss << std::setw(2) << static_cast<int>(digest[i]);
+    }
+    out_hex = oss.str();
+    return true;
+}
+
+static std::string resolve_archive_cache_path(QuenchArchive* arch) {
+    if (!arch->resolved_cache_path.empty()) {
+        return arch->resolved_cache_path;
+    }
+    if (!arch->explicit_cache_path.empty()) {
+        arch->resolved_cache_path = arch->explicit_cache_path;
+        return arch->resolved_cache_path;
+    }
+    NSString* home_ns = NSHomeDirectory();
+    if (home_ns == nil || home_ns.length == 0) {
+        return "";
+    }
+    std::string digest_hex;
+    if (!sha256_file_hex(arch->source_path, digest_hex)) {
+        return "";
+    }
+    NSString* dev_name_ns = arch->device ? arch->device.name : nil;
+    std::string gpu = dev_name_ns ? sanitize_cache_token(std::string(dev_name_ns.UTF8String)) : "gpu";
+    std::string build = host_macos_build_id();
+    std::filesystem::path p = std::filesystem::path(home_ns.UTF8String)
+        / ".cache" / "superalloy" / "archives"
+        / (digest_hex + "-" + gpu + "-" + build + ".mtl4archive");
+    arch->resolved_cache_path = p.string();
+    return arch->resolved_cache_path;
+}
+
+static QuenchStatus flush_archive_fallback_cache_locked(QuenchArchive* arch) {
+    if (!arch || !arch->fallback_dirty || arch->fallback_serializer == nil) {
+        return QUENCH_OK;
+    }
+    const std::string cache_path = resolve_archive_cache_path(arch);
+    if (cache_path.empty()) {
+        arch->fallback_dirty = false;
+        return QUENCH_OK;
+    }
+    std::filesystem::path dst(cache_path);
+    std::error_code ec;
+    if (dst.has_parent_path()) {
+        std::filesystem::create_directories(dst.parent_path(), ec);
+        if (ec) {
+            set_last_error("quench_archive_flush_fallback_cache: failed to create cache dir: " + ec.message());
+            return QUENCH_ERR_ARCHIVE;
+        }
+    }
+    const uint64_t seq = g_archive_tmp_seq.fetch_add(1, std::memory_order_relaxed);
+    std::filesystem::path tmp = dst;
+    tmp += ".tmp." + std::to_string(getpid()) + "." + std::to_string(seq);
+
+    NSURL* tmp_url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:tmp.c_str()]];
+    NSError* err = nil;
+    BOOL ok = [arch->fallback_serializer serializeAsArchiveAndFlushToURL:tmp_url error:&err];
+    if (!ok) {
+        std::filesystem::remove(tmp, ec);
+        set_ns_error("fallback serializeAsArchiveAndFlushToURL", err);
+        return QUENCH_ERR_ARCHIVE;
+    }
+    std::filesystem::rename(tmp, dst, ec);
+    if (ec) {
+        std::error_code rm_ec;
+        std::filesystem::remove(tmp, rm_ec);
+        set_last_error("quench_archive_flush_fallback_cache: atomic rename failed: " + ec.message());
+        return QUENCH_ERR_ARCHIVE;
+    }
+    arch->fallback_dirty = false;
+    return QUENCH_OK;
+}
+
+extern "C" QuenchStatus quench_archive_open_with_cache(
     QuenchDevice* dev,
     const char* verified_file_path,
+    const char* fallback_cache_path,
     QuenchArchive** out) {
     @autoreleasepool {
         clear_last_error();
         if (!dev || !verified_file_path || verified_file_path[0] == '\0' || !out) {
-            set_last_error("quench_archive_open: invalid argument");
+            set_last_error("quench_archive_open_with_cache: invalid argument");
             return QUENCH_ERR_INVALID_ARG;
         }
         *out = nullptr;
@@ -1378,6 +1520,9 @@ extern "C" QuenchStatus quench_archive_open(
         NSError* err = nil;
         // Zero-MSL, zero-JIT contract: open the fat [air64 + applegpu] file via BOTH
         // newLibraryWithURL: (binds air64 function stubs) and newArchiveWithURL: (applegpu binaries).
+        // If newArchiveWithURL: fails on an AIR-only metallib or cross-Mac binary mismatch,
+        // keep `archive = nil` so quench_archive_load_pipeline can transparently use the local
+        // disk cache or compile from the embedded `air64` MetalLib via MTL4Compiler.
         id<MTLLibrary> lib = [dev->device newLibraryWithURL:url error:&err];
         if (lib == nil) {
             set_ns_error("MTLDevice::newLibraryWithURL (fat archive)", err);
@@ -1385,17 +1530,32 @@ extern "C" QuenchStatus quench_archive_open(
         }
         err = nil;
         id<MTL4Archive> archive = [dev->device newArchiveWithURL:url error:&err];
-        if (archive == nil) {
-            set_ns_error("MTLDevice::newArchiveWithURL (fat archive)", err);
-            return QUENCH_ERR_ARCHIVE;
-        }
 
         auto* handle = new QuenchArchive();
+        handle->device = dev->device;
         handle->library = lib;
         handle->archive = archive;
+        handle->source_path = verified_file_path;
+        if (fallback_cache_path && fallback_cache_path[0] != '\0') {
+            handle->explicit_cache_path = fallback_cache_path;
+        }
+        handle->cache_tried = false;
+        handle->cache_archive = nil;
+        handle->fallback_compiler = nil;
+        handle->fallback_serializer = nil;
+        handle->fallback_dirty = false;
+        handle->used_fallback_cache = false;
+        handle->fallback_compiled_count = 0;
         *out = handle;
         return QUENCH_OK;
     }
+}
+
+extern "C" QuenchStatus quench_archive_open(
+    QuenchDevice* dev,
+    const char* verified_file_path,
+    QuenchArchive** out) {
+    return quench_archive_open_with_cache(dev, verified_file_path, nullptr, out);
 }
 
 extern "C" QuenchStatus quench_archive_load_pipeline(
@@ -1413,9 +1573,19 @@ extern "C" QuenchStatus quench_archive_load_pipeline(
         }
         *out = nullptr;
 
+        NSString* ns_fn = [NSString stringWithUTF8String:fn_name];
+        // Verify the function exists in the embedded air64 library BEFORE invoking
+        // MTL4Archive::newComputePipelineStateWithDescriptor:, which asserts internally
+        // (`computeFunction must not be nil.`) on missing function names.
+        if (![arch->library.functionNames containsObject:ns_fn]) {
+            set_last_error(std::string("quench_archive_load_pipeline: function `") + fn_name +
+                           "` not found in embedded air64 library");
+            return QUENCH_ERR_ARCHIVE;
+        }
+
         MTL4LibraryFunctionDescriptor* fdesc = [[MTL4LibraryFunctionDescriptor alloc] init];
         fdesc.library = arch->library;
-        fdesc.name = [NSString stringWithUTF8String:fn_name];
+        fdesc.name = ns_fn;
 
         MTL4ComputePipelineDescriptor* pdesc = [[MTL4ComputePipelineDescriptor alloc] init];
         pdesc.computeFunctionDescriptor = fdesc;
@@ -1430,13 +1600,79 @@ extern "C" QuenchStatus quench_archive_load_pipeline(
             ? MTL4IndirectCommandBufferSupportStateEnabled
             : MTL4IndirectCommandBufferSupportStateDisabled;
 
+        // 1. Fast path (zero runtime JIT, ~60 us/PSO): matching GPU + matching OS slice.
         NSError* err = nil;
-        id<MTLComputePipelineState> pso = [arch->archive newComputePipelineStateWithDescriptor:pdesc
-                                                                                         error:&err];
-        if (pso == nil) {
-            set_ns_error("MTL4Archive::newComputePipelineStateWithDescriptor", err);
-            return QUENCH_ERR_ARCHIVE;
+        id<MTLComputePipelineState> pso = nil;
+        if (arch->archive != nil) {
+            pso = [arch->archive newComputePipelineStateWithDescriptor:pdesc error:&err];
+            if (pso != nil) {
+                auto* handle = new QuenchPipeline();
+                handle->pipeline = pso;
+                *out = handle;
+                return QUENCH_OK;
+            }
         }
+
+        // 2. Local host-specialized archive cache fast path (zero JIT on subsequent boots).
+        if (!arch->cache_tried) {
+            arch->cache_tried = true;
+            const std::string cache_path = resolve_archive_cache_path(arch);
+            if (!cache_path.empty()) {
+                std::error_code ec;
+                if (std::filesystem::exists(cache_path, ec)) {
+                    NSURL* cache_url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:cache_path.c_str()]];
+                    NSError* cache_err = nil;
+                    arch->cache_archive = [arch->device newArchiveWithURL:cache_url error:&cache_err];
+                }
+            }
+        }
+        if (arch->cache_archive != nil) {
+            NSError* cache_pso_err = nil;
+            pso = [arch->cache_archive newComputePipelineStateWithDescriptor:pdesc error:&cache_pso_err];
+            if (pso != nil) {
+                arch->used_fallback_cache = true;
+                auto* handle = new QuenchPipeline();
+                handle->pipeline = pso;
+                *out = handle;
+                return QUENCH_OK;
+            }
+        }
+
+        // 3. Cross-Mac fallback: compile the missing function from embedded `air64` MetalLib
+        //    via MTL4Compiler + CaptureBinaries serializer, then persist to local cache.
+        if (arch->fallback_compiler == nil) {
+            MTL4PipelineDataSetSerializerDescriptor* sdesc = [[MTL4PipelineDataSetSerializerDescriptor alloc] init];
+            // CaptureBinaries ONLY (value 2) per macOS 27.2.1 contract.
+            sdesc.configuration = MTL4PipelineDataSetSerializerConfigurationCaptureBinaries;
+            id<MTL4PipelineDataSetSerializer> serializer =
+                [arch->device newPipelineDataSetSerializerWithDescriptor:sdesc];
+            if (serializer == nil) {
+                set_last_error("quench_archive_load_pipeline: fallback serializer creation failed");
+                return QUENCH_ERR_INTERNAL;
+            }
+            MTL4CompilerDescriptor* cdesc = [[MTL4CompilerDescriptor alloc] init];
+            cdesc.label = @"superalloy.quench.archive_fallback_compiler";
+            cdesc.pipelineDataSetSerializer = serializer;
+            NSError* c_err = nil;
+            id<MTL4Compiler> compiler = [arch->device newCompilerWithDescriptor:cdesc error:&c_err];
+            if (compiler == nil) {
+                set_ns_error("fallback MTLDevice::newCompilerWithDescriptor", c_err);
+                return QUENCH_ERR_COMPILE;
+            }
+            arch->fallback_serializer = serializer;
+            arch->fallback_compiler = compiler;
+        }
+
+        NSError* comp_err = nil;
+        pso = [arch->fallback_compiler newComputePipelineStateWithDescriptor:pdesc
+                                                         compilerTaskOptions:nil
+                                                                       error:&comp_err];
+        if (pso == nil) {
+            set_ns_error("fallback MTL4Compiler::newComputePipelineStateWithDescriptor", comp_err);
+            return QUENCH_ERR_COMPILE;
+        }
+        arch->fallback_dirty = true;
+        arch->fallback_compiled_count += 1;
 
         auto* handle = new QuenchPipeline();
         handle->pipeline = pso;
@@ -1445,8 +1681,30 @@ extern "C" QuenchStatus quench_archive_load_pipeline(
     }
 }
 
+extern "C" QuenchStatus quench_archive_flush_fallback_cache(QuenchArchive* arch) {
+    @autoreleasepool {
+        clear_last_error();
+        if (!arch) {
+            set_last_error("quench_archive_flush_fallback_cache: invalid argument");
+            return QUENCH_ERR_INVALID_ARG;
+        }
+        return flush_archive_fallback_cache_locked(arch);
+    }
+}
+
+extern "C" uint32_t quench_archive_fallback_compiled_count(const QuenchArchive* arch) {
+    return arch ? arch->fallback_compiled_count : 0;
+}
+
+extern "C" bool quench_archive_used_fallback_cache(const QuenchArchive* arch) {
+    return arch ? arch->used_fallback_cache : false;
+}
+
 extern "C" void quench_archive_destroy(QuenchArchive* arch) {
     @autoreleasepool {
+        if (arch && arch->fallback_dirty) {
+            (void)flush_archive_fallback_cache_locked(arch);
+        }
         delete arch;
     }
 }
