@@ -552,4 +552,17 @@ mod tests {
             .expect("non-default embedding table storage must fail closed");
         assert!(err.to_string().contains("not yet wired"));
     }
+
+    #[test]
+    fn openssl_pbes2_pem_returns_clear_diagnostic() {
+        // Minimal ASN.1 DER SEQUENCE header (0x30 ...) inside standard ENCRYPTED PRIVATE KEY markers.
+        let fake_pbes2 = "-----BEGIN ENCRYPTED PRIVATE KEY-----\nMIICojBABgkqhkiG9w0BBQ0wMzAbBgkqhkiG9w0BBQwwDgQIAAAAAAAAAAAA\n-----END ENCRYPTED PRIVATE KEY-----\n";
+        let err = parse_encrypted_signing_key_pem(fake_pbes2, "correct-horse-battery-staple-42")
+            .err()
+            .expect("OpenSSL PBES2 PEM must fail closed");
+        assert!(
+            err.to_string().contains("OpenSSL PBES2"),
+            "unexpected error: {err}"
+        );
+    }
 }

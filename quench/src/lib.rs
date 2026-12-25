@@ -1991,6 +1991,28 @@ mod tests {
             let got: Vec<u32> = buf.read_vec(128).unwrap();
             assert!(got.iter().all(|&v| v == 142));
             queue.remove_residency_set(&res).unwrap();
+
+            // (d) Partial cache hit: load a second uncached specialization on the same handle and flush.
+            // Flushing must preserve BOTH the earlier cache-hit PSO and the newly compiled PSO.
+            let pso2 = arch
+                .load_pipeline("add_constant", "add_constant_256_lbl", 256, true)
+                .expect("partial-hit fallback compile");
+            assert_eq!(arch.fallback_compiled_count(), 1);
+            arch.flush_fallback_cache().expect("flush merged fallback cache");
+            drop(pso2);
+        }
+
+        // (e) Open #3: BOTH PSOs reload from local cache with zero fallback compiles!
+        {
+            let arch = dev.open_archive_with_cache(&fat_path, &fb_cache).unwrap();
+            let _pso1 = arch
+                .load_pipeline("add_constant", "add_constant_128_lbl", 128, true)
+                .expect("first PSO preserved in cache");
+            let _pso2 = arch
+                .load_pipeline("add_constant", "add_constant_256_lbl", 256, true)
+                .expect("second PSO added to cache");
+            assert_eq!(arch.fallback_compiled_count(), 0);
+            assert!(arch.used_fallback_cache());
         }
     }
 }
