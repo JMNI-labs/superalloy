@@ -2,6 +2,10 @@
 name = "superalloy-ingot"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.85"
+license = "Apache-2.0"
+authors = ["superalloy contributors"]
+repository = "https://github.com/nero-/superalloy"
 description = "Signed 16 KiB-aligned safetensors runtime core format, Protobuf PreparedContract validator, Ed25519 ProtectedCore trust & .verified cache for superalloy"
 
 [lib]

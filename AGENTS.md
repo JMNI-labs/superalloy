@@ -42,18 +42,16 @@ Every PR description must stand on its own without the diff or conversation and 
 - **`alloys`** ([`nero-/alloys`](https://github.com/nero-/alloys)): 12 registered recipes (11 implemented: `qwen3_dense`, `gpt_oss`, `qwen4_moe`, `inkling2_mini`, `mistral5`, `muse_glimmer`, `gemma4`, `qwen38_dense`, `nemotron_h`, `glm53`, `deepseek41`; 1 planned reference-only: `qwen3_5_gdn`), shared `alloys/components/{attention,embedding,linear,mlp,rmsnorm,rope,steering,stride,vocabulary,weights,window_attention}.py` (`36eb4f1`). Live-verified end-to-end on M5 Pro via zero-Python `superalloy run` + `clink` (`0 MB` swap growth):
   - `Qwen4-35B-A3B-NVFP4` (`1M` ctx, `--ple-storage uma`): cold prefill `1,975 tok/s` (`2K`), warm prefix cache `26.43×` speedup, C1 decode `59.1–60.8 tok/s` (`none`), built-in MTP `63.2–79.4 tok/s`, DFlash2 up to `159.9 tok/s` (`2.70×`).
   - `Inkling-2-Mini` (`1M` ingot, looped-core): cold prefill `1,058 tok/s` (`2K`), C1 decode `26.4–26.9 tok/s` (`none`), DSpark `42.4 tok/s` (`1.59×`), DFlash2 `44.3–63.6 tok/s` (`2.16–2.38×`).
-- **Next active bring-up (Mac Studio M5 Ultra 96 GB):** **Mistral 5 NemoChonk-Nano-95B-A7B** (`54.14 GiB` resident text+MTP with BF12+CSR `lm_head`, `5.16–6.29 GiB` 1M KV, zero offload — see [research/MISTRAL5-NANO-M5U.md](research/MISTRAL5-NANO-M5U.md)).
+- **Next active bring-up (Mac Studio M5 Ultra 96 GB):** **Mistral 5 NemoChonk-Nano-95B-A7B** (`54.14 GiB` resident text+MTP with BF12+CSR `lm_head`, `5.16–6.29 GiB` 1M KV, zero offload; local bring-up notes live outside git under `research/`).
 
 ## Choose guidance by task
 
 | Task | Required guidance |
 |---|---|
+| External setup, build, trust store, and first run | [QUICKSTART.md](QUICKSTART.md) |
 | Architecture, parity checklist, quant ladder, M0–M5 gates | [PLAN.md](PLAN.md) |
 | Serve & switch models on a single Apple silicon host | [control/README.md](control/README.md) |
 | Benchmark throughput, TTFT, ITL, and UMA telemetry | [clink/README.md](clink/README.md) |
-| Mistral 5 NemoChonk-Nano M5 Ultra 96 GB bring-up | [research/MISTRAL5-NANO-M5U.md](research/MISTRAL5-NANO-M5U.md) |
-| Muse Glimmer 1.5 30B INT4 + DFlash2 M5 Ultra bring-up | [research/MUSE-GLIMMER-M5U.md](research/MUSE-GLIMMER-M5U.md) |
-| Apple10 quantization hierarchy & roofline ceilings | [research/mac-quantization-strategy/report.md](research/mac-quantization-strategy/report.md), [research/m0-m5pro-roofline.md](research/m0-m5pro-roofline.md) |
 | Add or modify MSL 4.1 GPU kernels | [`nero-/grain/AGENTS.md`](https://github.com/nero-/grain/blob/main/AGENTS.md) |
 | Add or qualify a model recipe | [`nero-/alloys/AGENTS.md`](https://github.com/nero-/alloys/blob/main/AGENTS.md) |
 
@@ -68,8 +66,8 @@ Every PR description must stand on its own without the diff or conversation and 
   - Prefer `MXFP4` W4A16 (`UE8M0` g32 + per-row $2^e$ `bfloat→half` pre-scale), `PQA8` / `W8A8` INT8, lossless `BF12+CSR`, and lossless `NVFP4`/`MLX`/`GGUF`/`CSF`/`fractional_q4`/`qscale_weight` intake. Avoid simple FP8/MXFP8 GEMM (`20.81 TF`) and W4A4 MXFP4 (`17.43 TF`) on Apple10.
   - Recurrent state (`GDN` / `GDP` `S_t`) MUST remain FP32/BF16 (never 4-bit).
   - DUO / Cobalt steering sidecars support bit-exact `scale == 0.0` bypass and compose cleanly under orthogonal rotations.
-- **Do not benchmark rival engines** without following `research/weights-formats-engines/TEST-PLAN.md` once a model is qualified.
-- **Research is written to disk.** Persist hardware measurements, bring-up logs, and architectural analyses under `research/`.
+- **Do not benchmark rival engines** without a fixed, reproducible methodology once a model is qualified.
+- **Research lives outside git.** Keep local hardware measurements, bring-up logs, and architectural analyses under the gitignored `research/` directory.
 
 ## Build and verification gates
 

@@ -6,6 +6,10 @@ This product includes software derived from original-el8/astrolabe
 Apache License, Version 2.0.
 Original work Copyright NVIDIA Corporation & Affiliates and original-el8/astrolabe contributors.
 
+Bundled evaluation fixtures in `assets/` (`estonia_v1.zlib` and
+`lavd_ledger.csv.zlib`) are carried over from original-el8/astrolabe
+(Apache License 2.0) for the opt-in `estonia` and `lavd` evaluation suites.
+
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
 You may obtain a copy of the License at
