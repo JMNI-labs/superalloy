@@ -313,6 +313,17 @@ pub fn select_plan(
         decoders.len(),
         costs.fastest_delivery_ms_per_stream(decoders.len()),
     );
+    // Duration-invariant per-stream delivery scale: dividing by `est_ms` inside
+    // `useful_value_rate` yields `delivery_price / sigma_decode` per served stream regardless
+    // of whether a step emits 1 token (`Decode`) or a multi-token burst (`Speculative`),
+    // eliminating the speculative burst penalty while preserving fair multi-stream preference.
+    let delivery_scale = |est_ms: f64| -> f64 {
+        if sigma_decode > 0.0 && est_ms > 0.0 {
+            est_ms / sigma_decode
+        } else {
+            1.0
+        }
+    };
     let sigma_terminal = reference_interval_ms(
         terminal_reqs.len(),
         costs.fastest_snapshot_ms_per_stream(terminal_reqs.len()),
@@ -775,6 +786,7 @@ pub fn select_plan(
                     continue;
                 }
                 let b = (prog.contract.batch_capacity as usize).max(1);
+                let del_scale = delivery_scale(est_ms);
                 let mut unconstrained: Vec<(&RunnableRequestView, f64, f64)> = Vec::new();
                 let mut constrained_only: Vec<(&RunnableRequestView, f64, f64)> = Vec::new();
                 for &r in &decoders {
@@ -783,7 +795,7 @@ pub fn select_plan(
                     let svc = r.service.output_token_price(
                         policy.output_token_value,
                         policy.token_fairness,
-                    ) + r.service.delivery_price(policy.delivery_fairness);
+                    ) + r.service.delivery_price(policy.delivery_fairness) * del_scale;
                     let age_cont = policy.decode_age_price * sigma_decode * (age_ms + est_ms);
                     if r.constrained {
                         constrained_only.push((r, svc, age_cont));
@@ -924,6 +936,7 @@ pub fn select_plan(
                         (decoders.clone(), 1)
                     };
 
+                let del_scale = delivery_scale(est_ms);
                 let inputs: Vec<SpeculativeLaneInput> = spec_decoders
                     .iter()
                     .map(|r| {
@@ -945,6 +958,7 @@ pub fn select_plan(
                             delivery_and_age_value: r
                                 .service
                                 .delivery_price(policy.delivery_fairness)
+                                * del_scale
                                 + policy.decode_age_price * sigma_decode * (age_ms + est_ms),
                             profile: r.acceptance.clone(),
                         }
@@ -1028,6 +1042,7 @@ pub fn select_plan(
                     .filter(|r| !r.constrained)
                     .collect();
 
+                let del_scale = delivery_scale(est_ms);
                 // Compare best decode-only cohort vs best (1 prefiller + B-1 decoders) cohort.
                 // H4: store `eff_w` alongside score so Option A and Option B construct the exact
                 // decode widths they scored!
@@ -1053,7 +1068,7 @@ pub fn select_plan(
                                     policy.output_token_value,
                                     policy.token_fairness,
                                 )
-                                + r.service.delivery_price(policy.delivery_fairness);
+                                + r.service.delivery_price(policy.delivery_fairness) * del_scale;
                             let age_cont =
                                 policy.decode_age_price * sigma_decode * (age_ms + est_ms);
                             (r, eff_w, svc, age_cont)
@@ -1223,10 +1238,28 @@ pub fn select_plan(
     });
     let ordinary_winner = &candidates[0];
 
+    let unconstrained_decoder_count = decoders.iter().filter(|r| !r.constrained).count();
+
     // 4. Funded timing refresh (takes precedence over acceptance learning when full credit exists).
-    // Under Balanced with actively streaming decoders, never force a TimingRefresh on a huge
-    // Prefill bucket (> 100 ms) that would inject an ITL spike.
+    // - Under Balanced with actively streaming decoders, never force a TimingRefresh on a huge
+    //   Prefill bucket (> 100 ms) that would inject an ITL spike.
+    // - When concurrency >= 4 and a full-width Decode/Speculative program is available and Fresh,
+    //   defer stale low-batch programs (`lanes < max_fresh_decode_lanes`) until concurrency drops
+    //   so TimingRefresh never drains `inflight == 2` to probe undersized buckets.
     if ledgers.can_refresh_timing() {
+        let max_fresh_decode_lanes = candidates
+            .iter()
+            .filter(|c| {
+                c.freshness == EstimateFreshness::Fresh
+                    && !c.plan.constrained
+                    && matches!(c.plan.kind, ProgramKind::Decode | ProgramKind::Speculative)
+            })
+            .map(|c| c.plan.lanes.len())
+            .max()
+            .unwrap_or(0);
+        let defer_low_batch_refresh =
+            unconstrained_decoder_count >= 4 && max_fresh_decode_lanes >= 4;
+
         let mut stale_alts: Vec<&Candidate> = candidates
             .iter()
             .skip(1)
@@ -1240,6 +1273,10 @@ pub fn select_plan(
                                 | ProgramKind::ScoredPrefill
                         )
                         && c.plan.estimated_duration_ns > 100_000_000)
+                    && !(defer_low_batch_refresh
+                        && !c.plan.constrained
+                        && matches!(c.plan.kind, ProgramKind::Decode | ProgramKind::Speculative)
+                        && c.plan.lanes.len() < max_fresh_decode_lanes)
             })
             .collect();
         if !stale_alts.is_empty() {
@@ -1271,6 +1308,22 @@ pub fn select_plan(
             .collect();
         let is_wakeup_probe = !ord_width_map.is_empty() && ord_width_map.values().all(|&w| w <= 1);
 
+        // At C >= 8, prevent undersized speculative wakeup probes (`served < full_lanes`) from
+        // interrupting full-batch `decode_b8/b16` unless expected system throughput strictly
+        // exceeds full-batch decode throughput.
+        let full_decode_gate = if is_wakeup_probe
+            && unconstrained_decoder_count >= 8
+            && ordinary_winner.plan.kind == ProgramKind::Decode
+            && ordinary_winner.plan.lanes.len() >= 8
+            && ordinary_winner.plan.estimated_duration_ns > 0
+        {
+            let full_lanes = ordinary_winner.plan.lanes.len();
+            let full_ms = (ordinary_winner.plan.estimated_duration_ns as f64) / 1_000_000.0;
+            Some((full_lanes, (full_lanes as f64) / full_ms))
+        } else {
+            None
+        };
+
         let mut best_probe: Option<(ScheduledPlan, AcceptanceProbeScore)> = None;
 
         // 5a. Score existing measured speculative candidates beyond the ordinary winner.
@@ -1279,9 +1332,11 @@ pub fn select_plan(
                 continue;
             }
             let est_ms = (cand.plan.estimated_duration_ns as f64) / 1_000_000.0;
+            let del_scale = delivery_scale(est_ms);
             let mut offers_deeper = false;
             let mut min_added_weight = f64::INFINITY;
             let mut optimistic_val = 0.0;
+            let mut emp_total_toks = 0.0;
 
             for lane in &cand.plan.lanes {
                 let PlannedPhase::Decode { width } = lane.phase else {
@@ -1297,6 +1352,11 @@ pub fn select_plan(
                         min_added_weight = min_added_weight.min(r.acceptance.weight(d));
                     }
                 }
+                emp_total_toks += r.acceptance.expected_output(
+                    width,
+                    policy.adaptive_verification_alpha,
+                    r.remaining_output_budget.max(1),
+                );
                 let opt_toks = optimistic_expected_output(
                     &r.acceptance,
                     width,
@@ -1308,12 +1368,17 @@ pub fn select_plan(
                 optimistic_val += opt_toks
                     * r.service
                         .output_token_price(policy.output_token_value, policy.token_fairness)
-                    + r.service.delivery_price(policy.delivery_fairness)
+                    + r.service.delivery_price(policy.delivery_fairness) * del_scale
                     + policy.decode_age_price * sigma_decode * (age_ms + est_ms);
             }
 
             if !offers_deeper {
                 continue;
+            }
+            if let Some((full_lanes, decode_tps)) = full_decode_gate {
+                if cand.plan.lanes.len() < full_lanes && (emp_total_toks / est_ms) <= decode_tps {
+                    continue;
+                }
             }
             let opt_rate =
                 useful_value_rate(optimistic_val, 0.0, est_ms, total_active_age_coeff);
@@ -1339,7 +1404,8 @@ pub fn select_plan(
 
         // 5b. Width-1 wakeup probes (`#1241`): also evaluate measured speculative catalog shapes
         //     at optimistic probe widths so requests whose empirical mean dropped to 0 can wake up,
-        //     ranking candidates by optimistic `ValueRate` instead of picking min capacity.
+        //     ranking candidates by optimistic `ValueRate` instead of picking min capacity, and
+        //     selecting the highest-value / highest-acceptance decoders rather than slot order.
         if is_wakeup_probe {
             let eligible_decoders: Vec<&RunnableRequestView> = decoders
                 .iter()
@@ -1359,6 +1425,7 @@ pub fn select_plan(
                         continue;
                     }
                     let est_ms = (est_ns as f64) / 1_000_000.0;
+                    let del_scale = delivery_scale(est_ms);
                     let b = (prog.contract.batch_capacity as usize).max(1);
                     let w = (prog.contract.token_capacity as usize).max(1);
                     let contract_d = prog
@@ -1393,10 +1460,49 @@ pub fn select_plan(
                     if served == 0 {
                         continue;
                     }
+                    // Rank eligible decoders by highest empirical expected value & acceptance
+                    // (tie-breaking by optimistic expected output, then deterministic slot order)
+                    // rather than arbitrary `BTreeMap` slot iteration order.
+                    let mut ranked_decoders: Vec<(&RunnableRequestView, f64, f64, f64)> =
+                        eligible_decoders
+                            .iter()
+                            .map(|&r| {
+                                let target_w = max_w.min(r.remaining_output_budget.max(1));
+                                let emp_toks = r.acceptance.expected_output(
+                                    target_w,
+                                    policy.adaptive_verification_alpha,
+                                    r.remaining_output_budget.max(1),
+                                );
+                                let opt_toks = optimistic_expected_output(
+                                    &r.acceptance,
+                                    target_w,
+                                    policy.adaptive_verification_alpha,
+                                    r.remaining_output_budget.max(1),
+                                );
+                                let age_ms =
+                                    (now_ns.saturating_sub(r.service.last_published_ns) as f64)
+                                        / 1_000_000.0;
+                                let emp_val = emp_toks
+                                    * r.service.output_token_price(
+                                        policy.output_token_value,
+                                        policy.token_fairness,
+                                    )
+                                    + r.service.delivery_price(policy.delivery_fairness) * del_scale
+                                    + policy.decode_age_price * sigma_decode * (age_ms + est_ms);
+                                (r, emp_val, emp_toks, opt_toks)
+                            })
+                            .collect();
+                    ranked_decoders.sort_by(|a, b| {
+                        b.1.total_cmp(&a.1)
+                            .then_with(|| b.2.total_cmp(&a.2))
+                            .then_with(|| b.3.total_cmp(&a.3))
+                            .then_with(|| a.0.slot.cmp(&b.0.slot))
+                    });
+
                     let mut used_rows = served;
                     let mut widths = vec![1usize; served];
                     for i in 0..served {
-                        let r = eligible_decoders[i];
+                        let r = ranked_decoders[i].0;
                         let target_w = max_w.min(r.remaining_output_budget);
                         let extra = target_w.saturating_sub(1).min(p.saturating_sub(used_rows));
                         widths[i] += extra;
@@ -1405,9 +1511,10 @@ pub fn select_plan(
                     let mut offers_deeper = false;
                     let mut min_added_weight = f64::INFINITY;
                     let mut optimistic_val = 0.0;
+                    let mut emp_total_toks = 0.0;
                     let mut lanes = Vec::with_capacity(served);
                     for i in 0..served {
-                        let r = eligible_decoders[i];
+                        let r = ranked_decoders[i].0;
                         let width = widths[i];
                         if width > 1 {
                             offers_deeper = true;
@@ -1415,6 +1522,11 @@ pub fn select_plan(
                                 min_added_weight = min_added_weight.min(r.acceptance.weight(depth));
                             }
                         }
+                        emp_total_toks += r.acceptance.expected_output(
+                            width,
+                            policy.adaptive_verification_alpha,
+                            r.remaining_output_budget.max(1),
+                        );
                         let opt_toks = optimistic_expected_output(
                             &r.acceptance,
                             width,
@@ -1428,7 +1540,7 @@ pub fn select_plan(
                                 policy.output_token_value,
                                 policy.token_fairness,
                             )
-                            + r.service.delivery_price(policy.delivery_fairness)
+                            + r.service.delivery_price(policy.delivery_fairness) * del_scale
                             + policy.decode_age_price * sigma_decode * (age_ms + est_ms);
                         lanes.push(PlannedLane {
                             request_id: r.request_id,
@@ -1440,6 +1552,11 @@ pub fn select_plan(
                     }
                     if !offers_deeper {
                         continue;
+                    }
+                    if let Some((full_lanes, decode_tps)) = full_decode_gate {
+                        if served < full_lanes && (emp_total_toks / est_ms) <= decode_tps {
+                            continue;
+                        }
                     }
                     let opt_rate =
                         useful_value_rate(optimistic_val, 0.0, est_ms, total_active_age_coeff);
@@ -2349,5 +2466,633 @@ mod tests {
         assert!(plan.constrained);
         assert_eq!(plan.lanes.len(), 1);
         assert_eq!(plan.lanes[0].request_id, 2);
+    }
+
+    fn make_batched_prog(
+        idx: usize,
+        name: &str,
+        kind: ProgramKind,
+        batch: u64,
+        draft: Option<u32>,
+        verify: Option<u32>,
+    ) -> CatalogProgram {
+        let w = verify.unwrap_or(1) as u64;
+        let contract = GraphContract {
+            name: name.to_string(),
+            kind: kind as i32,
+            batch_capacity: batch,
+            token_capacity: w,
+            prefill_capacity: 0,
+            draft_tokens: draft,
+            verify_tokens: verify,
+            packed_token_capacity: batch * w,
+            state_rows_per_request: 1,
+            inputs: vec![],
+            state: vec![],
+            draft_cursor: None,
+            embedding_tables: vec![],
+            tuned_bindings: vec![],
+            arg_bindings: vec![],
+        };
+        let cost_key = GraphCostKey::from_contract(&contract);
+        CatalogProgram {
+            program_index: idx,
+            name: name.to_string(),
+            kind,
+            contract,
+            cost_key,
+        }
+    }
+
+    /// Build an `AcceptanceProfile` whose `expected_output(4, 1.0, 4)` equals `target_alpha`
+    /// (`1.0 <= target_alpha <= 4.0`) with high weight so means are clean and monotonic.
+    fn profile_with_expected_alpha(target_alpha: f64) -> AcceptanceProfile {
+        let drafts_sum = (target_alpha - 1.0).clamp(0.0, 3.0);
+        // Pick monotonic survivals s0 >= s1 >= s2 summing to drafts_sum:
+        // constant p = drafts_sum / 3.0 is always monotonic in [0, 1].
+        let p = (drafts_sum / 3.0).clamp(0.0, 1.0);
+        let mut pop = PopulationPrior::new();
+        for _ in 0..256 {
+            for d in 0..3 {
+                pop.observe(d, p);
+            }
+        }
+        let mut prof = AcceptanceProfile::from_population(&pop);
+        // Push per-request means directly to `p` with high weight.
+        for _ in 0..200 {
+            prof.observe_survival(&[p, p, p], &mut pop);
+        }
+        prof
+    }
+
+    #[test]
+    fn speculative_delivery_price_breakeven_matches_throughput_at_c1_and_c2() {
+        // 1. C=1: decode_b1 = 8.5 ms vs spec_b1_d3 = 15.4 ms (true break-even = 15.4 / 8.5 = 1.8118).
+        let decode_b1 = make_batched_prog(0, "decode_b1", ProgramKind::Decode, 1, None, None);
+        let spec_b1 =
+            make_batched_prog(1, "spec_b1_d3", ProgramKind::Speculative, 1, Some(3), Some(4));
+        let catalog_c1 = vec![decode_b1.clone(), spec_b1.clone()];
+        let mut costs_c1 = CostCatalog::new(DEFAULT_ESTIMATE_TTL_NS);
+        costs_c1.register(decode_b1.cost_key);
+        costs_c1.register(spec_b1.cost_key);
+        costs_c1.observe(decode_b1.cost_key, 8_500_000, 0, 1_000);
+        costs_c1.observe(spec_b1.cost_key, 15_400_000, 0, 1_000);
+        let ledgers = RefreshLedgers::new();
+
+        // Simulate steady-state speculative service history (x = 2.5/15.4, z = 1/15.4 -> high P_del!),
+        // which previously inflated Balanced break-even from 1.81 -> 2.15!
+        let make_steady_spec_req = |alpha: f64| {
+            let mut r = make_decoder(profile_with_expected_alpha(alpha));
+            for f in 1..=40u64 {
+                let t = f * 15_400_000;
+                r.service.record_interval(f, 15.4, 2.5, true, 100.0);
+                r.service.published_output(f, t, 100.0);
+            }
+            r
+        };
+        let now_c1 = 40 * 15_400_000;
+
+        // Binary-search exact Balanced break-even alpha at C=1.
+        let mut lo = 1.0f64;
+        let mut hi = 3.0f64;
+        for _ in 0..32 {
+            let mid = 0.5 * (lo + hi);
+            let plan = select_plan(
+                &catalog_c1,
+                &[make_steady_spec_req(mid)],
+                &costs_c1,
+                &ledgers,
+                &PolicyConfig::balanced(),
+                now_c1,
+                0,
+            )
+            .unwrap();
+            if plan.kind == ProgramKind::Speculative {
+                hi = mid;
+            } else {
+                lo = mid;
+            }
+        }
+        let breakeven_c1 = 0.5 * (lo + hi);
+        assert!(
+            (1.80..=1.88).contains(&breakeven_c1),
+            "C=1 Balanced break-even alpha must be near true throughput 1.81 (NOT 2.12!): got {breakeven_c1:.4}"
+        );
+
+        // Throughput mode must match exact 15.4 / 8.5 = 1.8118.
+        let mut tlo = 1.0f64;
+        let mut thi = 3.0f64;
+        for _ in 0..32 {
+            let mid = 0.5 * (tlo + thi);
+            let plan = select_plan(
+                &catalog_c1,
+                &[make_steady_spec_req(mid)],
+                &costs_c1,
+                &ledgers,
+                &PolicyConfig::throughput(),
+                now_c1,
+                0,
+            )
+            .unwrap();
+            if plan.kind == ProgramKind::Speculative {
+                thi = mid;
+            } else {
+                tlo = mid;
+            }
+        }
+        let breakeven_tp = 0.5 * (tlo + thi);
+        assert!(
+            (breakeven_tp - (15.4 / 8.5)).abs() < 0.01,
+            "Throughput break-even must equal 15.4/8.5=1.8118, got {breakeven_tp:.4}"
+        );
+
+        // 2. C=2: decode_b2 = 10.0 ms vs spec_b2_d3 = 20.0 ms (true break-even = 2.00, previously 2.42!).
+        let decode_b2 = make_batched_prog(0, "decode_b2", ProgramKind::Decode, 2, None, None);
+        let spec_b2 =
+            make_batched_prog(1, "spec_b2_d3", ProgramKind::Speculative, 2, Some(3), Some(4));
+        let catalog_c2 = vec![decode_b2.clone(), spec_b2.clone()];
+        let mut costs_c2 = CostCatalog::new(DEFAULT_ESTIMATE_TTL_NS);
+        costs_c2.register(decode_b2.cost_key);
+        costs_c2.register(spec_b2.cost_key);
+        costs_c2.observe(decode_b2.cost_key, 10_000_000, 0, 1_000);
+        costs_c2.observe(spec_b2.cost_key, 20_000_000, 0, 1_000);
+
+        let make_c2_reqs = |alpha: f64| -> Vec<RunnableRequestView> {
+            (0..2)
+                .map(|i| {
+                    let mut r = make_decoder(profile_with_expected_alpha(alpha));
+                    r.index = i;
+                    r.request_id = (i + 1) as u64;
+                    r.slot = i + 1;
+                    for f in 1..=40u64 {
+                        let t = f * 20_000_000;
+                        r.service.record_interval(f, 20.0, 2.5, true, 100.0);
+                        r.service.published_output(f, t, 100.0);
+                    }
+                    r
+                })
+                .collect()
+        };
+        let now_c2 = 40 * 20_000_000;
+        let plan_c2_above = select_plan(
+            &catalog_c2,
+            &make_c2_reqs(2.10),
+            &costs_c2,
+            &ledgers,
+            &PolicyConfig::balanced(),
+            now_c2,
+            0,
+        )
+        .unwrap();
+        assert_eq!(
+            plan_c2_above.kind,
+            ProgramKind::Speculative,
+            "C=2 alpha=2.10 must stay on spec_b2_d3 (not evicted up to 2.40!)"
+        );
+        let plan_c2_below = select_plan(
+            &catalog_c2,
+            &make_c2_reqs(1.95),
+            &costs_c2,
+            &ledgers,
+            &PolicyConfig::balanced(),
+            now_c2,
+            0,
+        )
+        .unwrap();
+        assert_eq!(plan_c2_below.kind, ProgramKind::Decode);
+
+        // 3. Anti-thrash regression check: at C=2 with decode_b2 (9.8 ms, 2 lanes) vs spec_b1 (15.4 ms, 1 lane)
+        //    and alpha = 2.8 (182 tok/s < 204 tok/s), decode_b2 must STILL win even if req 1 missed a step!
+        let catalog_thrash = vec![decode_b2.clone(), spec_b1.clone()];
+        let mut costs_thrash = CostCatalog::new(DEFAULT_ESTIMATE_TTL_NS);
+        costs_thrash.register(decode_b2.cost_key);
+        costs_thrash.register(spec_b1.cost_key);
+        costs_thrash.observe(decode_b2.cost_key, 9_800_000, 0, 1_000);
+        costs_thrash.observe(spec_b1.cost_key, 15_400_000, 0, 1_000);
+
+        let mut r0 = make_decoder(profile_with_expected_alpha(2.8));
+        r0.index = 0;
+        r0.request_id = 1;
+        r0.slot = 1;
+        let mut r1 = make_decoder(profile_with_expected_alpha(2.8));
+        r1.index = 1;
+        r1.request_id = 2;
+        r1.slot = 2;
+        for f in 1..=10u64 {
+            r0.service.record_interval(f, 9.8, 1.0, true, 100.0);
+            r0.service.published_output(f, f * 9_800_000, 100.0);
+            r1.service.record_interval(f, 9.8, 1.0, true, 100.0);
+            r1.service.published_output(f, f * 9_800_000, 100.0);
+        }
+        // r1 misses one 15.4 ms step while r0 gets served -> r1 has elevated P_del & age.
+        r0.service.record_interval(11, 15.4, 2.8, true, 100.0);
+        r0.service.published_output(11, 120_000_000, 100.0);
+        r1.service.record_interval(11, 15.4, 0.0, true, 100.0);
+        let plan_no_thrash = select_plan(
+            &catalog_thrash,
+            &[r0, r1],
+            &costs_thrash,
+            &ledgers,
+            &PolicyConfig::balanced(),
+            120_000_000,
+            0,
+        )
+        .unwrap();
+        assert_eq!(
+            plan_no_thrash.kind,
+            ProgramKind::Decode,
+            "decode_b2 must beat undersized spec_b1 at C=2 (no ITL ping-pong thrash)"
+        );
+        assert_eq!(plan_no_thrash.lanes.len(), 2);
+    }
+
+    #[test]
+    fn timing_refresh_defers_stale_low_batch_programs_at_c4_c8_c16_preserving_inflight2() {
+        let decode_b1 = make_batched_prog(0, "decode_b1", ProgramKind::Decode, 1, None, None);
+        let decode_b2 = make_batched_prog(1, "decode_b2", ProgramKind::Decode, 2, None, None);
+        let decode_b4 = make_batched_prog(2, "decode_b4", ProgramKind::Decode, 4, None, None);
+        let decode_b8 = make_batched_prog(3, "decode_b8", ProgramKind::Decode, 8, None, None);
+        let decode_b16 = make_batched_prog(4, "decode_b16", ProgramKind::Decode, 16, None, None);
+        let spec_b1 =
+            make_batched_prog(5, "spec_b1_d3", ProgramKind::Speculative, 1, Some(3), Some(4));
+        let spec_b2 =
+            make_batched_prog(6, "spec_b2_d3", ProgramKind::Speculative, 2, Some(3), Some(4));
+        let spec_b4 =
+            make_batched_prog(7, "spec_b4_d3", ProgramKind::Speculative, 4, Some(3), Some(4));
+        let catalog = vec![
+            decode_b1.clone(),
+            decode_b2.clone(),
+            decode_b4.clone(),
+            decode_b8.clone(),
+            decode_b16.clone(),
+            spec_b1.clone(),
+            spec_b2.clone(),
+            spec_b4.clone(),
+        ];
+
+        let mut costs = CostCatalog::new(DEFAULT_ESTIMATE_TTL_NS);
+        for p in &catalog {
+            costs.register(p.cost_key);
+        }
+        // Initial measurements at t = 1_000 ns.
+        costs.observe(decode_b1.cost_key, 8_500_000, 0, 1_000);
+        costs.observe(decode_b2.cost_key, 9_800_000, 0, 1_000);
+        costs.observe(decode_b4.cost_key, 12_800_000, 0, 1_000);
+        costs.observe(decode_b8.cost_key, 20_700_000, 0, 1_000);
+        costs.observe(decode_b16.cost_key, 28_000_000, 0, 1_000);
+        costs.observe(spec_b1.cost_key, 15_400_000, 0, 1_000);
+        costs.observe(spec_b2.cost_key, 19_600_000, 0, 1_000);
+        costs.observe(spec_b4.cost_key, 30_100_000, 0, 1_000);
+
+        // Advance past TTL (40 s): only decode_b8 & decode_b16 are Fresh; all low-batch are Stale!
+        let t_late = DEFAULT_ESTIMATE_TTL_NS + 10_000_000_000;
+        costs.observe(decode_b8.cost_key, 20_700_000, 0, t_late);
+        costs.observe(decode_b16.cost_key, 28_000_000, 0, t_late);
+
+        let mut ledgers = RefreshLedgers::new();
+        ledgers.record_ordinary(3_000_000_000, 3_000_000_000);
+        assert!(ledgers.can_refresh_timing());
+
+        let make_n_decoders = |n: usize| -> Vec<RunnableRequestView> {
+            (0..n)
+                .map(|i| {
+                    let mut r = make_decoder(profile_with_expected_alpha(1.8));
+                    r.index = i;
+                    r.request_id = (i + 1) as u64;
+                    r.slot = i + 1;
+                    r
+                })
+                .collect()
+        };
+
+        // 1. C=8 with inflight=1: MUST NOT drain pipeline to refresh stale decode_b1/b2/b4 or spec_b1/b2/b4!
+        let p_c8 = select_plan(
+            &catalog,
+            &make_n_decoders(8),
+            &costs,
+            &ledgers,
+            &PolicyConfig::balanced(),
+            t_late + 1_000,
+            1, // pipelined inflight == 2!
+        )
+        .expect("C=8 must stay pipelined on decode_b8 without draining for stale low-batch refresh");
+        assert_eq!(p_c8.reason, SelectionReason::Ordinary);
+        assert_eq!(p_c8.program_name, "decode_b8");
+
+        // 2. C=16 with inflight=1: MUST stay pipelined on decode_b16!
+        let p_c16 = select_plan(
+            &catalog,
+            &make_n_decoders(16),
+            &costs,
+            &ledgers,
+            &PolicyConfig::balanced(),
+            t_late + 1_000,
+            1,
+        )
+        .expect("C=16 must stay pipelined on decode_b16 without draining for stale low-batch refresh");
+        assert_eq!(p_c16.reason, SelectionReason::Ordinary);
+        assert_eq!(p_c16.program_name, "decode_b16");
+
+        // 3. C=4 with decode_b4 & spec_b4 Fresh and b1/b2 Stale: defers b1/b2 and stays pipelined!
+        costs.observe(decode_b4.cost_key, 12_800_000, 0, t_late);
+        costs.observe(spec_b4.cost_key, 30_100_000, 0, t_late);
+        let p_c4_fresh = select_plan(
+            &catalog,
+            &make_n_decoders(4),
+            &costs,
+            &ledgers,
+            &PolicyConfig::balanced(),
+            t_late + 1_000,
+            1,
+        )
+        .expect("C=4 must defer stale b1/b2 refresh while decode_b4 is fresh");
+        assert_eq!(p_c4_fresh.reason, SelectionReason::Ordinary);
+        assert_eq!(p_c4_fresh.program_name, "decode_b4");
+
+        // 4. When concurrency drops to C=2 (inflight=0): stale b2 programs refresh normally!
+        let p_c2_refresh = select_plan(
+            &catalog,
+            &make_n_decoders(2),
+            &costs,
+            &ledgers,
+            &PolicyConfig::balanced(),
+            t_late + 1_000,
+            0,
+        )
+        .unwrap();
+        assert_eq!(p_c2_refresh.reason, SelectionReason::TimingRefresh);
+    }
+
+    #[test]
+    fn c8_c16_wakeup_probe_blocks_undersized_spec_b4_and_ranks_top_acceptance_decoders() {
+        let decode_b8 = make_batched_prog(0, "decode_b8", ProgramKind::Decode, 8, None, None);
+        let decode_b16 = make_batched_prog(1, "decode_b16", ProgramKind::Decode, 16, None, None);
+        let spec_b4 =
+            make_batched_prog(2, "spec_b4_d3", ProgramKind::Speculative, 4, Some(3), Some(4));
+        let catalog = vec![decode_b8.clone(), decode_b16.clone(), spec_b4.clone()];
+
+        let mut costs = CostCatalog::new(DEFAULT_ESTIMATE_TTL_NS);
+        for p in &catalog {
+            costs.register(p.cost_key);
+        }
+        costs.observe(decode_b8.cost_key, 20_700_000, 0, 1_000);
+        costs.observe(decode_b16.cost_key, 28_000_000, 0, 1_000);
+        costs.observe(spec_b4.cost_key, 30_100_000, 0, 1_000);
+
+        // Full acceptance credit (no stale timing refresh).
+        let mut ledgers = RefreshLedgers::new();
+        ledgers.record_ordinary(400_000_000, 400_000_000);
+        assert!(ledgers.can_probe_acceptance());
+        assert!(!ledgers.can_refresh_timing());
+
+        // 1. C=8 with moderate/low empirical acceptance (alpha ~ 2.0) and heavily aged weights
+        //    so optimistic UCB saturates toward 4.0:
+        //    spec_b4 empirical tps = 4*2.0/30.1 = 0.266 <= decode_b8 8/20.7 = 0.386 -> MUST NOT probe!
+        let c8_moderate: Vec<RunnableRequestView> = (0..8)
+            .map(|i| {
+                let mut prof = profile_with_expected_alpha(2.0);
+                prof.age(256); // heavy aging makes UCB saturate to ~4.0!
+                let mut r = make_decoder(prof);
+                r.index = i;
+                r.request_id = (i + 1) as u64;
+                r.slot = i + 1;
+                r
+            })
+            .collect();
+        let p_c8 = select_plan(
+            &catalog,
+            &c8_moderate,
+            &costs,
+            &ledgers,
+            &PolicyConfig::balanced(),
+            2_000,
+            1, // pipelined inflight == 2!
+        )
+        .expect("C=8 decode_b8 must stay pipelined and block undersized spec_b4 wakeup probe");
+        assert_eq!(p_c8.reason, SelectionReason::Ordinary);
+        assert_eq!(p_c8.program_name, "decode_b8");
+
+        // 2. C=16 even with near-perfect alpha = 3.9:
+        //    spec_b4 max tps = 4*3.9/30.1 = 0.518 <= decode_b16 16/28.0 = 0.571 -> MUST NOT probe!
+        let c16_high: Vec<RunnableRequestView> = (0..16)
+            .map(|i| {
+                let mut prof = profile_with_expected_alpha(3.9);
+                prof.age(256);
+                let mut r = make_decoder(prof);
+                r.index = i;
+                r.request_id = (i + 1) as u64;
+                r.slot = i + 1;
+                r
+            })
+            .collect();
+        let p_c16 = select_plan(
+            &catalog,
+            &c16_high,
+            &costs,
+            &ledgers,
+            &PolicyConfig::balanced(),
+            2_000,
+            1,
+        )
+        .expect("C=16 decode_b16 must never be interrupted by undersized spec_b4 wakeup probe");
+        assert_eq!(p_c16.reason, SelectionReason::Ordinary);
+        assert_eq!(p_c16.program_name, "decode_b16");
+
+        // 3. Highest-acceptance decoder selection in 5b wakeup probe:
+        //    8 decoders where slots 1..=4 have poor acceptance (alpha=1.05) while slots 5..=8
+        //    have strong acceptance (alpha=3.20, 4*3.20/30.1 = 0.425 > 8/20.7 = 0.386),
+        //    and all 8 have steady decode_b8 service history so decode_b8 wins Ordinary on
+        //    delivery fairness (8*P_del vs 4*P_del), triggering 5b wakeup probe!
+        let mut c8_mixed: Vec<RunnableRequestView> = (0..8)
+            .map(|i| {
+                let alpha = if i < 4 { 1.05 } else { 3.20 };
+                let mut prof = profile_with_expected_alpha(alpha);
+                prof.age(192);
+                let mut r = make_decoder(prof);
+                r.index = i;
+                r.request_id = (i + 1) as u64;
+                r.slot = i + 1;
+                for f in 1..=30u64 {
+                    r.service.record_interval(f, 20.7, 1.0, true, 100.0);
+                    r.service.published_output(f, f * 20_700_000, 100.0);
+                }
+                r
+            })
+            .collect();
+        // Ensure decode_b8 wins Ordinary while spec_b4's top-4 empirical tps (0.425) > decode_b8 (0.386).
+        let now_mixed = 30 * 20_700_000;
+        let ord_plan = select_plan(
+            &catalog,
+            &c8_mixed,
+            &costs,
+            &RefreshLedgers::new(),
+            &PolicyConfig::balanced(),
+            now_mixed,
+            0,
+        )
+        .unwrap();
+        assert_eq!(ord_plan.program_name, "decode_b8");
+
+        let probe_plan = select_plan(
+            &catalog,
+            &c8_mixed,
+            &costs,
+            &ledgers,
+            &PolicyConfig::balanced(),
+            now_mixed,
+            0,
+        )
+        .unwrap();
+        assert_eq!(probe_plan.reason, SelectionReason::AcceptanceLearning);
+        assert_eq!(probe_plan.program_name, "spec_b4_d3");
+        let mut chosen_slots: Vec<usize> = probe_plan.lanes.iter().map(|l| l.slot).collect();
+        chosen_slots.sort_unstable();
+        assert_eq!(
+            chosen_slots,
+            vec![5, 6, 7, 8],
+            "wakeup probe must select highest-acceptance slots [5,6,7,8], not arbitrary BTreeMap order [1,2,3,4]"
+        );
+
+        // Prevent unused_mut warning while keeping the fixture explicit.
+        c8_mixed.clear();
+    }
+
+    #[test]
+    fn prefill_1024_selected_smoothly_under_balanced_200ms_itl_guard() {
+        let decode_b8 = make_batched_prog(0, "decode_b8", ProgramKind::Decode, 8, None, None);
+        let catalog = vec![
+            decode_b8.clone(),
+            make_prefill_prog(1, "prefill_128", ProgramKind::Prefill, 128),
+            make_prefill_prog(2, "prefill_512", ProgramKind::Prefill, 512),
+            make_prefill_prog(3, "prefill_1024", ProgramKind::Prefill, 1024),
+            make_prefill_prog(4, "prefill_2048", ProgramKind::Prefill, 2048),
+            make_prefill_prog(5, "prefill_4096", ProgramKind::Prefill, 4096),
+            make_prefill_prog(6, "terminal_512", ProgramKind::TerminalPrefill, 512),
+            make_prefill_prog(7, "terminal_1024", ProgramKind::TerminalPrefill, 1024),
+            make_prefill_prog(8, "terminal_2048", ProgramKind::TerminalPrefill, 2048),
+        ];
+        let mut costs = CostCatalog::new(DEFAULT_ESTIMATE_TTL_NS);
+        for p in &catalog {
+            costs.register(p.cost_key);
+        }
+        // prefill_1024 = 165 ms (<= 200 ms, 6.21 tok/ms) beats prefill_512 = 90 ms (5.69 tok/ms),
+        // while prefill_2048 = 360 ms (> 200 ms) is guarded out under Balanced with active decoders.
+        costs.observe(catalog[0].cost_key, 20_000_000, 0, 1_000);
+        costs.observe(catalog[1].cost_key, 25_000_000, 0, 1_000);
+        costs.observe(catalog[2].cost_key, 90_000_000, 0, 1_000);
+        costs.observe(catalog[3].cost_key, 165_000_000, 0, 1_000);
+        costs.observe(catalog[4].cost_key, 360_000_000, 0, 1_000);
+        costs.observe(catalog[5].cost_key, 740_000_000, 0, 1_000);
+        costs.observe(catalog[6].cost_key, 95_000_000, 0, 1_000);
+        costs.observe(catalog[7].cost_key, 170_000_000, 0, 1_000);
+        costs.observe(catalog[8].cost_key, 365_000_000, 0, 1_000);
+
+        let ledgers = RefreshLedgers::new();
+        let pop = PopulationPrior::new();
+        let make_reqs = |rem_prompt: usize| -> Vec<RunnableRequestView> {
+            let mut reqs: Vec<RunnableRequestView> = (0..4)
+                .map(|i| {
+                    let mut d = make_decoder(AcceptanceProfile::from_population(&pop));
+                    d.index = i;
+                    d.request_id = (i + 1) as u64;
+                    d.slot = i + 1;
+                    d.service.record_interval(1, 20.0, 1.0, true, 100.0);
+                    d
+                })
+                .collect();
+            reqs.push(RunnableRequestView {
+                index: 4,
+                request_id: 100,
+                slot: 5,
+                generation: 100,
+                needs_init: false,
+                needs_restore: false,
+                needs_resume: false,
+                needs_terminal_snapshot: false,
+                terminal_since_ns: 0,
+                consumed_tokens: 0,
+                remaining_prompt_tokens: rem_prompt,
+                next_checkpoint_target: None,
+                remaining_output_budget: 64,
+                constrained: false,
+                has_host_stops: false,
+                has_host_pending_tokens: false,
+                service: RequestServiceState::new(0),
+                acceptance: AcceptanceProfile::from_population(&pop),
+            });
+            reqs
+        };
+
+        // 1. 3000-token prompt under Balanced with active decoders -> smoothly picks prefill_1024!
+        let plan_3k = select_plan(
+            &catalog,
+            &make_reqs(3000),
+            &costs,
+            &ledgers,
+            &PolicyConfig::balanced(),
+            2_000,
+            0,
+        )
+        .unwrap();
+        assert_eq!(plan_3k.kind, ProgramKind::Prefill);
+        assert_eq!(plan_3k.program_name, "prefill_1024");
+        assert_eq!(
+            plan_3k.lanes[0].phase,
+            PlannedPhase::Prefill {
+                tokens: 1024,
+                terminal: false
+            }
+        );
+
+        // 2. 1500-token prompt -> skips terminal_2048 (365 ms > 200 ms), picks prefill_1024!
+        let plan_1500 = select_plan(
+            &catalog,
+            &make_reqs(1500),
+            &costs,
+            &ledgers,
+            &PolicyConfig::balanced(),
+            2_000,
+            0,
+        )
+        .unwrap();
+        assert_eq!(plan_1500.kind, ProgramKind::Prefill);
+        assert_eq!(plan_1500.program_name, "prefill_1024");
+
+        // 3. 1000-token prompt -> terminal_1024 (170 ms <= 200 ms, 5.88 tok/ms > 5.69 tok/ms) runs in one shot!
+        let plan_1000 = select_plan(
+            &catalog,
+            &make_reqs(1000),
+            &costs,
+            &ledgers,
+            &PolicyConfig::balanced(),
+            2_000,
+            0,
+        )
+        .unwrap();
+        assert_eq!(plan_1000.kind, ProgramKind::TerminalPrefill);
+        assert_eq!(plan_1000.program_name, "terminal_1024");
+        assert_eq!(
+            plan_1000.lanes[0].phase,
+            PlannedPhase::Prefill {
+                tokens: 1000,
+                terminal: true
+            }
+        );
+
+        // 4. If prefill_1024 exceeds 200 ms (e.g. 220 ms), guard falls back cleanly to prefill_512!
+        let mut slow_costs = costs.clone();
+        slow_costs.observe(catalog[3].cost_key, 220_000_000, 0, 2_000);
+        let plan_slow = select_plan(
+            &catalog,
+            &make_reqs(3000),
+            &slow_costs,
+            &ledgers,
+            &PolicyConfig::balanced(),
+            3_000,
+            0,
+        )
+        .unwrap();
+        assert_eq!(plan_slow.kind, ProgramKind::Prefill);
+        assert_eq!(plan_slow.program_name, "prefill_512");
     }
 }
