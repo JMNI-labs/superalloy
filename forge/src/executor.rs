@@ -341,6 +341,7 @@ struct InflightFrame {
     submitted_at: Instant,
     was_isolated: bool,
     was_constrained: bool,
+    was_exclusive: bool,
 }
 
 /// Staged host-to-GPU copy queued into a frame's command buffer so 2-frame pipelining
@@ -386,6 +387,10 @@ pub struct ProgramExecutor {
     /// High-water mark of in-flight depth observed during any constrained submission
     /// (must NEVER exceed `1`; exported as `superalloy_constrained_max_inflight`).
     constrained_max_inflight: Arc<AtomicU64>,
+    /// High-water mark of in-flight depth observed across all submissions (`1` or `2`).
+    max_inflight_observed: Arc<AtomicU64>,
+    /// Count of frames submitted while another frame was already in flight (`inflight == 2`).
+    pipelined_frames_total: Arc<AtomicU64>,
     last_program_kind: Option<ProgramKind>,
 }
 
@@ -510,8 +515,21 @@ impl ProgramExecutor {
             poison,
             async_err_ctx,
             constrained_max_inflight,
+            max_inflight_observed: Arc::new(AtomicU64::new(0)),
+            pipelined_frames_total: Arc::new(AtomicU64::new(0)),
             last_program_kind: None,
         })
+    }
+
+    /// Attach shared atomic pipelining counters (exported to Prometheus `/metrics`).
+    pub fn with_pipelining_metrics(
+        mut self,
+        max_inflight_observed: Arc<AtomicU64>,
+        pipelined_frames_total: Arc<AtomicU64>,
+    ) -> Self {
+        self.max_inflight_observed = max_inflight_observed;
+        self.pipelined_frames_total = pipelined_frames_total;
+        self
     }
 
     pub fn model(&self) -> &NativeModel {
@@ -553,6 +571,14 @@ impl ProgramExecutor {
 
     pub fn constrained_max_inflight_observed(&self) -> u64 {
         self.constrained_max_inflight.load(Ordering::Acquire)
+    }
+
+    pub fn max_inflight_observed(&self) -> u64 {
+        self.max_inflight_observed.load(Ordering::Acquire)
+    }
+
+    pub fn pipelined_frames_total(&self) -> u64 {
+        self.pipelined_frames_total.load(Ordering::Acquire)
     }
 
     fn check_not_poisoned(&self) -> Result<(), ForgeError> {
@@ -669,17 +695,30 @@ impl ProgramExecutor {
 
         let max_inflight = ctx.max_inflight();
         let was_constrained = ctx.has_active_grammar || ctx.has_host_stops;
+        // `is_phase_transition` requires draining *prior* frames of a different kind, but once the
+        // pipeline is empty this frame itself is pipelineable for subsequent frames of the same kind
+        // unless its own intrinsic properties require exclusive execution (`was_exclusive`).
+        let mut intrinsic_ctx = ctx;
+        intrinsic_ctx.is_phase_transition = false;
+        let was_exclusive = intrinsic_ctx.max_inflight() == 1;
 
         // Enforce strict pipelining rules:
-        // - If requires_empty_window (max_inflight == 1) OR an in-flight frame is constrained,
-        //   caller MUST drain outstanding frames first so constrained max_inflight NEVER exceeds 1.
-        if (max_inflight == 1 || self.inflight.iter().any(|f| f.was_constrained))
+        // - If requires_empty_window (max_inflight == 1) OR an in-flight frame is constrained or
+        //   exclusive (`was_exclusive`), caller MUST drain outstanding frames first so neither
+        //   constrained nor exclusive/probe frames ever overlap a second frame.
+        if (max_inflight == 1
+            || self
+                .inflight
+                .iter()
+                .any(|f| f.was_constrained || f.was_exclusive))
             && !self.inflight.is_empty()
         {
             return Err(ForgeError::Contract(format!(
-                "pipelining violation: program kind {kind:?} (grammar={}, stops={}) requires empty window, but {} frames are in flight",
+                "pipelining violation: program kind {kind:?} (grammar={}, stops={}, host_pending={}, cost_unknown_or_stale={}) requires empty window, but {} frames are in flight",
                 ctx.has_active_grammar,
                 ctx.has_host_stops,
+                ctx.has_host_pending_tokens,
+                ctx.cost_unknown_or_stale,
                 self.inflight.len()
             )));
         }
@@ -836,10 +875,17 @@ impl ProgramExecutor {
             submitted_at: Instant::now(),
             was_isolated,
             was_constrained,
+            was_exclusive,
         });
 
+        let depth = self.inflight.len() as u64;
+        self.max_inflight_observed
+            .fetch_max(depth, Ordering::AcqRel);
+        if depth >= 2 {
+            self.pipelined_frames_total
+                .fetch_add(1, Ordering::Relaxed);
+        }
         if was_constrained {
-            let depth = self.inflight.len() as u64;
             debug_assert!(depth <= 1, "constrained inflight depth exceeded 1");
             self.constrained_max_inflight
                 .fetch_max(depth, Ordering::AcqRel);

@@ -87,12 +87,36 @@ pub struct PendingUmaSnapshot {
     pub full_pages: Vec<PageId>,
 }
 
-/// Read-only snapshot of an active resident request used by host-to-GPU input staging.
+/// Zero-copy borrowed staging view of an active resident request fetched in O(log C) by slot.
+#[derive(Debug, Clone, Copy)]
+pub struct ActiveRequestStageRef<'a> {
+    pub prompt_tokens: &'a [u32],
+    pub consumed_tokens: usize,
+    pub generated_len: usize,
+    pub last_token: Option<u32>,
+    /// Total decode token width currently in-flight on GPU for this request generation.
+    pub inflight_decode_tokens: usize,
+    pub pinned_pages: &'a [u32],
+    pub owned_pages: &'a [PageId],
+    pub max_output_tokens: usize,
+    pub temperature: f32,
+    pub top_p: f32,
+    pub top_k: u32,
+    pub seed: u64,
+    /// Pre-resolved per-request core parameter values indexed by `CoreParameterSpec.parameter_index`.
+    pub core_parameters: &'a [f32],
+}
+
+/// Read-only owned snapshot of an active resident request used by host-to-GPU input staging & tests.
 #[derive(Debug, Clone)]
 pub struct ActiveRequestStageView {
     pub prompt_tokens: Vec<u32>,
     pub consumed_tokens: usize,
     pub generated_tokens: Vec<u32>,
+    /// Total decode token width currently in-flight on GPU for this request generation
+    /// (used to project deterministic `+1` position / `consumed_tokens` across pipelined `Decode` frames
+    /// and cap `SpeculativePrefixLimit`).
+    pub inflight_decode_tokens: usize,
     pub physical_pages: Vec<u32>,
     pub max_output_tokens: usize,
     pub temperature: f32,
@@ -135,6 +159,7 @@ struct ResidentRequest {
     seed: u64,
     sampling: Option<ResolvedSamplingRequest>,
     core_parameters: Vec<(String, f32)>,
+    core_parameters_staged: Vec<f32>,
     cache_salt: Option<String>,
     skip_prefix_cache_write: bool,
     consumed_tokens: usize,
@@ -150,6 +175,9 @@ struct ResidentRequest {
     preempting: bool,
     terminal_since_ns: u64,
     pinned_checkpoint: Option<CheckpointId>,
+    /// Cached physical page IDs for `pinned_checkpoint` (updated only on admit & checkpoint publish;
+    /// eliminates per-step `prefix_tree.full_page_chain()` Vec allocations!).
+    pinned_pages: Vec<u32>,
     owned_pages: Vec<PageId>,
     service: RequestServiceState,
     acceptance: AcceptanceProfile,
@@ -161,6 +189,9 @@ struct ResidentRequest {
 struct WaitingRequest {
     req: SchedulerRequest,
     waiting_ticket: Option<TicketId>,
+    /// Cached prefix history (computed once lazily when `prefix_cache_enabled == true`,
+    /// avoiding repeated BLAKE2b hashing on every `try_admit_waiting()` tick).
+    prefix_history: Option<PrefixHistory>,
 }
 
 #[derive(Debug, Clone)]
@@ -594,6 +625,7 @@ impl UsefulWorkScheduler {
         self.waiting.push_back(WaitingRequest {
             req,
             waiting_ticket: None,
+            prefix_history: None,
         });
         Ok(())
     }
@@ -771,11 +803,6 @@ impl UsefulWorkScheduler {
             }
 
             let prompt_len = self.waiting[idx].req.prompt_tokens.len();
-            let history = self.prefix_history_for_salt(
-                &self.waiting[idx].req.prompt_tokens,
-                &self.waiting[idx].req.core_parameters,
-                self.waiting[idx].req.cache_salt.as_deref(),
-            );
             let max_lookup = if self.has_program_kind(ProgramKind::Resume) {
                 prompt_len
             } else {
@@ -784,8 +811,19 @@ impl UsefulWorkScheduler {
 
             // 1. Check UMA GPU prefix checkpoint tree first (capped to `prompt_len - 1` when no
             //    `Resume` program exists so `TerminalPrefill` always populates hidden state).
+            //    Lazily hash & cache `PrefixHistory` ONCE per waiting request only when prefix
+            //    caching is enabled (prevents BLAKE2b re-hashing storm for queued waiters!).
             let gpu_match = if self.prefix_cache_enabled && max_lookup > 0 {
-                self.prefix_tree.lookup_up_to(&history, max_lookup)
+                if self.waiting[idx].prefix_history.is_none() {
+                    let hist = self.prefix_history_for_salt(
+                        &self.waiting[idx].req.prompt_tokens,
+                        &self.waiting[idx].req.core_parameters,
+                        self.waiting[idx].req.cache_salt.as_deref(),
+                    );
+                    self.waiting[idx].prefix_history = Some(hist);
+                }
+                let history = self.waiting[idx].prefix_history.as_ref().expect("cached");
+                self.prefix_tree.lookup_up_to(history, max_lookup)
             } else {
                 None
             };
@@ -797,23 +835,39 @@ impl UsefulWorkScheduler {
             // 2. If `temper` NVMe store has a deeper prefix that passes WaitBudgetPolicy,
             //    attach/create a coalesced RestoreTicket instead of recomputing!
             if self.prefix_cache_enabled && max_lookup > 0 {
-                if let Some(store) = self.host_store.as_mut() {
-                    if let Some(hit) = store.lookup(&history, resident_consumed) {
-                        if (hit.consumed_tokens as usize) <= max_lookup {
-                            let replaced = hit.consumed_tokens.saturating_sub(resident_consumed);
-                            if self.wait_budget.evaluate(hit.transfer_bytes, replaced).allowed {
-                                if let Some(tid) = self.initiate_temper_restore(
-                                    self.waiting[idx].req.id,
-                                    &history,
-                                    &hit,
-                                    gpu_match.as_ref().map(|m| m.id),
-                                )? {
-                                    self.waiting[idx].waiting_ticket = Some(tid);
-                                    idx += 1;
-                                    continue;
-                                }
-                            }
-                        }
+                let host_hit = if let (Some(store), Some(history)) = (
+                    self.host_store.as_mut(),
+                    self.waiting[idx].prefix_history.as_ref(),
+                ) {
+                    store.lookup(history, resident_consumed).filter(|hit| {
+                        (hit.consumed_tokens as usize) <= max_lookup
+                            && self
+                                .wait_budget
+                                .evaluate(
+                                    hit.transfer_bytes,
+                                    hit.consumed_tokens.saturating_sub(resident_consumed),
+                                )
+                                .allowed
+                    })
+                } else {
+                    None
+                };
+                if let Some(hit) = host_hit {
+                    let req_id = self.waiting[idx].req.id;
+                    let history = self
+                        .waiting[idx]
+                        .prefix_history
+                        .clone()
+                        .expect("cached prefix history");
+                    if let Some(tid) = self.initiate_temper_restore(
+                        req_id,
+                        &history,
+                        &hit,
+                        gpu_match.as_ref().map(|m| m.id),
+                    )? {
+                        self.waiting[idx].waiting_ticket = Some(tid);
+                        idx += 1;
+                        continue;
                     }
                 }
             }
@@ -849,6 +903,7 @@ impl UsefulWorkScheduler {
             };
 
             let mut pinned_cp = None;
+            let mut pinned_pages_cache = Vec::new();
             let mut needs_restore = false;
             let mut needs_uma_restore = None;
             let mut needs_resume = false;
@@ -856,6 +911,7 @@ impl UsefulWorkScheduler {
                 self.prefix_tree.pin(m.id)?;
                 let _ = self.prefix_tree.touch(m.id);
                 pinned_cp = Some(m.id);
+                pinned_pages_cache = m.full_page_chain.iter().map(|p| p.0).collect();
                 self.prefix_hits_total += 1;
                 self.prefix_cache_reused_tokens_total = self
                     .prefix_cache_reused_tokens_total
@@ -885,6 +941,8 @@ impl UsefulWorkScheduler {
                     &waiting_item.req.message_cuts,
                 )
             };
+            let core_parameters_staged =
+                self.stage_core_parameters(&waiting_item.req.core_parameters);
             let resident = ResidentRequest {
                 handle,
                 prompt_tokens: waiting_item.req.prompt_tokens,
@@ -894,6 +952,7 @@ impl UsefulWorkScheduler {
                 seed: waiting_item.req.seed,
                 sampling: waiting_item.req.sampling,
                 core_parameters: waiting_item.req.core_parameters,
+                core_parameters_staged,
                 cache_salt: waiting_item.req.cache_salt,
                 skip_prefix_cache_write: waiting_item.req.skip_prefix_cache_write,
                 consumed_tokens: resident_consumed as usize,
@@ -909,6 +968,7 @@ impl UsefulWorkScheduler {
                 preempting: false,
                 terminal_since_ns: 0,
                 pinned_checkpoint: pinned_cp,
+                pinned_pages: pinned_pages_cache,
                 owned_pages,
                 service: RequestServiceState::new(self.now_ns),
                 acceptance: AcceptanceProfile::from_population(&self.population_prior),
@@ -975,41 +1035,52 @@ impl UsefulWorkScheduler {
         }
     }
 
-    /// Grow KV pages 1 page ahead of decode rounds; if memory is exhausted after GDSF eviction,
-    /// preempt the newest eligible idle decoder via terminal checkpoint and re-enqueue at head.
+    /// Grow KV pages ahead of decode rounds (including any currently in-flight pipelined decode
+    /// frames); if memory is exhausted after GDSF eviction, preempt the newest eligible idle
+    /// decoder via terminal checkpoint and re-enqueue at head.
     pub fn ensure_decode_page_growth(&mut self) -> Result<bool, ForgeError> {
-        let mut need_growth: Vec<usize> = Vec::new();
+        let mut need_growth: Vec<(usize, usize)> = Vec::new();
         for (&slot, req) in &self.resident {
             if req.cancelled || req.needs_terminal_snapshot || req.remaining_prompt() > 0 {
                 continue;
             }
-            let total_tokens =
-                req.consumed_tokens + req.generated_tokens.len() + self.max_decode_step_tokens;
+            let inflight_decode_tokens: usize = self
+                .inflight
+                .iter()
+                .flat_map(|c| c.plan.lanes.iter())
+                .filter(|l| l.request_id == req.handle.id && l.generation == req.handle.generation)
+                .map(|l| match l.phase {
+                    PlannedPhase::Decode { width } => width,
+                    _ => 0,
+                })
+                .sum();
+            let total_tokens = req.consumed_tokens
+                + req.generated_tokens.len()
+                + inflight_decode_tokens
+                + self.max_decode_step_tokens;
             let needed = self.pages_for_tokens(total_tokens);
-            let pinned_pages = req
-                .pinned_checkpoint
-                .and_then(|cid| self.prefix_tree.full_page_chain(cid).ok())
-                .map(|c| c.len())
-                .unwrap_or(0);
-            if pinned_pages + req.owned_pages.len() < needed {
-                need_growth.push(slot);
+            let have = req.pinned_pages.len() + req.owned_pages.len();
+            if have < needed {
+                need_growth.push((slot, needed - have));
             }
         }
 
         let mut preempted_any = false;
-        for slot in need_growth {
-            if !self.ensure_free_pages(1)? {
-                // Memory-repair preemption: pick newest idle decoder other than `slot`.
-                if self.preempt_newest_decoder(Some(slot)) {
-                    preempted_any = true;
+        for (slot, missing) in need_growth {
+            for _ in 0..missing {
+                if !self.ensure_free_pages(1)? {
+                    // Memory-repair preemption: pick newest idle decoder other than `slot`.
+                    if self.preempt_newest_decoder(Some(slot)) {
+                        preempted_any = true;
+                    }
+                    break;
                 }
-                continue;
-            }
-            if let Some(pages) = self.prefix_tree.pages.alloc(1) {
-                if let Some(req) = self.resident.get_mut(&slot) {
-                    req.owned_pages.extend(pages);
-                } else {
-                    self.prefix_tree.pages.free_pages(pages);
+                if let Some(pages) = self.prefix_tree.pages.alloc(1) {
+                    if let Some(req) = self.resident.get_mut(&slot) {
+                        req.owned_pages.extend(pages);
+                    } else {
+                        self.prefix_tree.pages.free_pages(pages);
+                    }
                 }
             }
         }
@@ -1089,6 +1160,7 @@ impl UsefulWorkScheduler {
                 arrival_ns: self.now_ns,
             },
             waiting_ticket: None,
+            prefix_history: None,
         });
     }
 
@@ -1108,7 +1180,12 @@ impl UsefulWorkScheduler {
     /// Select the next [`ScheduledPlan`] using useful-work-per-second scoring, projected
     /// service states across any in-flight frame, and feedback gating.
     pub fn plan(&self) -> Option<ScheduledPlan> {
-        if self.resident.is_empty() {
+        if self.resident.is_empty() || self.inflight.len() >= 2 {
+            return None;
+        }
+        // Never overlap any new frame behind an exclusive (`requires_empty_window`) in-flight frame
+        // (such as Discovery, TimingRefresh, AcceptanceLearning, Prefill, constrained, or host-synced decode).
+        if self.inflight.iter().any(|f| f.plan.requires_empty_window) {
             return None;
         }
 
@@ -1126,6 +1203,7 @@ impl UsefulWorkScheduler {
             }
             let mut svc = r.service.clone();
             let mut rem_output = r.remaining_output();
+            let mut inflight_decode_tokens = 0usize;
             let mut inflight_prefill_tokens = 0usize;
             let mut inflight_terminal_prefill = false;
             let mut step_now_ns = self.now_ns;
@@ -1148,6 +1226,7 @@ impl UsefulWorkScheduler {
                     match lane.phase {
                         PlannedPhase::Decode { width } => {
                             rem_output = rem_output.saturating_sub(width);
+                            inflight_decode_tokens = inflight_decode_tokens.saturating_add(width);
                         }
                         PlannedPhase::Prefill { tokens, terminal } => {
                             inflight_prefill_tokens = inflight_prefill_tokens.saturating_add(tokens);
@@ -1181,6 +1260,21 @@ impl UsefulWorkScheduler {
                 .map(|&(off, _)| off)
                 .find(|&off| off > proj_consumed);
 
+            // Safety guards for 2-frame pipelining:
+            // 1. If a decoder has not yet emitted its first token (`generated_tokens.is_empty()`),
+            //    keep that single bootstrap step at `inflight == 1` so KV position projection stays exact.
+            // 2. If KV memory is exhausted and this decoder still lacks physical pages for the next
+            //    step (because C2 preemption waits for GPU idle), require empty window so the
+            //    pipeline drains and `preempt_newest_decoder` can reclaim pages cleanly.
+            let kv_needed_for_next = r.consumed_tokens
+                + r.generated_tokens.len().saturating_sub(1)
+                + inflight_decode_tokens
+                + self.max_decode_step_tokens;
+            let lacks_kv_pages = proj_remaining_prompt == 0
+                && (r.pinned_pages.len() + r.owned_pages.len())
+                    < self.pages_for_tokens(kv_needed_for_next);
+            let bootstrap_first_token = proj_remaining_prompt == 0 && r.generated_tokens.is_empty();
+
             let view_idx = views.len();
             views.push(RunnableRequestView {
                 index: view_idx,
@@ -1198,7 +1292,7 @@ impl UsefulWorkScheduler {
                 remaining_output_budget: rem_output,
                 constrained: r.constrained,
                 has_host_stops: r.has_host_stops,
-                has_host_pending_tokens: false,
+                has_host_pending_tokens: lacks_kv_pages || bootstrap_first_token,
                 service: svc,
                 acceptance: r.acceptance.clone(),
             });
@@ -1347,6 +1441,15 @@ impl UsefulWorkScheduler {
             if res.handle.generation != lane.generation {
                 continue;
             }
+            // Under 2-frame pipelining, if an earlier frame already finished (EOS/length) or
+            // cancelled this request while a subsequent frame was in-flight, ignore the trailing
+            // frame's tokens so we never emit post-EOS/post-cancel bursts or double-retire.
+            if res.cancelled {
+                continue;
+            }
+            if res.needs_terminal_snapshot && !matches!(lane.phase, PlannedPhase::Snapshot) {
+                continue;
+            }
             let rec = records
                 .iter()
                 .find(|r| r.lane == lane_idx && r.status != CompletionStatus::Inactive)
@@ -1493,9 +1596,14 @@ impl UsefulWorkScheduler {
                             } else {
                                 (0, 0)
                             };
+                            if !emitted.is_empty() {
+                                // Age acceptance weights on EVERY decode step (including ordinary
+                                // Decode fallback) so stale rejections decay (half-life 32) and
+                                // requests can recover back to Speculative!
+                                res.acceptance.age(emitted.len() as u64);
+                            }
                             if eff_offered > 0 {
                                 offered_drafts_in_step = eff_offered as u64;
-                                res.acceptance.age(emitted.len() as u64);
                                 res.acceptance.observe_binary(
                                     eff_offered,
                                     eff_accepted,
@@ -1580,7 +1688,10 @@ impl UsefulWorkScheduler {
                         .unwrap_or(0.0);
                     let is_decode_step = matches!(
                         committed.plan.kind,
-                        ProgramKind::Decode | ProgramKind::Speculative
+                        ProgramKind::Decode
+                            | ProgramKind::Speculative
+                            | ProgramKind::Mixed
+                            | ProgramKind::Resume
                     );
                     res.service.record_interval(
                         fence,
@@ -1594,7 +1705,21 @@ impl UsefulWorkScheduler {
         }
 
         // 4. Retire finished/preempted slots behind `fence`.
+        // Under 2-frame pipelining, if a later frame (`last_submitted_fence > fence`) is still
+        // executing on GPU for this slot (e.g., Frame 0 hit EOS while Frame 1 was already queued),
+        // defer slot & KV page reclamation until that later fence completes (`cancelled_ready`).
         for (slot, requeue) in slots_to_retire {
+            let still_inflight = self
+                .resident
+                .get(&slot)
+                .map(|r| r.last_submitted_fence > fence)
+                .unwrap_or(false);
+            if still_inflight {
+                if let Some(r) = self.resident.get_mut(&slot) {
+                    r.cancelled = true;
+                }
+                continue;
+            }
             if let Some(r) = self.resident.remove(&slot) {
                 self.release_resident_resources(&r, Fence(fence));
                 self.free_slots.push_back(slot);
@@ -1772,6 +1897,57 @@ impl UsefulWorkScheduler {
         self.resident.get(&slot).map(|r| r.handle)
     }
 
+    /// Read a zero-copy borrowed staging view of an active resident request in O(log C) by slot.
+    pub fn active_request_stage_ref(
+        &self,
+        slot: usize,
+        request_id: u64,
+        generation: u64,
+    ) -> Option<ActiveRequestStageRef<'_>> {
+        let r = self.resident.get(&slot)?;
+        if r.handle.id != request_id || r.handle.generation != generation {
+            return None;
+        }
+        let mut inflight_prefill = 0usize;
+        let mut inflight_decode_tokens = 0usize;
+        for c in &self.inflight {
+            for l in &c.plan.lanes {
+                if l.request_id == request_id && l.generation == generation {
+                    match l.phase {
+                        PlannedPhase::Prefill { tokens, .. } => inflight_prefill += tokens,
+                        PlannedPhase::Decode { width } => inflight_decode_tokens += width,
+                        _ => {}
+                    }
+                }
+            }
+        }
+        let staged_consumed = (r.consumed_tokens + inflight_prefill).min(r.prompt_tokens.len());
+        let (temperature, top_p, top_k) = r
+            .sampling
+            .map(|s| (s.temperature, s.top_p, s.top_k.max(0) as u32))
+            .unwrap_or((1.0, 1.0, 0));
+        let last_token = r
+            .generated_tokens
+            .last()
+            .copied()
+            .or_else(|| r.prompt_tokens.last().copied());
+        Some(ActiveRequestStageRef {
+            prompt_tokens: &r.prompt_tokens,
+            consumed_tokens: staged_consumed,
+            generated_len: r.generated_tokens.len(),
+            last_token,
+            inflight_decode_tokens,
+            pinned_pages: &r.pinned_pages,
+            owned_pages: &r.owned_pages,
+            max_output_tokens: r.max_output_tokens,
+            temperature,
+            top_p,
+            top_k,
+            seed: r.seed,
+            core_parameters: &r.core_parameters_staged,
+        })
+    }
+
     /// Read a lightweight staging snapshot of an active resident request by `request_id`.
     ///
     /// `physical_pages` are returned in logical page order (pinned prefix checkpoint chain
@@ -1791,13 +1967,19 @@ impl UsefulWorkScheduler {
                 _ => 0,
             })
             .sum();
+        let inflight_decode_tokens: usize = self
+            .inflight
+            .iter()
+            .flat_map(|c| c.plan.lanes.iter())
+            .filter(|l| l.request_id == r.handle.id && l.generation == r.handle.generation)
+            .map(|l| match l.phase {
+                PlannedPhase::Decode { width } => width,
+                _ => 0,
+            })
+            .sum();
         let staged_consumed = (r.consumed_tokens + inflight_prefill).min(r.prompt_tokens.len());
-        let mut physical_pages = Vec::new();
-        if let Some(cid) = r.pinned_checkpoint {
-            if let Ok(chain) = self.prefix_tree.full_page_chain(cid) {
-                physical_pages.extend(chain.into_iter().map(|p| p.0));
-            }
-        }
+        let mut physical_pages = Vec::with_capacity(r.pinned_pages.len() + r.owned_pages.len());
+        physical_pages.extend_from_slice(&r.pinned_pages);
         physical_pages.extend(r.owned_pages.iter().map(|p| p.0));
         let (temperature, top_p, top_k) = r
             .sampling
@@ -1807,14 +1989,67 @@ impl UsefulWorkScheduler {
             prompt_tokens: r.prompt_tokens.clone(),
             consumed_tokens: staged_consumed,
             generated_tokens: r.generated_tokens.clone(),
+            inflight_decode_tokens,
             physical_pages,
             max_output_tokens: r.max_output_tokens,
             temperature,
             top_p,
             top_k,
             seed: r.seed,
-            core_parameters: self.stage_core_parameters(&r.core_parameters),
+            core_parameters: r.core_parameters_staged.clone(),
         })
+    }
+
+    fn best_fit_bucket_cap(caps: &[usize], needed: usize) -> usize {
+        let mut max_cap = 0usize;
+        let mut min_ge: Option<usize> = None;
+        for &cap in caps {
+            max_cap = max_cap.max(cap);
+            if cap >= needed {
+                min_ge = Some(min_ge.map_or(cap, |cur| cur.min(cap)));
+            }
+        }
+        if max_cap == 0 {
+            needed
+        } else if needed <= max_cap {
+            min_ge.unwrap_or(max_cap)
+        } else {
+            max_cap
+        }
+    }
+
+    fn padded_prefill_segment_work(
+        len: usize,
+        prefill_caps: &[usize],
+        terminal_caps: &[usize],
+        is_final_segment: bool,
+    ) -> usize {
+        if len == 0 {
+            return 0;
+        }
+        let max_term = terminal_caps.iter().copied().max().unwrap_or(0);
+        let mut rem = len;
+        let mut work = 0usize;
+        if is_final_segment && max_term > 0 {
+            while rem > max_term {
+                let needed = rem.saturating_sub(1);
+                let cap = Self::best_fit_bucket_cap(prefill_caps, needed);
+                let take = cap.min(needed).max(1);
+                work = work.saturating_add(cap);
+                rem = rem.saturating_sub(take);
+            }
+            if rem > 0 {
+                work = work.saturating_add(Self::best_fit_bucket_cap(terminal_caps, rem));
+            }
+        } else {
+            while rem > 0 {
+                let cap = Self::best_fit_bucket_cap(prefill_caps, rem);
+                let take = cap.min(rem).max(1);
+                work = work.saturating_add(cap);
+                rem = rem.saturating_sub(take);
+            }
+        }
+        work
     }
 
     fn compute_checkpoint_targets(
@@ -1848,7 +2083,64 @@ impl UsefulWorkScheduler {
                 .entry(final_boundary)
                 .or_insert(RetentionRole::Endpoint);
         }
-        by_offset.into_iter().collect()
+        if by_offset.is_empty() {
+            return Vec::new();
+        }
+
+        // Enforce `policy.checkpoint_extra_work_fraction`: drop candidate checkpoint pauses whose
+        // extra padded bucket work exceeds the allowed fraction of unsplit prefill work (so short
+        // prompts like 100 tokens do not double TTFT by splitting `128 -> 64 + 36`!).
+        let prefill_caps: Vec<usize> = self
+            .catalog
+            .iter()
+            .filter(|c| c.kind == ProgramKind::Prefill)
+            .map(|c| (c.contract.token_capacity as usize).max(1))
+            .collect();
+        let terminal_caps: Vec<usize> = self
+            .catalog
+            .iter()
+            .filter(|c| c.kind == ProgramKind::TerminalPrefill)
+            .map(|c| (c.contract.token_capacity as usize).max(1))
+            .collect();
+        let unsplit_work = Self::padded_prefill_segment_work(
+            prompt_len.saturating_sub(resident_consumed),
+            &prefill_caps,
+            &terminal_caps,
+            true,
+        );
+        let max_total_work = (unsplit_work as f64)
+            * (1.0 + self.policy.checkpoint_extra_work_fraction.max(0.0))
+            + 1e-9;
+
+        // Prioritize higher-retention roles (System > Tool > Message > Endpoint), then deeper cuts.
+        let mut prioritized: Vec<(usize, RetentionRole)> = by_offset.into_iter().collect();
+        prioritized.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.0.cmp(&a.0)));
+
+        let mut kept: BTreeMap<usize, RetentionRole> = BTreeMap::new();
+        for (cand_off, cand_role) in prioritized {
+            kept.insert(cand_off, cand_role);
+            let mut cursor = resident_consumed;
+            let mut total_work = 0usize;
+            for &off in kept.keys() {
+                total_work = total_work.saturating_add(Self::padded_prefill_segment_work(
+                    off.saturating_sub(cursor),
+                    &prefill_caps,
+                    &terminal_caps,
+                    false,
+                ));
+                cursor = off;
+            }
+            total_work = total_work.saturating_add(Self::padded_prefill_segment_work(
+                prompt_len.saturating_sub(cursor),
+                &prefill_caps,
+                &terminal_caps,
+                true,
+            ));
+            if (total_work as f64) > max_total_work {
+                kept.remove(&cand_off);
+            }
+        }
+        kept.into_iter().collect()
     }
 
     fn publish_resident_prefill_checkpoint(
@@ -1906,9 +2198,17 @@ impl UsefulWorkScheduler {
             if let Some(old_cid) = old_pinned {
                 let _ = self.prefix_tree.unpin(old_cid);
             }
+            let new_pinned_pages: Vec<u32> = self
+                .prefix_tree
+                .full_page_chain(existing_id)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|p| p.0)
+                .collect();
             let dup_pages: Vec<PageId> = {
                 let res = self.resident.get_mut(&slot).expect("slot present");
                 res.pinned_checkpoint = Some(existing_id);
+                res.pinned_pages = new_pinned_pages;
                 res.owned_pages.drain(..delta_pages).collect()
             };
             if !dup_pages.is_empty() {
@@ -1950,6 +2250,7 @@ impl UsefulWorkScheduler {
                 }
                 if let Some(res) = self.resident.get_mut(&slot) {
                     res.pinned_checkpoint = Some(new_cid);
+                    res.pinned_pages.extend(tail_pages.iter().map(|p| p.0));
                 }
                 let has_host_store = self.host_store.is_some();
                 let full_pages = if has_host_store {
@@ -2383,5 +2684,458 @@ mod tests {
         // Second pipelined plan must still see valid Fresh cost (not stale from 4× inflated proj_now_ns!).
         let p2 = sched.plan();
         assert!(p2.is_some());
+    }
+
+    #[test]
+    fn pipelined_inflight2_early_eos_defers_slot_and_page_reclamation_until_later_fence_completes()
+    {
+        let mut sched = UsefulWorkScheduler::new(
+            "test-pipelined-eos",
+            &simple_graphs(),
+            2,
+            256,
+            64,
+            1024,
+            256,
+            8,
+            3,
+            4,
+            8,
+            PolicyConfig::balanced(),
+            None,
+        )
+        .unwrap();
+
+        let tp_key = sched.catalog[0].cost_key;
+        let dec_key = sched.catalog[1].cost_key;
+        sched.costs.observe(tp_key, 1_000_000, 0, 10);
+        sched.costs.observe(dec_key, 1_000_000, 0, 10);
+
+        sched.enqueue_request(make_req(1, vec![10; 8])).unwrap();
+        sched.advance_to(100).unwrap();
+        let initial_free_pages = sched.prefix_tree.pages.free_count();
+        assert_eq!(initial_free_pages, 6); // 2 pages allocated to req 1
+
+        let timing = FrameTiming {
+            fence: 1,
+            frame_index: 0,
+            gpu_duration_ns: 1_000_000,
+            wall_duration_ns: 1_000_000,
+            was_isolated: true,
+        };
+
+        // Finish TerminalPrefill (fence 1).
+        let p_tp = sched.plan().unwrap();
+        sched.commit(&p_tp, 1).unwrap();
+        sched
+            .complete(1, &[dummy_rec(0, p_tp.lanes[0].generation, 1, 50)], timing, 1_000)
+            .unwrap();
+
+        // Pipeline TWO Decode frames back-to-back (fences 2 & 3 -> inflight == 2!).
+        let p_d1 = sched.plan().expect("frame 0 decode");
+        sched.commit(&p_d1, 2).unwrap();
+        let p_d2 = sched.plan().expect("frame 1 pipelined decode");
+        sched.commit(&p_d2, 3).unwrap();
+        assert_eq!(sched.inflight_count(), 2);
+
+        // Frame 0 (fence 2) hits EOS early while Frame 1 (fence 3) is STILL running on GPU!
+        let mut eos_rec = dummy_rec(0, p_d1.lanes[0].generation, 2, 51);
+        eos_rec.status = CompletionStatus::StoppedEos;
+        let bursts_f2 = sched.complete(2, &[eos_rec], timing, 2_000).unwrap();
+        assert_eq!(bursts_f2.len(), 1);
+        assert!(bursts_f2[0].finished);
+        assert_eq!(bursts_f2[0].finish_reason, Some(FinishReason::Stop));
+
+        // CRITICAL INVARIANT: slot & KV pages MUST NOT be released at fence 2 while fence 3 is
+        // still executing on GPU!
+        assert_eq!(sched.active_count(), 1, "slot must remain pinned until fence 3 completes");
+        assert_eq!(
+            sched.prefix_tree.pages.free_count(),
+            initial_free_pages,
+            "KV pages must not be freed while fence 3 is in flight"
+        );
+        assert_eq!(sched.take_released_count(), 0);
+        // And `plan()` must NOT schedule another frame for the already-finished slot!
+        assert!(sched.plan().is_none());
+
+        // Frame 1 (fence 3) finishes with a trailing token -> MUST emit ZERO ghost bursts and
+        // NOW release slot + KV pages cleanly behind Fence(3)!
+        let trailing_rec = dummy_rec(0, p_d2.lanes[0].generation, 3, 99);
+        let bursts_f3 = sched.complete(3, &[trailing_rec], timing, 3_000).unwrap();
+        assert!(
+            bursts_f3.is_empty(),
+            "trailing pipelined frame after EOS must emit zero ghost bursts"
+        );
+        assert_eq!(sched.active_count(), 0);
+        assert_eq!(sched.take_released_count(), 1);
+        sched.prefix_tree.advance_completed(Fence(3));
+        assert_eq!(
+            sched.prefix_tree.pages.free_count(),
+            8,
+            "all 8 KV pages must be cleanly reclaimed once fence 3 completes"
+        );
+    }
+
+    #[test]
+    fn pipelined_inflight2_decode_page_growth_and_oom_drain_for_preemption() {
+        let mut sched = UsefulWorkScheduler::new(
+            "test-pipelined-kv-growth",
+            &simple_graphs(),
+            2,
+            256,
+            64, // standard 64-token KV pages
+            1024,
+            256,
+            4, // tight 4-page pool: 2 requests x 2 pages = full (128 tokens capacity each)!
+            3,
+            4,
+            8,
+            PolicyConfig::balanced(),
+            None,
+        )
+        .unwrap();
+
+        let tp_key = sched.catalog[0].cost_key;
+        let dec_key = sched.catalog[1].cost_key;
+        sched.costs.observe(tp_key, 1_000_000, 0, 10);
+        sched.costs.observe(dec_key, 1_000_000, 0, 10);
+
+        // Two requests, each with 64-token prompt -> each takes 2 pages (1 prompt + 1 output = 128 tok cap).
+        let mut req1 = make_req(1, vec![1; 64]);
+        req1.max_output_tokens = 128;
+        let mut req2 = make_req(2, vec![2; 64]);
+        req2.max_output_tokens = 128;
+        sched.enqueue_request(req1).unwrap();
+        sched.enqueue_request(req2).unwrap();
+        sched.advance_to(100).unwrap();
+        assert_eq!(sched.active_count(), 2);
+        assert_eq!(sched.prefix_tree.pages.free_count(), 0);
+
+        let timing = FrameTiming {
+            fence: 1,
+            frame_index: 0,
+            gpu_duration_ns: 1_000_000,
+            wall_duration_ns: 1_000_000,
+            was_isolated: true,
+        };
+        // Complete TerminalPrefill for both (each now has consumed=64, generated=1 -> 65 tokens).
+        let mut fence = 0u64;
+        for _ in 0..2 {
+            fence += 1;
+            let p = sched.plan().unwrap();
+            sched.commit(&p, fence).unwrap();
+            sched
+                .complete(fence, &[dummy_rec(0, p.lanes[0].generation, fence, 10)], timing, fence * 1_000)
+                .unwrap();
+        }
+
+        // Advance 63 decode steps so each request reaches consumed=64, generated=64
+        // (kv_consumed=127: 2 pages cover Frame 0 [pos 127], while Frame 1 [pos 128] needs page 3!).
+        for _ in 0..63 {
+            fence += 1;
+            let p = sched.plan().unwrap();
+            sched.commit(&p, fence).unwrap();
+            let recs: Vec<CompletionRecord> = p
+                .lanes
+                .iter()
+                .enumerate()
+                .map(|(i, l)| dummy_rec(i, l.generation, fence, 11))
+                .collect();
+            sched.complete(fence, &recs, timing, fence * 1_000).unwrap();
+        }
+
+        // Commit Frame 0 -> inflight == 1 (Frame 0 fits in page 1 [pos 127]; Frame 1 needs page 2 [pos 128]!).
+        fence += 1;
+        let p_f0 = sched.plan().unwrap();
+        sched.commit(&p_f0, fence).unwrap();
+
+        // While Frame 0 is in flight, KV pool is full (0 free pages) and C2 forbids preempting in-flight
+        // decoders, so `ensure_decode_page_growth()` cannot grow page 3 yet -> `plan()` MUST return None
+        // to drain the pipeline cleanly before preemption!
+        assert!(!sched.ensure_decode_page_growth().unwrap());
+        assert!(
+            sched.plan().is_none(),
+            "must drain inflight pipeline when a decoder lacks KV pages for the 2nd pipelined frame"
+        );
+
+        // Once Frame 0 completes (inflight == 0), `ensure_decode_page_growth` cleanly preempts the
+        // newest idle decoder and allocates page 3 for the surviving decoder!
+        let recs_f0: Vec<CompletionRecord> = p_f0
+            .lanes
+            .iter()
+            .enumerate()
+            .map(|(i, l)| dummy_rec(i, l.generation, fence, 13))
+            .collect();
+        sched.complete(fence, &recs_f0, timing, fence * 1_000).unwrap();
+        assert!(sched.ensure_decode_page_growth().unwrap());
+        assert_eq!(sched.active_count(), 1);
+        assert_eq!(sched.queued_count(), 1);
+    }
+
+    #[test]
+    fn acceptance_profile_ages_during_ordinary_decode_fallback_and_recovers() {
+        let graphs = vec![
+            GraphContract {
+                name: "terminal_prefill_64".to_string(),
+                kind: ProgramKind::TerminalPrefill as i32,
+                batch_capacity: 1,
+                token_capacity: 64,
+                prefill_capacity: 64,
+                packed_token_capacity: 64,
+                state_rows_per_request: 1,
+                ..GraphContract::default()
+            },
+            GraphContract {
+                name: "decode_b1".to_string(),
+                kind: ProgramKind::Decode as i32,
+                batch_capacity: 1,
+                token_capacity: 1,
+                packed_token_capacity: 1,
+                state_rows_per_request: 1,
+                ..GraphContract::default()
+            },
+            GraphContract {
+                name: "spec_d3".to_string(),
+                kind: ProgramKind::Speculative as i32,
+                batch_capacity: 1,
+                token_capacity: 4,
+                draft_tokens: Some(3),
+                verify_tokens: Some(4),
+                packed_token_capacity: 4,
+                state_rows_per_request: 1,
+                ..GraphContract::default()
+            },
+        ];
+        let mut sched = UsefulWorkScheduler::new(
+            "test-spec-recovery",
+            &graphs,
+            2,
+            256,
+            64,
+            1024,
+            256,
+            16,
+            3,
+            4,
+            8,
+            PolicyConfig::balanced(),
+            None,
+        )
+        .unwrap();
+        let tp_k = sched.catalog[0].cost_key;
+        let dec_k = sched.catalog[1].cost_key;
+        let spec_k = sched.catalog[2].cost_key;
+        sched.costs.observe(tp_k, 10_000_000, 0, 10);
+        sched.costs.observe(dec_k, 10_000_000, 0, 10);
+        sched.costs.observe(spec_k, 15_000_000, 0, 10);
+
+        let mut req = make_req(1, vec![5; 8]);
+        req.max_output_tokens = 256;
+        sched.enqueue_request(req).unwrap();
+        sched.advance_to(100).unwrap();
+
+        let dec_timing = FrameTiming {
+            fence: 1,
+            frame_index: 0,
+            gpu_duration_ns: 10_000_000,
+            wall_duration_ns: 10_000_000,
+            was_isolated: true,
+        };
+        let spec_timing = FrameTiming {
+            fence: 1,
+            frame_index: 0,
+            gpu_duration_ns: 15_000_000,
+            wall_duration_ns: 15_000_000,
+            was_isolated: true,
+        };
+        let mut fence = 1u64;
+        let p_tp = sched.plan().unwrap();
+        sched.commit(&p_tp, fence).unwrap();
+        sched
+            .complete(fence, &[dummy_rec(0, p_tp.lanes[0].generation, fence, 10)], dec_timing, 1_000)
+            .unwrap();
+
+        // Simulate consecutive speculative rejections (offered=3, accepted=0) so it falls back to Decode!
+        let mut fell_back_to_decode = false;
+        for _ in 0..16 {
+            fence += 1;
+            let p = sched.plan().unwrap();
+            if p.kind == ProgramKind::Decode {
+                fell_back_to_decode = true;
+                break;
+            }
+            sched.commit(&p, fence).unwrap();
+            let mut rec = dummy_rec(0, p.lanes[0].generation, fence, 11);
+            rec.offered_drafts = 3;
+            rec.accepted_drafts = 0;
+            rec.verification_width = 4;
+            sched.complete(fence, &[rec], spec_timing, fence * 1_000).unwrap();
+        }
+        assert!(fell_back_to_decode, "request should fall back to Decode after rejections");
+
+        let slot = *sched.resident.keys().next().unwrap();
+        let weight_before = sched.resident[&slot].acceptance.weight(0);
+        assert!(weight_before > 1.0);
+
+        // Run ordinary Decode steps (eff_offered == 0) and confirm acceptance weight decays (half-life 32)
+        // and the request recovers back to Speculative!
+        let mut recovered_spec = false;
+        for _ in 0..80 {
+            fence += 1;
+            let p = sched.plan().unwrap();
+            if p.kind == ProgramKind::Speculative {
+                recovered_spec = true;
+                break;
+            }
+            sched.commit(&p, fence).unwrap();
+            let rec = dummy_rec(0, p.lanes[0].generation, fence, 12);
+            sched
+                .complete(fence, &[rec], dec_timing, fence * 10_000_000)
+                .unwrap();
+        }
+        let weight_after = sched.resident[&slot].acceptance.weight(0);
+        assert!(
+            weight_after < weight_before,
+            "ordinary Decode steps must age acceptance weights (before={weight_before}, after={weight_after})"
+        );
+        assert!(
+            recovered_spec,
+            "request must recover back to Speculative after ordinary Decode fallback ages stale rejections"
+        );
+    }
+
+    #[test]
+    fn checkpoint_extra_work_fraction_drops_short_prompt_split_and_keeps_cheap_split() {
+        let mk = |name: &str, kind: ProgramKind, cap: u64| GraphContract {
+            name: name.to_string(),
+            kind: kind as i32,
+            batch_capacity: 1,
+            token_capacity: cap,
+            prefill_capacity: cap,
+            packed_token_capacity: cap,
+            state_rows_per_request: 1,
+            ..GraphContract::default()
+        };
+        let graphs = vec![
+            mk("prefill_128", ProgramKind::Prefill, 128),
+            mk("prefill_512", ProgramKind::Prefill, 512),
+            mk("prefill_2048", ProgramKind::Prefill, 2048),
+            mk("terminal_128", ProgramKind::TerminalPrefill, 128),
+            mk("terminal_512", ProgramKind::TerminalPrefill, 512),
+            mk("terminal_2048", ProgramKind::TerminalPrefill, 2048),
+            mk("decode_b1", ProgramKind::Decode, 1),
+        ];
+        let sched = UsefulWorkScheduler::new(
+            "test-cp-extra-work",
+            &graphs,
+            2,
+            4096,
+            64,
+            1024,
+            256,
+            128,
+            3,
+            8,
+            8,
+            PolicyConfig::balanced(), // default checkpoint_extra_work_fraction = 0.05
+            None,
+        )
+        .unwrap();
+
+        // 1. Short 100-token prompt with cut at 64:
+        //    unsplit = terminal_128 (128); split = prefill_128 (128) + terminal_128 (128) = 256 (+100% >> 5%).
+        //    MUST be dropped so short prompts do not double TTFT!
+        let short_targets = sched.compute_checkpoint_targets(
+            100,
+            0,
+            &[MessageCut {
+                token_offset: 64,
+                role: RetentionRole::Message,
+            }],
+        );
+        assert!(
+            short_targets.is_empty(),
+            "short 100-token prompt must not split 128 -> 64+36 under 5% extra-work budget: {short_targets:?}"
+        );
+
+        // 2. Large 2500-token prompt with cut at 2048:
+        //    unsplit = prefill_2048 (2048) + terminal_512 (512) = 2560;
+        //    split at 2048 = prefill_2048 (2048) + terminal_512 (512) = 2560 (+0% <= 5%)!
+        let large_targets = sched.compute_checkpoint_targets(
+            2500,
+            0,
+            &[MessageCut {
+                token_offset: 2048,
+                role: RetentionRole::Message,
+            }],
+        );
+        assert!(
+            large_targets.iter().any(|&(off, _)| off == 2048),
+            "zero-overhead 2048 checkpoint cut must be preserved: {large_targets:?}"
+        );
+    }
+
+    #[test]
+    fn prefix_history_not_hashed_when_prefix_cache_disabled_and_cached_when_blocked() {
+        // Pool has 2 pages, max_active = 2: first request (64 tok -> 2 pages) fills the pool,
+        // leaving second request blocked in `waiting` across multiple `try_admit_waiting()` ticks!
+        let mut sched_off = UsefulWorkScheduler::new(
+            "test-no-hash",
+            &simple_graphs(),
+            2,
+            256,
+            64,
+            1024,
+            256,
+            2,
+            3,
+            4,
+            8,
+            PolicyConfig::balanced(),
+            None,
+        )
+        .unwrap()
+        .with_prefix_cache_enabled(false);
+        sched_off.enqueue_request(make_req(1, vec![1; 64])).unwrap();
+        sched_off.enqueue_request(make_req(2, vec![2; 64])).unwrap();
+        for tick in 1..=5u64 {
+            sched_off.advance_to(tick * 1_000).unwrap();
+        }
+        assert_eq!(sched_off.queued_count(), 1);
+        assert!(
+            sched_off.waiting[0].prefix_history.is_none(),
+            "disabled prefix cache must NEVER compute BLAKE2b PrefixHistory"
+        );
+
+        let mut sched_on = UsefulWorkScheduler::new(
+            "test-cached-hash",
+            &simple_graphs(),
+            2,
+            256,
+            64,
+            1024,
+            256,
+            2,
+            3,
+            4,
+            8,
+            PolicyConfig::balanced(),
+            None,
+        )
+        .unwrap();
+        sched_on.enqueue_request(make_req(1, vec![1; 64])).unwrap();
+        sched_on.enqueue_request(make_req(2, vec![2; 64])).unwrap();
+        sched_on.advance_to(1_000).unwrap();
+        assert_eq!(sched_on.queued_count(), 1);
+        let first_key = sched_on.waiting[0]
+            .prefix_history
+            .as_ref()
+            .expect("cached once when prefix cache enabled")
+            .key_at(64);
+        sched_on.advance_to(2_000).unwrap();
+        assert_eq!(
+            sched_on.waiting[0].prefix_history.as_ref().unwrap().key_at(64),
+            first_key
+        );
     }
 }
