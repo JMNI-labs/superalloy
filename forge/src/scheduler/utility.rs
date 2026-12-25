@@ -1,5 +1,5 @@
 //! Value arithmetic, log-scaled stabilization, decode-age reference intervals, and exact
-//! two-stage `(Prerequisite, Inference)` cohort prefix-sum solver (`helios/src/scheduler/utility.rs`).
+//! two-stage `(Prerequisite, Inference)` cohort prefix-sum solver.
 
 /// Compute reference interval `sigma = K * fastest_ms_per_stream`.
 #[inline]

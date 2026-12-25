@@ -1,6 +1,6 @@
 """Ordered 9-stage preparation pipeline and 16 KiB ``ingot`` exporter.
 
-Orchestrates the exact Hyperflare-mirrored 9-stage pipeline:
+Orchestrates the 9-stage preparation pipeline:
 1. ``resolve_and_plan``: resolve recipe, arm, capacities, and device profile.
 2. ``verify_checkpoint``: validate ``config.json`` and safetensors quant contracts.
 3. ``inspect_without_gpu``: compute memory budget & tensor layout purely on CPU.

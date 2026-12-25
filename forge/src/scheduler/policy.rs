@@ -1,5 +1,4 @@
-//! Useful-work-per-second policy selection, dominance pruning, and plan freezing
-//! (`helios/src/scheduler/policy.rs`).
+//! Useful-work-per-second policy selection, dominance pruning, and plan freezing.
 
 use superalloy_ingot::proto::{GraphContract, ProgramKind};
 
@@ -20,8 +19,7 @@ pub enum PolicyPreset {
     Throughput,
 }
 
-/// Complete scheduler policy configuration with exact Hyperflare defaults
-/// (`scheduling-runtime-design.md`).
+/// Complete scheduler policy configuration with default weights.
 #[derive(Debug, Clone, Copy)]
 pub struct PolicyConfig {
     pub output_token_value: f64,

@@ -1,4 +1,4 @@
-//! Speculative prefix-survival estimation (`helios/src/scheduler/speculation.rs`).
+//! Speculative prefix-survival estimation.
 //!
 //! - Population prior begins at `0.5^d` for draft depth `d >= 1` and updates with EMA weight `1/64`.
 //! - Per-request survival profiles start with weight `2.0`, cap at `40.0`, and age with a
@@ -33,7 +33,7 @@ pub fn survival_score(raw_survival: f64, alpha: f64) -> f64 {
 /// Starts from the geometric `0.5^d` prior with pseudo-count [`INITIAL_WEIGHT`] (`2.0`) and
 /// uses exact conjugate Beta-Bernoulli warmup (`weight = 1 / min(count + 1, 64)`) so cold-start
 /// servers adapt to a model's true draft quality in 2–3 steps while smoothly converging to
-/// Hyperflare's steady-state `POPULATION_EMA_WEIGHT = 1/64`.
+/// the steady-state `POPULATION_EMA_WEIGHT = 1/64`.
 #[derive(Debug, Clone)]
 pub struct PopulationPrior {
     /// `means[d]` is the population survival estimate for draft position `d + 1` (`d = 0..MAX_DRAFT_DEPTH`).

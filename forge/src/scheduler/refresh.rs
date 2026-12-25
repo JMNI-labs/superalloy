@@ -1,4 +1,4 @@
-//! Funded exploration ledgers (`helios/src/scheduler/refresh.rs`).
+//! Funded exploration ledgers.
 //!
 //! - Timing-refresh ledger: ordinary completions earn `0.002 / 0.998` of credited duration,
 //!   capped at `5 ms`. Full credit (`>= 5 ms`) permits one stale alternative to displace the

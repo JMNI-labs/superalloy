@@ -1,6 +1,6 @@
 """Strict 4-class `CoreStorage` lifetime manager and dynamic `Sizing` groups.
 
-Mirrors Hyperflare's `ignition/preparation/core_storage.py` for Metal 4:
+Designed for Metal 4:
 - Four explicit allocation lifetime classes:
   1. `PERSISTENT_WEIGHTS`: 16 KiB-aligned immutable weights, rotary & metadata tables.
   2. `RETAINED_STORAGE`: cross-program state, completion records, histograms, barriers,

@@ -1,4 +1,4 @@
-"""Recipe-free Metal 4 preparation engine for superalloy (1:1 mirror of Hyperflare's ignition/preparation)."""
+"""Recipe-free Metal 4 preparation engine for superalloy."""
 
 from smelt.preparation.contract import (
     EXECUTION_ABI_VERSION,

@@ -1,4 +1,4 @@
-//! Median-of-9 GPU duration estimator with 30 s staleness TTL (`helios/src/scheduler/cost.rs`).
+//! Median-of-9 GPU duration estimator with 30 s staleness TTL.
 //!
 //! - Native estimates start at `0` (indeterminate = discovery candidate).
 //! - Keyed strictly by physical geometry `(kind, B, W, D, prefill_capacity, P)`.

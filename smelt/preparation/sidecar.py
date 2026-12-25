@@ -1,7 +1,7 @@
 """DUO runtime steering sidecar loader & offline FP64 Q-rotation composer.
 
-Supports all six ``jmni-cobalt``, ``jmni-cortex``, ``WARMIND``, and Hyperflare
-``#108`` / ``#437`` / ``#470`` / ``#471`` / ``#505`` runtime steering sidecar
+Supports all six ``jmni-cobalt``, ``jmni-cortex``, ``WARMIND``, and ``superalloy``
+runtime steering sidecar
 formats in pure NumPy (zero PyTorch, zero MLX, zero CUDA, zero environment-variable
 toggles):
 
@@ -15,15 +15,15 @@ toggles):
   support ``jmni-cortex`` ``orth4c`` overshoot ``~4.6``).
 - ``"warmind-qwen4-duo-steering-sidecar"`` (``qwen_rank2``):
   Identical schema to ``jmni-cortex`` (published ``WARMIND`` Qwen4 overshoot ``~3.906``).
-- ``"flare-runtime-steering-v1"`` (``deepseek_rank1``):
+- ``"alloy-runtime-steering-v1"`` (``deepseek_rank1``):
   ``layers.{L}.alpha`` (scalar ``F32[]``, finite ``>= 0.0``),
   ``layers.{L}.direction`` (``BF16``/``F32[H]``, unit norm ``| ||u|| - 1 | < 1e-3`` in FP64),
   optional ``layers.{L}.attn_row_gain`` (``BF16``/``F32[H]``, finite strictly positive).
-- ``"flare-runtime-steering-v2"`` (``oblique_v2``):
+- ``"alloy-runtime-steering-v2"`` (``oblique_v2``):
   ``layers.{L}.basis`` (``BF16``/``F32[R, H]``, ``R in {1, 2, 3}``),
   ``layers.{L}.strength`` (scalar or ``[R]``, finite ``>= 0.0``),
   optional ``layers.{L}.read_basis`` (``BF16``/``F32[R, D_read]``).
-- ``"flare-runtime-steering-v3"`` (``attn_lora_v3``):
+- ``"alloy-runtime-steering-v3"`` (``attn_lora_v3``):
   ``layers.{L}.{proj}.lora_a`` (``[r, D_in]``) and ``layers.{L}.{proj}.lora_b``
   (``[D_out, r]``) with ``1 <= r <= 32``.
 
@@ -67,11 +67,17 @@ SUPPORTED_SIDECAR_FORMATS: frozenset[str] = frozenset(
         "jmni-cobalt-duo-steering-sidecar",
         "jmni-cortex-duo-steering-sidecar",
         "warmind-qwen4-duo-steering-sidecar",
-        "flare-runtime-steering-v1",
-        "flare-runtime-steering-v2",
-        "flare-runtime-steering-v3",
+        "alloy-runtime-steering-v1",
+        "alloy-runtime-steering-v2",
+        "alloy-runtime-steering-v3",
     }
 )
+
+_LEGACY_SIDECAR_FORMAT_ALIASES: dict[str, str] = {
+    "flare-runtime-steering-v1": "alloy-runtime-steering-v1",
+    "flare-runtime-steering-v2": "alloy-runtime-steering-v2",
+    "flare-runtime-steering-v3": "alloy-runtime-steering-v3",
+}
 
 SIDECAR_KIND_QWEN_RANK2: str = "qwen_rank2"
 SIDECAR_KIND_DEEPSEEK_RANK1: str = "deepseek_rank1"
@@ -82,12 +88,12 @@ FORMAT_TO_SIDECAR_KIND: dict[str, str] = {
     "jmni-cobalt-duo-steering-sidecar": SIDECAR_KIND_OBLIQUE_V2,
     "jmni-cortex-duo-steering-sidecar": SIDECAR_KIND_QWEN_RANK2,
     "warmind-qwen4-duo-steering-sidecar": SIDECAR_KIND_QWEN_RANK2,
-    "flare-runtime-steering-v1": SIDECAR_KIND_DEEPSEEK_RANK1,
-    "flare-runtime-steering-v2": SIDECAR_KIND_OBLIQUE_V2,
-    "flare-runtime-steering-v3": SIDECAR_KIND_ATTN_LORA_V3,
+    "alloy-runtime-steering-v1": SIDECAR_KIND_DEEPSEEK_RANK1,
+    "alloy-runtime-steering-v2": SIDECAR_KIND_OBLIQUE_V2,
+    "alloy-runtime-steering-v3": SIDECAR_KIND_ATTN_LORA_V3,
 }
 
-# Hyperflare #505 CoreParameter runtime wire constants
+# CoreParameter runtime wire constants
 VALUE_SOURCE_CORE_PARAMETER: int = 43
 DEFAULT_STEERING_PARAMETER_NAME: str = "steering_scale"
 
@@ -283,7 +289,7 @@ class QwenRank2Layer:
 
 @dataclass(frozen=True, slots=True)
 class DeepSeekRank1Layer:
-    """One layer of a ``flare-runtime-steering-v1`` (``deepseek_rank1``) sidecar."""
+    """One layer of an ``alloy-runtime-steering-v1`` (``deepseek_rank1``) sidecar."""
 
     layer_index: int
     alpha: float  # finite >= 0.0
@@ -353,7 +359,7 @@ class DeepSeekRank1Layer:
 
 @dataclass(frozen=True, slots=True)
 class ObliqueV2Layer:
-    """One layer of a ``flare-runtime-steering-v2`` (``oblique_v2``) sidecar."""
+    """One layer of an ``alloy-runtime-steering-v2`` (``oblique_v2``) sidecar."""
 
     layer_index: int
     basis: np.ndarray  # float32 [R, H], R in {1, 2, 3}
@@ -552,7 +558,7 @@ class AttnLoraProjection:
 
 @dataclass(frozen=True, slots=True)
 class AttnLoraV3Layer:
-    """One layer of a ``flare-runtime-steering-v3`` (``attn_lora_v3``) sidecar."""
+    """One layer of an ``alloy-runtime-steering-v3`` (``attn_lora_v3``) sidecar."""
 
     layer_index: int
     projections: dict[str, AttnLoraProjection]
@@ -667,7 +673,7 @@ class SteeringSidecar:
             raise SidecarValidationError(f"steering_scale must be finite, got {s!r}")
 
         x_arr = np.asarray(x)
-        # Bit-exact identity when s == 0.0 (Hyperflare #108 / jmni-cortex math_ops contract).
+        # Bit-exact identity when s == 0.0 (jmni-cortex math_ops contract).
         if s == 0.0:
             return x_arr.copy()
 
@@ -736,10 +742,11 @@ class SteeringSidecar:
 
 def validate_sidecar_format(metadata: Mapping[str, str]) -> str:
     """Validate ``__metadata__['format']`` against the 6-format DUO whitelist."""
-    fmt = metadata.get("format")
+    raw_fmt = metadata.get("format")
+    fmt = _LEGACY_SIDECAR_FORMAT_ALIASES.get(raw_fmt, raw_fmt) if isinstance(raw_fmt, str) else raw_fmt
     if not isinstance(fmt, str) or fmt not in SUPPORTED_SIDECAR_FORMATS:
         raise UnsupportedSidecarFormatError(
-            f"Unsupported steering sidecar __metadata__['format']={fmt!r}; "
+            f"Unsupported steering sidecar __metadata__['format']={raw_fmt!r}; "
             f"allowed formats: {sorted(SUPPORTED_SIDECAR_FORMATS)}"
         )
     return fmt
@@ -1265,7 +1272,7 @@ def build_steering_core_parameter_spec(
     affects_prefix_cache: bool = True,
     parameter_index: int = 0,
 ) -> dict[str, Any]:
-    """Return canonical Hyperflare ``#505`` ``ServingContract.core_parameters`` entry."""
+    """Return canonical ``ServingContract.core_parameters`` entry."""
     if not isinstance(name, str) or not name.strip():
         raise SidecarValidationError("CoreParameter name must be a non-empty string")
     if not isinstance(parameter_index, int) or isinstance(parameter_index, bool) or parameter_index < 0:
