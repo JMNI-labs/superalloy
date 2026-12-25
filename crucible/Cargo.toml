@@ -2,6 +2,10 @@
 name = "superalloy-crucible"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.85"
+license = "Apache-2.0"
+authors = ["superalloy contributors"]
+repository = "https://github.com/nero-/superalloy"
 description = "PyO3 preparation bridge: deterministic arena, Metal 4 MTL4Archive bundler, 16 KiB ingot exporter/signer, and qualification replay diagnostics for superalloy"
 
 [lib]

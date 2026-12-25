@@ -29,3 +29,16 @@ superalloy-ctl add <name> --ingot <path>   # append a new [[models]] block to in
 ## Inventory (`~/.config/superalloy/inventory.toml`)
 
 Single source of truth for host defaults and `[[models]]` entries. Set `allow_concurrent_models = false` on 64 GB M5 Pro / 96 GB M5 Ultra so two heavy ingots never overlap and spike swap.
+
+## Installation
+
+Copy the example inventory and symlink both `superalloy-ctl` and `superalloy` onto `~/.local/bin`:
+
+```bash
+mkdir -p ~/.config/superalloy ~/.local/bin
+cp control/config/inventory.example.toml ~/.config/superalloy/inventory.toml
+ln -sf "$PWD/control/superalloy-ctl" ~/.local/bin/superalloy-ctl
+ln -sf "$PWD/superalloy-cli/target/release/superalloy" ~/.local/bin/superalloy
+```
+
+Ensure `~/.local/bin` is on your `PATH`, then verify with `superalloy-ctl status`.

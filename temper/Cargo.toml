@@ -2,6 +2,10 @@
 name = "superalloy-temper"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.85"
+license = "Apache-2.0"
+authors = ["superalloy contributors"]
+repository = "https://github.com/nero-/superalloy"
 description = "UMA-native tiered prefix cache, GDSF-clock checkpoint tree, F_NOCACHE NVMe DiskStore, and coalesced RestoreTickets for superalloy (zero Metal dependency)"
 
 [lib]

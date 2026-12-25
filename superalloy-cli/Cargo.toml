@@ -2,6 +2,10 @@
 name = "superalloy-cli"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.85"
+license = "Apache-2.0"
+authors = ["superalloy contributors"]
+repository = "https://github.com/nero-/superalloy"
 description = "Zero-Python Metal 4 inference CLI (`superalloy` binary: run, inspect, sign, doctor, models, trust)"
 
 [[bin]]

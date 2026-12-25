@@ -71,13 +71,15 @@ Dependencies flow strictly one way:
 
 ## Documentation and playbooks
 
+- [QUICKSTART.md](QUICKSTART.md) — end-to-end setup: clone, build, `doctor`, trust store, download an ingot, run, and install `superalloy-ctl`.
 - [PLAN.md](PLAN.md) — architecture, Hyperflare parity contract, quantization hierarchy, and milestones.
 - [AGENTS.md](AGENTS.md) — contributor and coding-agent rules, invariants, build commands, and PR format.
+- [CONTRIBUTING.md](CONTRIBUTING.md) — pull request workflow, DCO/licensing, and verification checks.
 - [control/README.md](control/README.md) — single-host serving and model switching with `superalloy-ctl`.
 - [clink/README.md](clink/README.md) — benchmarking and Apple silicon telemetry with `clink`.
-- [research/MISTRAL5-NANO-M5U.md](research/MISTRAL5-NANO-M5U.md) — 96 GB M5 Ultra memory map and bring-up playbook for Mistral 5 NemoChonk-Nano.
-- [research/MUSE-GLIMMER-M5U.md](research/MUSE-GLIMMER-M5U.md) — Muse Glimmer 1.5 30B INT4 bring-up plan.
-- [research/mac-quantization-strategy/report.md](research/mac-quantization-strategy/report.md) — Apple10 quantization strategy and roofline analysis.
+
+Local hardware bring-up logs and raw measurement receipts are kept in
+`research/` outside git tracking.
 
 ## Contributing
 

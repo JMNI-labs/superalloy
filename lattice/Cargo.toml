@@ -2,6 +2,10 @@
 name = "superalloy-lattice"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.85"
+license = "Apache-2.0"
+authors = ["superalloy contributors"]
+repository = "https://github.com/nero-/superalloy"
 description = "Multi-Mac signed-grant control plane and rank coordination contract for superalloy (single-rank M1, TB5 RDMA/JACCL M5-ready)"
 
 [lib]

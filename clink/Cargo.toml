@@ -2,7 +2,10 @@
 name = "superalloy-clink"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.85"
 license = "Apache-2.0"
+authors = ["superalloy contributors"]
+repository = "https://github.com/nero-/superalloy"
 description = "Materials-science precision benchmarking, validation, and Apple Silicon hardware telemetry observatory for superalloy (forge + temper + lattice)"
 readme = "README.md"
 keywords = ["llm", "benchmark", "superalloy", "metal4", "tui", "telemetry"]
