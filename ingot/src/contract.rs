@@ -1496,7 +1496,7 @@ mod tests {
 
     #[test]
     fn sampling_contract_requires_positive_temp_and_request_clamps_zero() {
-        // Core contract strictly enforces temperature > 0.0 (Hyperflare docs/api.md).
+        // Core contracts strictly enforce temperature > 0.0 (preventing greedy collapse).
         let mut greedy_default = sample_defaults(0.0);
         greedy_default.ranges.as_mut().unwrap().temperature = Some(SamplingFloatRange {
             min: Some(0.0),
