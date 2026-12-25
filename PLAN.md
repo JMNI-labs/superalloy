@@ -232,7 +232,7 @@ Measured Apple10 NAX rooflines (`research/m0-m5pro-roofline.md`, `research/mac-q
 
 ### 7.1 Three-Repository Directory, Crate & Package Blueprint
 
-#### Repo 1: `/Users/jg/Code/grain` (`grain` — Leaf MSL 4.1 Kernel Repo)
+#### Repo 1: `grain` (Leaf MSL 4.1 Kernel Repo)
 ```text
 grain/
   pyproject.toml                     # Python package `grain` (zero dep on superalloy or alloys)
@@ -254,7 +254,7 @@ grain/
   benchmarks/                        # M0 bandwidth, matmul2d roofline, & dispatch microbenchmarks
 ```
 
-#### Repo 2: `/Users/jg/Code/superalloy` (`superalloy` — Core Engine Repo)
+#### Repo 2: `superalloy` (Core Engine Repo)
 Independent Rust crates sharing `--target-dir superalloy-cli/target` (mirroring Hyperflare's no-workspace per-crate `Cargo.lock` discipline, or workspace-free explicit manifests) plus recipe-free Python `smelt`:
 ```text
 superalloy/
@@ -278,7 +278,7 @@ superalloy/
     preparation/test_core_boundary.py
 ```
 
-#### Repo 3: `/Users/jg/Code/alloys` (`alloys` — Official Model Recipes Repo)
+#### Repo 3: `alloys` (Official Model Recipes Repo)
 ```text
 alloys/
   pyproject.toml                     # Python package `alloys` (depends on `smelt[prepare]` and `grain`; script `alloys = "alloys.cli:main"`)

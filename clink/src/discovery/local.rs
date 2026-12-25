@@ -201,8 +201,8 @@ mod tests {
     fn detects_superalloy_run_and_parses_lsof_listeners() {
         let ps = "\
   101 /usr/local/bin/superalloy doctor --json
-  202 /Users/jg/Code/superalloy/target/release/superalloy run model.safetensors --bind 0.0.0.0:8088
-  303 /Users/jg/Code/superalloy/clink/target/release/clink run
+  202 /tmp/superalloy/target/release/superalloy run model.safetensors --bind 0.0.0.0:8088
+  303 /tmp/superalloy/clink/target/release/clink run
 ";
         let procs = parse_ps_for_forge_processes(ps, 999);
         assert_eq!(procs.len(), 1);
@@ -214,7 +214,7 @@ mod tests {
 
         let lsof = "\
 COMMAND   PID USER   FD   TYPE DEVICE SIZE/OFF NODE NAME
-superallo 202   jg   12u  IPv4 0x1234      0t0  TCP *:8088 (LISTEN)
+superallo 202 user   12u  IPv4 0x1234      0t0  TCP *:8088 (LISTEN)
 ";
         assert_eq!(
             parse_lsof_listen_urls(lsof),

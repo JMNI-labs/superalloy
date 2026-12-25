@@ -2,6 +2,10 @@
 name = "superalloy-forge"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.85"
+license = "Apache-2.0"
+authors = ["superalloy contributors"]
+repository = "https://github.com/nero-/superalloy"
 description = "Zero-Python Metal 4 serving runtime for superalloy: NativeModel symbolic relocator, 2-frame ProgramExecutor, UsefulWorkScheduler, streaming parser, JSON-schema grammar, and Axum HTTP/SSE/WS server"
 
 [lib]

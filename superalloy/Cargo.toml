@@ -2,6 +2,10 @@
 name = "superalloy"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.85"
+license = "Apache-2.0"
+authors = ["superalloy contributors"]
+repository = "https://github.com/nero-/superalloy"
 description = "Application library for superalloy: session lifecycle, Hub core client, publisher.json trust store, .verified cache management, and Metal 4 hardware doctor"
 
 [lib]

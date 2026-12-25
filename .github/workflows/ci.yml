@@ -1,0 +1,54 @@
+name: CI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  python-prep:
+    name: Python preparation & core boundary (3.12)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout superalloy
+        uses: actions/checkout@v4
+        with:
+          path: superalloy
+      - name: Checkout grain (leaf dependency)
+        uses: actions/checkout@v4
+        with:
+          repository: nero-/grain
+          path: grain
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install test dependencies
+        run: python -m pip install --upgrade pip && python -m pip install "numpy>=2.0" "pytest>=8.0"
+      - name: Run preparation and core-boundary tests
+        env:
+          PYTHONPATH: ${{ github.workspace }}/superalloy:${{ github.workspace }}/grain/python
+        # test_crucible.py requires the macOS 27.2+ Metal 4 PyO3 extension (`superalloy_crucible`).
+        run: pytest superalloy/tests/preparation/ --ignore=superalloy/tests/preparation/test_crucible.py -W error
+
+  rust-pure-crates:
+    name: Pure-Rust crates (macOS)
+    # NOTE: Metal 4 crates (`quench`, `forge`, `superalloy`, `superalloy-cli`,
+    # `crucible`) require a self-hosted Apple Silicon macOS 27.2+ runner with
+    # Apple CLT / Metal 4 SDK. GitHub-hosted runners verify the pure-Rust crates.
+    runs-on: macos-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        crate: [flux, ingot, temper, temper-mgr, lattice, clink]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+      - name: Check and test ${{ matrix.crate }}
+        env:
+          RUSTFLAGS: "-D warnings"
+        run: cargo test --locked --manifest-path "${{ matrix.crate }}/Cargo.toml"
