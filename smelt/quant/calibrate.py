@@ -171,14 +171,75 @@ def _rotate_vec(vec: np.ndarray, q: np.ndarray | None, block_size: int | None) -
     return b @ q.T
 
 
-def _absorb_norm(weight: np.ndarray, gamma: np.ndarray | None) -> np.ndarray:
+def _absorb_norm(
+    weight: np.ndarray,
+    gamma: np.ndarray | None,
+    *,
+    norm_offset: float = 0.0,
+) -> np.ndarray:
     w = np.asarray(weight, dtype=np.float64)
     if gamma is None:
         return w
-    g = np.asarray(gamma, dtype=np.float64)
+    g = np.asarray(gamma, dtype=np.float64) + float(norm_offset)
     if g.ndim != 1 or w.shape[1] != g.shape[0]:
         raise ValueError(f"RMSNorm gamma shape {g.shape} incompatible with weight shape {w.shape}")
     return w * g[None, :]
+
+
+_ALLOWED_STRUCTURED_LAYER_KEYS: frozenset[str] = frozenset(
+    {
+        "input_layernorm",
+        "post_attention_layernorm",
+        "q_proj",
+        "k_proj",
+        "v_proj",
+        "qkv_proj",
+        "o_proj",
+        "o_proj_bias",
+        "gate_proj",
+        "up_proj",
+        "gate_up_proj",
+        "down_proj",
+        "down_proj_bias",
+        "q_norm",
+        "k_norm",
+        "q_proj_bias",
+        "k_proj_bias",
+        "v_proj_bias",
+        "qkv_proj_bias",
+        "gate_proj_bias",
+        "up_proj_bias",
+        "gate_up_proj_bias",
+    }
+)
+
+_ALLOWED_FLAT_LAYER_SUFFIXES: frozenset[str] = frozenset(
+    {
+        "input_layernorm.weight",
+        "post_attention_layernorm.weight",
+        "self_attn.q_proj.weight",
+        "self_attn.k_proj.weight",
+        "self_attn.v_proj.weight",
+        "self_attn.qkv_proj.weight",
+        "self_attn.o_proj.weight",
+        "self_attn.o_proj.bias",
+        "self_attn.q_proj.bias",
+        "self_attn.k_proj.bias",
+        "self_attn.v_proj.bias",
+        "self_attn.qkv_proj.bias",
+        "self_attn.q_norm.weight",
+        "self_attn.k_norm.weight",
+        "self_attn.rotary_emb.inv_freq",
+        "mlp.gate_proj.weight",
+        "mlp.up_proj.weight",
+        "mlp.gate_up_proj.weight",
+        "mlp.down_proj.weight",
+        "mlp.down_proj.bias",
+        "mlp.gate_proj.bias",
+        "mlp.up_proj.bias",
+        "mlp.gate_up_proj.bias",
+    }
+)
 
 
 def _infer_hidden_dim_structured(weights: Mapping[str, Any]) -> int:
@@ -207,39 +268,42 @@ def apply_residual_rotation(
     rotation: np.ndarray | None = None,
     block_size: int | None = None,
     tie_word_embeddings: bool | None = None,
+    norm_offset: float = 0.0,
 ) -> dict[str, Any]:
     """Apply offline residual-stream orthogonal rotation ``h' = h Q^T`` with zero runtime FWHT.
 
-    Absorbs ``RMSNorm`` gains (``input_layernorm``, ``post_attention_layernorm``,
-    ``final_norm``) into their immediately downstream linear projections
-    (``W_eff = W * gamma``), replaces those norm gains with ones, right-rotates
-    residual-consuming matrices (``embed_tokens``, ``q/k/v_proj``, ``gate/up_proj``,
-    ``lm_head``) via ``W @ Q.T``, and left-rotates residual-writing matrices
-    (``o_proj``, ``down_proj``) via ``Q @ W`` (and biases via ``b @ Q.T``).
+    Absorbs ``RMSNorm`` gains (``gamma + norm_offset`` for standard ``norm_offset=0.0``
+    or zero-centered ``(1 + w)`` norms with ``norm_offset=1.0``) into their immediately
+    downstream linear projections (``W_eff = W * (gamma + norm_offset)``), resets those
+    norm weights to ``1.0 - norm_offset``, right-rotates residual-consuming matrices
+    (``embed_tokens``, ``q/k/v_proj``, ``gate/up_proj``, ``lm_head``) via ``W @ Q.T``,
+    and left-rotates residual-writing matrices (``o_proj``, ``down_proj``) via ``Q @ W``
+    (and biases via ``b @ Q.T``).
 
-    Preserves tied embeddings mathematically: if ``lm_head`` is tied to
-    ``embed_tokens`` and ``final_norm`` is non-unit, ``lm_head`` is materialized as
-    ``(embed_tokens * final_norm) @ Q.T`` while ``embed_tokens`` becomes
-    ``embed_tokens @ Q.T`` and ``final_norm`` becomes ones (so logits match FP64
-    exactly with zero runtime un-rotation). When ``final_norm`` is unit or omitted,
-    ``lm_head`` remains identical to ``embed_tokens``.
+    Fails closed with ``ValueError`` if any layer contains unrecognized projections
+    (such as GDN ``linear_attn.*`` or MoE ``mlp.experts.*``) that would otherwise be
+    left unrotated in a rotated residual stream.
 
     Accepts either:
     - Structured dict: ``{"embed_tokens", "layers": [{...}], "final_norm", "lm_head"}``, or
     - Flat HF-style state dict: ``{"model.embed_tokens.weight", "model.layers.0.self_attn.q_proj.weight", ...}``.
     """
+    if not math.isfinite(norm_offset):
+        raise ValueError(f"norm_offset must be finite, got {norm_offset}")
     if "layers" in weights and isinstance(weights["layers"], (list, tuple)):
         return _apply_residual_rotation_structured(
             weights,
             rotation=rotation,
             block_size=block_size,
             tie_word_embeddings=tie_word_embeddings,
+            norm_offset=norm_offset,
         )
     return _apply_residual_rotation_flat(
         weights,
         rotation=rotation,
         block_size=block_size,
         tie_word_embeddings=tie_word_embeddings,
+        norm_offset=norm_offset,
     )
 
 
@@ -249,12 +313,14 @@ def _apply_residual_rotation_structured(
     rotation: np.ndarray | None,
     block_size: int | None,
     tie_word_embeddings: bool | None,
+    norm_offset: float = 0.0,
 ) -> dict[str, Any]:
     hidden = _infer_hidden_dim_structured(weights)
     q = _validate_orthogonal_matrix(rotation, hidden) if rotation is not None else None
     if q is None:
         _resolve_hadamard_block_size(hidden, block_size)
 
+    unit_norm_val = 1.0 - float(norm_offset)
     out: dict[str, Any] = {}
     embed_orig = (
         np.asarray(weights["embed_tokens"], dtype=np.float64)
@@ -265,7 +331,15 @@ def _apply_residual_rotation_structured(
         out["embed_tokens"] = _rotate_right(embed_orig, q, block_size)
 
     rot_layers: list[dict[str, Any]] = []
-    for layer in weights["layers"]:
+    for layer_idx, layer in enumerate(weights["layers"]):
+        unknown_keys = sorted(
+            k for k, v in layer.items() if v is not None and k not in _ALLOWED_STRUCTURED_LAYER_KEYS
+        )
+        if unknown_keys:
+            raise ValueError(
+                f"apply_residual_rotation refusing to silently skip unrecognized projections "
+                f"in layer {layer_idx}: {unknown_keys} (fail-closed for GDN/MoE/unsupported layers)"
+            )
         new_layer = dict(layer)
         gamma_in = (
             np.asarray(layer["input_layernorm"], dtype=np.float64)
@@ -275,10 +349,12 @@ def _apply_residual_rotation_structured(
         for proj in ("q_proj", "k_proj", "v_proj", "qkv_proj"):
             if layer.get(proj) is not None:
                 new_layer[proj] = _rotate_right(
-                    _absorb_norm(layer[proj], gamma_in), q, block_size
+                    _absorb_norm(layer[proj], gamma_in, norm_offset=norm_offset),
+                    q,
+                    block_size,
                 )
         if gamma_in is not None:
-            new_layer["input_layernorm"] = np.ones_like(gamma_in, dtype=np.float64)
+            new_layer["input_layernorm"] = np.full_like(gamma_in, unit_norm_val, dtype=np.float64)
 
         if layer.get("o_proj") is not None:
             new_layer["o_proj"] = _rotate_left(layer["o_proj"], q, block_size)
@@ -293,10 +369,14 @@ def _apply_residual_rotation_structured(
         for proj in ("gate_proj", "up_proj", "gate_up_proj"):
             if layer.get(proj) is not None:
                 new_layer[proj] = _rotate_right(
-                    _absorb_norm(layer[proj], gamma_mlp), q, block_size
+                    _absorb_norm(layer[proj], gamma_mlp, norm_offset=norm_offset),
+                    q,
+                    block_size,
                 )
         if gamma_mlp is not None:
-            new_layer["post_attention_layernorm"] = np.ones_like(gamma_mlp, dtype=np.float64)
+            new_layer["post_attention_layernorm"] = np.full_like(
+                gamma_mlp, unit_norm_val, dtype=np.float64
+            )
 
         if layer.get("down_proj") is not None:
             new_layer["down_proj"] = _rotate_left(layer["down_proj"], q, block_size)
@@ -331,9 +411,13 @@ def _apply_residual_rotation_structured(
         lm_base = None
 
     if lm_base is not None:
-        if final_norm is not None and not np.allclose(final_norm, 1.0, atol=0.0, rtol=0.0):
-            out["lm_head"] = _rotate_right(_absorb_norm(lm_base, final_norm), q, block_size)
-            out["final_norm"] = np.ones_like(final_norm, dtype=np.float64)
+        if final_norm is not None and not np.allclose(
+            final_norm + float(norm_offset), 1.0, atol=0.0, rtol=0.0
+        ):
+            out["lm_head"] = _rotate_right(
+                _absorb_norm(lm_base, final_norm, norm_offset=norm_offset), q, block_size
+            )
+            out["final_norm"] = np.full_like(final_norm, unit_norm_val, dtype=np.float64)
         else:
             out["lm_head"] = (
                 out["embed_tokens"].copy()
@@ -341,9 +425,9 @@ def _apply_residual_rotation_structured(
                 else _rotate_right(lm_base, q, block_size)
             )
             if final_norm is not None:
-                out["final_norm"] = np.ones_like(final_norm, dtype=np.float64)
+                out["final_norm"] = np.full_like(final_norm, unit_norm_val, dtype=np.float64)
     elif final_norm is not None:
-        out["final_norm"] = np.ones_like(final_norm, dtype=np.float64)
+        out["final_norm"] = np.full_like(final_norm, unit_norm_val, dtype=np.float64)
 
     for k, v in weights.items():
         if k not in out and k not in ("embed_tokens", "layers", "final_norm", "lm_head"):
@@ -357,10 +441,12 @@ def _apply_residual_rotation_flat(
     rotation: np.ndarray | None,
     block_size: int | None,
     tie_word_embeddings: bool | None,
+    norm_offset: float = 0.0,
 ) -> dict[str, Any]:
     out: dict[str, np.ndarray] = {
         k: np.asarray(v, dtype=np.float64).copy() for k, v in weights.items()
     }
+    unit_norm_val = 1.0 - float(norm_offset)
 
     embed_key = next((k for k in out if k.endswith("embed_tokens.weight")), None)
     final_norm_key = next(
@@ -394,7 +480,7 @@ def _apply_residual_rotation_flat(
     if embed_key is not None:
         out[embed_key] = _rotate_right(out[embed_key], q, block_size)
 
-    # Group per-layer keys
+    # Group per-layer keys and fail closed on unrecognized projections (e.g. linear_attn.*, mlp.experts.*)
     layer_prefixes: dict[str, set[str]] = {}
     for k in out:
         m = _FLAT_LAYER_RE.match(k)
@@ -402,6 +488,12 @@ def _apply_residual_rotation_flat(
             layer_prefixes.setdefault(m.group(1), set()).add(m.group(3))
 
     for prefix, suffixes in layer_prefixes.items():
+        unknown = sorted(s for s in suffixes if s not in _ALLOWED_FLAT_LAYER_SUFFIXES)
+        if unknown:
+            raise ValueError(
+                f"apply_residual_rotation refusing to silently skip unrecognized projections "
+                f"under {prefix!r}: {unknown} (fail-closed for GDN/MoE/unsupported layers)"
+            )
         gamma_in = out.get(f"{prefix}input_layernorm.weight")
         for sfx in (
             "self_attn.q_proj.weight",
@@ -411,9 +503,13 @@ def _apply_residual_rotation_flat(
         ):
             if sfx in suffixes:
                 key = f"{prefix}{sfx}"
-                out[key] = _rotate_right(_absorb_norm(out[key], gamma_in), q, block_size)
+                out[key] = _rotate_right(
+                    _absorb_norm(out[key], gamma_in, norm_offset=norm_offset), q, block_size
+                )
         if gamma_in is not None:
-            out[f"{prefix}input_layernorm.weight"] = np.ones_like(gamma_in, dtype=np.float64)
+            out[f"{prefix}input_layernorm.weight"] = np.full_like(
+                gamma_in, unit_norm_val, dtype=np.float64
+            )
 
         if "self_attn.o_proj.weight" in suffixes:
             key = f"{prefix}self_attn.o_proj.weight"
@@ -430,10 +526,12 @@ def _apply_residual_rotation_flat(
         ):
             if sfx in suffixes:
                 key = f"{prefix}{sfx}"
-                out[key] = _rotate_right(_absorb_norm(out[key], gamma_mlp), q, block_size)
+                out[key] = _rotate_right(
+                    _absorb_norm(out[key], gamma_mlp, norm_offset=norm_offset), q, block_size
+                )
         if gamma_mlp is not None:
-            out[f"{prefix}post_attention_layernorm.weight"] = np.ones_like(
-                gamma_mlp, dtype=np.float64
+            out[f"{prefix}post_attention_layernorm.weight"] = np.full_like(
+                gamma_mlp, unit_norm_val, dtype=np.float64
             )
 
         if "mlp.down_proj.weight" in suffixes:
@@ -453,17 +551,21 @@ def _apply_residual_rotation_flat(
         )
 
     if lm_head_key is not None:
-        out[lm_head_key] = _rotate_right(_absorb_norm(out[lm_head_key], final_norm), q, block_size)
+        out[lm_head_key] = _rotate_right(
+            _absorb_norm(out[lm_head_key], final_norm, norm_offset=norm_offset), q, block_size
+        )
         if final_norm_key is not None:
-            out[final_norm_key] = np.ones_like(final_norm, dtype=np.float64)
+            out[final_norm_key] = np.full_like(final_norm, unit_norm_val, dtype=np.float64)
     elif tied and embed_orig is not None:
-        if final_norm is not None and not np.allclose(final_norm, 1.0, atol=0.0, rtol=0.0):
+        if final_norm is not None and not np.allclose(
+            final_norm + float(norm_offset), 1.0, atol=0.0, rtol=0.0
+        ):
             out["lm_head.weight"] = _rotate_right(
-                _absorb_norm(embed_orig, final_norm), q, block_size
+                _absorb_norm(embed_orig, final_norm, norm_offset=norm_offset), q, block_size
             )
-            out[final_norm_key] = np.ones_like(final_norm, dtype=np.float64)
+            out[final_norm_key] = np.full_like(final_norm, unit_norm_val, dtype=np.float64)
         elif final_norm_key is not None:
-            out[final_norm_key] = np.ones_like(final_norm, dtype=np.float64)
+            out[final_norm_key] = np.full_like(final_norm, unit_norm_val, dtype=np.float64)
 
     return out
 
@@ -1144,8 +1246,8 @@ def quantize_pqa8_calibrated(
     n_rows, k_logical = arr.shape
     if group_size not in (64, 128):
         raise ValueError(f"PQA8 requires group_size in (64, 128), got {group_size}")
-    if k_logical % group_size != 0:
-        raise ValueError(f"PQA8 requires K ({k_logical}) divisible by group_size ({group_size})")
+    if k_logical % 32 != 0:
+        raise ValueError(f"PQA8 requires K ({k_logical}) divisible by 32")
     if not clip_grid:
         raise ValueError("clip_grid must be non-empty")
 
@@ -1172,11 +1274,16 @@ def quantize_pqa8_calibrated(
         h_diag = np.ones(k_logical, dtype=np.float64)
 
     s_elems = align_up(k_logical, 256)
-    num_groups = k_logical // group_size
+    num_groups = (k_logical + group_size - 1) // group_size
     padded_groups = s_elems // group_size
+    grouped_elems = num_groups * group_size
     w_f32_orig = arr.astype(np.float32, copy=False)
-    w_groups_f32 = w_f32_orig.reshape(n_rows, num_groups, group_size)
-    h_groups_f32 = h_diag.astype(np.float32).reshape(num_groups, group_size)
+    w_grouped_f32 = np.zeros((n_rows, grouped_elems), dtype=np.float32)
+    w_grouped_f32[:, :k_logical] = w_f32_orig
+    h_grouped_f32 = np.zeros(grouped_elems, dtype=np.float32)
+    h_grouped_f32[:k_logical] = h_diag.astype(np.float32)
+    w_groups_f32 = w_grouped_f32.reshape(n_rows, num_groups, group_size)
+    h_groups_f32 = h_grouped_f32.reshape(num_groups, group_size)
 
     # Step 1: Per-channel optimal s1[n] search across clip_grid.
     amax = np.max(np.abs(w_f32_orig), axis=1).astype(np.float64)
@@ -1239,10 +1346,13 @@ def quantize_pqa8_calibrated(
             err1_t = np.zeros((count, n_rows), dtype=np.float32)
 
             for g_start in range(0, count, group_size):
-                g_end = g_start + group_size
+                g_end = min(g_start + group_size, count)
+                g_len = g_end - g_start
                 g_idx = (i1 + g_start) // group_size
-                grp_f32 = np.ascontiguousarray(w1_t[g_start:g_end].T)[:, None, :]
-                h_grp = h_diag_f32[i1 + g_start : i1 + g_end].reshape(1, group_size)
+                grp_f32 = np.zeros((n_rows, 1, group_size), dtype=np.float32)
+                grp_f32[:, 0, :g_len] = w1_t[g_start:g_end].T
+                h_grp = np.zeros((1, group_size), dtype=np.float32)
+                h_grp[0, :g_len] = h_diag_f32[i1 + g_start : i1 + g_end]
                 _, s2_g, z2_g, _ = _level2_pqa8_weighted_search(grp_f32, s1_f32, h_grp)
 
                 s2_vec = s2_g[:, 0].astype(np.int32)
@@ -1290,7 +1400,7 @@ def quantize_pqa8_calibrated(
         z2_out_valid = z2_valid
     else:
         assert best_q_groups is not None and best_s2_valid is not None and best_z2_valid is not None
-        q_valid_flat = best_q_groups.reshape(n_rows, k_logical)
+        q_valid_flat = best_q_groups.reshape(n_rows, grouped_elems)[:, :k_logical]
         s2_out_valid = best_s2_valid
         z2_out_valid = best_z2_valid
 
@@ -1298,15 +1408,10 @@ def quantize_pqa8_calibrated(
     padded_q[:, :k_logical] = q_valid_flat
     q_u4 = pack_nibbles_even_low(padded_q)
 
-    s2_padded = np.zeros((n_rows, padded_groups), dtype=np.uint8)
-    z2_padded = np.zeros((n_rows, padded_groups), dtype=np.uint8)
-    s2_padded[:, :num_groups] = s2_out_valid
-    z2_padded[:, :num_groups] = z2_out_valid
-
     return PackedPqa8(
         q_u4=q_u4,
-        s2=s2_padded,
-        z2=z2_padded,
+        s2=np.ascontiguousarray(s2_out_valid, dtype=np.uint8),
+        z2=np.ascontiguousarray(z2_out_valid, dtype=np.uint8),
         s1=best_s1_f32,
         n_rows=n_rows,
         k_logical=k_logical,

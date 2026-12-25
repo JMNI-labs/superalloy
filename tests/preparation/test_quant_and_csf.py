@@ -621,3 +621,115 @@ def test_select_attention_4o6kv_tactics_and_validation() -> None:
         selector.select_attention(
             total_query_tokens=1, num_q_heads=32, head_dim=128, kv_precision="int2"
         )
+
+
+def test_apply_residual_rotation_zero_centered_norm_and_fail_closed() -> None:
+    """C5: zero-centered (1+w) RMSNorm rotation invariance + fail-closed on GDN/MoE."""
+    rng = np.random.default_rng(505)
+    h_dim, i_dim, v_dim = 32, 48, 64
+    w_in_ln = rng.normal(0.0, 0.1, size=(h_dim,))
+    w_post_ln = rng.normal(0.0, 0.1, size=(h_dim,))
+    w_final_ln = rng.normal(0.0, 0.1, size=(h_dim,))
+
+    def _rmsnorm_offset(x: np.ndarray, w: np.ndarray, offset: float) -> np.ndarray:
+        rms = np.sqrt(np.mean(x * x, axis=-1, keepdims=True) + 1e-6)
+        return (x / rms) * (w + offset)[None, :]
+
+    def _forward_one(st: dict[str, Any], tok_ids: np.ndarray, offset: float) -> np.ndarray:
+        x = st["embed_tokens"][tok_ids]
+        l0 = st["layers"][0]
+        xn = _rmsnorm_offset(x, l0["input_layernorm"], offset)
+        attn = xn @ l0["q_proj"].T @ l0["o_proj"].T
+        x = x + attn
+        xn2 = _rmsnorm_offset(x, l0["post_attention_layernorm"], offset)
+        g = xn2 @ l0["gate_proj"].T
+        u = xn2 @ l0["up_proj"].T
+        mlp = ((g / (1.0 + np.exp(-g))) * u) @ l0["down_proj"].T
+        x = x + mlp
+        xf = _rmsnorm_offset(x, st["final_norm"], offset)
+        return xf @ st["lm_head"].T
+
+    weights = {
+        "embed_tokens": rng.normal(0.0, 0.1, size=(v_dim, h_dim)),
+        "layers": [
+            {
+                "input_layernorm": w_in_ln,
+                "q_proj": rng.normal(0.0, 0.1, size=(h_dim, h_dim)),
+                "o_proj": rng.normal(0.0, 0.1, size=(h_dim, h_dim)),
+                "post_attention_layernorm": w_post_ln,
+                "gate_proj": rng.normal(0.0, 0.1, size=(i_dim, h_dim)),
+                "up_proj": rng.normal(0.0, 0.1, size=(i_dim, h_dim)),
+                "down_proj": rng.normal(0.0, 0.1, size=(h_dim, i_dim)),
+            }
+        ],
+        "final_norm": w_final_ln,
+        "lm_head": rng.normal(0.0, 0.1, size=(v_dim, h_dim)),
+    }
+    toks = np.array([1, 5, 17, 42])
+    ref_logits = _forward_one(weights, toks, offset=1.0)
+    rot = apply_residual_rotation(weights, norm_offset=1.0)
+    # Reset norm weight for (1 + w) is 0.0 so (1.0 + 0.0) == 1.0!
+    np.testing.assert_allclose(rot["layers"][0]["input_layernorm"], 0.0, atol=0.0)
+    np.testing.assert_allclose(rot["layers"][0]["post_attention_layernorm"], 0.0, atol=0.0)
+    np.testing.assert_allclose(rot["final_norm"], 0.0, atol=0.0)
+    rot_logits = _forward_one(rot, toks, offset=1.0)
+    np.testing.assert_allclose(rot_logits, ref_logits, rtol=1e-10, atol=1e-10)
+
+    # Fail-closed on GDN linear_attn.* in flat state dict
+    flat_gdn = {
+        "model.embed_tokens.weight": weights["embed_tokens"],
+        "model.layers.0.input_layernorm.weight": w_in_ln,
+        "model.layers.0.linear_attn.in_proj_qkv.weight": rng.normal(0.0, 0.1, size=(h_dim, h_dim)),
+        "model.layers.0.linear_attn.out_proj.weight": rng.normal(0.0, 0.1, size=(h_dim, h_dim)),
+    }
+    with pytest.raises(ValueError, match="unrecognized projections"):
+        apply_residual_rotation(flat_gdn)
+
+    # Fail-closed on MoE mlp.experts.* in flat state dict and structured dict
+    flat_moe = {
+        "model.embed_tokens.weight": weights["embed_tokens"],
+        "model.layers.0.input_layernorm.weight": w_in_ln,
+        "model.layers.0.mlp.experts.0.gate_proj.weight": rng.normal(0.0, 0.1, size=(i_dim, h_dim)),
+    }
+    with pytest.raises(ValueError, match="unrecognized projections"):
+        apply_residual_rotation(flat_moe)
+
+    struct_moe = {
+        "embed_tokens": weights["embed_tokens"],
+        "layers": [dict(weights["layers"][0], experts=rng.normal(0.0, 0.1, size=(4, i_dim, h_dim)))],
+    }
+    with pytest.raises(ValueError, match="unrecognized projections"):
+        apply_residual_rotation(struct_moe)
+
+
+def test_pqa8_level2_search_masks_nonexistent_zero_padding_tail() -> None:
+    """MEDIUM #10: Non-existent zero-padding tail [k_logical : grouped_elems] must not bias s2/z2."""
+    from smelt.preparation.loaders.quant_pack import _level2_pqa8_search, dequantize_pqa8, pack_pqa8
+
+    # K=192 with group_size=128 -> group 1 has 64 real elements [128:192] and 64 padded zeros [192:256].
+    # Make all real elements in group 1 strictly positive [90..119] (integers via s1=1.0).
+    w_s8 = np.zeros((1, 2, 128), dtype=np.int32)
+    w_s8[0, 0, :] = np.linspace(-119, 119, 128).round().astype(np.int32)
+    w_s8[0, 1, :64] = np.linspace(90, 119, 64).round().astype(np.int32)
+    # Padded tail w_s8[0, 1, 64:] stays 0.
+    valid_mask = np.ones((1, 2, 128), dtype=bool)
+    valid_mask[0, 1, 64:] = False
+
+    q_masked, s2_masked, z2_masked = _level2_pqa8_search(w_s8, valid_mask=valid_mask)
+    q_unmasked, s2_unmasked, z2_unmasked = _level2_pqa8_search(w_s8, valid_mask=None)
+
+    # Masked search only scores the 64 real elements [128:192] -> strictly <= error on real elements
+    recon_masked = (q_masked[0, 1, :64].astype(np.int32) - int(z2_masked[0, 1])) * int(s2_masked[0, 1])
+    recon_unmasked = (q_unmasked[0, 1, :64].astype(np.int32) - int(z2_unmasked[0, 1])) * int(s2_unmasked[0, 1])
+    err_masked = int(np.sum((w_s8[0, 1, :64] - recon_masked) ** 2))
+    err_unmasked = int(np.sum((w_s8[0, 1, :64] - recon_unmasked) ** 2))
+    assert err_masked <= err_unmasked
+    assert np.all(q_masked[0, 1, 64:] == 0)
+
+    # End-to-end pack_pqa8 with K=192, group_size=128 verifies zero-tail and finite dequantization
+    w_f32 = w_s8.reshape(1, 256)[:, :192].astype(np.float32)
+    packed = pack_pqa8(w_f32, group_size=128)
+    assert packed.num_groups == 2
+    dq = dequantize_pqa8(packed)
+    assert dq.shape == (1, 192)
+    assert np.all(np.isfinite(dq))

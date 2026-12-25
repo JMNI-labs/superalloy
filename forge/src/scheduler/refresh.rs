@@ -107,10 +107,9 @@ impl RefreshLedgers {
     }
 
     pub fn can_probe_acceptance(&self) -> bool {
-        // Timing refresh takes precedence; only one probe episode may be active.
-        !self.any_episode_active()
-            && !self.timing.has_full_credit()
-            && self.acceptance.has_full_credit()
+        // Timing refresh takes precedence at the policy call site when a stale candidate exists;
+        // do not block acceptance probes merely because timing credit is full when nothing is stale.
+        !self.any_episode_active() && self.acceptance.has_full_credit()
     }
 
     /// Credit ordinary execution duration to both ledgers.
@@ -122,5 +121,27 @@ impl RefreshLedgers {
     pub fn on_idle(&mut self) {
         self.timing.on_idle();
         self.acceptance.on_idle();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn acceptance_probe_not_starved_when_timing_credit_is_full() {
+        let mut ledgers = RefreshLedgers::new();
+        // 3 seconds of steady ordinary decode fills both timing (2.5s) and acceptance (0.5s) caps.
+        ledgers.record_ordinary(3_000_000_000, 3_000_000_000);
+        assert!(ledgers.can_refresh_timing());
+        assert!(
+            ledgers.can_probe_acceptance(),
+            "acceptance probing must stay eligible when timing credit is full"
+        );
+        // While a timing episode is active, acceptance probing must wait.
+        ledgers.timing.start_episode();
+        assert!(!ledgers.can_probe_acceptance());
+        ledgers.timing.finish_episode(1_000_000);
+        assert!(ledgers.can_probe_acceptance());
     }
 }

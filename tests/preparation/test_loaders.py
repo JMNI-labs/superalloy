@@ -421,16 +421,49 @@ def test_pack_pqa8_protective_range_no_overflow_and_k2880_padding() -> None:
     assert p64.num_groups == 45
     assert p64.padded_groups == 48
     assert p64.q_u4.shape == (8, 1536)
-    assert p64.s2.shape == (8, 48)
-    assert p64.z2.shape == (8, 48)
+    assert p64.s2.shape == (8, 45)
+    assert p64.z2.shape == (8, 45)
     assert np.all(unpack_nibbles_even_low(p64.q_u4)[:, 2880:] == 0)
-    assert np.all(p64.s2[:, 45:] == 0)
-    assert np.all(p64.z2[:, 45:] == 0)
 
     unpacked_2880 = unpack_pqa8_int8(p64, include_padding=True)
     assert unpacked_2880.shape == (8, 3072)
     assert np.all(unpacked_2880[:, 2880:] == 0)
     assert int(unpacked_2880.min()) >= -119 and int(unpacked_2880.max()) <= 119
+
+
+@pytest.mark.parametrize("k_dim", [192, 320, 1152, 2880])
+@pytest.mark.parametrize("group_size", [64, 128])
+def test_pqa8_and_qa8_non_256_aligned_k_scale_stride_matches_grain(
+    k_dim: int, group_size: int
+) -> None:
+    """C3: PQA8 and QA8 scale planes use num_groups = ceil(K / group_size) matching grain."""
+    rng = np.random.default_rng(k_dim * 31 + group_size)
+    w = rng.standard_normal((8, k_dim)).astype(np.float32) * 0.4
+
+    p = pack_pqa8(w, group_size=group_size)
+    expected_groups = (k_dim + group_size - 1) // group_size
+    assert p.num_groups == expected_groups
+    assert p.s_elems == ((k_dim + 255) // 256) * 256
+    assert p.padded_groups == p.s_elems // group_size
+    assert p.q_u4.shape == (8, p.s_elems // 2)
+    assert p.s2.shape == (8, expected_groups)
+    assert p.z2.shape == (8, expected_groups)
+    assert np.all(unpack_nibbles_even_low(p.q_u4)[:, k_dim:] == 0)
+    u_i8 = unpack_pqa8_int8(p)
+    assert u_i8.shape == (8, k_dim)
+    assert int(u_i8.min()) >= -119 and int(u_i8.max()) <= 119
+    recon = dequantize_pqa8(p)
+    assert float(np.corrcoef(w.ravel(), recon.ravel())[0, 1]) > 0.98
+
+    if k_dim % group_size == 0:
+        qa = pack_qa8_signed(w, group_size=group_size)
+        assert qa.num_groups == k_dim // group_size
+        assert qa.scales.shape == (8, qa.num_groups)
+        assert qa.biases.shape == (8, qa.num_groups)
+        assert qa.packed.shape == (8, qa.s_elems // 2)
+        assert np.all(unpack_nibbles_even_low(qa.packed)[:, k_dim:] == 0)
+        qa_recon = dequantize_qa8_signed(qa)
+        assert float(np.corrcoef(w.ravel(), qa_recon.ravel())[0, 1]) > 0.99
 
 
 def test_pack_mxfp4_and_qa8_k2880_stride_rules() -> None:
@@ -458,8 +491,8 @@ def test_pack_mxfp4_and_qa8_k2880_stride_rules() -> None:
     assert qa.num_groups == 45
     assert qa.padded_groups == 48
     assert qa.packed.shape == (8, 1536)
-    assert qa.scales.shape == (8, 48)
-    assert qa.biases.shape == (8, 48)
+    assert qa.scales.shape == (8, 45)
+    assert qa.biases.shape == (8, 45)
     assert np.all(unpack_nibbles_even_low(qa.packed)[:, 2880:] == 0)
 
     qa_recon = dequantize_qa8_signed(qa)

@@ -187,6 +187,10 @@ impl UmaDiskHostStore {
     pub fn disk(&self) -> &DiskStore {
         &self.disk
     }
+
+    pub fn disk_mut(&mut self) -> &mut DiskStore {
+        &mut self.disk
+    }
 }
 
 impl HostStore for UmaDiskHostStore {
@@ -202,6 +206,9 @@ impl HostStore for UmaDiskHostStore {
     }
 
     fn store(&mut self, offer: StoreOffer) -> Result<StoreOutcome, TemperError> {
+        if self.disk.contains_committed(&offer.key) {
+            return Ok(StoreOutcome::Present);
+        }
         let queued = self.disk.submit_write(
             offer.key,
             &offer.offered_ancestors,
@@ -309,6 +316,9 @@ impl NonUmaMemoryStore {
 
 impl HostStore for NonUmaMemoryStore {
     fn lookup(&mut self, history: &PrefixHistory, resident_consumed: u64) -> Option<HostHit> {
+        if self.buckets.is_empty() {
+            return None;
+        }
         let max_len = history.len();
         for (_boundary, bucket) in history.bucket_digests_descending(max_len, resident_consumed) {
             let Some(keys) = self.buckets.get(&bucket) else {

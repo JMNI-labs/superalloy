@@ -347,13 +347,15 @@ struct InflightFrame {
 /// never races on shared UMA input buffers (`frame_index`, `submission_sequence`, slots, masks).
 #[derive(Debug, Clone, Copy)]
 struct StagedCopy {
-    src_offset: u32,
+    src_offset: u64,
     dst_alloc_id: u32,
-    dst_offset: u32,
-    size: u32,
+    dst_offset: u64,
+    size: u64,
 }
 
 const FRAME_STAGING_BYTES: usize = 1024 * 1024;
+/// Hard ceiling on dynamic frame staging growth (64 MiB) for large multimodal inputs (C5).
+pub const MAX_FRAME_STAGING_BYTES: usize = 64 * 1024 * 1024;
 
 /// Double-buffered Metal 4 program replay executor owning `NativeModel` and all Metal 4 sync objects.
 pub struct ProgramExecutor {
@@ -361,10 +363,10 @@ pub struct ProgramExecutor {
     allocators: [CommandAllocator; COMPLETION_FRAMES],
     cmd_bufs: [Vec<CommandBuffer>; COMPLETION_FRAMES],
     cmd_buf_ptrs: [Vec<*mut superalloy_quench::ffi::QuenchCmdBuf>; COMPLETION_FRAMES],
-    /// Per-frame host-to-GPU staging buffers (allocated once in `new()`, zero steady-state allocs).
+    /// Per-frame host-to-GPU staging buffers (grown dynamically up to `MAX_FRAME_STAGING_BYTES`).
     staging_bufs: [Buffer; COMPLETION_FRAMES],
     /// Dedicated residency set for executor-owned staging & timestamp buffers.
-    _exec_residency: ResidencySet,
+    exec_residency: ResidencySet,
     /// Pending staged copies for the next frame submission.
     pending_copies: Vec<StagedCopy>,
     staging_cursor: usize,
@@ -494,7 +496,7 @@ impl ProgramExecutor {
             cmd_bufs: [cbs0, cbs1],
             cmd_buf_ptrs: [ptrs0, ptrs1],
             staging_bufs: [staging0, staging1],
-            _exec_residency: exec_residency,
+            exec_residency,
             pending_copies: Vec::with_capacity(16),
             staging_cursor: 0,
             staged_program: Program::with_capacity(max_ops + 32, max_bindings + 64),
@@ -568,6 +570,7 @@ impl ProgramExecutor {
     ///
     /// Copies are executed in-order at the start of the frame's `MTL4ComputeCommandEncoder`
     /// after any previous frame's GPU fence completes, making 2-frame pipelining 100% race-free!
+    /// Dynamically grows the idle frame's staging buffer up to `MAX_FRAME_STAGING_BYTES` (C5).
     pub fn stage_input_write(
         &mut self,
         allocation_id: u32,
@@ -578,21 +581,63 @@ impl ProgramExecutor {
             return Ok(());
         }
         let aligned_start = (self.staging_cursor + 15) & !15;
-        let end = aligned_start + data.len();
-        if end > FRAME_STAGING_BYTES {
+        let end = aligned_start
+            .checked_add(data.len())
+            .ok_or_else(|| ForgeError::Capacity("frame staging buffer size overflow".to_string()))?;
+        if end > MAX_FRAME_STAGING_BYTES {
             return Err(ForgeError::Capacity(format!(
-                "frame staging buffer overflow ({end} > {FRAME_STAGING_BYTES})"
+                "frame staging buffer overflow ({end} > {MAX_FRAME_STAGING_BYTES})"
             )));
         }
         let frame_idx = self.next_frame;
+        if end > self.staging_bufs[frame_idx].len() {
+            self.grow_frame_staging(frame_idx, end)?;
+        }
         self.staging_bufs[frame_idx].as_bytes_mut()[aligned_start..end].copy_from_slice(data);
         self.staging_cursor = end;
         self.pending_copies.push(StagedCopy {
-            src_offset: aligned_start as u32,
+            src_offset: aligned_start as u64,
             dst_alloc_id: allocation_id,
-            dst_offset: byte_offset as u32,
-            size: data.len() as u32,
+            dst_offset: byte_offset,
+            size: data.len() as u64,
         });
+        Ok(())
+    }
+
+    fn grow_frame_staging(&mut self, frame_idx: usize, min_bytes: usize) -> Result<(), ForgeError> {
+        let cur_len = self.staging_bufs[frame_idx].len().max(FRAME_STAGING_BYTES);
+        let mut new_len = cur_len;
+        while new_len < min_bytes {
+            new_len = new_len.saturating_mul(2).min(MAX_FRAME_STAGING_BYTES);
+            if new_len == MAX_FRAME_STAGING_BYTES {
+                break;
+            }
+        }
+        let new_len = new_len.max(min_bytes).min(MAX_FRAME_STAGING_BYTES);
+        let aligned_len = superalloy_flux::align_up(new_len, superalloy_flux::PAGE_SIZE_BYTES)
+            .min(MAX_FRAME_STAGING_BYTES);
+        let model = self.model.as_ref().expect("NativeModel present");
+        let mut new_buf = model.device.alloc_buffer(aligned_len)?;
+        let copy_n = self.staging_cursor.min(self.staging_bufs[frame_idx].len());
+        if copy_n > 0 {
+            new_buf.as_bytes_mut()[..copy_n]
+                .copy_from_slice(&self.staging_bufs[frame_idx].as_bytes()[..copy_n]);
+        }
+        self.staging_bufs[frame_idx] = new_buf;
+
+        let new_residency = model
+            .device
+            .create_residency_set(8, "superalloy.forge.exec_residency")?;
+        new_residency.add_buffers(&[
+            &self.timestamp_buf,
+            &self.staging_bufs[0],
+            &self.staging_bufs[1],
+        ])?;
+        new_residency.commit()?;
+        new_residency.request_residency()?;
+        model.queue.add_residency_set(&new_residency)?;
+        let old = std::mem::replace(&mut self.exec_residency, new_residency);
+        let _ = model.queue.remove_residency_set(&old);
         Ok(())
     }
 
@@ -645,7 +690,6 @@ impl ProgramExecutor {
         }
 
         let frame_index = self.next_frame;
-        self.next_frame = (self.next_frame + 1) % COMPLETION_FRAMES;
 
         // Safe allocator reset ONLY when no in-flight frame is using `frame_index`.
         if let Err(e) = self.allocators[frame_index].reset() {
@@ -654,12 +698,12 @@ impl ProgramExecutor {
         }
 
         let prev_fence = self.next_fence;
-        self.next_fence += 1;
-        let fence = self.next_fence;
+        let fence = prev_fence + 1;
         let was_isolated = self.inflight.is_empty();
 
         // Stage ABI 6 `frame_index: int32[1]` and `submission_sequence: int64[1]` into this frame's
         // disjoint staging buffer so they are copied on GPU strictly after `prev_fence`!
+        // C5: fail explicitly if frame_index or submission_sequence cannot be staged!
         let (frame_alloc, seq_alloc, poison_scratch, ops_split) = {
             let m = self.model();
             (
@@ -670,41 +714,29 @@ impl ProgramExecutor {
             )
         };
         if let Some((alloc_id, off)) = frame_alloc {
-            let aligned_start = (self.staging_cursor + 15) & !15;
-            let end = aligned_start + 4;
-            if end <= FRAME_STAGING_BYTES {
-                self.staging_bufs[frame_index].as_bytes_mut()[aligned_start..end]
-                    .copy_from_slice(&(frame_index as i32).to_le_bytes());
-                self.staging_cursor = end;
-                self.pending_copies.push(StagedCopy {
-                    src_offset: aligned_start as u32,
-                    dst_alloc_id: alloc_id,
-                    dst_offset: off as u32,
-                    size: 4,
-                });
+            if let Err(e) =
+                self.stage_input_write(alloc_id, off, &(frame_index as i32).to_le_bytes())
+            {
+                self.pending_copies.clear();
+                self.staging_cursor = 0;
+                return Err(e);
             }
         }
         if let Some((alloc_id, off)) = seq_alloc {
-            let aligned_start = (self.staging_cursor + 15) & !15;
-            let end = aligned_start + 8;
-            if end <= FRAME_STAGING_BYTES {
-                self.staging_bufs[frame_index].as_bytes_mut()[aligned_start..end]
-                    .copy_from_slice(&(fence as i64).to_le_bytes());
-                self.staging_cursor = end;
-                self.pending_copies.push(StagedCopy {
-                    src_offset: aligned_start as u32,
-                    dst_alloc_id: alloc_id,
-                    dst_offset: off as u32,
-                    size: 8,
-                });
+            if let Err(e) = self.stage_input_write(alloc_id, off, &(fence as i64).to_le_bytes()) {
+                self.pending_copies.clear();
+                self.staging_cursor = 0;
+                return Err(e);
             }
         }
+        self.next_fence = fence;
+        self.next_frame = (frame_index + 1) % COMPLETION_FRAMES;
 
         // Gate G4: overwrite every byte of every ScratchArena buffer with 0x7FC0_DEAD before replay
         // (wait for GPU idle first if an earlier frame is still in flight so CPU fill never races).
         if poison_scratch {
             if !was_isolated && prev_fence > 0 {
-                if let Err(e) = self.shared_event.wait(prev_fence, 10_000) {
+                if let Err(e) = self.shared_event.wait(prev_fence, 60_000) {
                     self.poison
                         .poison(format!("GPU wait before scratch poison failed: {e}"));
                     return Err(ForgeError::Poisoned(e.to_string()));
@@ -828,15 +860,21 @@ impl ProgramExecutor {
 
         let wall_duration_ns = entry.submitted_at.elapsed().as_nanos() as u64;
 
-        // Resolve GPU duration from counter heap / timestamp buffer.
+        // Resolve GPU duration from counter heap / timestamp buffer, falling back to
+        // `wall_duration_ns.max(1)` when counters return 0/Err so programs never stick in Discovery (M3).
         let freq_hz = self.model().device_info.timestamp_frequency_hz;
         let ts_start_idx = (entry.frame_index as u32) * 2;
         let gpu_duration_ns = match self.counter_heap.resolve_cpu(ts_start_idx, 2) {
-            Ok(ts) if ts.len() == 2 && ts[1] >= ts[0] => {
+            Ok(ts) if ts.len() == 2 && ts[1] > ts[0] => {
                 let us = ticks_to_us(ts[1] - ts[0], freq_hz);
-                (us * 1_000.0) as u64
+                let ns = (us * 1_000.0) as u64;
+                if ns > 0 {
+                    ns
+                } else {
+                    wall_duration_ns.max(1)
+                }
             }
-            _ => 0,
+            _ => wall_duration_ns.max(1),
         };
 
         // Gate G4: verify ContinuationPool null row 0 is still all zeros.
@@ -973,12 +1011,42 @@ fn build_staged_program_into(
         let dst = model.allocation(c.dst_alloc_id).ok_or_else(|| {
             ForgeError::Contract(format!("staged copy target allocation {} missing", c.dst_alloc_id))
         })?;
+        let src_end = c.src_offset.checked_add(c.size).ok_or_else(|| {
+            ForgeError::Capacity("staged copy src offset overflow".to_string())
+        })?;
+        if src_end > staging_buf.len() as u64 {
+            return Err(ForgeError::Capacity(format!(
+                "staged copy src [{}..{src_end}) exceeds staging buffer len {}",
+                c.src_offset,
+                staging_buf.len()
+            )));
+        }
+        let dst_end = c.dst_offset.checked_add(c.size).ok_or_else(|| {
+            ForgeError::Capacity("staged copy dst offset overflow".to_string())
+        })?;
+        if dst_end > dst.buffer.len() as u64 {
+            return Err(ForgeError::Capacity(format!(
+                "staged copy dst [{}..{dst_end}) exceeds allocation `{}` len {}",
+                c.dst_offset,
+                dst.name,
+                dst.buffer.len()
+            )));
+        }
+        let src_off_u32 = u32::try_from(c.src_offset).map_err(|_| {
+            ForgeError::Capacity(format!("staged copy src_offset {} exceeds u32", c.src_offset))
+        })?;
+        let dst_off_u32 = u32::try_from(c.dst_offset).map_err(|_| {
+            ForgeError::Capacity(format!("staged copy dst_offset {} exceeds u32", c.dst_offset))
+        })?;
+        let size_u32 = u32::try_from(c.size).map_err(|_| {
+            ForgeError::Capacity(format!("staged copy size {} exceeds u32", c.size))
+        })?;
         out.push_buffer_copy(
             staging_buf,
-            c.src_offset,
+            src_off_u32,
             &dst.buffer,
-            c.dst_offset,
-            c.size,
+            dst_off_u32,
+            size_u32,
             BarrierMode::None,
         );
     }

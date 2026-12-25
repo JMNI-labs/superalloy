@@ -46,6 +46,24 @@ impl RequestServiceState {
         1.0 + token_fairness / self.token_rate_per_ms.max(1e-6)
     }
 
+    /// Prefill token price normalized against the smallest padding-dominant capacity's
+    /// achievable prefill token rate (`#1113`), preventing short prompts from being starved
+    /// behind speculative decoders by large-bucket prefill rates.
+    #[inline]
+    pub fn prefill_token_price_normalized(
+        &self,
+        token_fairness: f64,
+        prefill_rate_normalizer: Option<f64>,
+    ) -> f64 {
+        let effective_x = match prefill_rate_normalizer {
+            Some(norm) if norm.is_finite() && norm > 0.0 => {
+                self.token_rate_per_ms.min(norm).max(1e-6)
+            }
+            _ => self.token_rate_per_ms.max(1e-6),
+        };
+        1.0 + token_fairness / effective_x
+    }
+
     /// Output token price: `output_token_value + token_fairness / x`.
     #[inline]
     pub fn output_token_price(&self, output_token_value: f64, token_fairness: f64) -> f64 {
@@ -166,5 +184,19 @@ mod tests {
         svc.published_output(2, 1_335_000_000, 100.0);
         let z = svc.delivery_rate_per_ms.expect("decode interval sets delivery_rate_per_ms");
         assert!((z - 1.0 / 35.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn prefill_token_price_normalizer_protects_short_prompts_from_starvation() {
+        let mut svc = RequestServiceState::new(0);
+        // Simulate a request whose EWMA rate rose during a prior large prefill chunk (20 tok/ms).
+        svc.record_interval(1, 100.0, 2000.0, false, 100.0);
+        let unnormalized = svc.prefill_token_price(16.0);
+        // Smallest padding-dominant bucket for a short 8-token tail has rate 0.8 tok/ms.
+        let normalized = svc.prefill_token_price_normalized(16.0, Some(0.8));
+        assert!(
+            normalized > unnormalized * 5.0,
+            "small-bucket normalizer must lift short-prompt price (unnorm={unnormalized}, norm={normalized})"
+        );
     }
 }

@@ -1,9 +1,14 @@
 """DUO runtime steering sidecar loader & offline FP64 Q-rotation composer.
 
-Supports all five ``jmni-cortex``, ``WARMIND``, and Hyperflare ``#108`` / ``#437`` /
-``#471`` / ``#505`` runtime steering sidecar formats in pure NumPy (zero PyTorch,
-zero MLX, zero CUDA, zero environment-variable toggles):
+Supports all six ``jmni-cobalt``, ``jmni-cortex``, ``WARMIND``, and Hyperflare
+``#108`` / ``#437`` / ``#470`` / ``#471`` / ``#505`` runtime steering sidecar
+formats in pure NumPy (zero PyTorch, zero MLX, zero CUDA, zero environment-variable
+toggles):
 
+- ``"jmni-cobalt-duo-steering-sidecar"`` (``oblique_v2``):
+  Cobalt DUO v2 biorthogonal Shrinkage-LDA rank 1..3 oblique sidecar
+  (``layers.{L}.basis``, ``layers.{L}.strength``, optional ``layers.{L}.read_basis``
+  with ``R @ B.T ≈ I_r`` plus optional ``base_model`` / ``base_revision`` metadata).
 - ``"jmni-cortex-duo-steering-sidecar"`` (``qwen_rank2``):
   ``layers.{L}.basis`` (``F32[R, H]``, ``R in {1, 2, 3}``, orthonormal ``< 2e-3`` in FP64)
   and ``layers.{L}.strength`` (scalar ``F32[]``, finite ``>= 0.0``, **uncapped** to
@@ -59,6 +64,7 @@ from smelt.preparation.loaders.safetensors_hf import (
 
 SUPPORTED_SIDECAR_FORMATS: frozenset[str] = frozenset(
     {
+        "jmni-cobalt-duo-steering-sidecar",
         "jmni-cortex-duo-steering-sidecar",
         "warmind-qwen4-duo-steering-sidecar",
         "flare-runtime-steering-v1",
@@ -73,6 +79,7 @@ SIDECAR_KIND_OBLIQUE_V2: str = "oblique_v2"
 SIDECAR_KIND_ATTN_LORA_V3: str = "attn_lora_v3"
 
 FORMAT_TO_SIDECAR_KIND: dict[str, str] = {
+    "jmni-cobalt-duo-steering-sidecar": SIDECAR_KIND_OBLIQUE_V2,
     "jmni-cortex-duo-steering-sidecar": SIDECAR_KIND_QWEN_RANK2,
     "warmind-qwen4-duo-steering-sidecar": SIDECAR_KIND_QWEN_RANK2,
     "flare-runtime-steering-v1": SIDECAR_KIND_DEEPSEEK_RANK1,
@@ -728,7 +735,7 @@ class SteeringSidecar:
 
 
 def validate_sidecar_format(metadata: Mapping[str, str]) -> str:
-    """Validate ``__metadata__['format']`` against the 5-format DUO whitelist."""
+    """Validate ``__metadata__['format']`` against the 6-format DUO whitelist."""
     fmt = metadata.get("format")
     if not isinstance(fmt, str) or fmt not in SUPPORTED_SIDECAR_FORMATS:
         raise UnsupportedSidecarFormatError(

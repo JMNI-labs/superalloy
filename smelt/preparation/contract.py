@@ -15,6 +15,7 @@ compatible 1:1 with ``superalloy-ingot`` (``ingot/proto/runtime_core.proto``):
 from __future__ import annotations
 
 import hashlib
+import math
 import struct
 from collections.abc import Sequence
 from dataclasses import dataclass, field
@@ -35,6 +36,7 @@ from smelt.preparation.programs import (
     ProgramCatalog,
     RecordedProgram,
     TensorDescRecord,
+    ValueSourceKind,
 )
 from smelt.preparation.speculative import SpeculativeContractSpec
 
@@ -43,6 +45,17 @@ MODEL_CONTRACT_VERSION: int = 3
 SUPPORTED_MODEL_CONTRACT_VERSIONS: frozenset[int] = frozenset({1, 2, 3})
 PAYLOAD_FORMAT_VERSION: int = 2
 VALID_PAGE_TOKENS: frozenset[int] = frozenset({16, 32, 64, 128, 256})
+TEXT_FORWARD_PROGRAM_KINDS: frozenset[ProgramKind] = frozenset(
+    {
+        ProgramKind.PREFILL,
+        ProgramKind.TERMINAL_PREFILL,
+        ProgramKind.SCORED_PREFILL,
+        ProgramKind.DECODE,
+        ProgramKind.MIXED,
+        ProgramKind.SPECULATIVE,
+        ProgramKind.RESUME,
+    }
+)
 
 
 class ToolParserKind(IntEnum):
@@ -55,6 +68,8 @@ class ToolParserKind(IntEnum):
     CALL_BLOCK = 6
     ATEM = 7
     TML_JSON = 8
+    DELIMITED_ARGS_JSON = 9
+    TAGGED_CALL_BRACE = 10
 
 
 class ReasoningParserKind(IntEnum):
@@ -295,6 +310,47 @@ class CacheGeometryContract:
 
 
 @dataclass(frozen=True, slots=True)
+class CoreParameterSpec:
+    """#505 runtime ``CoreParameter`` descriptor (tag 22 on ``ServingContract``)."""
+
+    name: str
+    default_value: float = 0.0
+    min_value: float = 0.0
+    max_value: float = 1.0
+    affects_prefix_cache: bool = True
+    parameter_index: int = 0
+
+    def validate(self) -> None:
+        if not self.name or not self.name.strip():
+            raise ValueError("CoreParameterSpec.name must be non-empty")
+        if not (
+            math.isfinite(self.min_value)
+            and math.isfinite(self.default_value)
+            and math.isfinite(self.max_value)
+        ):
+            raise ValueError("CoreParameterSpec bounds and default_value must be finite")
+        if self.min_value > self.default_value or self.default_value > self.max_value:
+            raise ValueError(
+                f"CoreParameterSpec {self.name!r} requires min_value ({self.min_value}) <= "
+                f"default_value ({self.default_value}) <= max_value ({self.max_value})"
+            )
+        if self.parameter_index < 0:
+            raise ValueError(
+                f"CoreParameterSpec.parameter_index must be >= 0, got {self.parameter_index}"
+            )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "name": self.name,
+            "default_value": float(self.default_value),
+            "min_value": float(self.min_value),
+            "max_value": float(self.max_value),
+            "affects_prefix_cache": bool(self.affects_prefix_cache),
+            "parameter_index": int(self.parameter_index),
+        }
+
+
+@dataclass(frozen=True, slots=True)
 class EmbeddingTableDesc:
     id: int
     name: str
@@ -375,6 +431,7 @@ class ServingContractSpec:
     state_rows_per_request: int = 1
     vision_feature_slots: int = 0
     vision_features_per_request: int = 0
+    core_parameters: tuple[CoreParameterSpec, ...] = ()
     speculative: SpeculativeContractSpec | None = None
 
     def resolved_completion_token_capacity(self) -> int:
@@ -430,6 +487,36 @@ class ServingContractSpec:
             )
         for tbl in self.embedding_tables:
             tbl.validate()
+        seen_param_names: set[str] = set()
+        seen_param_indices: set[int] = set()
+        for cp in self.core_parameters:
+            cp.validate()
+            if cp.name in seen_param_names:
+                raise ValueError(f"Duplicate CoreParameterSpec name: {cp.name!r}")
+            if cp.parameter_index in seen_param_indices:
+                raise ValueError(f"Duplicate CoreParameterSpec parameter_index: {cp.parameter_index}")
+            seen_param_names.add(cp.name)
+            seen_param_indices.add(cp.parameter_index)
+        for prog in self.catalog.programs:
+            bound_param_indices: set[int] = set()
+            for inp in prog.inputs:
+                if inp.source is ValueSourceKind.CORE_PARAMETER:
+                    if inp.core_parameter_index not in seen_param_indices:
+                        raise ValueError(
+                            f"Program {prog.name!r} binds CORE_PARAMETER index "
+                            f"{inp.core_parameter_index}, which is not declared in "
+                            f"ServingContractSpec.core_parameters (declared: {sorted(seen_param_indices)})"
+                        )
+                    bound_param_indices.add(inp.core_parameter_index)
+            if seen_param_indices and prog.signature.kind in TEXT_FORWARD_PROGRAM_KINDS:
+                missing_indices = sorted(seen_param_indices - bound_param_indices)
+                if missing_indices:
+                    raise ValueError(
+                        f"Text forward program {prog.name!r} (kind={prog.signature.kind.value!r}) "
+                        f"is missing ValueSourceKind.CORE_PARAMETER bindings for declared "
+                        f"core_parameter_index values {missing_indices} "
+                        f"(bound: {sorted(bound_param_indices)}, declared: {sorted(seen_param_indices)})"
+                    )
         if self.speculative is not None:
             self.speculative.validate(
                 completion_token_capacity=self.resolved_completion_token_capacity(),
@@ -512,6 +599,7 @@ class ServingContractSpec:
                 for st in self.catalog.startup_tuning
             ],
             "tensors": [td.to_dict() for td in self.catalog.tensor_descriptors],
+            "core_parameters": [cp.to_dict() for cp in self.core_parameters],
             "speculative": (
                 self.speculative.to_dict() if self.speculative is not None else None
             ),
@@ -703,6 +791,11 @@ def _encode_graph_pb(prog: RecordedProgram) -> bytes:
             + _pb_uint(4, int(inp.indexing))
             + _pb_sint(5, inp.value_offset)
             + _pb_sint(6, inp.padding)
+            + _pb_uint(
+                7,
+                inp.core_parameter_index,
+                emit_zero=(inp.source is ValueSourceKind.CORE_PARAMETER),
+            )
         )
         buf += _pb_bytes(10, ibuf)
     for acc in prog.state_accesses:
@@ -717,9 +810,14 @@ def _encode_graph_pb(prog: RecordedProgram) -> bytes:
     if prog.embedding_tables:
         packed = b"".join(_pb_varint(t) for t in prog.embedding_tables)
         buf += _pb_bytes(13, packed)
-    # Emit flattened unique arg_bindings summary for wire-level relocation auditing.
-    if prog.ops:
-        for b in prog.ops[0].bindings:
+    # Emit deduplicated arg_bindings across ALL ops in the program for wire-level relocation auditing.
+    seen_bindings: set[tuple[int, int, int | None, int, int | None]] = set()
+    for op in prog.ops:
+        for b in op.bindings:
+            bkey = (b.slot, int(b.kind), b.allocation_id, b.byte_offset, b.tensor_desc_id)
+            if bkey in seen_bindings:
+                continue
+            seen_bindings.add(bkey)
             bbuf = bytearray()
             bbuf += _pb_uint(1, b.slot)
             if b.kind is ArgBindingKind.BUFFER_OFFSET and b.allocation_id is not None:
@@ -801,8 +899,22 @@ def encode_serving_contract_pb(contract: ServingContractSpec) -> bytes:
         buf += _pb_bytes(20, bytes(sbuf))
     for td in contract.catalog.tensor_descriptors:
         buf += _pb_bytes(21, _encode_tensor_desc_pb(td))
+    for cp in contract.core_parameters:
+        buf += _pb_bytes(22, _encode_core_parameter_pb(cp), emit_empty=True)
     if contract.speculative is not None:
         buf += _pb_bytes(23, _encode_speculative_pb(contract.speculative), emit_empty=True)
+    return bytes(buf)
+
+
+def _encode_core_parameter_pb(cp: CoreParameterSpec) -> bytes:
+    buf = bytearray()
+    buf += _pb_string(1, cp.name)
+    buf += _pb_float(2, cp.default_value, emit_zero=True)
+    buf += _pb_float(3, cp.min_value, emit_zero=True)
+    buf += _pb_float(4, cp.max_value, emit_zero=True)
+    if cp.affects_prefix_cache:
+        buf += _pb_uint(5, 1)
+    buf += _pb_uint(6, cp.parameter_index)
     return bytes(buf)
 
 
@@ -821,6 +933,7 @@ def _encode_speculative_pb(spec: SpeculativeContractSpec) -> bytes:
 
 __all__ = [
     "CacheGeometryContract",
+    "CoreParameterSpec",
     "EXECUTION_ABI_VERSION",
     "EmbeddingTableDesc",
     "FrontendContract",
@@ -834,6 +947,7 @@ __all__ = [
     "RebuildManifest",
     "SUPPORTED_MODEL_CONTRACT_VERSIONS",
     "ServingContractSpec",
+    "TEXT_FORWARD_PROGRAM_KINDS",
     "ToolParserContract",
     "ToolParserKind",
     "VALID_PAGE_TOKENS",

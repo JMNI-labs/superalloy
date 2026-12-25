@@ -247,45 +247,6 @@ impl PreparedContract {
             }
         }
 
-        // Validate TypedRelocations now that all allocation IDs are known.
-        for alloc in &self.allocations {
-            for reloc in &alloc.relocations {
-                let kind = RelocationKind::try_from(reloc.kind).map_err(|_| {
-                    IngotError::ContractValidation(format!(
-                        "allocation `{}` has unknown relocation kind {}",
-                        alloc.name, reloc.kind
-                    ))
-                })?;
-                if kind == RelocationKind::Unspecified {
-                    return Err(IngotError::ContractValidation(format!(
-                        "allocation `{}` has RelocationKind::Unspecified",
-                        alloc.name
-                    )));
-                }
-                let patch_end = reloc.offset.checked_add(8).ok_or_else(|| {
-                    IngotError::ContractValidation("relocation offset overflow".to_string())
-                })?;
-                if alloc.sizing.is_none() && patch_end > alloc.nbytes {
-                    return Err(IngotError::ContractValidation(format!(
-                        "relocation at offset {} exceeds allocation `{}` size {}",
-                        reloc.offset, alloc.name, alloc.nbytes
-                    )));
-                }
-                let target = alloc_by_id.get(&reloc.target_allocation_id).ok_or_else(|| {
-                    IngotError::ContractValidation(format!(
-                        "relocation in `{}` targets unknown allocation id {}",
-                        alloc.name, reloc.target_allocation_id
-                    ))
-                })?;
-                if target.sizing.is_none() && reloc.target_offset > target.nbytes {
-                    return Err(IngotError::ContractValidation(format!(
-                        "relocation target offset {} exceeds allocation `{}` size {}",
-                        reloc.target_offset, target.name, target.nbytes
-                    )));
-                }
-            }
-        }
-
         // 8. Validate initializer spans: valid allocation, non-dynamic, in-bounds, disjoint.
         let mut init_spans_by_alloc: HashMap<u32, Vec<(u64, u64)>> = HashMap::new();
         for init in &self.initializers {
@@ -352,6 +313,64 @@ impl PreparedContract {
                 )));
             }
             validate_tensor_descriptor(td, &alloc_by_id)?;
+        }
+
+        // 9a. Validate TypedRelocations now that both `alloc_by_id` and `tensor_ids` are populated.
+        for alloc in &self.allocations {
+            for reloc in &alloc.relocations {
+                let kind = RelocationKind::try_from(reloc.kind).map_err(|_| {
+                    IngotError::ContractValidation(format!(
+                        "allocation `{}` has unknown relocation kind {}",
+                        alloc.name, reloc.kind
+                    ))
+                })?;
+                if kind == RelocationKind::Unspecified {
+                    return Err(IngotError::ContractValidation(format!(
+                        "allocation `{}` has RelocationKind::Unspecified",
+                        alloc.name
+                    )));
+                }
+                let patch_end = reloc.offset.checked_add(8).ok_or_else(|| {
+                    IngotError::ContractValidation("relocation offset overflow".to_string())
+                })?;
+                if alloc.sizing.is_none() && patch_end > alloc.nbytes {
+                    return Err(IngotError::ContractValidation(format!(
+                        "relocation at offset {} exceeds allocation `{}` size {}",
+                        reloc.offset, alloc.name, alloc.nbytes
+                    )));
+                }
+                match kind {
+                    RelocationKind::GpuAddress64 => {
+                        let target = alloc_by_id.get(&reloc.target_allocation_id).ok_or_else(|| {
+                            IngotError::ContractValidation(format!(
+                                "relocation in `{}` targets unknown allocation id {}",
+                                alloc.name, reloc.target_allocation_id
+                            ))
+                        })?;
+                        if target.sizing.is_none() && reloc.target_offset > target.nbytes {
+                            return Err(IngotError::ContractValidation(format!(
+                                "relocation target offset {} exceeds allocation `{}` size {}",
+                                reloc.target_offset, target.name, target.nbytes
+                            )));
+                        }
+                    }
+                    RelocationKind::TensorResourceId64 => {
+                        if !tensor_ids.contains(&reloc.target_allocation_id) {
+                            return Err(IngotError::ContractValidation(format!(
+                                "TensorResourceId64 relocation in `{}` targets unknown TensorDescriptor id {}",
+                                alloc.name, reloc.target_allocation_id
+                            )));
+                        }
+                        if reloc.target_offset != 0 {
+                            return Err(IngotError::ContractValidation(format!(
+                                "TensorResourceId64 relocation in `{}` requires target_offset == 0 (got {})",
+                                alloc.name, reloc.target_offset
+                            )));
+                        }
+                    }
+                    RelocationKind::Unspecified => unreachable!(),
+                }
+            }
         }
 
         // 9b. Validate declared CoreParameterSpecs (unique non-empty names, finite ordered bounds,
@@ -464,10 +483,13 @@ pub const fn resolve_completion_token_capacity(raw: u32) -> u32 {
 }
 
 /// Compute the deterministic 16-byte BLAKE2b-128 geometry fingerprint over
-/// `(page_tokens, ordered planes [(name, unit_bytes)], row_plane_name, row_bytes)`.
-pub fn cache_geometry_fingerprint(geo: &CacheGeometry) -> [u8; 16] {
+/// `(ranks, page_tokens, ordered planes [(name, unit_bytes)], row_plane_name, row_bytes)`.
+///
+/// Matches `superalloy_temper::CacheGeometry::layout_fingerprint()` bit-for-bit.
+pub fn cache_geometry_fingerprint_for_ranks(geo: &CacheGeometry, ranks: u32) -> [u8; 16] {
     let mut hasher = Blake2bVar::new(16).expect("BLAKE2b-128 output size is valid");
     hasher.update(b"superalloy-cache-geometry-v1");
+    hasher.update(&ranks.to_le_bytes());
     hasher.update(&geo.page_tokens.to_le_bytes());
     let mut ordered_planes: Vec<(&str, u64)> = geo
         .planes
@@ -490,6 +512,12 @@ pub fn cache_geometry_fingerprint(geo: &CacheGeometry) -> [u8; 16] {
         .finalize_variable(&mut out)
         .expect("BLAKE2b-128 finalize");
     out
+}
+
+/// Compute the deterministic 16-byte BLAKE2b-128 geometry fingerprint for a single-rank (`ranks = 1`)
+/// `CacheGeometry`, matching `superalloy_temper::CacheGeometry { ranks: 1, .. }.layout_fingerprint()`.
+pub fn cache_geometry_fingerprint(geo: &CacheGeometry) -> [u8; 16] {
+    cache_geometry_fingerprint_for_ranks(geo, 1)
 }
 
 impl CacheGeometry {
@@ -652,8 +680,49 @@ fn validate_int_range(
 }
 
 impl DefaultSamplingParameters {
+    /// Validate and clamp optional caller-provided sampling values into declared ranges,
+    /// rejecting non-finite (`NaN`/`Inf`) float sampling parameters with an error.
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_resolve_request(
+        &self,
+        temperature: Option<f32>,
+        top_k: Option<i32>,
+        top_p: Option<f32>,
+        min_p: Option<f32>,
+        repetition_penalty: Option<f32>,
+        presence_penalty: Option<f32>,
+        frequency_penalty: Option<f32>,
+    ) -> Result<ResolvedSamplingRequest, IngotError> {
+        for (name, val) in [
+            ("temperature", temperature),
+            ("top_p", top_p),
+            ("min_p", min_p),
+            ("repetition_penalty", repetition_penalty),
+            ("presence_penalty", presence_penalty),
+            ("frequency_penalty", frequency_penalty),
+        ] {
+            if let Some(v) = val {
+                if !v.is_finite() {
+                    return Err(IngotError::ContractValidation(format!(
+                        "sampling parameter `{name}` must be finite (got {v})"
+                    )));
+                }
+            }
+        }
+        Ok(self.resolve_request(
+            temperature,
+            top_k,
+            top_p,
+            min_p,
+            repetition_penalty,
+            presence_penalty,
+            frequency_penalty,
+        ))
+    }
+
     /// Clamp optional caller-provided sampling values into declared ranges.
-    /// Omitted ranges fix parameters at their declared defaults.
+    /// Omitted ranges or non-finite (`NaN`/`Inf`) values fall back to their declared finite defaults.
+    #[allow(clippy::too_many_arguments)]
     pub fn resolve_request(
         &self,
         temperature: Option<f32>,
@@ -666,7 +735,9 @@ impl DefaultSamplingParameters {
     ) -> ResolvedSamplingRequest {
         let clamp_f = |req: Option<f32>, def: f32, range: Option<SamplingFloatRange>| -> f32 {
             match (req, range) {
-                (Some(v), Some(SamplingFloatRange { min: Some(lo), max: Some(hi) })) => {
+                (Some(v), Some(SamplingFloatRange { min: Some(lo), max: Some(hi) }))
+                    if v.is_finite() =>
+                {
                     v.clamp(lo, hi)
                 }
                 _ => def,
@@ -1111,6 +1182,20 @@ pub fn validate_speculative_contract(
     Ok(())
 }
 
+#[inline]
+const fn is_text_forward_program(kind: ProgramKind) -> bool {
+    matches!(
+        kind,
+        ProgramKind::Prefill
+            | ProgramKind::TerminalPrefill
+            | ProgramKind::ScoredPrefill
+            | ProgramKind::Decode
+            | ProgramKind::Mixed
+            | ProgramKind::Speculative
+            | ProgramKind::Resume
+    )
+}
+
 fn validate_graph_contract(
     g: &GraphContract,
     embedding_catalog_len: usize,
@@ -1170,6 +1255,7 @@ fn validate_graph_contract(
             )));
         }
     }
+    let mut bound_core_params: HashSet<u32> = HashSet::new();
     for inp in &g.inputs {
         if !allocs.contains_key(&inp.allocation_id) {
             return Err(IngotError::ContractValidation(format!(
@@ -1185,11 +1271,27 @@ fn validate_graph_contract(
                 g.name
             )));
         }
-        if src == ValueSource::CoreParameter && !core_param_indices.contains(&inp.core_parameter_index)
-        {
+        if src == ValueSource::CoreParameter {
+            if !core_param_indices.contains(&inp.core_parameter_index) {
+                return Err(IngotError::ContractValidation(format!(
+                    "graph `{}` CoreParameter binding references undeclared core_parameter_index {}",
+                    g.name, inp.core_parameter_index
+                )));
+            }
+            bound_core_params.insert(inp.core_parameter_index);
+        }
+    }
+    if !core_param_indices.is_empty() && is_text_forward_program(kind) {
+        let mut missing: Vec<u32> = core_param_indices
+            .iter()
+            .copied()
+            .filter(|idx| !bound_core_params.contains(idx))
+            .collect();
+        if !missing.is_empty() {
+            missing.sort_unstable();
             return Err(IngotError::ContractValidation(format!(
-                "graph `{}` CoreParameter binding references undeclared core_parameter_index {}",
-                g.name, inp.core_parameter_index
+                "text forward graph `{}` (kind={kind:?}) must bind every declared core parameter (missing core_parameter_index: {missing:?})",
+                g.name
             )));
         }
     }

@@ -54,9 +54,24 @@ pub struct SchedulerRequest {
     pub seed: u64,
     pub sampling: Option<ResolvedSamplingRequest>,
     pub core_parameters: Vec<(String, f32)>,
+    pub cache_salt: Option<String>,
+    pub skip_prefix_cache_write: bool,
     pub constrained: bool,
     pub has_host_stops: bool,
     pub arrival_ns: u64,
+}
+
+/// Fetched NVMe `temper` restore payload awaiting UMA buffer writes (`write_kv_page_bytes` /
+/// `write_state_row_bytes`) BEFORE publication into `prefix_tree` and waiter admission (C7).
+#[derive(Debug)]
+pub struct PendingTemperRestore {
+    pub ticket_id: TicketId,
+    pub key: superalloy_temper::PrefixKey,
+    pub bucket_digest: Option<[u8; 16]>,
+    pub ancestor: Option<CheckpointId>,
+    pub payload: CheckpointPayload,
+    pub pages: Vec<PageId>,
+    pub snapshot: SnapshotId,
 }
 
 /// Pending UMA state-row snapshot queued when a non-terminal `Prefill` reaches a page-aligned
@@ -120,6 +135,8 @@ struct ResidentRequest {
     seed: u64,
     sampling: Option<ResolvedSamplingRequest>,
     core_parameters: Vec<(String, f32)>,
+    cache_salt: Option<String>,
+    skip_prefix_cache_write: bool,
     consumed_tokens: usize,
     cached_prompt_tokens: usize,
     checkpoint_targets: Vec<(usize, RetentionRole)>,
@@ -202,8 +219,10 @@ pub struct UsefulWorkScheduler {
     waiting: VecDeque<WaitingRequest>,
     inflight: VecDeque<CommittedExecution>,
     last_completed_fence: u64,
-    /// Active restore payloads waiting for `NativeModel` memory writes (ticket_id -> payload).
-    ready_restores: Vec<(TicketId, CheckpointPayload, Vec<PageId>, SnapshotId)>,
+    last_completed_reason: SelectionReason,
+    released_requests: u64,
+    /// Fetched NVMe restore payloads awaiting UMA buffer writes before publication (C7).
+    pending_temper_restores: Vec<PendingTemperRestore>,
     /// Pending UMA state-row snapshots to execute right after `complete()` before next step.
     pending_uma_snapshots: Vec<PendingUmaSnapshot>,
     /// Whether prefix caching (lookup, page-aligned checkpoint pauses, UMA snapshot/restore) is enabled.
@@ -313,7 +332,9 @@ impl UsefulWorkScheduler {
             waiting: VecDeque::new(),
             inflight: VecDeque::new(),
             last_completed_fence: 0,
-            ready_restores: Vec::new(),
+            last_completed_reason: SelectionReason::Ordinary,
+            released_requests: 0,
+            pending_temper_restores: Vec::new(),
             pending_uma_snapshots: Vec::new(),
             prefix_cache_enabled: total_snapshot_rows > 0,
             prefix_hits_total: 0,
@@ -415,8 +436,36 @@ impl UsefulWorkScheduler {
         tokens: &[u32],
         core_parameters: &[(String, f32)],
     ) -> PrefixHistory {
+        self.prefix_history_for_salt(tokens, core_parameters, None)
+    }
+
+    /// Compute the [`PrefixHistory`] with optional request-scoped `cache_salt` (`#1141`).
+    pub fn prefix_history_for_salt(
+        &self,
+        tokens: &[u32],
+        core_parameters: &[(String, f32)],
+        cache_salt: Option<&str>,
+    ) -> PrefixHistory {
         let prefix_params = self.prefix_cache_core_params(core_parameters);
-        PrefixHistory::with_core_parameters(self.offload_identity, tokens, &prefix_params)
+        PrefixHistory::with_core_parameters_and_salt(
+            self.offload_identity,
+            tokens,
+            &prefix_params,
+            cache_salt,
+        )
+    }
+
+    /// Reason of the most recently completed frame (for Prometheus `record_execution`, M3).
+    #[inline]
+    pub fn last_completed_reason(&self) -> SelectionReason {
+        self.last_completed_reason
+    }
+
+    /// Drain the number of tracked requests actually retired/removed from the scheduler since
+    /// the last call (ensures exact `tracked_ingress` accounting across in-flight cancels, M3).
+    #[inline]
+    pub fn take_released_count(&mut self) -> u64 {
+        std::mem::take(&mut self.released_requests)
     }
 
     fn prefix_cache_core_params<'a>(
@@ -561,12 +610,69 @@ impl UsefulWorkScheduler {
         Ok(())
     }
 
-    /// Take ready NVMe-restored checkpoint payloads so the runtime can write them into GPU UMA
-    /// `KV_PAGES` + `ContinuationPool` buffers before requests run against them.
-    pub fn drain_ready_restores(
+    /// Take fetched NVMe-restored checkpoint payloads so the runtime can write them into GPU UMA
+    /// `KV_PAGES` + `ContinuationPool` buffers BEFORE calling [`Self::finish_temper_restore`] (C7).
+    pub fn drain_pending_temper_restores(&mut self) -> Vec<PendingTemperRestore> {
+        std::mem::take(&mut self.pending_temper_restores)
+    }
+
+    /// Finalize a fetched NVMe restore AFTER the runtime has written its KV/state bytes into UMA
+    /// buffers (`write_ok == true`). Publishes into `prefix_tree` only on `write_ok`; retires
+    /// pages and snapshot with zero leaks on any write or publish failure; unblocks waiters.
+    pub fn finish_temper_restore(
         &mut self,
-    ) -> Vec<(TicketId, CheckpointPayload, Vec<PageId>, SnapshotId)> {
-        std::mem::take(&mut self.ready_restores)
+        restore: PendingTemperRestore,
+        write_ok: bool,
+    ) -> bool {
+        let fence = Fence(self.last_completed_fence);
+        let mut published = false;
+        if write_ok {
+            if let Some(bucket_digest) = restore.bucket_digest {
+                // Only publish if not concurrently published and ancestor (if any) is still live.
+                let already_present = self.prefix_tree.id_for_key(&restore.key).is_some();
+                let ancestor_live = restore
+                    .ancestor
+                    .map(|aid| self.prefix_tree.get(aid).is_some())
+                    .unwrap_or(true);
+                if !already_present && ancestor_live {
+                    if self
+                        .prefix_tree
+                        .publish(
+                            restore.ancestor,
+                            restore.key,
+                            bucket_digest,
+                            restore.pages.clone(),
+                            restore.snapshot,
+                            RetentionRole::Message,
+                            fence,
+                        )
+                        .is_ok()
+                    {
+                        self.temper_restores_total += 1;
+                        published = true;
+                    }
+                }
+            }
+        }
+        if !published {
+            // Retire pages + snapshot cleanly with zero leaks on write error, missing metadata,
+            // duplicate key, or mid-fetch ancestor eviction.
+            self.prefix_tree
+                .enqueue_retired(superalloy_temper::RetiredResources {
+                    pages: restore.pages,
+                    snapshot: Some(restore.snapshot),
+                    retire_after: fence,
+                });
+            self.prefix_tree.advance_completed(fence);
+        }
+        // Unblock any waiting requests attached to this ticket so `try_admit_waiting()` can
+        // immediately admit them against the newly populated UMA checkpoint (or fallback prefill).
+        for w in &mut self.waiting {
+            if w.waiting_ticket == Some(restore.ticket_id) {
+                w.waiting_ticket = None;
+            }
+        }
+        published
     }
 
     /// Poll `superalloy-temper` async `HostStore` events (`Stored`, `Fetched`, `FetchFailed`).
@@ -589,27 +695,40 @@ impl UsefulWorkScheduler {
                 } => {
                     if let Ok(completed) = self.restore_tickets.complete(ticket_id, Ok(payload)) {
                         let meta = self.ticket_meta.remove(&ticket_id);
-                        if let Ok(payload) = completed.result {
-                            let pages = completed.ticket.destination_pages.clone();
-                            let snap = completed.ticket.destination_snapshot;
-                            if let Some((bucket_digest, ancestor)) = meta {
-                                let _ = self.prefix_tree.publish(
-                                    ancestor,
+                        match completed.result {
+                            Ok(payload) => {
+                                let (bucket_digest, ancestor) = match meta {
+                                    Some((bd, anc)) => (Some(bd), anc),
+                                    None => (None, None),
+                                };
+                                // C7: Do NOT publish into `prefix_tree` or unblock waiters until
+                                // the runtime writes KV/state bytes into UMA buffers and calls
+                                // `finish_temper_restore()`!
+                                self.pending_temper_restores.push(PendingTemperRestore {
+                                    ticket_id,
                                     key,
                                     bucket_digest,
-                                    pages.clone(),
-                                    snap,
-                                    RetentionRole::Message,
-                                    Fence(self.last_completed_fence),
-                                );
+                                    ancestor,
+                                    payload,
+                                    pages: completed.ticket.destination_pages,
+                                    snapshot: completed.ticket.destination_snapshot,
+                                });
                             }
-                            self.temper_restores_total += 1;
-                            self.ready_restores.push((ticket_id, payload, pages, snap));
-                        }
-                        // Unblock any waiting requests attached to this ticket.
-                        for w in &mut self.waiting {
-                            if w.waiting_ticket == Some(ticket_id) {
-                                w.waiting_ticket = None;
+                            Err(_) => {
+                                let fence = Fence(self.last_completed_fence);
+                                self.prefix_tree.enqueue_retired(
+                                    superalloy_temper::RetiredResources {
+                                        pages: completed.ticket.destination_pages,
+                                        snapshot: Some(completed.ticket.destination_snapshot),
+                                        retire_after: fence,
+                                    },
+                                );
+                                self.prefix_tree.advance_completed(fence);
+                                for w in &mut self.waiting {
+                                    if w.waiting_ticket == Some(ticket_id) {
+                                        w.waiting_ticket = None;
+                                    }
+                                }
                             }
                         }
                     }
@@ -619,13 +738,15 @@ impl UsefulWorkScheduler {
                 } => {
                     let _ = self.ticket_meta.remove(&ticket_id);
                     if let Ok(completed) = self.restore_tickets.complete(ticket_id, Err(error)) {
+                        let fence = Fence(self.last_completed_fence);
                         self.prefix_tree.enqueue_retired(
                             superalloy_temper::RetiredResources {
                                 pages: completed.ticket.destination_pages,
                                 snapshot: Some(completed.ticket.destination_snapshot),
-                                retire_after: Fence(self.last_completed_fence),
+                                retire_after: fence,
                             },
                         );
+                        self.prefix_tree.advance_completed(fence);
                     }
                     for w in &mut self.waiting {
                         if w.waiting_ticket == Some(ticket_id) {
@@ -641,7 +762,7 @@ impl UsefulWorkScheduler {
     /// Head-of-line-nonblocking KV-byte + `SnapshotId` admission (`PLAN.md §4.C`).
     ///
     /// A blocked large prompt never stalls smaller queued requests behind it!
-    fn try_admit_waiting(&mut self) -> Result<(), ForgeError> {
+    pub fn try_admit_waiting(&mut self) -> Result<(), ForgeError> {
         let mut idx = 0usize;
         while idx < self.waiting.len() && !self.free_slots.is_empty() {
             if self.waiting[idx].waiting_ticket.is_some() {
@@ -650,9 +771,10 @@ impl UsefulWorkScheduler {
             }
 
             let prompt_len = self.waiting[idx].req.prompt_tokens.len();
-            let history = self.prefix_history_for(
+            let history = self.prefix_history_for_salt(
                 &self.waiting[idx].req.prompt_tokens,
                 &self.waiting[idx].req.core_parameters,
+                self.waiting[idx].req.cache_salt.as_deref(),
             );
             let max_lookup = if self.has_program_kind(ProgramKind::Resume) {
                 prompt_len
@@ -754,11 +876,15 @@ impl UsefulWorkScheduler {
 
             let needs_init =
                 !needs_restore && needs_uma_restore.is_none() && self.has_program_kind(ProgramKind::Init);
-            let checkpoint_targets = self.compute_checkpoint_targets(
-                prompt_len,
-                resident_consumed as usize,
-                &waiting_item.req.message_cuts,
-            );
+            let checkpoint_targets = if waiting_item.req.skip_prefix_cache_write {
+                Vec::new()
+            } else {
+                self.compute_checkpoint_targets(
+                    prompt_len,
+                    resident_consumed as usize,
+                    &waiting_item.req.message_cuts,
+                )
+            };
             let resident = ResidentRequest {
                 handle,
                 prompt_tokens: waiting_item.req.prompt_tokens,
@@ -768,6 +894,8 @@ impl UsefulWorkScheduler {
                 seed: waiting_item.req.seed,
                 sampling: waiting_item.req.sampling,
                 core_parameters: waiting_item.req.core_parameters,
+                cache_salt: waiting_item.req.cache_salt,
+                skip_prefix_cache_write: waiting_item.req.skip_prefix_cache_write,
                 consumed_tokens: resident_consumed as usize,
                 cached_prompt_tokens: resident_consumed as usize,
                 checkpoint_targets,
@@ -888,17 +1016,22 @@ impl UsefulWorkScheduler {
         Ok(preempted_any)
     }
 
-    /// Preempt the newest eligible decoder so its execution pages can be reclaimed via terminal
-    /// checkpoint and readmitted at queue head with its full generated history.
+    /// Preempt the newest eligible idle decoder so its execution pages can be reclaimed via
+    /// terminal checkpoint and readmitted at queue head with its full generated history.
+    ///
+    /// C2: NEVER removes or frees a resident whose `last_submitted_fence > last_completed_fence`!
     pub fn preempt_newest_decoder(&mut self, exclude_slot: Option<usize>) -> bool {
+        let completed_fence = self.last_completed_fence;
         let victim_slot = self
             .resident
             .values()
             .filter(|r| {
                 Some(r.handle.slot) != exclude_slot
                     && !r.cancelled
+                    && !r.preempting
                     && !r.needs_terminal_snapshot
                     && r.remaining_prompt() == 0
+                    && r.last_submitted_fence <= completed_fence
             })
             .max_by_key(|r| r.handle.generation)
             .map(|r| r.handle.slot);
@@ -918,8 +1051,10 @@ impl UsefulWorkScheduler {
             return false;
         }
 
-        // If the loaded core has no Snapshot program, immediately release and re-enqueue at head.
+        // If the loaded core has no Snapshot program, immediately release and re-enqueue at head
+        // (safe because victim selection guaranteed `r.last_submitted_fence <= last_completed_fence`).
         if let Some(r) = self.resident.remove(&slot) {
+            debug_assert!(r.last_submitted_fence <= self.last_completed_fence);
             self.release_resident_resources(&r, Fence(self.last_completed_fence));
             self.free_slots.push_back(slot);
             self.requeue_preempted(r);
@@ -947,6 +1082,8 @@ impl UsefulWorkScheduler {
                 seed: derived_seed,
                 sampling: r.sampling,
                 core_parameters: r.core_parameters,
+                cache_salt: r.cache_salt,
+                skip_prefix_cache_write: r.skip_prefix_cache_write,
                 constrained: r.constrained,
                 has_host_stops: r.has_host_stops,
                 arrival_ns: self.now_ns,
@@ -975,9 +1112,12 @@ impl UsefulWorkScheduler {
             return None;
         }
 
-        // Project service states past any in-flight frame so 2-frame decode/speculative planning
-        // reflects expected service and delivery without mutating observed history.
-        let mut proj_now_ns = self.now_ns;
+        // H2: compute projected wall clock ONCE across in-flight frames (never N× across residents).
+        let total_inflight_ns: u64 = self
+            .inflight
+            .iter()
+            .fold(0u64, |acc, f| acc.saturating_add(f.plan.estimated_duration_ns));
+        let base_proj_now_ns = self.now_ns.saturating_add(total_inflight_ns);
         let mut views: Vec<RunnableRequestView> = Vec::with_capacity(self.resident.len());
 
         for r in self.resident.values() {
@@ -988,9 +1128,10 @@ impl UsefulWorkScheduler {
             let mut rem_output = r.remaining_output();
             let mut inflight_prefill_tokens = 0usize;
             let mut inflight_terminal_prefill = false;
+            let mut step_now_ns = self.now_ns;
             for inflight in &self.inflight {
                 let dt_ms = (inflight.plan.estimated_duration_ns as f64) / 1_000_000.0;
-                proj_now_ns = proj_now_ns.saturating_add(inflight.plan.estimated_duration_ns);
+                step_now_ns = step_now_ns.saturating_add(inflight.plan.estimated_duration_ns);
                 if let Some(lane) = inflight
                     .plan
                     .lanes
@@ -1001,7 +1142,7 @@ impl UsefulWorkScheduler {
                         dt_ms,
                         lane.expected_tokens as f64,
                         matches!(lane.phase, PlannedPhase::Decode { .. }),
-                        proj_now_ns,
+                        step_now_ns,
                         self.policy.adaptation_ms,
                     );
                     match lane.phase {
@@ -1069,7 +1210,7 @@ impl UsefulWorkScheduler {
             &self.costs,
             &self.ledgers,
             &self.policy,
-            proj_now_ns,
+            base_proj_now_ns,
             self.inflight.len(),
         )?;
         // Phase transitions require draining outstanding frames first (matching executor guard).
@@ -1149,6 +1290,7 @@ impl UsefulWorkScheduler {
         }
 
         self.last_completed_fence = self.last_completed_fence.max(fence);
+        self.last_completed_reason = committed.plan.reason;
         self.prefix_tree
             .advance_completed(Fence(self.last_completed_fence));
 
@@ -1160,8 +1302,22 @@ impl UsefulWorkScheduler {
             raw_gpu_ns
         };
         if raw_gpu_ns > 0 {
+            let prefill_fill: u64 = committed
+                .plan
+                .lanes
+                .iter()
+                .map(|l| match l.phase {
+                    PlannedPhase::Prefill { tokens, .. } => tokens as u64,
+                    _ => 0,
+                })
+                .sum();
+            let fill = if prefill_fill > 0 {
+                prefill_fill
+            } else {
+                committed.plan.cost_key.token_capacity
+            };
             self.costs
-                .observe(committed.plan.cost_key, raw_gpu_ns, 0, self.now_ns);
+                .observe_with_fill(committed.plan.cost_key, raw_gpu_ns, 0, fill, self.now_ns);
         }
         match committed.plan.reason {
             SelectionReason::Ordinary => {
@@ -1444,6 +1600,8 @@ impl UsefulWorkScheduler {
                 self.free_slots.push_back(slot);
                 if requeue && !r.cancelled {
                     self.requeue_preempted(r);
+                } else {
+                    self.released_requests += 1;
                 }
             }
         }
@@ -1459,6 +1617,7 @@ impl UsefulWorkScheduler {
             if let Some(r) = self.resident.remove(&slot) {
                 self.release_resident_resources(&r, Fence(fence));
                 self.free_slots.push_back(slot);
+                self.released_requests += 1;
             }
         }
 
@@ -1487,6 +1646,7 @@ impl UsefulWorkScheduler {
             if item.waiting_ticket.is_some() {
                 let _ = self.restore_tickets.cancel_waiter(TemperRequestId(request_id));
             }
+            self.released_requests += 1;
             return true;
         }
         // 2. Check resident requests.
@@ -1505,6 +1665,7 @@ impl UsefulWorkScheduler {
                 if let Some(r) = self.resident.remove(&slot) {
                     self.release_resident_resources(&r, Fence(self.last_completed_fence));
                     self.free_slots.push_back(slot);
+                    self.released_requests += 1;
                 }
             } else if let Some(r) = self.resident.get_mut(&slot) {
                 r.cancelled = true;
@@ -1700,11 +1861,11 @@ impl UsefulWorkScheduler {
         if consumed == 0 || consumed % self.page_tokens != 0 {
             return Ok(());
         }
-        let (old_pinned, pinned_consumed, tokens_prefix, core_params, owned_len) = {
+        let (old_pinned, pinned_consumed, tokens_prefix, core_params, cache_salt, owned_len) = {
             let Some(res) = self.resident.get(&slot) else {
                 return Ok(());
             };
-            if res.cancelled || res.consumed_tokens < consumed {
+            if res.cancelled || res.skip_prefix_cache_write || res.consumed_tokens < consumed {
                 return Ok(());
             }
             let pinned_consumed = res
@@ -1717,6 +1878,7 @@ impl UsefulWorkScheduler {
                 pinned_consumed,
                 res.prompt_tokens[..consumed].to_vec(),
                 res.core_parameters.clone(),
+                res.cache_salt.clone(),
                 res.owned_pages.len(),
             )
         };
@@ -1728,7 +1890,7 @@ impl UsefulWorkScheduler {
             return Ok(());
         }
 
-        let hist = self.prefix_history_for(&tokens_prefix, &core_params);
+        let hist = self.prefix_history_for_salt(&tokens_prefix, &core_params, cache_salt.as_deref());
         let Some(key) = hist.key_at(consumed as u64) else {
             return Ok(());
         };
@@ -1859,5 +2021,367 @@ impl ResidentRequest {
     fn remaining_output(&self) -> usize {
         self.max_output_tokens
             .saturating_sub(self.generated_tokens.len())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use superalloy_temper::{StoreOutcome, TemperError};
+
+    fn simple_graphs() -> Vec<GraphContract> {
+        vec![
+            GraphContract {
+                name: "terminal_prefill_64".to_string(),
+                kind: ProgramKind::TerminalPrefill as i32,
+                batch_capacity: 1,
+                token_capacity: 64,
+                prefill_capacity: 64,
+                packed_token_capacity: 64,
+                state_rows_per_request: 1,
+                ..GraphContract::default()
+            },
+            GraphContract {
+                name: "decode_b2".to_string(),
+                kind: ProgramKind::Decode as i32,
+                batch_capacity: 2,
+                token_capacity: 1,
+                packed_token_capacity: 2,
+                state_rows_per_request: 1,
+                ..GraphContract::default()
+            },
+        ]
+    }
+
+    fn make_req(id: u64, tokens: Vec<u32>) -> SchedulerRequest {
+        SchedulerRequest {
+            id,
+            prompt_tokens: tokens,
+            message_cuts: Vec::new(),
+            max_output_tokens: 16,
+            seed: id,
+            sampling: None,
+            core_parameters: Vec::new(),
+            cache_salt: None,
+            skip_prefix_cache_write: false,
+            constrained: false,
+            has_host_stops: false,
+            arrival_ns: 0,
+        }
+    }
+
+    fn dummy_rec(lane: usize, generation: u64, seq: u64, tok: u32) -> CompletionRecord {
+        CompletionRecord {
+            lane,
+            generation: generation as i64,
+            submission_sequence: seq as i64,
+            consumed_tokens: 8,
+            generated_tokens: 1,
+            token_id: tok as i64,
+            status: CompletionStatus::Running,
+            error_code: 0,
+            emitted_count: 1,
+            offered_drafts: 0,
+            accepted_drafts: 0,
+            copy_offered_mask: 0,
+            draft_cache_consumed: -1,
+            verification_width: 1,
+            tokens: vec![tok],
+        }
+    }
+
+    #[test]
+    fn c2_preempt_never_frees_inflight_decoder_before_fence_completes() {
+        let mut sched = UsefulWorkScheduler::new(
+            "test-c2",
+            &simple_graphs(),
+            2,
+            256,
+            64,
+            1024,
+            256,
+            8,
+            3,
+            4,
+            8,
+            PolicyConfig::balanced(),
+            None,
+        )
+        .unwrap();
+
+        // Pre-seed costs so discovery doesn't interleave Decode(1) between the two TerminalPrefills.
+        let tp_key = sched.catalog[0].cost_key;
+        let dec_key = sched.catalog[1].cost_key;
+        sched.costs.observe(tp_key, 1_000_000, 0, 10);
+        sched.costs.observe(dec_key, 1_000_000, 0, 10);
+
+        sched.enqueue_request(make_req(1, vec![10; 8])).unwrap();
+        sched.enqueue_request(make_req(2, vec![20; 8])).unwrap();
+        sched.advance_to(100).unwrap();
+        assert_eq!(sched.active_count(), 2);
+
+        let timing = FrameTiming {
+            fence: 1,
+            frame_index: 0,
+            gpu_duration_ns: 1_000_000,
+            wall_duration_ns: 1_000_000,
+            was_isolated: true,
+        };
+        // Complete TerminalPrefill for both requests so both become decoders.
+        for fence in 1..=2u64 {
+            let p = sched.plan().unwrap();
+            sched.commit(&p, fence).unwrap();
+            let rec = dummy_rec(0, p.lanes[0].generation, fence, 42);
+            sched.complete(fence, &[rec], timing, fence * 1_000).unwrap();
+        }
+
+        // Submit a Decode plan on fence 3 (now BOTH decoders are in-flight with last_submitted_fence == 3 > 2).
+        let dec_plan = sched.plan().unwrap();
+        assert_eq!(dec_plan.kind, ProgramKind::Decode);
+        sched.commit(&dec_plan, 3).unwrap();
+        let free_before = sched.prefix_tree.pages.free_count();
+        let slot_a = dec_plan.lanes[0].slot;
+
+        // C2: attempting to preempt while decoder B is in-flight MUST return false and NOT free pages/slot!
+        assert!(!sched.preempt_newest_decoder(Some(slot_a)));
+        assert_eq!(sched.active_count(), 2);
+        assert_eq!(sched.prefix_tree.pages.free_count(), free_before);
+
+        // Once fence 3 completes, decoder B is idle and preemption succeeds cleanly.
+        let recs: Vec<CompletionRecord> = dec_plan
+            .lanes
+            .iter()
+            .enumerate()
+            .map(|(i, l)| dummy_rec(i, l.generation, 3, 43))
+            .collect();
+        sched.complete(3, &recs, timing, 4_000).unwrap();
+
+        assert!(sched.preempt_newest_decoder(Some(slot_a)));
+        assert_eq!(sched.active_count(), 1);
+        assert_eq!(sched.queued_count(), 1);
+        sched.prefix_tree.advance_completed(Fence(3));
+        assert!(sched.prefix_tree.pages.free_count() > free_before);
+    }
+
+    struct MockHostStore {
+        hit: Option<HostHit>,
+        pending_events: Vec<StoreEvent>,
+    }
+
+    impl HostStore for MockHostStore {
+        fn lookup(&mut self, history: &PrefixHistory, resident_consumed: u64) -> Option<HostHit> {
+            self.hit.clone().filter(|h| {
+                h.consumed_tokens > resident_consumed
+                    && history.key_at(h.consumed_tokens) == Some(h.key)
+            })
+        }
+        fn fetch(&mut self, hit: &HostHit, ticket_id: TicketId) -> Result<(), TemperError> {
+            self.pending_events.push(StoreEvent::Fetched {
+                ticket_id,
+                key: hit.key,
+                payload: CheckpointPayload {
+                    pages: vec![vec![0xAB; 1024]; hit.restore_pages],
+                    row: Some(vec![0xCD; 256]),
+                },
+            });
+            Ok(())
+        }
+        fn store(&mut self, _offer: StoreOffer) -> Result<StoreOutcome, TemperError> {
+            Ok(StoreOutcome::Present)
+        }
+        fn poll(&mut self, out: &mut Vec<StoreEvent>) -> Result<(), TemperError> {
+            out.append(&mut self.pending_events);
+            Ok(())
+        }
+        fn stats(&self) -> superalloy_temper::StoreStats {
+            superalloy_temper::StoreStats::default()
+        }
+        fn close_with_drain(&mut self, _timeout: Duration) -> Result<(), TemperError> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn c7_temper_restore_no_publish_before_uma_write_and_zero_leak_on_ancestor_eviction() {
+        let graphs = simple_graphs();
+        let prompt: Vec<u32> = (1..=130).collect(); // 2 full 64-tok pages + 2 tail tokens
+        let offload = OffloadIdentity::derive("test-c7", StateMode::Ordinary);
+        let hist = PrefixHistory::new(offload, &prompt);
+        let key_128 = hist.key_at(128).unwrap();
+
+        // Case 1: Mid-fetch ancestor eviction -> zero page/snapshot leak when restore finishes!
+        let mock = MockHostStore {
+            hit: Some(HostHit {
+                key: key_128,
+                consumed_tokens: 128,
+                restore_pages: 1, // delta page after 64-token ancestor
+                transfer_bytes: 1024 + 256,
+                disk_hit: None,
+            }),
+            pending_events: Vec::new(),
+        };
+        let mut sched = UsefulWorkScheduler::new(
+            "test-c7",
+            &graphs,
+            2,
+            256,
+            64,
+            1024,
+            256,
+            6, // tight KV pool
+            3,
+            3,
+            8,
+            PolicyConfig::balanced(),
+            Some(Box::new(mock)),
+        )
+        .unwrap();
+
+        // Publish 64-token ancestor in GPU prefix_tree.
+        let anc_pages = sched.prefix_tree.pages.alloc(1).unwrap();
+        let anc_snap = sched.prefix_tree.snapshots.alloc().unwrap();
+        let anc_cid = sched
+            .publish_checkpoint(
+                None,
+                &prompt[..64],
+                &[],
+                anc_pages,
+                anc_snap,
+                RetentionRole::Message,
+            )
+            .unwrap();
+        assert_eq!(sched.prefix_tree.pages.free_count(), 5);
+        assert_eq!(sched.prefix_tree.snapshots.free_count(), 2);
+
+        // Enqueue request: initiates NVMe restore with ancestor = Some(anc_cid), allocating 1 page + 1 snap.
+        sched.enqueue_request(make_req(1, prompt.clone())).unwrap();
+        sched.advance_to(1_000).unwrap();
+        assert_eq!(sched.active_count(), 0, "waiter must stay queued while fetch runs");
+        assert_eq!(sched.prefix_tree.pages.free_count(), 4);
+        assert_eq!(sched.prefix_tree.snapshots.free_count(), 1);
+
+        // Evict the ancestor mid-fetch!
+        let evicted = sched.prefix_tree.evict_one(Fence(0)).unwrap();
+        assert!(evicted.is_some());
+        sched.prefix_tree.advance_completed(Fence(0));
+        assert!(sched.prefix_tree.get(anc_cid).is_none());
+
+        // Poll temper: restore arrives in pending_temper_restores, NOT yet published or admitted!
+        sched.poll_temper().unwrap();
+        assert!(sched.prefix_tree.id_for_key(&key_128).is_none());
+        let pending = sched.drain_pending_temper_restores();
+        assert_eq!(pending.len(), 1);
+
+        // Finish restore: ancestor was evicted, so publish fails and MUST retire pages+snap with ZERO leak!
+        let published = sched.finish_temper_restore(pending.into_iter().next().unwrap(), true);
+        assert!(!published);
+        assert_eq!(
+            sched.prefix_tree.pages.free_count(),
+            6,
+            "all 6 KV pages must be free (zero leak after mid-fetch ancestor eviction)"
+        );
+        assert_eq!(
+            sched.prefix_tree.snapshots.free_count(),
+            3,
+            "all 3 snapshots must be free (zero leak)"
+        );
+
+        // Case 2: Tight KV pool — fetched restore is NOT prematurely evicted before UMA write!
+        let key_64 = hist.key_at(64).unwrap();
+        let mock2 = MockHostStore {
+            hit: Some(HostHit {
+                key: key_64,
+                consumed_tokens: 64,
+                restore_pages: 1,
+                transfer_bytes: 1024 + 256,
+                disk_hit: None,
+            }),
+            pending_events: Vec::new(),
+        };
+        let mut sched2 = UsefulWorkScheduler::new(
+            "test-c7",
+            &graphs,
+            2,
+            256,
+            64,
+            1024,
+            256,
+            3, // Only 3 pages total!
+            3,
+            2,
+            8,
+            PolicyConfig::balanced(),
+            Some(Box::new(mock2)),
+        )
+        .unwrap();
+        // Req 1 triggers fetch (reserves 1 page + 1 snap -> 2 pages free).
+        sched2.enqueue_request(make_req(10, prompt[..70].to_vec())).unwrap();
+        sched2.advance_to(1_000).unwrap();
+        // Poll brings Fetched into pending_temper_restores (NOT published yet).
+        // Even if Req 2 arrives wanting 3 pages, try_admit_waiting CANNOT evict Req 1's in-flight restore!
+        sched2.enqueue_request(make_req(11, vec![9; 128])).unwrap(); // wants 3 pages
+        sched2.advance_to(2_000).unwrap();
+        assert!(
+            sched2.prefix_tree.id_for_key(&key_64).is_none(),
+            "checkpoint must not be published before UMA write"
+        );
+        let pending2 = sched2.drain_pending_temper_restores();
+        assert_eq!(pending2.len(), 1);
+        assert_eq!(sched2.prefix_tree.pages.free_count(), 2);
+
+        // Simulate UMA write failure -> zero leak!
+        let ok_fail = sched2.finish_temper_restore(pending2.into_iter().next().unwrap(), false);
+        assert!(!ok_fail);
+        assert_eq!(sched2.prefix_tree.pages.free_count(), 3);
+        assert_eq!(sched2.prefix_tree.snapshots.free_count(), 2);
+    }
+
+    #[test]
+    fn h2_plan_projected_time_does_not_multiply_by_resident_count() {
+        let mut sched = UsefulWorkScheduler::new(
+            "test-h2",
+            &simple_graphs(),
+            4,
+            256,
+            64,
+            1024,
+            256,
+            16,
+            5,
+            4,
+            8,
+            PolicyConfig::balanced(),
+            None,
+        )
+        .unwrap();
+        let decode_key = sched.catalog[1].cost_key;
+        sched.costs.observe(decode_key, 10_000_000, 0, 1_000); // 10 ms decode
+        let tp_key = sched.catalog[0].cost_key;
+        sched.costs.observe(tp_key, 10_000_000, 0, 1_000);
+
+        for id in 1..=4 {
+            sched.enqueue_request(make_req(id, vec![id as u32; 4])).unwrap();
+        }
+        sched.advance_to(10_000).unwrap();
+        // Complete TerminalPrefill for all 4 residents so all 4 are decoders.
+        let timing = FrameTiming {
+            fence: 1,
+            frame_index: 0,
+            gpu_duration_ns: 10_000_000,
+            wall_duration_ns: 10_000_000,
+            was_isolated: true,
+        };
+        for fence in 1..=4u64 {
+            let p = sched.plan().unwrap();
+            sched.commit(&p, fence).unwrap();
+            let rec = dummy_rec(0, p.lanes[0].generation, fence, 7);
+            sched.complete(fence, &[rec], timing, 10_000 + fence * 1_000).unwrap();
+        }
+        // Commit 1 in-flight 10 ms decode frame.
+        let p1 = sched.plan().unwrap();
+        sched.commit(&p1, 5).unwrap();
+        // Second pipelined plan must still see valid Fresh cost (not stale from 4× inflated proj_now_ns!).
+        let p2 = sched.plan();
+        assert!(p2.is_some());
     }
 }

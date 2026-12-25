@@ -1,5 +1,7 @@
-//! Cardinal-safe Prometheus metrics registry for `superalloy-forge` (`GET /metrics`).
+//! Cardinal-safe Prometheus metrics registry for `superalloy-forge` (`GET /metrics`),
+//! including vLLM-parity request latency & token histograms (`#548`).
 
+use std::fmt::Write as _;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
@@ -7,7 +9,96 @@ use crate::executor::PoisonState;
 use crate::scheduler::policy::SelectionReason;
 use crate::scheduler::SchedulerMetricsSnapshot;
 
-/// Atomic, lock-free Prometheus counters & gauges shared across the worker and Axum routes.
+/// vLLM-parity latency buckets for TTFT / prefill / decode seconds (`#548`).
+const LATENCY_BUCKETS_SEC: &[f64] = &[
+    0.001, 0.005, 0.01, 0.02, 0.04, 0.06, 0.08, 0.1, 0.25, 0.5, 0.75, 1.0, 2.5, 5.0, 7.5, 10.0,
+    20.0, 40.0, 80.0, 160.0, 640.0, 2560.0,
+];
+/// vLLM-parity fine-grained per-token latency buckets for TPOT / ITL seconds (`#548`).
+const TOKEN_LATENCY_BUCKETS_SEC: &[f64] = &[
+    0.005, 0.01, 0.025, 0.05, 0.075, 0.1, 0.15, 0.2, 0.3, 0.4, 0.5, 0.75, 1.0, 2.5, 5.0, 7.5,
+    10.0, 20.0, 40.0, 80.0,
+];
+/// vLLM-parity token count buckets for prompt & generation lengths (`#548`).
+const TOKEN_COUNT_BUCKETS: &[f64] = &[
+    1.0, 2.0, 5.0, 10.0, 20.0, 50.0, 100.0, 200.0, 500.0, 1000.0, 2000.0, 5000.0, 10000.0,
+    20000.0, 50000.0, 100000.0,
+];
+
+/// Lock-free fixed-bucket Prometheus histogram (`_bucket`, `_sum`, `_count`).
+#[derive(Debug)]
+pub struct AtomicHistogram {
+    bounds: &'static [f64],
+    buckets: Vec<AtomicU64>,
+    count: AtomicU64,
+    sum_bits: AtomicU64,
+}
+
+impl AtomicHistogram {
+    pub fn new(bounds: &'static [f64]) -> Self {
+        let mut buckets = Vec::with_capacity(bounds.len());
+        for _ in bounds {
+            buckets.push(AtomicU64::new(0));
+        }
+        Self {
+            bounds,
+            buckets,
+            count: AtomicU64::new(0),
+            sum_bits: AtomicU64::new(0.0f64.to_bits()),
+        }
+    }
+
+    pub fn observe(&self, value: f64) {
+        if !value.is_finite() || value < 0.0 {
+            return;
+        }
+        for (i, &bound) in self.bounds.iter().enumerate() {
+            if value <= bound {
+                self.buckets[i].fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        self.count.fetch_add(1, Ordering::Relaxed);
+        // Lock-free CAS addition on f64 sum.
+        let mut cur = self.sum_bits.load(Ordering::Relaxed);
+        loop {
+            let next = (f64::from_bits(cur) + value).to_bits();
+            match self.sum_bits.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    pub fn count(&self) -> u64 {
+        self.count.load(Ordering::Relaxed)
+    }
+
+    pub fn sum(&self) -> f64 {
+        f64::from_bits(self.sum_bits.load(Ordering::Relaxed))
+    }
+
+    pub fn render_prometheus(&self, name: &str, help: &str, out: &mut String) {
+        let _ = writeln!(out, "# HELP {name} {help}");
+        let _ = writeln!(out, "# TYPE {name} histogram");
+        for (i, &bound) in self.bounds.iter().enumerate() {
+            let c = self.buckets[i].load(Ordering::Relaxed);
+            let _ = writeln!(out, "{name}_bucket{{le=\"{bound}\"}} {c}");
+        }
+        let total = self.count.load(Ordering::Relaxed);
+        let sum = self.sum();
+        let _ = writeln!(out, "{name}_bucket{{le=\"+Inf\"}} {total}");
+        let _ = writeln!(out, "{name}_sum {sum}");
+        let _ = writeln!(out, "{name}_count {total}");
+    }
+}
+
+/// Atomic, lock-free Prometheus counters, gauges, and vLLM-parity request histograms
+/// shared across the worker and Axum routes.
 #[derive(Debug)]
 pub struct ForgeMetrics {
     pub constrained_max_inflight: Arc<AtomicU64>,
@@ -40,6 +131,14 @@ pub struct ForgeMetrics {
     pub sched_ns_discovery_total: AtomicU64,
     pub sched_ns_timing_refresh_total: AtomicU64,
     pub sched_ns_acceptance_learning_total: AtomicU64,
+    // vLLM-parity request histograms (`#548`).
+    pub hist_ttft_seconds: AtomicHistogram,
+    pub hist_tpot_seconds: AtomicHistogram,
+    pub hist_itl_seconds: AtomicHistogram,
+    pub hist_prefill_time_seconds: AtomicHistogram,
+    pub hist_decode_time_seconds: AtomicHistogram,
+    pub hist_prompt_tokens: AtomicHistogram,
+    pub hist_output_tokens: AtomicHistogram,
 }
 
 impl ForgeMetrics {
@@ -79,6 +178,13 @@ impl ForgeMetrics {
             sched_ns_discovery_total: AtomicU64::new(0),
             sched_ns_timing_refresh_total: AtomicU64::new(0),
             sched_ns_acceptance_learning_total: AtomicU64::new(0),
+            hist_ttft_seconds: AtomicHistogram::new(LATENCY_BUCKETS_SEC),
+            hist_tpot_seconds: AtomicHistogram::new(TOKEN_LATENCY_BUCKETS_SEC),
+            hist_itl_seconds: AtomicHistogram::new(TOKEN_LATENCY_BUCKETS_SEC),
+            hist_prefill_time_seconds: AtomicHistogram::new(LATENCY_BUCKETS_SEC),
+            hist_decode_time_seconds: AtomicHistogram::new(LATENCY_BUCKETS_SEC),
+            hist_prompt_tokens: AtomicHistogram::new(TOKEN_COUNT_BUCKETS),
+            hist_output_tokens: AtomicHistogram::new(TOKEN_COUNT_BUCKETS),
         })
     }
 
@@ -150,7 +256,7 @@ impl ForgeMetrics {
     pub fn render_prometheus(&self, poison: &PoisonState) -> String {
         let poisoned_val = u64::from(poison.is_poisoned());
         let active_reqs = self.requests_active.load(Ordering::Relaxed);
-        format!(
+        let mut out = format!(
             "# HELP superalloy_constrained_max_inflight Maximum in-flight frames observed during constrained execution (must be <= 1)\n\
              # TYPE superalloy_constrained_max_inflight gauge\n\
              superalloy_constrained_max_inflight {}\n\
@@ -263,6 +369,43 @@ impl ForgeMetrics {
             self.sched_ns_discovery_total.load(Ordering::Relaxed),
             self.sched_ns_timing_refresh_total.load(Ordering::Relaxed),
             self.sched_ns_acceptance_learning_total.load(Ordering::Relaxed),
-        )
+        );
+
+        self.hist_ttft_seconds.render_prometheus(
+            "superalloy_time_to_first_token_seconds",
+            "Histogram of time to first token in seconds",
+            &mut out,
+        );
+        self.hist_tpot_seconds.render_prometheus(
+            "superalloy_time_per_output_token_seconds",
+            "Histogram of time per output token in seconds",
+            &mut out,
+        );
+        self.hist_itl_seconds.render_prometheus(
+            "superalloy_inter_token_latency_seconds",
+            "Histogram of inter-token latency in seconds",
+            &mut out,
+        );
+        self.hist_prefill_time_seconds.render_prometheus(
+            "superalloy_request_prefill_time_seconds",
+            "Histogram of request prefill phase duration in seconds",
+            &mut out,
+        );
+        self.hist_decode_time_seconds.render_prometheus(
+            "superalloy_request_decode_time_seconds",
+            "Histogram of request decode phase duration in seconds",
+            &mut out,
+        );
+        self.hist_prompt_tokens.render_prometheus(
+            "superalloy_request_prompt_tokens",
+            "Histogram of prompt token counts per request",
+            &mut out,
+        );
+        self.hist_output_tokens.render_prometheus(
+            "superalloy_request_generation_tokens",
+            "Histogram of generated output token counts per request",
+            &mut out,
+        );
+        out
     }
 }

@@ -473,47 +473,81 @@ pub fn select_plan(
                     continue;
                 }
                 let b = (prog.contract.batch_capacity as usize).max(1);
-                let mut scored: Vec<(&RunnableRequestView, f64)> = resumers
-                    .iter()
-                    .map(|&r| {
-                        let v = r.service.output_token_price(
-                            policy.output_token_value,
-                            policy.token_fairness,
-                        ) + r.service.delivery_price(policy.delivery_fairness);
-                        (r, v)
-                    })
-                    .collect();
-                scored.sort_by(|a, b| b.1.total_cmp(&a.1));
-                let served = scored.len().min(b);
-                let constrained = scored[..served].iter().any(|(r, _)| r.constrained);
-                let has_stops = scored[..served].iter().any(|(r, _)| r.has_host_stops);
-                let lanes: Vec<PlannedLane> = scored[..served]
-                    .iter()
-                    .map(|(r, _)| PlannedLane {
+                let mut unconstrained_scored: Vec<(&RunnableRequestView, f64)> = Vec::new();
+                let mut constrained_scored: Vec<(&RunnableRequestView, f64)> = Vec::new();
+                for &r in &resumers {
+                    let v = r.service.output_token_price(
+                        policy.output_token_value,
+                        policy.token_fairness,
+                    ) + r.service.delivery_price(policy.delivery_fairness);
+                    if r.constrained {
+                        constrained_scored.push((r, v));
+                    } else {
+                        unconstrained_scored.push((r, v));
+                    }
+                }
+                unconstrained_scored.sort_by(|a, b| b.1.total_cmp(&a.1));
+                constrained_scored.sort_by(|a, b| b.1.total_cmp(&a.1));
+
+                if !unconstrained_scored.is_empty() {
+                    let served = unconstrained_scored.len().min(b);
+                    let has_stops = unconstrained_scored[..served]
+                        .iter()
+                        .any(|(r, _)| r.has_host_stops);
+                    let lanes: Vec<PlannedLane> = unconstrained_scored[..served]
+                        .iter()
+                        .map(|(r, _)| PlannedLane {
+                            request_id: r.request_id,
+                            slot: r.slot,
+                            generation: r.generation,
+                            phase: PlannedPhase::Resume,
+                            expected_tokens: 1,
+                        })
+                        .collect();
+                    let value: f64 = unconstrained_scored[..served].iter().map(|(_, v)| *v).sum();
+                    let rate = useful_value_rate(value, 0.0, est_ms, total_active_age_coeff);
+                    candidates.push(make_candidate(
+                        prog,
+                        lanes,
+                        -1,
+                        est_ns,
+                        freshness,
+                        value,
+                        rate,
+                        last_activity_ns,
+                        true,
+                        false,
+                        has_stops,
+                        false,
+                        (b - served) as u64,
+                    ));
+                }
+                if let Some(&(r, value)) = constrained_scored.first() {
+                    // C3: grammar-constrained requests always run in single-lane batches.
+                    let lanes = vec![PlannedLane {
                         request_id: r.request_id,
                         slot: r.slot,
                         generation: r.generation,
                         phase: PlannedPhase::Resume,
                         expected_tokens: 1,
-                    })
-                    .collect();
-                let value: f64 = scored[..served].iter().map(|(_, v)| *v).sum();
-                let rate = useful_value_rate(value, 0.0, est_ms, total_active_age_coeff);
-                candidates.push(make_candidate(
-                    prog,
-                    lanes,
-                    -1,
-                    est_ns,
-                    freshness,
-                    value,
-                    rate,
-                    last_activity_ns,
-                    true,
-                    constrained,
-                    has_stops,
-                    false,
-                    (b - served) as u64,
-                ));
+                    }];
+                    let rate = useful_value_rate(value, 0.0, est_ms, total_active_age_coeff);
+                    candidates.push(make_candidate(
+                        prog,
+                        lanes,
+                        -1,
+                        est_ns,
+                        freshness,
+                        value,
+                        rate,
+                        last_activity_ns,
+                        true,
+                        true,
+                        r.has_host_stops,
+                        false,
+                        (b - 1) as u64,
+                    ));
+                }
             }
             ProgramKind::Prefill | ProgramKind::TerminalPrefill | ProgramKind::ScoredPrefill => {
                 if prefillers.is_empty() {
@@ -572,8 +606,12 @@ pub fn select_plan(
                     if take == 0 {
                         continue;
                     }
-                    let mut val =
-                        (take as f64) * r.service.prefill_token_price(policy.token_fairness);
+                    // #1113: normalize prefill token rate only from the smallest padding-dominant
+                    // capacity doing identical work `take`.
+                    let prefill_norm = costs.prefill_token_rate_normalizer(take, now_ns);
+                    let mut val = (take as f64)
+                        * r.service
+                            .prefill_token_price_normalized(policy.token_fairness, prefill_norm);
                     if is_terminal_prog && r.remaining_output_budget > 0 {
                         val += r.service.output_token_price(
                             policy.output_token_value,
@@ -585,7 +623,11 @@ pub fn select_plan(
                     }
                 }
                 if let Some((r, take, val)) = best_req {
-                    let rate = useful_value_rate(val, 0.0, est_ms, total_active_age_coeff);
+                    // #1240: cap post-TTL partial-prefill extrapolation above largest observed fill.
+                    let eff_est_ms = costs
+                        .estimated_prefill_ms(&prog.cost_key, take as u64, now_ns)
+                        .unwrap_or(est_ms);
+                    let rate = useful_value_rate(val, 0.0, eff_est_ms, total_active_age_coeff);
                     // Heavy prefill chunks stay at inflight == 1 (matching `ProgramExecutor::max_inflight`)
                     // so multi-second 2048-token prefill chunks never overlap in macOS's GPU watchdog.
                     let req_empty = true;
@@ -621,59 +663,94 @@ pub fn select_plan(
                     continue;
                 }
                 let b = (prog.contract.batch_capacity as usize).max(1);
-                let mut scored: Vec<(&RunnableRequestView, f64, f64)> = decoders
-                    .iter()
-                    .map(|&r| {
-                        let age_ms =
-                            (now_ns.saturating_sub(r.service.last_published_ns) as f64) / 1_000_000.0;
-                        let svc = r.service.output_token_price(
-                            policy.output_token_value,
-                            policy.token_fairness,
-                        ) + r.service.delivery_price(policy.delivery_fairness);
-                        let age_cont = policy.decode_age_price * sigma_decode * (age_ms + est_ms);
-                        (r, svc, age_cont)
-                    })
-                    .collect();
-                scored.sort_by(|a, b| (b.1 + b.2).total_cmp(&(a.1 + a.2)));
-                let served = scored.len().min(b);
-                let constrained = scored[..served].iter().any(|(r, _, _)| r.constrained);
-                let has_stops = scored[..served].iter().any(|(r, _, _)| r.has_host_stops);
-                let has_pending = scored[..served]
-                    .iter()
-                    .any(|(r, _, _)| r.has_host_pending_tokens);
-                let req_empty = constrained
-                    || has_stops
-                    || has_pending
-                    || freshness != EstimateFreshness::Fresh;
+                let mut unconstrained: Vec<(&RunnableRequestView, f64, f64)> = Vec::new();
+                let mut constrained_only: Vec<(&RunnableRequestView, f64, f64)> = Vec::new();
+                for &r in &decoders {
+                    let age_ms =
+                        (now_ns.saturating_sub(r.service.last_published_ns) as f64) / 1_000_000.0;
+                    let svc = r.service.output_token_price(
+                        policy.output_token_value,
+                        policy.token_fairness,
+                    ) + r.service.delivery_price(policy.delivery_fairness);
+                    let age_cont = policy.decode_age_price * sigma_decode * (age_ms + est_ms);
+                    if r.constrained {
+                        constrained_only.push((r, svc, age_cont));
+                    } else {
+                        unconstrained.push((r, svc, age_cont));
+                    }
+                }
+                unconstrained.sort_by(|a, b| (b.1 + b.2).total_cmp(&(a.1 + a.2)));
+                constrained_only.sort_by(|a, b| (b.1 + b.2).total_cmp(&(a.1 + a.2)));
 
-                let lanes: Vec<PlannedLane> = scored[..served]
-                    .iter()
-                    .map(|(r, _, _)| PlannedLane {
+                // Unconstrained cohort up to `b` lanes.
+                if !unconstrained.is_empty() {
+                    let served = unconstrained.len().min(b);
+                    let has_stops = unconstrained[..served]
+                        .iter()
+                        .any(|(r, _, _)| r.has_host_stops);
+                    let has_pending = unconstrained[..served]
+                        .iter()
+                        .any(|(r, _, _)| r.has_host_pending_tokens);
+                    let req_empty =
+                        has_stops || has_pending || freshness != EstimateFreshness::Fresh;
+
+                    let lanes: Vec<PlannedLane> = unconstrained[..served]
+                        .iter()
+                        .map(|(r, _, _)| PlannedLane {
+                            request_id: r.request_id,
+                            slot: r.slot,
+                            generation: r.generation,
+                            phase: PlannedPhase::Decode { width: 1 },
+                            expected_tokens: 1,
+                        })
+                        .collect();
+                    let svc_sum: f64 = unconstrained[..served].iter().map(|(_, s, _)| *s).sum();
+                    let age_sum: f64 = unconstrained[..served].iter().map(|(_, _, a)| *a).sum();
+                    let rate = useful_value_rate(svc_sum, age_sum, est_ms, total_active_age_coeff);
+                    candidates.push(make_candidate(
+                        prog,
+                        lanes,
+                        -1,
+                        est_ns,
+                        freshness,
+                        svc_sum + age_sum,
+                        rate,
+                        last_activity_ns,
+                        req_empty,
+                        false,
+                        has_stops,
+                        has_pending,
+                        (b - served) as u64,
+                    ));
+                }
+
+                // C3: grammar-constrained decoders are strictly isolated into single-lane batches
+                // so a single-lane GrammarMask never corrupts or bypasses peer lanes.
+                if let Some(&(r, svc, age_cont)) = constrained_only.first() {
+                    let lanes = vec![PlannedLane {
                         request_id: r.request_id,
                         slot: r.slot,
                         generation: r.generation,
                         phase: PlannedPhase::Decode { width: 1 },
                         expected_tokens: 1,
-                    })
-                    .collect();
-                let svc_sum: f64 = scored[..served].iter().map(|(_, s, _)| *s).sum();
-                let age_sum: f64 = scored[..served].iter().map(|(_, _, a)| *a).sum();
-                let rate = useful_value_rate(svc_sum, age_sum, est_ms, total_active_age_coeff);
-                candidates.push(make_candidate(
-                    prog,
-                    lanes,
-                    -1,
-                    est_ns,
-                    freshness,
-                    svc_sum + age_sum,
-                    rate,
-                    last_activity_ns,
-                    req_empty,
-                    constrained,
-                    has_stops,
-                    has_pending,
-                    (b - served) as u64,
-                ));
+                    }];
+                    let rate = useful_value_rate(svc, age_cont, est_ms, total_active_age_coeff);
+                    candidates.push(make_candidate(
+                        prog,
+                        lanes,
+                        -1,
+                        est_ns,
+                        freshness,
+                        svc + age_cont,
+                        rate,
+                        last_activity_ns,
+                        true,
+                        true,
+                        r.has_host_stops,
+                        r.has_host_pending_tokens,
+                        (b - 1) as u64,
+                    ));
+                }
             }
             ProgramKind::Speculative => {
                 if decoders.is_empty() || policy.mtp_draft_tokens == Some(0) {
@@ -708,7 +785,26 @@ pub fn select_plan(
                 let max_w = (d + 1).min(w.max(verify_cap));
                 let has_decode_prog = catalog.iter().any(|c| c.kind == ProgramKind::Decode);
 
-                let inputs: Vec<SpeculativeLaneInput> = decoders
+                // C3: exclude grammar-constrained requests from multi-lane speculative cohorts;
+                // if no unconstrained decoders exist and no Decode program exists, isolate 1 lane.
+                let has_unconstrained = decoders.iter().any(|r| !r.constrained);
+                let (spec_decoders, eff_b): (Vec<&RunnableRequestView>, usize) =
+                    if has_unconstrained {
+                        (
+                            decoders
+                                .iter()
+                                .copied()
+                                .filter(|r| !r.constrained)
+                                .collect(),
+                            b,
+                        )
+                    } else if has_decode_prog {
+                        continue;
+                    } else {
+                        (decoders.clone(), 1)
+                    };
+
+                let inputs: Vec<SpeculativeLaneInput> = spec_decoders
                     .iter()
                     .map(|r| {
                         let age_ms =
@@ -738,11 +834,11 @@ pub fn select_plan(
                 }
 
                 let alloc = if policy.mtp_adaptive_verification {
-                    select_speculative_cohort(&inputs, b, p, policy.adaptive_verification_alpha)
+                    select_speculative_cohort(&inputs, eff_b, p, policy.adaptive_verification_alpha)
                 } else {
                     select_fixed_speculative_cohort(
                         &inputs,
-                        b,
+                        eff_b,
                         p,
                         policy.adaptive_verification_alpha,
                     )
@@ -801,43 +897,58 @@ pub fn select_plan(
                 };
                 let pcap = (prog.contract.prefill_capacity as usize).max(1);
 
-                // Compare best decode-only cohort vs best (1 prefiller + B-1 decoders) cohort.
-                let mut scored_decoders: Vec<(&RunnableRequestView, f64, f64)> = decoders
+                // C3: exclude grammar-constrained requests from multi-lane Mixed batches so
+                // single-lane GrammarMask never corrupts/bypasses peer lanes.
+                let mixed_decoders: Vec<&RunnableRequestView> =
+                    decoders.iter().copied().filter(|r| !r.constrained).collect();
+                let mixed_prefillers: Vec<&RunnableRequestView> = prefillers
                     .iter()
-                    .map(|&r| {
-                        let age_ms =
-                            (now_ns.saturating_sub(r.service.last_published_ns) as f64) / 1_000_000.0;
-                        let eff_w = if r.constrained || r.has_host_stops {
-                            1
-                        } else {
-                            w.min(r.remaining_output_budget.max(1))
-                        };
-                        let exp_toks = r.acceptance.expected_output(
-                            eff_w,
-                            policy.adaptive_verification_alpha,
-                            eff_w,
-                        );
-                        let svc = exp_toks
-                            * r.service.output_token_price(
-                                policy.output_token_value,
-                                policy.token_fairness,
-                            )
-                            + r.service.delivery_price(policy.delivery_fairness);
-                        let age_cont = policy.decode_age_price * sigma_decode * (age_ms + est_ms);
-                        (r, svc, age_cont)
-                    })
+                    .copied()
+                    .filter(|r| !r.constrained)
                     .collect();
-                scored_decoders.sort_by(|a, b| (b.1 + b.2).total_cmp(&(a.1 + a.2)));
+
+                // Compare best decode-only cohort vs best (1 prefiller + B-1 decoders) cohort.
+                // H4: store `eff_w` alongside score so Option A and Option B construct the exact
+                // decode widths they scored!
+                let mut scored_decoders: Vec<(&RunnableRequestView, usize, f64, f64)> =
+                    mixed_decoders
+                        .iter()
+                        .map(|&r| {
+                            let age_ms =
+                                (now_ns.saturating_sub(r.service.last_published_ns) as f64)
+                                    / 1_000_000.0;
+                            let eff_w = if r.constrained || r.has_host_stops {
+                                1
+                            } else {
+                                w.min(r.remaining_output_budget.max(1))
+                            };
+                            let exp_toks = r.acceptance.expected_output(
+                                eff_w,
+                                policy.adaptive_verification_alpha,
+                                eff_w,
+                            );
+                            let svc = exp_toks
+                                * r.service.output_token_price(
+                                    policy.output_token_value,
+                                    policy.token_fairness,
+                                )
+                                + r.service.delivery_price(policy.delivery_fairness);
+                            let age_cont =
+                                policy.decode_age_price * sigma_decode * (age_ms + est_ms);
+                            (r, eff_w, svc, age_cont)
+                        })
+                        .collect();
+                scored_decoders.sort_by(|a, b| (b.2 + b.3).total_cmp(&(a.2 + a.3)));
 
                 // Option A: decode-only
                 let dec_only_n = scored_decoders.len().min(b);
                 let dec_only_val: f64 = scored_decoders[..dec_only_n]
                     .iter()
-                    .map(|(_, s, a)| s + a)
+                    .map(|(_, _, s, a)| s + a)
                     .sum();
 
                 // Option B: 1 prefiller + up to B - 1 decoders
-                let best_prefill = prefillers
+                let best_prefill = mixed_prefillers
                     .iter()
                     .map(|&r| {
                         let pending_target = r
@@ -848,8 +959,10 @@ pub fn select_plan(
                             .unwrap_or(r.remaining_prompt_tokens);
                         let take = r.remaining_prompt_tokens.min(pcap).min(cap_limit);
                         let terminal = pending_target.is_none() && take == r.remaining_prompt_tokens;
-                        let mut val =
-                            (take as f64) * r.service.prefill_token_price(policy.token_fairness);
+                        let prefill_norm = costs.prefill_token_rate_normalizer(take, now_ns);
+                        let mut val = (take as f64)
+                            * r.service
+                                .prefill_token_price_normalized(policy.token_fairness, prefill_norm);
                         if terminal && r.remaining_output_budget > 0 {
                             val += r.service.output_token_price(
                                 policy.output_token_value,
@@ -866,7 +979,7 @@ pub fn select_plan(
                         let with_prefill_val = pval
                             + scored_decoders[..dec_n]
                                 .iter()
-                                .map(|(_, s, a)| s + a)
+                                .map(|(_, _, s, a)| s + a)
                                 .sum::<f64>();
                         if with_prefill_val >= dec_only_val || dec_only_n == 0 {
                             let mut ls = Vec::with_capacity(1 + dec_n);
@@ -880,12 +993,7 @@ pub fn select_plan(
                                 },
                                 expected_tokens: take as u32 + u32::from(terminal),
                             });
-                            for (dr, _, _) in &scored_decoders[..dec_n] {
-                                let eff_w = if dr.constrained || dr.has_host_stops {
-                                    1
-                                } else {
-                                    w.min(dr.remaining_output_budget.max(1))
-                                };
+                            for &(dr, eff_w, _, _) in &scored_decoders[..dec_n] {
                                 ls.push(PlannedLane {
                                     request_id: dr.request_id,
                                     slot: dr.slot,
@@ -899,12 +1007,12 @@ pub fn select_plan(
                         } else {
                             let ls: Vec<PlannedLane> = scored_decoders[..dec_only_n]
                                 .iter()
-                                .map(|(dr, _, _)| PlannedLane {
+                                .map(|&(dr, eff_w, _, _)| PlannedLane {
                                     request_id: dr.request_id,
                                     slot: dr.slot,
                                     generation: dr.generation,
-                                    phase: PlannedPhase::Decode { width: 1 },
-                                    expected_tokens: 1,
+                                    phase: PlannedPhase::Decode { width: eff_w },
+                                    expected_tokens: eff_w as u32,
                                 })
                                 .collect();
                             let pad = ((b - dec_only_n) * w + pcap) as u64;
@@ -913,12 +1021,12 @@ pub fn select_plan(
                     } else {
                         let ls: Vec<PlannedLane> = scored_decoders[..dec_only_n]
                             .iter()
-                            .map(|(dr, _, _)| PlannedLane {
+                            .map(|&(dr, eff_w, _, _)| PlannedLane {
                                 request_id: dr.request_id,
                                 slot: dr.slot,
                                 generation: dr.generation,
-                                phase: PlannedPhase::Decode { width: 1 },
-                                expected_tokens: 1,
+                                phase: PlannedPhase::Decode { width: eff_w },
+                                expected_tokens: eff_w as u32,
                             })
                             .collect();
                         let pad = ((b - dec_only_n) * w + pcap) as u64;
@@ -1014,7 +1122,7 @@ pub fn select_plan(
         }
     }
 
-    // 5. Funded acceptance learning UCB probe.
+    // 5. Funded acceptance learning UCB probe (`#1241`).
     if policy.mtp_adaptive_verification
         && policy.mtp_draft_tokens != Some(0)
         && ledgers.can_probe_acceptance()
@@ -1028,8 +1136,11 @@ pub fn select_plan(
                 _ => None,
             })
             .collect();
+        let is_wakeup_probe = !ord_width_map.is_empty() && ord_width_map.values().all(|&w| w <= 1);
 
-        let mut best_probe: Option<(&Candidate, AcceptanceProbeScore)> = None;
+        let mut best_probe: Option<(ScheduledPlan, AcceptanceProbeScore)> = None;
+
+        // 5a. Score existing measured speculative candidates beyond the ordinary winner.
         for cand in candidates.iter().skip(1) {
             if cand.plan.kind != ProgramKind::Speculative || cand.plan.estimated_duration_ns == 0 {
                 continue;
@@ -1077,6 +1188,8 @@ pub fn select_plan(
                 continue;
             }
             let score = AcceptanceProbeScore {
+                optimistic_value_rate: opt_rate,
+                is_wakeup_probe,
                 improvement_per_ms: (opt_rate - ordinary_winner.raw_rate) / est_ms.max(1e-6),
                 min_added_weight,
                 duration_ms: est_ms,
@@ -1087,12 +1200,159 @@ pub fn select_plan(
                 .map(|(_, bs)| score.is_better_than(bs))
                 .unwrap_or(true)
             {
-                best_probe = Some((cand, score));
+                best_probe = Some((cand.plan.clone(), score));
             }
         }
 
-        if let Some((cand, _)) = best_probe {
-            let mut probe = cand.plan.clone();
+        // 5b. Width-1 wakeup probes (`#1241`): also evaluate measured speculative catalog shapes
+        //     at optimistic probe widths so requests whose empirical mean dropped to 0 can wake up,
+        //     ranking candidates by optimistic `ValueRate` instead of picking min capacity.
+        if is_wakeup_probe {
+            let eligible_decoders: Vec<&RunnableRequestView> = decoders
+                .iter()
+                .copied()
+                .filter(|r| !r.constrained && !r.has_host_stops && r.remaining_output_budget > 1)
+                .collect();
+            if !eligible_decoders.is_empty() {
+                for prog in catalog {
+                    if prog.kind != ProgramKind::Speculative {
+                        continue;
+                    }
+                    let est_ns = costs
+                        .get(&prog.cost_key)
+                        .map(|e| e.estimated_duration_ns)
+                        .unwrap_or(0);
+                    if est_ns == 0 {
+                        continue;
+                    }
+                    let est_ms = (est_ns as f64) / 1_000_000.0;
+                    let b = (prog.contract.batch_capacity as usize).max(1);
+                    let w = (prog.contract.token_capacity as usize).max(1);
+                    let contract_d = prog
+                        .contract
+                        .draft_tokens
+                        .unwrap_or_else(|| {
+                            prog.contract
+                                .verify_tokens
+                                .unwrap_or(1)
+                                .saturating_sub(1)
+                        }) as usize;
+                    let d = match policy.mtp_draft_tokens {
+                        Some(cap) => contract_d.min(cap),
+                        None => contract_d,
+                    };
+                    let verify_cap = prog
+                        .contract
+                        .verify_tokens
+                        .map(|v| v as usize)
+                        .unwrap_or(contract_d + 1)
+                        .max(1);
+                    let max_w = (d + 1).min(w.max(verify_cap));
+                    if max_w <= 1 {
+                        continue;
+                    }
+                    let p = if prog.contract.packed_token_capacity > 0 {
+                        prog.contract.packed_token_capacity as usize
+                    } else {
+                        b * max_w
+                    };
+                    let served = eligible_decoders.len().min(b).min(p);
+                    if served == 0 {
+                        continue;
+                    }
+                    let mut used_rows = served;
+                    let mut widths = vec![1usize; served];
+                    for i in 0..served {
+                        let r = eligible_decoders[i];
+                        let target_w = max_w.min(r.remaining_output_budget);
+                        let extra = target_w.saturating_sub(1).min(p.saturating_sub(used_rows));
+                        widths[i] += extra;
+                        used_rows += extra;
+                    }
+                    let mut offers_deeper = false;
+                    let mut min_added_weight = f64::INFINITY;
+                    let mut optimistic_val = 0.0;
+                    let mut lanes = Vec::with_capacity(served);
+                    for i in 0..served {
+                        let r = eligible_decoders[i];
+                        let width = widths[i];
+                        if width > 1 {
+                            offers_deeper = true;
+                            for depth in 0..(width - 1) {
+                                min_added_weight = min_added_weight.min(r.acceptance.weight(depth));
+                            }
+                        }
+                        let opt_toks = optimistic_expected_output(
+                            &r.acceptance,
+                            width,
+                            policy.adaptive_verification_alpha,
+                            r.remaining_output_budget.max(1),
+                        );
+                        let age_ms = (now_ns.saturating_sub(r.service.last_published_ns) as f64)
+                            / 1_000_000.0;
+                        optimistic_val += opt_toks
+                            * (r.service.output_token_price(
+                                policy.output_token_value,
+                                policy.token_fairness,
+                            ) + r.service.delivery_price(policy.delivery_fairness))
+                            + policy.decode_age_price * sigma_decode * (age_ms + est_ms);
+                        lanes.push(PlannedLane {
+                            request_id: r.request_id,
+                            slot: r.slot,
+                            generation: r.generation,
+                            phase: PlannedPhase::Decode { width },
+                            expected_tokens: width as u32,
+                        });
+                    }
+                    if !offers_deeper {
+                        continue;
+                    }
+                    let opt_rate =
+                        useful_value_rate(optimistic_val, 0.0, est_ms, total_active_age_coeff);
+                    if opt_rate <= ordinary_winner.raw_rate {
+                        continue;
+                    }
+                    let score = AcceptanceProbeScore {
+                        optimistic_value_rate: opt_rate,
+                        is_wakeup_probe: true,
+                        improvement_per_ms: (opt_rate - ordinary_winner.raw_rate)
+                            / est_ms.max(1e-6),
+                        min_added_weight,
+                        duration_ms: est_ms,
+                        packed_tokens: prog.cost_key.packed_token_capacity,
+                    };
+                    if best_probe
+                        .as_ref()
+                        .map(|(_, bs)| score.is_better_than(bs))
+                        .unwrap_or(true)
+                    {
+                        let freshness = costs.freshness(&prog.cost_key, now_ns);
+                        let last_activity = costs
+                            .get(&prog.cost_key)
+                            .map(|e| e.last_activity_ns())
+                            .unwrap_or(0);
+                        let cand = make_candidate(
+                            prog,
+                            lanes,
+                            -1,
+                            est_ns,
+                            freshness,
+                            optimistic_val,
+                            opt_rate,
+                            last_activity,
+                            true,
+                            false,
+                            false,
+                            false,
+                            p.saturating_sub(used_rows) as u64,
+                        );
+                        best_probe = Some((cand.plan, score));
+                    }
+                }
+            }
+        }
+
+        if let Some((mut probe, _)) = best_probe {
             probe.reason = SelectionReason::AcceptanceLearning;
             probe.requires_empty_window = true;
             return gate_on_inflight(probe, inflight_count);
@@ -1508,5 +1768,165 @@ mod tests {
         );
         // All Prefill chunks stay at inflight == 1 (macOS GPU watchdog safety).
         assert!(plan_pause.requires_empty_window);
+    }
+
+    #[test]
+    fn constrained_decoders_are_strictly_isolated_into_single_lane_batches() {
+        let mut decode_b4 = make_prog(0, "decode_b4", ProgramKind::Decode, None, None);
+        decode_b4.contract.batch_capacity = 4;
+        decode_b4.cost_key = GraphCostKey::from_contract(&decode_b4.contract);
+        let catalog = vec![decode_b4.clone()];
+        let mut costs = CostCatalog::new(DEFAULT_ESTIMATE_TTL_NS);
+        costs.register(decode_b4.cost_key);
+        costs.observe(decode_b4.cost_key, 10_000_000, 0, 1_000);
+        let ledgers = RefreshLedgers::new();
+        let pop = PopulationPrior::new();
+
+        // 1 constrained decoder with higher urgency + 2 unconstrained decoders.
+        let mut r_const = make_decoder(AcceptanceProfile::from_population(&pop));
+        r_const.index = 0;
+        r_const.request_id = 10;
+        r_const.slot = 1;
+        r_const.constrained = true;
+
+        let mut r_free1 = make_decoder(AcceptanceProfile::from_population(&pop));
+        r_free1.index = 1;
+        r_free1.request_id = 11;
+        r_free1.slot = 2;
+
+        let mut r_free2 = make_decoder(AcceptanceProfile::from_population(&pop));
+        r_free2.index = 2;
+        r_free2.request_id = 12;
+        r_free2.slot = 3;
+
+        // With 2 unconstrained vs 1 constrained: unconstrained batch wins and NEVER contains r_const.
+        let plan_u = select_plan(
+            &catalog,
+            &[r_const.clone(), r_free1.clone(), r_free2.clone()],
+            &costs,
+            &ledgers,
+            &PolicyConfig::balanced(),
+            2_000,
+            0,
+        )
+        .unwrap();
+        assert!(!plan_u.constrained);
+        assert_eq!(plan_u.lanes.len(), 2);
+        assert!(plan_u.lanes.iter().all(|l| l.request_id != 10));
+
+        // With 2 constrained decoders only: MUST pick exactly 1 constrained lane (never mix!).
+        let mut r_const2 = r_const.clone();
+        r_const2.index = 1;
+        r_const2.request_id = 20;
+        r_const2.slot = 2;
+        let plan_c = select_plan(
+            &catalog,
+            &[r_const, r_const2],
+            &costs,
+            &ledgers,
+            &PolicyConfig::balanced(),
+            2_000,
+            0,
+        )
+        .unwrap();
+        assert!(plan_c.constrained);
+        assert_eq!(plan_c.lanes.len(), 1);
+        assert!(plan_c.requires_empty_window);
+    }
+
+    #[test]
+    fn mixed_option_a_constructs_identical_decode_widths_to_scored_widths() {
+        let contract = GraphContract {
+            name: "mixed_b2_w4".to_string(),
+            kind: ProgramKind::Mixed as i32,
+            batch_capacity: 2,
+            token_capacity: 4,
+            prefill_capacity: 16,
+            draft_tokens: Some(3),
+            verify_tokens: Some(4),
+            packed_token_capacity: 8,
+            state_rows_per_request: 1,
+            inputs: vec![],
+            state: vec![],
+            draft_cursor: None,
+            embedding_tables: vec![],
+            tuned_bindings: vec![],
+            arg_bindings: vec![],
+        };
+        let mixed_p = CatalogProgram {
+            program_index: 0,
+            name: contract.name.clone(),
+            kind: ProgramKind::Mixed,
+            cost_key: GraphCostKey::from_contract(&contract),
+            contract,
+        };
+        let catalog = vec![mixed_p.clone()];
+        let mut costs = CostCatalog::new(DEFAULT_ESTIMATE_TTL_NS);
+        costs.register(mixed_p.cost_key);
+        costs.observe(mixed_p.cost_key, 10_000_000, 0, 1_000);
+        let ledgers = RefreshLedgers::new();
+        let pop = PopulationPrior::new();
+        let req = vec![make_decoder(AcceptanceProfile::from_population(&pop))];
+        let plan = select_plan(
+            &catalog,
+            &req,
+            &costs,
+            &ledgers,
+            &PolicyConfig::balanced(),
+            2_000,
+            0,
+        )
+        .unwrap();
+        assert_eq!(plan.kind, ProgramKind::Mixed);
+        assert_eq!(plan.prefill_row, -1);
+        assert_eq!(plan.lanes[0].phase, PlannedPhase::Decode { width: 4 });
+        assert_eq!(plan.lanes[0].expected_tokens, 4);
+    }
+
+    #[test]
+    fn width1_wakeup_probe_ranks_by_optimistic_value_rate_not_min_capacity() {
+        let decode_p = make_prog(0, "decode_b1", ProgramKind::Decode, None, None);
+        let spec_d1 = make_prog(1, "spec_d1", ProgramKind::Speculative, Some(1), Some(2));
+        let spec_d5 = make_prog(2, "spec_d5", ProgramKind::Speculative, Some(5), Some(6));
+        let catalog = vec![decode_p.clone(), spec_d1.clone(), spec_d5.clone()];
+
+        let mut costs = CostCatalog::new(DEFAULT_ESTIMATE_TTL_NS);
+        costs.register(decode_p.cost_key);
+        costs.register(spec_d1.cost_key);
+        costs.register(spec_d5.cost_key);
+        // decode=10ms, spec_d1=13ms, spec_d5=15ms.
+        // With 10 rejections at depth 0, empirical mean ~0.12 so decode_b1 wins Ordinary (0.100 vs 0.086),
+        // while optimistic UCB at depth 0 is ~0.48 -> opt_exp(d5) ~= 1 + 5*0.48 = 3.4 / 15ms = 0.227
+        // >> opt_exp(d1) ~= 1.48 / 13ms = 0.114 > 0.100!
+        costs.observe(decode_p.cost_key, 10_000_000, 0, 1_000);
+        costs.observe(spec_d1.cost_key, 13_000_000, 0, 1_000);
+        costs.observe(spec_d5.cost_key, 15_000_000, 0, 1_000);
+
+        // Give acceptance ledger full credit (and timing ledger full credit too -> H3!).
+        let mut ledgers = RefreshLedgers::new();
+        ledgers.record_ordinary(3_000_000_000, 3_000_000_000);
+
+        let mut pop = PopulationPrior::new();
+        let mut prof = AcceptanceProfile::from_population(&pop);
+        for _ in 0..10 {
+            prof.observe_binary(5, 0, false, &mut pop);
+        }
+        let req = vec![make_decoder(prof)];
+
+        let plan = select_plan(
+            &catalog,
+            &req,
+            &costs,
+            &ledgers,
+            &PolicyConfig::balanced(),
+            2_000,
+            0,
+        )
+        .unwrap();
+        assert_eq!(plan.reason, SelectionReason::AcceptanceLearning);
+        assert_eq!(
+            plan.program_name, "spec_d5",
+            "wakeup probe must select higher optimistic ValueRate spec_d5 over min-capacity spec_d1"
+        );
     }
 }

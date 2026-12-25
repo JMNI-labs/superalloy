@@ -299,34 +299,49 @@ pub fn write_aligned_safetensors(
     }
     header_bytes.resize(padded_header_len, b' ');
 
-    // Bypass macOS file page cache (`F_NOCACHE`) when writing large weight payloads (>= 1 MiB)
-    // so multi-10 GiB ingot exports do not bloat unified memory or drive swap.
-    let (direct_out, fallback_out) = if cursor >= 1024 * 1024 {
-        let raw_out = File::create(path).map_err(|e| IngotError::io("create safetensors", e))?;
-        match DirectFile::from_file_nocache(raw_out) {
-            Ok(df) => (Some(df), None),
-            Err(_) => (
-                None,
-                Some(File::create(path).map_err(|e| IngotError::io("create safetensors", e))?),
-            ),
+    // Bypass macOS file page cache (`F_NOCACHE`) AND cap individual syscalls at 128 MiB
+    // via `DirectFile::pwrite_exact` when writing large weight payloads (>= 1 MiB) so
+    // multi-10 GiB ingot exports never hit Darwin's 2 GiB `write(2)` `EINVAL` or bloat UMA.
+    let zero_block = [0u8; INGOT_ALIGNMENT];
+    let header_len_le = (padded_header_len as u64).to_le_bytes();
+
+    if cursor >= 1024 * 1024 {
+        if let Ok(df) = DirectFile::create_readwrite(path) {
+            let mut write_off: u64 = 0;
+            df.pwrite_exact(write_off, &header_len_le)?;
+            write_off += header_len_le.len() as u64;
+            df.pwrite_exact(write_off, &header_bytes)?;
+            write_off += header_bytes.len() as u64;
+
+            for seg in segments {
+                match seg {
+                    Segment::Data(bytes) => {
+                        if !bytes.is_empty() {
+                            df.pwrite_exact(write_off, bytes)?;
+                            write_off += bytes.len() as u64;
+                        }
+                    }
+                    Segment::Pad(mut len) => {
+                        while len > 0 {
+                            let chunk = len.min(zero_block.len());
+                            df.pwrite_exact(write_off, &zero_block[..chunk])?;
+                            write_off += chunk as u64;
+                            len -= chunk;
+                        }
+                    }
+                }
+            }
+            df.sync_data()?;
+            return Ok(());
         }
-    } else {
-        (
-            None,
-            Some(File::create(path).map_err(|e| IngotError::io("create safetensors", e))?),
-        )
-    };
-    let mut out: &File = match (&direct_out, &fallback_out) {
-        (Some(df), _) => df.as_file(),
-        (None, Some(f)) => f,
-        (None, None) => unreachable!(),
-    };
-    out.write_all(&(padded_header_len as u64).to_le_bytes())
+    }
+
+    let mut out = File::create(path).map_err(|e| IngotError::io("create safetensors", e))?;
+    out.write_all(&header_len_le)
         .map_err(|e| IngotError::io("write header len", e))?;
     out.write_all(&header_bytes)
         .map_err(|e| IngotError::io("write header json", e))?;
 
-    let zero_block = [0u8; INGOT_ALIGNMENT];
     for seg in segments {
         match seg {
             Segment::Data(bytes) => {

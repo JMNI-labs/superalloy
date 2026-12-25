@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use superalloy_flux::{FlockGuard, FlockMode};
 
@@ -21,6 +21,21 @@ use crate::record::{
 
 /// Default maximum pages copied per coalesced I/O wave.
 pub const DEFAULT_MAX_WAVE_PAGES: usize = 64;
+
+/// Hard upper bound on concurrent warm retirement offload moves/pins (Hyperflare `#1226`),
+/// preventing background offload pins from starving eviction or wedging full NVMe budgets.
+pub const MOVES_MAX: usize = 32;
+
+/// Compute the bounded warm retirement pin budget: at most 80% of `retention_slots`,
+/// capped at [`MOVES_MAX`] (and at least `1` when `retention_slots > 0`).
+#[inline]
+pub fn warm_retirement_pin_budget(retention_slots: usize) -> usize {
+    if retention_slots == 0 {
+        return 0;
+    }
+    let pct80 = retention_slots.saturating_mul(4) / 5;
+    pct80.max(1).min(MOVES_MAX)
+}
 
 /// Configuration for a local `F_NOCACHE` NVMe `DiskStore`.
 #[derive(Debug, Clone)]
@@ -205,6 +220,7 @@ pub struct DiskStore {
     geometry: CacheGeometry,
     disk_limit_bytes: u64,
     max_inflight_writes: usize,
+    max_age_secs: Option<u64>,
     /// Open directory `.lock` file kept alive with an exclusive `flock` for the lifetime of the store.
     /// Dropping `_lock_file` closes the sole fd for this open file description, releasing the lock.
     _lock_file: File,
@@ -336,7 +352,8 @@ impl DiskStore {
             identity,
             geometry,
             disk_limit_bytes: config.disk_limit_bytes,
-            max_inflight_writes: config.max_inflight_writes.max(1),
+            max_inflight_writes: config.max_inflight_writes.clamp(1, MOVES_MAX),
+            max_age_secs: None,
             _lock_file: lock_file,
             tick,
             used_bytes,
@@ -364,6 +381,91 @@ impl DiskStore {
         self.identity
     }
 
+    /// Builder-style TTL setter configuring automatic expiration enforcement on lookup/write.
+    pub fn with_max_age(mut self, max_age_secs: Option<u64>) -> Self {
+        self.max_age_secs = max_age_secs;
+        self
+    }
+
+    /// Update the optional record TTL (`None` disables automatic age pruning).
+    pub fn set_max_age(&mut self, max_age_secs: Option<u64>) {
+        self.max_age_secs = max_age_secs;
+    }
+
+    pub fn max_age_secs(&self) -> Option<u64> {
+        self.max_age_secs
+    }
+
+    /// Bound concurrent warm retirement offload pins to at most 80% of `retention_slots`
+    /// and [`MOVES_MAX`] (`#1226`).
+    pub fn with_retention_slot_budget(mut self, retention_slots: usize) -> Self {
+        self.set_retention_slot_budget(retention_slots);
+        self
+    }
+
+    /// Bound concurrent warm retirement offload pins to at most 80% of `retention_slots`
+    /// and [`MOVES_MAX`] (`#1226`).
+    pub fn set_retention_slot_budget(&mut self, retention_slots: usize) {
+        let cap = warm_retirement_pin_budget(retention_slots).max(1);
+        self.max_inflight_writes = self.max_inflight_writes.min(cap).max(1);
+    }
+
+    pub fn max_inflight_writes(&self) -> usize {
+        self.max_inflight_writes
+    }
+
+    pub fn contains_committed(&self, key: &PrefixKey) -> bool {
+        self.nodes.get(key).is_some_and(|n| n.committed)
+    }
+
+    /// Evict leaf-first all committed, unpinned records older than `max_age_secs` seconds.
+    /// Returns the number of expired records unlinked.
+    pub fn prune_expired(&mut self, max_age_secs: u64) -> Result<usize, TemperError> {
+        if self.nodes.is_empty() {
+            return Ok(0);
+        }
+        let now_secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let cutoff = now_secs.saturating_sub(max_age_secs);
+        let mut pruned = 0usize;
+
+        loop {
+            let expired_leaves: Vec<PrefixKey> = self
+                .nodes
+                .values()
+                .filter(|n| {
+                    n.committed
+                        && n.pins == 0
+                        && n.children.is_empty()
+                        && n.header
+                            .as_ref()
+                            .is_some_and(|h| h.created_unix_secs <= cutoff)
+                })
+                .map(|n| n.key)
+                .collect();
+            if expired_leaves.is_empty() {
+                break;
+            }
+            for vk in expired_leaves {
+                if let Some(node) = self.nodes.remove(&vk) {
+                    self.used_bytes = self.used_bytes.saturating_sub(node.file_len);
+                    self.remove_from_bucket(node.bucket_digest, vk);
+                    if let Some(pk) = node.parent_key {
+                        if let Some(p) = self.nodes.get_mut(&pk) {
+                            p.children.retain(|&c| c != vk);
+                        }
+                    }
+                    self.evicted_records += 1;
+                    pruned += 1;
+                    self.queue.push_background(DiskJob::UnlinkRecord { key: vk })?;
+                }
+            }
+        }
+        Ok(pruned)
+    }
+
     pub fn stats(&self) -> DiskStoreStats {
         let committed_records = self.nodes.values().filter(|n| n.committed).count();
         DiskStoreStats {
@@ -379,6 +481,12 @@ impl DiskStore {
 
     /// O(1) hash-bucket lookup across committed disk checkpoints deeper than `resident_consumed`.
     pub fn lookup(&mut self, history: &PrefixHistory, resident_consumed: u64) -> Option<DiskLookupHit> {
+        if let Some(max_age) = self.max_age_secs {
+            let _ = self.prune_expired(max_age);
+        }
+        if self.buckets.is_empty() {
+            return None;
+        }
         let max_len = history.len();
         if max_len <= resident_consumed {
             return None;
@@ -387,7 +495,9 @@ impl DiskStore {
 
         for (_boundary, bucket_digest) in history.bucket_digests_descending(max_len, resident_consumed)
         {
-            let candidates = self.buckets.get(&bucket_digest)?.clone();
+            let Some(candidates) = self.buckets.get(&bucket_digest).cloned() else {
+                continue;
+            };
             let mut best_key: Option<PrefixKey> = None;
             for key in candidates {
                 let Some(node) = self.nodes.get(&key) else {
@@ -486,11 +596,12 @@ impl DiskStore {
         full_pages: &[Vec<u8>],
         row: Vec<u8>,
     ) -> Result<bool, TemperError> {
-        if let Some(existing) = self.nodes.get(&key) {
-            if existing.committed || !existing.committed {
-                // Already present or in flight.
-                return Ok(false);
-            }
+        if let Some(max_age) = self.max_age_secs {
+            let _ = self.prune_expired(max_age);
+        }
+        if self.nodes.contains_key(&key) {
+            // Already committed or in flight.
+            return Ok(false);
         }
         if self.inflight_writes >= self.max_inflight_writes {
             return Ok(false);
@@ -526,9 +637,10 @@ impl DiskStore {
             )));
         }
 
-        // Evict cold unpinned leaves if needed to stay under disk_limit_bytes.
+        // Evict cold unpinned leaves if needed to stay under disk_limit_bytes without ever
+        // evicting `chosen_parent` out from under the pending child record.
         while self.used_bytes.saturating_add(est_bytes) > self.disk_limit_bytes {
-            if !self.evict_one_leaf()? {
+            if !self.evict_one_leaf_excluding(chosen_parent)? {
                 return Ok(false);
             }
         }
@@ -664,11 +776,19 @@ impl DiskStore {
         }
     }
 
-    fn evict_one_leaf(&mut self) -> Result<bool, TemperError> {
+    fn evict_one_leaf_excluding(
+        &mut self,
+        protected: Option<PrefixKey>,
+    ) -> Result<bool, TemperError> {
         let victim = self
             .nodes
             .values()
-            .filter(|n| n.committed && n.pins == 0 && n.children.is_empty())
+            .filter(|n| {
+                n.committed
+                    && n.pins == 0
+                    && n.children.is_empty()
+                    && Some(n.key) != protected
+            })
             .min_by_key(|n| (n.last_touch_tick, n.key))
             .map(|n| n.key);
 

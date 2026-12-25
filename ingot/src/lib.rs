@@ -14,12 +14,12 @@ pub mod signing;
 
 pub use cache::{CachedIngotEntry, VerifiedBlobCache, VERIFIED_MARKER_FILENAME};
 pub use contract::{
-    cache_geometry_fingerprint, resolve_completion_token_capacity, validate_core_parameters,
-    validate_frontend_contract, validate_sampling_defaults, validate_speculative_contract,
-    validate_vision_capacity, PreparedContract, ResolvedSamplingRequest,
-    DEFAULT_COMPLETION_TOKEN_CAPACITY, MAX_MODEL_CONTRACT_VERSION, METAL_ARG_TABLE_MAX_SLOT,
-    MIN_MODEL_CONTRACT_VERSION, STATE_ALIGNMENT_BYTES, SUPPORTED_PAYLOAD_FORMAT_VERSION,
-    TENSOR_STRIDE_ALIGN_BYTES,
+    cache_geometry_fingerprint, cache_geometry_fingerprint_for_ranks,
+    resolve_completion_token_capacity, validate_core_parameters, validate_frontend_contract,
+    validate_sampling_defaults, validate_speculative_contract, validate_vision_capacity,
+    PreparedContract, ResolvedSamplingRequest, DEFAULT_COMPLETION_TOKEN_CAPACITY,
+    MAX_MODEL_CONTRACT_VERSION, METAL_ARG_TABLE_MAX_SLOT, MIN_MODEL_CONTRACT_VERSION,
+    STATE_ALIGNMENT_BYTES, SUPPORTED_PAYLOAD_FORMAT_VERSION, TENSOR_STRIDE_ALIGN_BYTES,
 };
 pub use error::IngotError;
 pub use executable::{
@@ -599,10 +599,27 @@ mod tests {
         assert_eq!(clamped.top_p, 0.1);
         assert_eq!(clamped.min_p, 0.05); // No range declared -> fixed at default.
 
-        // Frontend enum 0 rejected.
+        // Frontend enum 0 rejected; extended ToolParserKind 9 & 10 accepted; unknown 11 rejected.
         let mut s = base_serving.clone();
         s.frontend.as_mut().unwrap().tools.as_mut().unwrap().kind =
             ToolParserKind::Unspecified as i32;
+        assert!(PreparedContract::new(s, base_allocs.clone(), vec![]).validate().is_err());
+
+        for valid_kind in [
+            ToolParserKind::DelimitedArgsJson as i32,
+            ToolParserKind::TaggedCallBrace as i32,
+        ] {
+            let mut s = base_serving.clone();
+            s.frontend.as_mut().unwrap().tools.as_mut().unwrap().kind = valid_kind;
+            assert!(
+                PreparedContract::new(s, base_allocs.clone(), vec![])
+                    .validate()
+                    .is_ok(),
+                "expected ToolParserKind {valid_kind} to pass validation"
+            );
+        }
+        let mut s = base_serving.clone();
+        s.frontend.as_mut().unwrap().tools.as_mut().unwrap().kind = 11;
         assert!(PreparedContract::new(s, base_allocs.clone(), vec![]).validate().is_err());
 
         // Coupled UE8M0 scale stride mismatch (90 instead of 96 for S_elems=3072) rejected.
@@ -985,15 +1002,26 @@ mod tests {
                 parameter_index: 1,
             },
         ];
-        s.graphs[0].inputs.push(ValueBinding {
-            allocation_id: 2,
-            byte_offset: 64,
-            source: ValueSource::CoreParameter as i32,
-            indexing: InputIndexing::ActiveRow as i32,
-            value_offset: 0,
-            padding: 0,
-            core_parameter_index: 0,
-        });
+        for graph in &mut s.graphs {
+            graph.inputs.push(ValueBinding {
+                allocation_id: 2,
+                byte_offset: 64,
+                source: ValueSource::CoreParameter as i32,
+                indexing: InputIndexing::ActiveRow as i32,
+                value_offset: 0,
+                padding: 0,
+                core_parameter_index: 0,
+            });
+            graph.inputs.push(ValueBinding {
+                allocation_id: 2,
+                byte_offset: 128,
+                source: ValueSource::CoreParameter as i32,
+                indexing: InputIndexing::ActiveRow as i32,
+                value_offset: 0,
+                padding: 0,
+                core_parameter_index: 1,
+            });
+        }
 
         let prepared =
             PreparedContract::from_serving_contract(s.clone(), sample_allocations(), vec![])
@@ -1003,6 +1031,8 @@ mod tests {
         assert_eq!(decoded.core_parameters, s.core_parameters);
         assert_eq!(decoded.graphs[0].inputs[1].source, 43);
         assert_eq!(decoded.graphs[0].inputs[1].core_parameter_index, 0);
+        assert_eq!(decoded.graphs[0].inputs[2].source, 43);
+        assert_eq!(decoded.graphs[0].inputs[2].core_parameter_index, 1);
 
         // 2. Empty name rejected.
         let mut bad_empty = s.clone();
@@ -1063,11 +1093,104 @@ mod tests {
                 .is_err()
         );
 
-        // 8. Legacy v1..v3 contract with empty core_parameters passes cleanly.
-        let legacy = sample_serving_contract();
+        // 8. Legacy v1..v3 contract with empty core_parameters passes cleanly (including with Resume).
+        let mut legacy = sample_serving_contract();
+        legacy.graphs.push(GraphContract {
+            name: "resume_b1".to_string(),
+            kind: ProgramKind::Resume as i32,
+            batch_capacity: 1,
+            token_capacity: 1,
+            prefill_capacity: 0,
+            draft_tokens: None,
+            verify_tokens: None,
+            packed_token_capacity: 0,
+            state_rows_per_request: 1,
+            inputs: vec![],
+            state: vec![],
+            draft_cursor: None,
+            embedding_tables: vec![],
+            tuned_bindings: vec![],
+            arg_bindings: vec![],
+        });
         assert!(legacy.core_parameters.is_empty());
         PreparedContract::from_serving_contract(legacy, sample_allocations(), vec![])
             .expect("legacy contract without core_parameters must pass");
+    }
+
+    #[test]
+    fn resume_graph_missing_core_parameter_binding_rejected() {
+        let mut s = sample_serving_contract();
+        s.core_parameters = vec![CoreParameterSpec {
+            name: "steering_scale".to_string(),
+            default_value: 0.0,
+            min_value: 0.0,
+            max_value: 1.0,
+            affects_prefix_cache: true,
+            parameter_index: 0,
+        }];
+        let cp_binding = ValueBinding {
+            allocation_id: 2,
+            byte_offset: 64,
+            source: ValueSource::CoreParameter as i32,
+            indexing: InputIndexing::ActiveRow as i32,
+            value_offset: 0,
+            padding: 0,
+            core_parameter_index: 0,
+        };
+        for graph in &mut s.graphs {
+            graph.inputs.push(cp_binding.clone());
+        }
+
+        // Non-text graph (e.g. Init / Restore / Snapshot / Vision) without CoreParameter binding stays valid.
+        s.graphs.push(GraphContract {
+            name: "restore_b1".to_string(),
+            kind: ProgramKind::Restore as i32,
+            batch_capacity: 1,
+            token_capacity: 1,
+            prefill_capacity: 0,
+            draft_tokens: None,
+            verify_tokens: None,
+            packed_token_capacity: 0,
+            state_rows_per_request: 1,
+            inputs: vec![],
+            state: vec![],
+            draft_cursor: None,
+            embedding_tables: vec![],
+            tuned_bindings: vec![],
+            arg_bindings: vec![],
+        });
+
+        // Resume graph missing the declared CoreParameter binding MUST be rejected!
+        s.graphs.push(GraphContract {
+            name: "resume_b1".to_string(),
+            kind: ProgramKind::Resume as i32,
+            batch_capacity: 1,
+            token_capacity: 1,
+            prefill_capacity: 0,
+            draft_tokens: None,
+            verify_tokens: None,
+            packed_token_capacity: 0,
+            state_rows_per_request: 1,
+            inputs: vec![],
+            state: vec![],
+            draft_cursor: None,
+            embedding_tables: vec![],
+            tuned_bindings: vec![],
+            arg_bindings: vec![],
+        });
+
+        let err = PreparedContract::from_serving_contract(s.clone(), sample_allocations(), vec![])
+            .expect_err("Resume graph omitting declared CoreParameter binding must be rejected");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("resume_b1") && msg.contains("Resume"),
+            "unexpected error message: {msg}"
+        );
+
+        // Binding the declared CoreParameter on the Resume graph satisfies validation.
+        s.graphs.last_mut().unwrap().inputs.push(cp_binding);
+        PreparedContract::from_serving_contract(s, sample_allocations(), vec![])
+            .expect("Resume graph binding every declared CoreParameter must pass");
     }
 
     #[test]
@@ -1171,5 +1294,301 @@ mod tests {
         let default_insp = SpeculativeInspect::from_contract(None);
         assert_eq!(default_insp.method, "none");
         assert_eq!(default_insp.ple_storage, "none");
+    }
+
+    #[test]
+    fn signing_rejects_stripped_deployments_and_duplicate_rank_replay() {
+        let dir = temp_dir("c6_signing_tamper");
+        let _cleanup = TempCleanup(dir.clone());
+
+        let key = test_signing_key(0x55);
+        let weight_bytes: Vec<u8> = (0..32_768).map(|i| ((i * 19 + 3) & 0xFF) as u8).collect();
+        let weight_id = sha256_bytes(&weight_bytes);
+
+        let make_rank = |rank: u32, dep_id: &str| RankBody {
+            rank,
+            deployment_id: dep_id.to_string(),
+            allocations: sample_allocations(),
+            initializers: vec![],
+            payloads: vec![PayloadDescriptor {
+                id: weight_id.to_vec(),
+                nbytes: weight_bytes.len() as u64,
+            }],
+            resources: vec![],
+        };
+
+        let dep0 = DeploymentBody {
+            deployment_id: "apple10-tp2".to_string(),
+            tensor_parallel: 2,
+            contract: Some(sample_serving_contract()),
+            payloads: vec![],
+            ranks: vec![],
+        };
+        let dep1 = DeploymentBody {
+            deployment_id: "apple10-tp1".to_string(),
+            tensor_parallel: 1,
+            contract: Some(sample_serving_contract()),
+            payloads: vec![],
+            ranks: vec![],
+        };
+        let core_body = CoreBody {
+            format_version: SUPPORTED_PAYLOAD_FORMAT_VERSION,
+            core_id: vec![0xCD; 32],
+            model_identity: "tamper-multi-v1".to_string(),
+            hardware_identity: "apple10".to_string(),
+            publisher: Some(PublisherMetadata {
+                namespace: "superalloy-official".to_string(),
+                official_source: "https://example.invalid/tamper-multi".to_string(),
+                development: false,
+                license_name: "Apache-2.0".to_string(),
+                license_link: "https://www.apache.org/licenses/LICENSE-2.0".to_string(),
+                ranks: 2,
+            }),
+            payloads: vec![],
+            assets: vec![],
+            deployments: vec![],
+        };
+
+        let protected = sign_protected_core(
+            &key,
+            core_body,
+            vec![
+                (dep0, vec![make_rank(0, "apple10-tp2"), make_rank(1, "apple10-tp2")]),
+                (dep1, vec![make_rank(0, "apple10-tp1")]),
+            ],
+        )
+        .expect("sign multi-deployment core");
+
+        let mut trust = PublisherTrustStore::new();
+        trust
+            .add_profile(PublisherProfile {
+                name: "Official".to_string(),
+                namespace: "superalloy-official".to_string(),
+                public_key: key.verifying_key().to_bytes(),
+                development: false,
+            })
+            .unwrap();
+
+        let payloads = [NamedPayload {
+            payload_id: weight_id,
+            directory_rel_path: String::new(),
+            packed_tensor_name: "weights.shared".to_string(),
+            bytes: &weight_bytes,
+        }];
+
+        // Baseline valid 2-deployment / 3-rank core verifies cleanly.
+        let ok_path = dir.join("ok.safetensors");
+        write_packed_ingot(
+            &ok_path,
+            &protected,
+            vec!["apple10-tp2".to_string(), "apple10-tp1".to_string()],
+            &payloads,
+        )
+        .unwrap();
+        let verified = VerifiedCore::open(&ok_path, &trust).expect("valid core must pass");
+        assert_eq!(verified.deployments.len(), 2);
+
+        // 1. Stripped deployment: drop deployment 1 from `protected.deployments` -> MUST fail!
+        let mut stripped = protected.clone();
+        stripped.deployments.pop();
+        let stripped_path = dir.join("stripped_dep.safetensors");
+        write_packed_ingot(&stripped_path, &stripped, vec!["apple10-tp2".to_string()], &payloads)
+            .unwrap();
+        let err = VerifiedCore::open(&stripped_path, &trust).unwrap_err();
+        assert!(
+            err.to_string().contains("SignedDeployment count"),
+            "expected stripped deployment error, got: {err}"
+        );
+
+        // 2. Duplicate SignedDeployment replay: replace dep 1 with copy of dep 0 -> MUST fail!
+        let mut dup_dep = protected.clone();
+        dup_dep.deployments[1] = dup_dep.deployments[0].clone();
+        let dup_dep_path = dir.join("dup_dep.safetensors");
+        write_packed_ingot(&dup_dep_path, &dup_dep, vec!["apple10-tp2".to_string()], &payloads)
+            .unwrap();
+        let err = VerifiedCore::open(&dup_dep_path, &trust).unwrap_err();
+        assert!(
+            err.to_string().contains("duplicate SignedDeployment"),
+            "expected duplicate deployment error, got: {err}"
+        );
+
+        // 3. Duplicate SignedRank(0) replay: replace dep 0's rank 1 with copy of rank 0 -> MUST fail!
+        let mut dup_rank = protected.clone();
+        let rank0 = dup_rank
+            .ranks
+            .iter()
+            .find(|r| r.deployment == 0 && r.rank == 0)
+            .unwrap()
+            .clone();
+        let rank1_slot = dup_rank
+            .ranks
+            .iter_mut()
+            .find(|r| r.deployment == 0 && r.rank == 1)
+            .unwrap();
+        *rank1_slot = rank0;
+        let dup_rank_path = dir.join("dup_rank.safetensors");
+        write_packed_ingot(&dup_rank_path, &dup_rank, vec!["apple10-tp2".to_string()], &payloads)
+            .unwrap();
+        let err = VerifiedCore::open(&dup_rank_path, &trust).unwrap_err();
+        assert!(
+            err.to_string().contains("duplicate SignedRank"),
+            "expected duplicate rank replay error, got: {err}"
+        );
+
+        // 4. Extra rogue SignedRank with unreferenced deployment index -> MUST fail!
+        let mut extra_rank = protected.clone();
+        let mut rogue = extra_rank.ranks[0].clone();
+        rogue.deployment = 99;
+        extra_rank.ranks.push(rogue);
+        let extra_rank_path = dir.join("extra_rank.safetensors");
+        write_packed_ingot(
+            &extra_rank_path,
+            &extra_rank,
+            vec!["apple10-tp2".to_string(), "apple10-tp1".to_string()],
+            &payloads,
+        )
+        .unwrap();
+        let err = VerifiedCore::open(&extra_rank_path, &trust).unwrap_err();
+        assert!(
+            err.to_string().contains("SignedRank count"),
+            "expected extra rank count mismatch, got: {err}"
+        );
+    }
+
+    #[test]
+    fn tensor_resource_id64_relocation_validates_against_tensor_ids_and_nonfinite_sampling() {
+        // C8: Disjoint Allocation.id = 1 and TensorDescriptor.id = 99.
+        let mut serving = sample_serving_contract();
+        serving.tensors[0].id = 99;
+        serving.graphs[0].arg_bindings[1].target = Some(ArgBindingTarget::TensorDescId(99));
+
+        let mut allocs = sample_allocations();
+        // Replace relocation on Allocation.id = 1 with TensorResourceId64 targeting TensorDescriptor.id = 99.
+        allocs[0].relocations = vec![TypedRelocation {
+            offset: 16,
+            target_allocation_id: 99,
+            target_offset: 0,
+            kind: RelocationKind::TensorResourceId64 as i32,
+        }];
+        PreparedContract::new(serving.clone(), allocs.clone(), vec![])
+            .validate()
+            .expect("TensorResourceId64 targeting disjoint TensorDescriptor.id=99 must pass");
+
+        // Non-zero target_offset on TensorResourceId64 must fail.
+        let mut bad_off = allocs.clone();
+        bad_off[0].relocations[0].target_offset = 8;
+        assert!(PreparedContract::new(serving.clone(), bad_off, vec![])
+            .validate()
+            .is_err());
+
+        // Targeting an Allocation.id (1) that is NOT a TensorDescriptor.id must fail.
+        let mut bad_tid = allocs.clone();
+        bad_tid[0].relocations[0].target_allocation_id = 1;
+        assert!(PreparedContract::new(serving.clone(), bad_tid, vec![])
+            .validate()
+            .is_err());
+
+        // M1: Non-finite (NaN / +Inf / -Inf) float sampling parameters rejected in validate()
+        // and try_resolve_request(), and safely defaulted in resolve_request().
+        let base_samp = serving.sampling_defaults.unwrap();
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            for idx in 0..6 {
+                let mut s = sample_serving_contract();
+                let sp = s.sampling_defaults.as_mut().unwrap();
+                match idx {
+                    0 => sp.temperature = bad,
+                    1 => sp.top_p = bad,
+                    2 => sp.min_p = bad,
+                    3 => sp.repetition_penalty = bad,
+                    4 => sp.presence_penalty = bad,
+                    _ => sp.frequency_penalty = bad,
+                }
+                assert!(
+                    PreparedContract::new(s, sample_allocations(), vec![])
+                        .validate()
+                        .is_err(),
+                    "non-finite default sampling field {idx} ({bad}) must fail validate()"
+                );
+            }
+
+            assert!(base_samp
+                .try_resolve_request(Some(bad), None, None, None, None, None, None)
+                .is_err());
+            assert!(base_samp
+                .try_resolve_request(None, None, Some(bad), None, None, None, None)
+                .is_err());
+            assert!(base_samp
+                .try_resolve_request(None, None, None, Some(bad), None, None, None)
+                .is_err());
+            assert!(base_samp
+                .try_resolve_request(None, None, None, None, Some(bad), None, None)
+                .is_err());
+            assert!(base_samp
+                .try_resolve_request(None, None, None, None, None, Some(bad), None)
+                .is_err());
+            assert!(base_samp
+                .try_resolve_request(None, None, None, None, None, None, Some(bad))
+                .is_err());
+
+            // resolve_request must NEVER propagate NaN/Inf.
+            let resolved = base_samp.resolve_request(
+                Some(bad),
+                None,
+                Some(bad),
+                Some(bad),
+                Some(bad),
+                Some(bad),
+                Some(bad),
+            );
+            assert!(resolved.temperature.is_finite());
+            assert!(resolved.top_p.is_finite());
+            assert!(resolved.min_p.is_finite());
+            assert!(resolved.repetition_penalty.is_finite());
+            assert!(resolved.presence_penalty.is_finite());
+            assert!(resolved.frequency_penalty.is_finite());
+            assert_eq!(resolved.temperature, base_samp.temperature);
+            assert_eq!(resolved.top_p, base_samp.top_p);
+        }
+    }
+
+    #[test]
+    fn large_safetensors_uses_direct_pwrite_and_geometry_fingerprint_matches_temper() {
+        let dir = temp_dir("h12_large_direct");
+        let _cleanup = TempCleanup(dir.clone());
+
+        // >= 1 MiB payload exercises DirectFile::pwrite_exact path in write_aligned_safetensors.
+        let big = vec![0x5Au8; 2 * 1024 * 1024 + 137];
+        let p = dir.join("big.safetensors");
+        let mut meta = BTreeMap::new();
+        meta.insert("format".to_string(), FORMAT_METADATA_VALUE.to_string());
+        write_aligned_safetensors(&p, &meta, &[("big_weights", &big)]).expect("write >=1MiB");
+        let sf = SafetensorsFile::open(&p).expect("open >=1MiB");
+        assert_eq!(sf.read_tensor("big_weights").unwrap(), big);
+
+        // M7: Verify cache_geometry_fingerprint matches canonical BLAKE2b-128 with ranks=1
+        // (same byte stream as temper::CacheGeometry { ranks: 1, .. }.layout_fingerprint()).
+        let geo = CacheGeometry {
+            page_tokens: 64,
+            planes: vec![
+                PagePlane {
+                    name: "kv.layer0.k".to_string(),
+                    unit_bytes: 8192,
+                },
+                PagePlane {
+                    name: "kv.layer0.v".to_string(),
+                    unit_bytes: 8192,
+                },
+            ],
+            row_plane_name: "continuation.rows".to_string(),
+            row_bytes: 1024,
+        };
+        assert_eq!(
+            cache_geometry_fingerprint(&geo),
+            cache_geometry_fingerprint_for_ranks(&geo, 1)
+        );
+        assert_ne!(
+            cache_geometry_fingerprint_for_ranks(&geo, 1),
+            cache_geometry_fingerprint_for_ranks(&geo, 2)
+        );
     }
 }

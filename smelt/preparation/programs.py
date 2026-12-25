@@ -79,6 +79,7 @@ class ValueSourceKind(IntEnum):
     IMAGE_TENSOR = 20
     FRAME_INDEX = 21
     SUBMISSION_SEQUENCE = 22
+    CORE_PARAMETER = 43
 
 
 class InputIndexingKind(IntEnum):
@@ -299,6 +300,13 @@ class ValueBindingRecord:
     indexing: InputIndexingKind = InputIndexingKind.SCALAR
     value_offset: int = 0
     padding: int = 0
+    core_parameter_index: int = 0
+
+    def __post_init__(self) -> None:
+        if self.core_parameter_index < 0:
+            raise ValueError(
+                f"core_parameter_index must be >= 0, got {self.core_parameter_index}"
+            )
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -308,6 +316,7 @@ class ValueBindingRecord:
             "indexing": int(self.indexing),
             "value_offset": self.value_offset,
             "padding": self.padding,
+            "core_parameter_index": self.core_parameter_index,
         }
 
 
@@ -643,6 +652,7 @@ class ProgramRecorder:
         indexing: InputIndexingKind = InputIndexingKind.SCALAR,
         value_offset: int = 0,
         padding: int = 0,
+        core_parameter_index: int = 0,
     ) -> None:
         self._inputs.append(
             ValueBindingRecord(
@@ -652,6 +662,7 @@ class ProgramRecorder:
                 indexing=indexing,
                 value_offset=value_offset,
                 padding=padding,
+                core_parameter_index=core_parameter_index,
             )
         )
 

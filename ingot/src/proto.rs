@@ -120,6 +120,8 @@ pub enum ToolParserKind {
     CallBlock = 6,
     Atem = 7,
     TmlJson = 8,
+    DelimitedArgsJson = 9,
+    TaggedCallBrace = 10,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Enumeration, Serialize)]

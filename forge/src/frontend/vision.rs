@@ -93,28 +93,55 @@ fn validate_dimensions(width: u32, height: u32) -> Result<(), ForgeError> {
 // Base64 & Data URI Parser
 // ============================================================================
 
-/// Parse and decode a `data:image/<mime>;base64,<payload>` URL with strict size caps.
+/// Parse and decode an RFC 2397 `data:image/<mime>[;param=val...];base64,<payload>` URL
+/// with case-insensitive scheme/MIME, `;charset=...` parameters, `image/jpg` alias,
+/// line-wrapped base64 whitespace, and strict size caps (M5 + `#1289`).
 pub fn parse_image_data_uri(url: &str) -> Result<(String, Vec<u8>), ForgeError> {
-    let rest = url.strip_prefix("data:").ok_or_else(|| {
-        ForgeError::InvalidRequest(
+    let trimmed = url.trim();
+    if !trimmed
+        .get(..5)
+        .is_some_and(|p| p.eq_ignore_ascii_case("data:"))
+    {
+        return Err(ForgeError::InvalidRequest(
             "image_url must use `data:image/<format>;base64,...` URI (remote URLs are disabled)"
                 .to_string(),
-        )
-    })?;
+        ));
+    }
+    let rest = &trimmed[5..];
     let (meta, b64) = rest.split_once(',').ok_or_else(|| {
         ForgeError::InvalidRequest("malformed image data URI: missing comma separator".to_string())
     })?;
-    let meta_lower = meta.trim().to_ascii_lowercase();
-    let mime = meta_lower.strip_suffix(";base64").ok_or_else(|| {
-        ForgeError::InvalidRequest("image data URI must specify `;base64` encoding".to_string())
-    })?;
-    if !matches!(
-        mime,
-        "image/jpeg" | "image/jpg" | "image/png" | "image/bmp" | "image/x-ms-bmp"
-    ) {
-        return Err(ForgeError::InvalidRequest(format!(
-            "unsupported image MIME type `{mime}`"
-        )));
+    let mut parts = meta.split(';').map(|s| s.trim());
+    let mime_raw = parts.next().unwrap_or("").to_ascii_lowercase();
+    let mime = match mime_raw.as_str() {
+        "image/jpg" => "image/jpeg".to_string(),
+        "image/jpeg" | "image/png" | "image/bmp" | "image/x-ms-bmp" => mime_raw,
+        other => {
+            return Err(ForgeError::InvalidRequest(format!(
+                "unsupported image MIME type `{other}`"
+            )));
+        }
+    };
+    let mut saw_base64 = false;
+    for param in parts {
+        if param.is_empty() {
+            continue;
+        }
+        if param.eq_ignore_ascii_case("base64") {
+            saw_base64 = true;
+        } else if param.contains('=') {
+            // Accept RFC 2397 media-type parameters such as `charset=utf-8`.
+            continue;
+        } else {
+            return Err(ForgeError::InvalidRequest(format!(
+                "unsupported data URI parameter `{param}`"
+            )));
+        }
+    }
+    if !saw_base64 {
+        return Err(ForgeError::InvalidRequest(
+            "image data URI must specify `;base64` encoding".to_string(),
+        ));
     }
     let bytes = decode_base64_bounded(b64, MAX_RAW_IMAGE_BYTES)?;
     if bytes.is_empty() {
@@ -122,7 +149,7 @@ pub fn parse_image_data_uri(url: &str) -> Result<(String, Vec<u8>), ForgeError> 
             "image data URI decoded to 0 bytes".to_string(),
         ));
     }
-    Ok((mime.to_string(), bytes))
+    Ok((mime, bytes))
 }
 
 /// Strict pure-Rust RFC 4648 base64 decoder enforcing `max_decoded_bytes` upfront.
@@ -303,18 +330,20 @@ fn parse_tiff_orientation(tiff: &[u8]) -> Result<Option<u16>, ForgeError> {
         if tag == 0x0112 {
             let field_type = read_u16(base + 2).unwrap_or(0);
             let count = read_u32(base + 4).unwrap_or(0);
-            if field_type != 3 || count != 1 {
-                return Err(ForgeError::InvalidRequest(format!(
-                    "malformed EXIF Orientation tag (type={field_type}, count={count})"
-                )));
+            if count != 1 {
+                return Ok(None);
             }
-            let orient = read_u16(base + 8).unwrap_or(0);
-            if !(1..=8).contains(&orient) {
-                return Err(ForgeError::InvalidRequest(format!(
-                    "invalid EXIF orientation value {orient} (expected 1..=8)"
-                )));
+            // `#1151`: accept both TIFF SHORT (3) and TIFF LONG (4) EXIF orientation tags,
+            // and ignore out-of-range values (defaulting to orientation 1).
+            let orient_u32 = match field_type {
+                3 => u32::from(read_u16(base + 8).unwrap_or(0)),
+                4 => read_u32(base + 8).unwrap_or(0),
+                _ => return Ok(None),
+            };
+            if !(1..=8).contains(&orient_u32) {
+                return Ok(None);
             }
-            return Ok(Some(orient));
+            return Ok(Some(orient_u32 as u16));
         }
     }
     Ok(None)
@@ -1416,7 +1445,7 @@ pub fn decode_jpeg(bytes: &[u8]) -> Result<RgbImage, ForgeError> {
     let mcu_rows = (height as usize).div_ceil(mcu_h);
 
     let mut br = JpegBitReader::new(bytes, start);
-    let mut dc_pred = [0i32; 3];
+    let mut dc_pred = [0i64; 3];
     let mut rgb = vec![0u8; (width as usize) * (height as usize) * 3];
     let mut mcu_idx = 0usize;
 
@@ -1444,15 +1473,21 @@ pub fn decode_jpeg(bytes: &[u8]) -> Result<RgbImage, ForgeError> {
                 let mut blk_idx = 0usize;
                 for _bv in 0..comp.v_samp {
                     for _bh in 0..comp.h_samp {
-                        let mut coeffs = [0i32; 64];
+                        // M5: widening/checked `i64` arithmetic prevents `i32` overflow on crafted JPEGs.
+                        let mut coeffs = [0i64; 64];
                         let dc_cat = dc_t.decode(&mut br)?;
                         if dc_cat > 11 {
                             return Err(ForgeError::InvalidRequest(
                                 "JPEG invalid DC category".to_string(),
                             ));
                         }
-                        dc_pred[ci] += br.receive_extend(dc_cat)?;
-                        coeffs[0] = dc_pred[ci] * qt[0];
+                        let dc_delta = i64::from(br.receive_extend(dc_cat)?);
+                        dc_pred[ci] = dc_pred[ci].checked_add(dc_delta).ok_or_else(|| {
+                            ForgeError::InvalidRequest("JPEG DC predictor overflow".to_string())
+                        })?;
+                        coeffs[0] = dc_pred[ci].checked_mul(i64::from(qt[0])).ok_or_else(|| {
+                            ForgeError::InvalidRequest("JPEG DC dequant overflow".to_string())
+                        })?;
 
                         let mut k = 1usize;
                         while k < 64 {
@@ -1470,9 +1505,11 @@ pub fn decode_jpeg(bytes: &[u8]) -> Result<RgbImage, ForgeError> {
                             if k >= 64 {
                                 break;
                             }
-                            let val = br.receive_extend(size)?;
+                            let val = i64::from(br.receive_extend(size)?);
                             let zz = JPEG_ZIGZAG[k];
-                            coeffs[zz] = val * qt[zz];
+                            coeffs[zz] = val.checked_mul(i64::from(qt[zz])).ok_or_else(|| {
+                                ForgeError::InvalidRequest("JPEG AC dequant overflow".to_string())
+                            })?;
                             k += 1;
                         }
 
@@ -1535,7 +1572,7 @@ fn clamp_u8(v: f64) -> u8 {
 }
 
 /// Exact separable 8x8 IEEE-1180 inverse DCT (`f64`).
-fn idct_8x8(coeffs: &[i32; 64]) -> [f64; 64] {
+fn idct_8x8(coeffs: &[i64; 64]) -> [f64; 64] {
     use std::f64::consts::PI;
     const INV_SQRT2: f64 = std::f64::consts::FRAC_1_SQRT_2;
 
@@ -2198,14 +2235,37 @@ mod tests {
             .is_err()
         );
 
-        // Fail-closed: malformed data URI, corrupt PNG, invalid EXIF orientation (9), oversized dimensions.
+        // Fail-closed: malformed data URI, corrupt PNG, oversized dimensions.
         assert!(parse_image_data_uri("https://example.com/cat.jpg").is_err());
         assert!(parse_image_data_uri("data:image/png;base64,!!!not-base64!!!").is_err());
         assert!(decode_image_bytes(b"not an image").is_err());
         assert!(decode_image_bytes(b"\x89PNG\r\n\x1a\ntruncated").is_err());
-        let bad_exif_jpeg = encode_test_jpeg_with_exif(9, true);
-        assert!(decode_image_bytes(&bad_exif_jpeg).is_err());
         assert!(validate_dimensions(MAX_IMAGE_DIMENSION + 1, 16).is_err());
         assert!(validate_dimensions(4097, 4097).is_err());
+
+        // `#1151`: out-of-range EXIF orientation (9) is ignored (defaults to orientation 1).
+        let oor_exif_jpeg = encode_test_jpeg_with_exif(9, true);
+        assert_eq!(parse_jpeg_exif_orientation(&oor_exif_jpeg).unwrap(), 1);
+        assert!(decode_image_bytes(&oor_exif_jpeg).is_ok());
+
+        // `#1151`: LONG (type=4) EXIF orientation tag is accepted!
+        let mut long_exif_jpeg = encode_test_jpeg_with_exif(6, true);
+        // Patch tag 0x0112 field_type from SHORT (3) to LONG (4) and 32-bit value 6.
+        let pos = long_exif_jpeg
+            .windows(4)
+            .position(|w| w == [0x12, 0x01, 0x03, 0x00])
+            .expect("find orientation tag");
+        long_exif_jpeg[pos + 2] = 4; // LONG
+        long_exif_jpeg[pos + 8..pos + 12].copy_from_slice(&6u32.to_le_bytes());
+        assert_eq!(parse_jpeg_exif_orientation(&long_exif_jpeg).unwrap(), 6);
+        let rot6 = decode_image_bytes(&long_exif_jpeg).unwrap();
+        assert_eq!((rot6.width, rot6.height), (8, 16));
+
+        // `#1289`: RFC 2397 case-insensitive scheme/MIME, `;charset=...`, `image/jpg`, line-wrapped base64.
+        let b64_wrapped = format!("{}\r\n{}", &encode_base64(&png)[..8], &encode_base64(&png)[8..]);
+        let rfc_uri = format!("DATA:IMAGE/JPG;CHARSET=UTF-8;BASE64,{b64_wrapped}");
+        let (mime, decoded_bytes) = parse_image_data_uri(&rfc_uri).expect("RFC 2397 data URI");
+        assert_eq!(mime, "image/jpeg");
+        assert_eq!(decoded_bytes, png);
     }
 }

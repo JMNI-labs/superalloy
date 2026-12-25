@@ -1,37 +1,53 @@
-//! Self-contained strict JSON-Schema incremental constraint engine (`CompiledGrammar`).
+//! Self-contained strict JSON-Schema incremental constraint engine (`CompiledGrammar`,
+//! H1 + upstream `#1280`).
 //!
-//! Compiles a JSON Schema (`type`, `properties`, `required`, `additionalProperties`, `enum`,
-//! `const`, `items`, `minimum`, `maximum`, `minLength`, `maxLength`) into:
-//! 1. An incremental JSON prefix validator (`can_accept_next_bytes`),
-//! 2. A per-step packed vocabulary token allowlist bitmask (`Vec<u32>`, 1 bit per token ID),
+//! Compiles a JSON Schema (`type` scalar or nullable array, `$ref`/`$defs`/`definitions`,
+//! Pydantic v2 `Decimal` leading negative look-ahead pattern lowering, `properties`, `required`,
+//! `additionalProperties`, `enum`, `const`, `anyOf`, `oneOf`, `items`, `minimum`, `maximum`,
+//! `minLength`, `maxLength`, `pattern`) into:
+//! 1. An incremental zero-heap-allocation RFC-8259 JSON prefix validator (`can_accept_next_bytes`),
+//! 2. A fast per-step packed vocabulary token allowlist bitmask (`Vec<u32>`, 1 bit per token ID)
+//!    with root-mask caching and O(1) first-byte filtering,
 //! 3. Full schema completion validation (`is_complete`).
 //!
 //! Any request with an active [`CompiledGrammar`] marks `constrained = true` in the scheduler
 //! and `ProgramExecutor`, enforcing `inflight == 1` (`superalloy_constrained_max_inflight == 1`).
+
+use std::collections::HashSet;
+use std::sync::{Arc, Mutex};
 
 use serde_json::Value;
 
 use crate::error::ForgeError;
 use crate::frontend::tokenizer::NativeTokenizer;
 
+/// Maximum JSON container nesting depth tracked inline on the stack (zero heap allocations).
+const MAX_INLINE_STACK: usize = 64;
+
 /// Compiled strict JSON-Schema grammar constraint attached to a request.
 #[derive(Debug, Clone)]
 pub struct CompiledGrammar {
     schema: Value,
     accumulated: Vec<u8>,
+    /// Cached initial (empty-prefix) token allowlist mask keyed by `vocab_size`.
+    root_mask_cache: Arc<Mutex<Option<(usize, Vec<u32>)>>>,
 }
 
 impl CompiledGrammar {
-    /// Compile and validate a JSON Schema definition.
+    /// Compile, resolve `$ref`/`$defs`/`definitions`, lower Pydantic v2 `Decimal` look-ahead
+    /// regexes, and validate a JSON Schema definition.
     pub fn from_json_schema(schema: Value) -> Result<Self, ForgeError> {
         if !schema.is_object() && !schema.is_boolean() {
             return Err(ForgeError::InvalidRequest(
                 "JSON schema must be a JSON object or boolean".to_string(),
             ));
         }
+        let mut visiting = HashSet::new();
+        let normalized = normalize_schema(&schema, &schema, &mut visiting, 0)?;
         Ok(Self {
-            schema,
+            schema: normalized,
             accumulated: Vec::new(),
+            root_mask_cache: Arc::new(Mutex::new(None)),
         })
     }
 
@@ -89,9 +105,21 @@ impl CompiledGrammar {
     /// Compute the per-step packed token allowlist bitmask (`ceil(vocab_size / 32)` words).
     ///
     /// Bit `id` is `1` iff emitting `token_id = id` preserves a valid schema prefix (or EOS
-    /// when `is_complete()` is true).
+    /// when `is_complete()` is true). Uses inline `Copy` FSM state (zero heap allocations per
+    /// vocab token), O(1) first-byte pre-filtering, reusable validation scratch buffer, and
+    /// root-mask caching.
     pub fn compute_token_mask(&self, tokenizer: &NativeTokenizer) -> Vec<u32> {
         let vocab = tokenizer.vocab_size();
+        if self.accumulated.is_empty() {
+            if let Ok(guard) = self.root_mask_cache.lock() {
+                if let Some((cached_vocab, ref cached_mask)) = *guard {
+                    if cached_vocab == vocab {
+                        return cached_mask.clone();
+                    }
+                }
+            }
+        }
+
         let words = vocab.div_ceil(32);
         let mut mask = vec![0u32; words];
         let complete = self.is_complete();
@@ -99,25 +127,46 @@ impl CompiledGrammar {
         let mut base_fsm = JsonPrefixFsm::new();
         let base_ok = base_fsm.feed(&self.accumulated, Some(&self.schema));
 
+        // Precompute exact 256-entry first-byte acceptance table in 256 cheap Copy steps so
+        // impossible vocab tokens reject in O(1) without touching the FSM!
+        let mut first_byte_ok = [false; 256];
+        let mut single_byte_non_closing_ok = [false; 256];
+        if base_ok {
+            for b in 0u8..=255u8 {
+                let mut probe = base_fsm;
+                if probe.feed(&[b], Some(&self.schema)) {
+                    first_byte_ok[b as usize] = true;
+                    if !probe.is_root_closed() {
+                        single_byte_non_closing_ok[b as usize] = true;
+                    }
+                }
+            }
+        }
+
+        let eos_ids = tokenizer.eos_token_ids();
+        let mut scratch_buf = Vec::with_capacity(self.accumulated.len() + 64);
+
         for id in 0..vocab {
             let tid = id as u32;
-            let allowed = if tokenizer.eos_token_ids().contains(&tid) {
+            let allowed = if eos_ids.contains(&tid) {
                 complete
             } else if !base_ok {
                 false
             } else {
                 let bytes = tokenizer.decode_token_bytes(tid);
-                if bytes.is_empty() {
+                if bytes.is_empty() || !first_byte_ok[bytes[0] as usize] {
                     false
+                } else if bytes.len() == 1 && single_byte_non_closing_ok[bytes[0] as usize] {
+                    true
                 } else {
-                    let mut next_fsm = base_fsm.clone();
+                    let mut next_fsm = base_fsm;
                     if !next_fsm.feed(bytes, Some(&self.schema)) {
                         false
                     } else if next_fsm.is_root_closed() {
-                        let mut buf = Vec::with_capacity(self.accumulated.len() + bytes.len());
-                        buf.extend_from_slice(&self.accumulated);
-                        buf.extend_from_slice(bytes);
-                        let trimmed = trim_leading_ws(&buf);
+                        scratch_buf.clear();
+                        scratch_buf.extend_from_slice(&self.accumulated);
+                        scratch_buf.extend_from_slice(bytes);
+                        let trimmed = trim_leading_ws(&scratch_buf);
                         serde_json::from_slice::<Value>(trimmed)
                             .map(|val| validate_value_against_schema(&val, &self.schema))
                             .unwrap_or(false)
@@ -130,7 +179,180 @@ impl CompiledGrammar {
                 mask[id / 32] |= 1u32 << (id % 32);
             }
         }
+
+        if self.accumulated.is_empty() {
+            if let Ok(mut guard) = self.root_mask_cache.lock() {
+                *guard = Some((vocab, mask.clone()));
+            }
+        }
         mask
+    }
+}
+
+/// Lower Pydantic v2 `Decimal` leading negative look-ahead regexes (upstream `#1280`):
+/// e.g. `^(?!^[-+.]*$)[+-]?0*\d*\.?\d*$` and variants (with `[0-9]`, optional scientific
+/// exponent, or `(?:\.\d*)?`) into an equivalent look-ahead-free pure regular expression.
+pub fn lower_pydantic_decimal_pattern(pattern: &str) -> Option<String> {
+    let trimmed = pattern.trim();
+    // Match leading negative look-ahead variants produced by Pydantic v2 Decimal schemas.
+    let rest = trimmed
+        .strip_prefix("^(?!^[-+.]*$)")
+        .or_else(|| trimmed.strip_prefix("^(?!^[-+.]+$)"))
+        .or_else(|| trimmed.strip_prefix("^(?![-+.]*$)"))
+        .or_else(|| trimmed.strip_prefix("(?!^[-+.]*$)"))?;
+
+    // Check optional leading sign `[+-]?` (or `[+\-]?`).
+    let (sign_prefix, body) = if let Some(r) = rest.strip_prefix("[+-]?") {
+        ("[+-]?", r)
+    } else if let Some(r) = rest.strip_prefix("[+\\-]?") {
+        ("[+-]?", r)
+    } else {
+        ("", rest)
+    };
+
+    let body = body.strip_suffix('$').unwrap_or(body);
+    // Detect optional trailing exponent group like `(?:[eE][+-]?\d+)?` or `([eE][+-]?[0-9]+)?`.
+    let (mantissa, exp_suffix) = if let Some(idx) = body.find("(?:[eE]") {
+        (&body[..idx], &body[idx..])
+    } else if let Some(idx) = body.find("([eE]") {
+        (&body[..idx], &body[idx..])
+    } else {
+        (body, "")
+    };
+
+    // Normalize `\d` -> `[0-9]` for matching standard Pydantic decimal mantissas.
+    let norm_mantissa = mantissa.replace("\\d", "[0-9]");
+    let is_decimal_mantissa = matches!(
+        norm_mantissa.as_str(),
+        "0*[0-9]*\\.?[0-9]*"
+            | "[0-9]*\\.?[0-9]*"
+            | "0*[0-9]*(?:\\.[0-9]*)?"
+            | "[0-9]*(?:\\.[0-9]*)?"
+            | "(?:0*[0-9]*\\.?[0-9]*)"
+            | "(?:[0-9]*\\.?[0-9]*)"
+    );
+    if !is_decimal_mantissa {
+        return None;
+    }
+
+    let norm_exp = exp_suffix.replace("\\d", "[0-9]");
+    Some(format!(
+        "^{sign_prefix}(?:[0-9]+(?:\\.[0-9]*)?|\\.[0-9]+){norm_exp}$"
+    ))
+}
+
+fn resolve_json_pointer<'a>(root: &'a Value, pointer: &str) -> Option<&'a Value> {
+    let path = pointer.strip_prefix('#')?;
+    if path.is_empty() {
+        return Some(root);
+    }
+    let path = path.strip_prefix('/')?;
+    let mut cur = root;
+    for raw_seg in path.split('/') {
+        let seg = raw_seg.replace("~1", "/").replace("~0", "~");
+        cur = cur.get(&seg)?;
+    }
+    Some(cur)
+}
+
+fn normalize_schema(
+    node: &Value,
+    root: &Value,
+    visiting: &mut HashSet<String>,
+    depth: usize,
+) -> Result<Value, ForgeError> {
+    if depth > 64 {
+        return Err(ForgeError::InvalidRequest(
+            "JSON schema nesting / $ref depth exceeds limit (64)".to_string(),
+        ));
+    }
+    let Some(obj) = node.as_object() else {
+        return Ok(node.clone());
+    };
+
+    // Resolve `$ref` against `$defs` / `definitions` / root JSON Pointers.
+    if let Some(ref_str) = obj.get("$ref").and_then(Value::as_str) {
+        if !visiting.insert(ref_str.to_string()) {
+            return Err(ForgeError::InvalidRequest(format!(
+                "cyclic JSON schema $ref `{ref_str}`"
+            )));
+        }
+        let target = resolve_json_pointer(root, ref_str).ok_or_else(|| {
+            ForgeError::InvalidRequest(format!("unresolved JSON schema $ref `{ref_str}`"))
+        })?;
+        let mut resolved = normalize_schema(target, root, visiting, depth + 1)?;
+        visiting.remove(ref_str);
+
+        // Merge any sibling keywords (JSON Schema 2020-12 allows siblings alongside `$ref`).
+        if obj.len() > 1 {
+            if let Some(res_map) = resolved.as_object_mut() {
+                for (k, v) in obj {
+                    if k == "$ref" || k == "$defs" || k == "definitions" {
+                        continue;
+                    }
+                    let nv = normalize_child(k, v, root, visiting, depth + 1)?;
+                    res_map.insert(k.clone(), nv);
+                }
+            }
+        }
+        return Ok(resolved);
+    }
+
+    let mut out = serde_json::Map::with_capacity(obj.len());
+    for (k, v) in obj {
+        if k == "$defs" || k == "definitions" {
+            continue;
+        }
+        let nv = normalize_child(k, v, root, visiting, depth + 1)?;
+        out.insert(k.clone(), nv);
+    }
+    Ok(Value::Object(out))
+}
+
+fn normalize_child(
+    key: &str,
+    val: &Value,
+    root: &Value,
+    visiting: &mut HashSet<String>,
+    depth: usize,
+) -> Result<Value, ForgeError> {
+    match key {
+        "pattern" => {
+            if let Some(p) = val.as_str() {
+                if let Some(lowered) = lower_pydantic_decimal_pattern(p) {
+                    return Ok(Value::String(lowered));
+                }
+            }
+            Ok(val.clone())
+        }
+        "properties" | "patternProperties" => {
+            if let Some(map) = val.as_object() {
+                let mut out = serde_json::Map::with_capacity(map.len());
+                for (pk, pv) in map {
+                    out.insert(pk.clone(), normalize_schema(pv, root, visiting, depth)?);
+                }
+                return Ok(Value::Object(out));
+            }
+            Ok(val.clone())
+        }
+        "additionalProperties" | "items" | "not" => {
+            if val.is_object() {
+                normalize_schema(val, root, visiting, depth)
+            } else {
+                Ok(val.clone())
+            }
+        }
+        "anyOf" | "oneOf" | "allOf" | "prefixItems" => {
+            if let Some(arr) = val.as_array() {
+                let mut out = Vec::with_capacity(arr.len());
+                for item in arr {
+                    out.push(normalize_schema(item, root, visiting, depth)?);
+                }
+                return Ok(Value::Array(out));
+            }
+            Ok(val.clone())
+        }
+        _ => Ok(val.clone()),
     }
 }
 
@@ -181,31 +403,71 @@ enum TokenState {
     Number(NumState),
 }
 
-/// Strict incremental RFC-8259 JSON prefix state machine.
-#[derive(Debug, Clone)]
+/// Strict incremental RFC-8259 JSON prefix state machine using an inline fixed-capacity stack
+/// (`Copy`, zero heap allocations per token probe).
+#[derive(Debug, Clone, Copy)]
 struct JsonPrefixFsm {
-    stack: Vec<ContainerState>,
+    stack: [ContainerState; MAX_INLINE_STACK],
+    depth: u8,
     token: TokenState,
     started: bool,
     root_closed: bool,
 }
 
 impl JsonPrefixFsm {
+    #[inline]
     fn new() -> Self {
         Self {
-            stack: Vec::with_capacity(8),
+            stack: [ContainerState::ObjStart; MAX_INLINE_STACK],
+            depth: 0,
             token: TokenState::None,
             started: false,
             root_closed: false,
         }
     }
 
+    #[inline]
     fn is_root_closed(&self) -> bool {
         self.root_closed
     }
 
+    #[inline]
+    fn top(&self) -> Option<ContainerState> {
+        if self.depth == 0 {
+            None
+        } else {
+            Some(self.stack[(self.depth - 1) as usize])
+        }
+    }
+
+    #[inline]
+    fn top_mut(&mut self) -> Option<&mut ContainerState> {
+        if self.depth == 0 {
+            None
+        } else {
+            Some(&mut self.stack[(self.depth - 1) as usize])
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, state: ContainerState) -> bool {
+        if (self.depth as usize) >= MAX_INLINE_STACK {
+            return false;
+        }
+        self.stack[self.depth as usize] = state;
+        self.depth += 1;
+        true
+    }
+
+    #[inline]
+    fn pop(&mut self) {
+        if self.depth > 0 {
+            self.depth -= 1;
+        }
+    }
+
     fn finish_value(&mut self) -> bool {
-        match self.stack.last_mut() {
+        match self.top_mut() {
             None => {
                 self.root_closed = true;
                 true
@@ -228,7 +490,7 @@ impl JsonPrefixFsm {
         if self.root_closed {
             return false;
         }
-        match self.stack.last() {
+        match self.top() {
             None => !self.started,
             Some(ContainerState::ObjValue | ContainerState::ArrStart | ContainerState::ArrValue) => {
                 true
@@ -239,34 +501,16 @@ impl JsonPrefixFsm {
 
     fn start_value(&mut self, b: u8, root_schema: Option<&Value>) -> bool {
         if !self.started {
-            if let Some(ty) = root_schema
-                .and_then(|s| s.get("type"))
-                .and_then(Value::as_str)
-            {
-                let first_ok = match ty {
-                    "object" => b == b'{',
-                    "array" => b == b'[',
-                    "string" => b == b'"',
-                    "number" | "integer" => b == b'-' || b.is_ascii_digit(),
-                    "boolean" => b == b't' || b == b'f',
-                    "null" => b == b'n',
-                    _ => true,
-                };
-                if !first_ok {
+            if let Some(schema) = root_schema {
+                if !schema_allows_first_byte(schema, b) {
                     return false;
                 }
             }
             self.started = true;
         }
         match b {
-            b'{' => {
-                self.stack.push(ContainerState::ObjStart);
-                true
-            }
-            b'[' => {
-                self.stack.push(ContainerState::ArrStart);
-                true
-            }
+            b'{' => self.push(ContainerState::ObjStart),
+            b'[' => self.push(ContainerState::ArrStart),
             b'"' => {
                 self.token = TokenState::String {
                     escaped: false,
@@ -358,7 +602,7 @@ impl JsonPrefixFsm {
                     } else if b == b'"' {
                         self.token = TokenState::None;
                         if is_key {
-                            if let Some(top) = self.stack.last_mut() {
+                            if let Some(top) = self.top_mut() {
                                 *top = ContainerState::ObjColon;
                             } else {
                                 return false;
@@ -428,8 +672,8 @@ impl JsonPrefixFsm {
                         return false;
                     }
                     if self.expects_value() {
-                        if b == b']' && self.stack.last() == Some(&ContainerState::ArrStart) {
-                            self.stack.pop();
+                        if b == b']' && self.top() == Some(ContainerState::ArrStart) {
+                            self.pop();
                             if !self.finish_value() {
                                 return false;
                             }
@@ -442,10 +686,10 @@ impl JsonPrefixFsm {
                         idx += 1;
                         continue;
                     }
-                    match self.stack.last_mut() {
+                    match self.top_mut() {
                         Some(top @ ContainerState::ObjStart) => match b {
                             b'}' => {
-                                self.stack.pop();
+                                self.pop();
                                 if !self.finish_value() {
                                     return false;
                                 }
@@ -477,7 +721,7 @@ impl JsonPrefixFsm {
                         Some(top @ ContainerState::ObjAfterValue) => match b {
                             b',' => *top = ContainerState::ObjKey,
                             b'}' => {
-                                self.stack.pop();
+                                self.pop();
                                 if !self.finish_value() {
                                     return false;
                                 }
@@ -487,7 +731,7 @@ impl JsonPrefixFsm {
                         Some(top @ ContainerState::ArrAfterValue) => match b {
                             b',' => *top = ContainerState::ArrValue,
                             b']' => {
-                                self.stack.pop();
+                                self.pop();
                                 if !self.finish_value() {
                                     return false;
                                 }
@@ -502,6 +746,108 @@ impl JsonPrefixFsm {
         }
         true
     }
+}
+
+fn type_allows_first_byte(ty: &str, b: u8) -> bool {
+    match ty {
+        "object" => b == b'{',
+        "array" => b == b'[',
+        "string" => b == b'"',
+        "number" | "integer" => b == b'-' || b.is_ascii_digit(),
+        "boolean" => b == b't' || b == b'f',
+        "null" => b == b'n',
+        _ => true,
+    }
+}
+
+fn schema_allows_first_byte(schema: &Value, b: u8) -> bool {
+    if let Some(flag) = schema.as_bool() {
+        return flag;
+    }
+    let Some(obj) = schema.as_object() else {
+        return true;
+    };
+    if let Some(ty) = obj.get("type") {
+        if let Some(s) = ty.as_str() {
+            return type_allows_first_byte(s, b);
+        }
+        if let Some(arr) = ty.as_array() {
+            return arr
+                .iter()
+                .filter_map(Value::as_str)
+                .any(|s| type_allows_first_byte(s, b));
+        }
+    }
+    if let Some(any_of) = obj.get("anyOf").and_then(Value::as_array) {
+        return any_of.iter().any(|sub| schema_allows_first_byte(sub, b));
+    }
+    if let Some(one_of) = obj.get("oneOf").and_then(Value::as_array) {
+        return one_of.iter().any(|sub| schema_allows_first_byte(sub, b));
+    }
+    true
+}
+
+fn matches_json_type(val: &Value, ty: &str) -> bool {
+    match ty {
+        "object" => val.is_object(),
+        "array" => val.is_array(),
+        "string" => val.is_string(),
+        "number" => val.is_number(),
+        "integer" => val.is_i64() || val.is_u64(),
+        "boolean" => val.is_boolean(),
+        "null" => val.is_null(),
+        _ => true,
+    }
+}
+
+/// Match lowered Pydantic v2 `Decimal` patterns (`^[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)...$`).
+fn matches_lowered_decimal_pattern(s: &str, pattern: &str) -> Option<bool> {
+    if !pattern.starts_with("^[+-]?(?:[0-9]+(?:\\.[0-9]*)?|\\.[0-9]+)")
+        && !pattern.starts_with("^(?:[0-9]+(?:\\.[0-9]*)?|\\.[0-9]+)")
+    {
+        return None;
+    }
+    let allow_sign = pattern.starts_with("^[+-]?");
+    let allow_exp = pattern.contains("[eE]");
+    let mut rest = s;
+    if allow_sign {
+        if let Some(r) = rest.strip_prefix('+').or_else(|| rest.strip_prefix('-')) {
+            rest = r;
+        }
+    }
+    let (mantissa, exp_part) = if allow_exp {
+        if let Some(idx) = rest.find(['e', 'E']) {
+            (&rest[..idx], Some(&rest[idx + 1..]))
+        } else {
+            (rest, None)
+        }
+    } else {
+        (rest, None)
+    };
+    let mut seen_dot = false;
+    let mut digit_count = 0usize;
+    for b in mantissa.bytes() {
+        if b.is_ascii_digit() {
+            digit_count += 1;
+        } else if b == b'.' && !seen_dot {
+            seen_dot = true;
+        } else {
+            return Some(false);
+        }
+    }
+    if digit_count == 0 {
+        return Some(false);
+    }
+    if let Some(exp) = exp_part {
+        let exp = exp
+            .strip_prefix('+')
+            .or_else(|| exp.strip_prefix('-'))
+            .unwrap_or(exp);
+        if exp.is_empty() || !exp.bytes().all(|b| b.is_ascii_digit()) {
+            return Some(false);
+        }
+    }
+    Some(true)
 }
 
 /// Complete JSON Schema draft-07/2020-12 structural & numeric validator.
@@ -523,6 +869,11 @@ pub fn validate_value_against_schema(val: &Value, schema: &Value) -> bool {
             return false;
         }
     }
+    if let Some(all_of) = obj.get("allOf").and_then(Value::as_array) {
+        if !all_of.iter().all(|sub| validate_value_against_schema(val, sub)) {
+            return false;
+        }
+    }
     if let Some(any_of) = obj.get("anyOf").and_then(Value::as_array) {
         if !any_of.iter().any(|sub| validate_value_against_schema(val, sub)) {
             return false;
@@ -538,16 +889,15 @@ pub fn validate_value_against_schema(val: &Value, schema: &Value) -> bool {
         }
     }
 
-    if let Some(ty) = obj.get("type").and_then(Value::as_str) {
-        let ok = match ty {
-            "object" => val.is_object(),
-            "array" => val.is_array(),
-            "string" => val.is_string(),
-            "number" => val.is_number(),
-            "integer" => val.is_i64() || val.is_u64(),
-            "boolean" => val.is_boolean(),
-            "null" => val.is_null(),
-            _ => true,
+    if let Some(ty) = obj.get("type") {
+        let ok = if let Some(s) = ty.as_str() {
+            matches_json_type(val, s)
+        } else if let Some(arr) = ty.as_array() {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .any(|s| matches_json_type(val, s))
+        } else {
+            true
         };
         if !ok {
             return false;
@@ -613,6 +963,13 @@ pub fn validate_value_against_schema(val: &Value, schema: &Value) -> bool {
                     return false;
                 }
             }
+            if let Some(pat) = obj.get("pattern").and_then(Value::as_str) {
+                if let Some(matched) = matches_lowered_decimal_pattern(s, pat) {
+                    if !matched {
+                        return false;
+                    }
+                }
+            }
         }
         Value::Number(num) => {
             if let Some(f) = num.as_f64() {
@@ -663,5 +1020,59 @@ mod tests {
         assert!(!g.can_extend_with(br#"{"city": "Paris"}"#));
         assert!(g.can_extend_with(br#"{"city": "Caf\u00e9", "temp_c": 21}"#));
         assert!(!g.can_extend_with(br#"{"city": "Caf\u00g9""#));
+    }
+
+    #[test]
+    fn pydantic_v2_decimal_lookahead_ref_defs_and_nullable_array_types() {
+        let schema = json!({
+            "$defs": {
+                "Amount": {
+                    "type": "string",
+                    "pattern": "^(?!^[-+.]*$)[+-]?0*\\d*\\.?\\d*$"
+                }
+            },
+            "definitions": {
+                "Note": {
+                    "type": ["string", "null"]
+                }
+            },
+            "type": "object",
+            "properties": {
+                "price": {"$ref": "#/$defs/Amount"},
+                "note": {"$ref": "#/definitions/Note"}
+            },
+            "required": ["price", "note"],
+            "additionalProperties": false
+        });
+        let g = CompiledGrammar::from_json_schema(schema).unwrap();
+        // Lowered pattern has no negative look-ahead `(?!`.
+        let lowered = g.schema()["properties"]["price"]["pattern"]
+            .as_str()
+            .unwrap();
+        assert!(!lowered.contains("(?!"), "lookahead must be lowered: {lowered}");
+
+        // Valid decimals + nullable string/null note accepted.
+        assert!(g.can_extend_with(br#"{"price": "42.50", "note": "ok"}"#));
+        assert!(g.can_extend_with(br#"{"price": "-.5", "note": null}"#));
+        assert!(g.can_extend_with(br#"{"price": "+0012.", "note": null}"#));
+        // Pure punctuation / empty string rejected by lowered Decimal pattern!
+        assert!(!g.can_extend_with(br#"{"price": "", "note": null}"#));
+        assert!(!g.can_extend_with(br#"{"price": "-", "note": null}"#));
+        assert!(!g.can_extend_with(br#"{"price": "-.", "note": null}"#));
+        assert!(!g.can_extend_with(br#"{"price": "abc", "note": null}"#));
+        // Non-string/non-null note rejected.
+        assert!(!g.can_extend_with(br#"{"price": "1.0", "note": 123}"#));
+
+        // Nullable root type ["string", "null"] allows `"` and `n`, rejects `{`.
+        let root_nullable = CompiledGrammar::from_json_schema(json!({"type": ["string", "null"]}))
+            .unwrap();
+        let tok = NativeTokenizer::byte_fallback(300, vec![256]);
+        let mask = root_nullable.compute_token_mask(&tok);
+        let allowed = |b: u8| (mask[b as usize / 32] & (1u32 << (b as usize % 32))) != 0;
+        assert!(allowed(b'"'));
+        assert!(allowed(b'n'));
+        assert!(!allowed(b'{'));
+        // Second call hits root mask cache identically.
+        assert_eq!(root_nullable.compute_token_mask(&tok), mask);
     }
 }

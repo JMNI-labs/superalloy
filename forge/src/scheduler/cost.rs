@@ -55,6 +55,8 @@ pub struct CostEntry {
     samples: VecDeque<u64>,
     pub last_observed_ns: Option<u64>,
     pub last_attempt_ns: Option<u64>,
+    /// Largest active token fill observed in the current freshness window (`#1240`).
+    pub max_observed_fill: u64,
 }
 
 impl Default for CostEntry {
@@ -64,6 +66,7 @@ impl Default for CostEntry {
             samples: VecDeque::with_capacity(MEDIAN_WINDOW_SIZE),
             last_observed_ns: None,
             last_attempt_ns: None,
+            max_observed_fill: 0,
         }
     }
 }
@@ -95,6 +98,17 @@ impl CostEntry {
     /// Record a positive GPU replay duration sample (with readiness stall already subtracted).
     /// Zero samples are ignored and never mark an entry fresh.
     pub fn observe(&mut self, duration_ns: u64, now_ns: u64, ttl_ns: u64) {
+        self.observe_with_fill(duration_ns, 0, now_ns, ttl_ns);
+    }
+
+    /// Record a positive GPU replay duration sample together with the active token fill (`#1240`).
+    pub fn observe_with_fill(
+        &mut self,
+        duration_ns: u64,
+        fill_tokens: u64,
+        now_ns: u64,
+        ttl_ns: u64,
+    ) {
         if duration_ns == 0 {
             return;
         }
@@ -103,12 +117,14 @@ impl CostEntry {
             self.samples.clear();
             self.samples.push_back(duration_ns);
             self.estimated_duration_ns = duration_ns;
+            self.max_observed_fill = fill_tokens;
         } else {
             if self.samples.len() == MEDIAN_WINDOW_SIZE {
                 self.samples.pop_front();
             }
             self.samples.push_back(duration_ns);
             self.estimated_duration_ns = compute_median_ns(&self.samples);
+            self.max_observed_fill = self.max_observed_fill.max(fill_tokens);
         }
         self.last_observed_ns = Some(now_ns);
     }
@@ -197,6 +213,24 @@ impl CostCatalog {
         readiness_stall_ns: u64,
         now_ns: u64,
     ) {
+        self.observe_with_fill(
+            key,
+            raw_gpu_duration_ns,
+            readiness_stall_ns,
+            key.token_capacity,
+            now_ns,
+        );
+    }
+
+    /// Record a completed GPU replay observation with its active token fill (`#1240`).
+    pub fn observe_with_fill(
+        &mut self,
+        key: GraphCostKey,
+        raw_gpu_duration_ns: u64,
+        readiness_stall_ns: u64,
+        fill_tokens: u64,
+        now_ns: u64,
+    ) {
         let net_ns = raw_gpu_duration_ns.saturating_sub(readiness_stall_ns);
         if net_ns == 0 {
             return;
@@ -204,7 +238,105 @@ impl CostCatalog {
         self.entries
             .entry(key)
             .or_default()
-            .observe(net_ns, now_ns, self.ttl_ns);
+            .observe_with_fill(net_ns, fill_tokens, now_ns, self.ttl_ns);
+    }
+
+    /// Estimate prefill duration (ms) for `fill_tokens`, capping post-TTL partial-prefill
+    /// extrapolation above the largest observed fill (`#1240`).
+    pub fn estimated_prefill_ms(
+        &self,
+        key: &GraphCostKey,
+        fill_tokens: u64,
+        now_ns: u64,
+    ) -> Option<f64> {
+        let entry = self.entries.get(key)?;
+        if entry.estimated_duration_ns == 0 {
+            return None;
+        }
+        let base_ms = (entry.estimated_duration_ns as f64) / 1_000_000.0;
+        if fill_tokens == 0 || entry.max_observed_fill == 0 {
+            return Some(base_ms);
+        }
+        let freshness = entry.freshness(now_ns, self.ttl_ns);
+        if freshness == EstimateFreshness::Stale {
+            // Post-TTL: cap extrapolation at the largest observed fill so stale partial-fill
+            // samples never blow up full-bucket duration estimates.
+            let capped_fill = fill_tokens.min(entry.max_observed_fill);
+            let ratio = (capped_fill as f64) / (entry.max_observed_fill as f64);
+            Some(base_ms * ratio.clamp(0.0, 1.0))
+        } else if fill_tokens > entry.max_observed_fill {
+            let cap = key.token_capacity.max(entry.max_observed_fill);
+            let bounded_fill = fill_tokens.min(cap);
+            let ratio = (bounded_fill as f64) / (entry.max_observed_fill as f64);
+            Some(base_ms * ratio)
+        } else {
+            Some(base_ms)
+        }
+    }
+
+    /// Prefill token-rate normalizer (tokens / ms) taken ONLY from the smallest padding-dominant
+    /// capacity doing identical work `work_tokens` (`#1113`), preventing 250× starvation of short
+    /// prompts behind speculative decoders.
+    pub fn prefill_token_rate_normalizer(
+        &self,
+        work_tokens: usize,
+        now_ns: u64,
+    ) -> Option<f64> {
+        if work_tokens == 0 {
+            return None;
+        }
+        let work = work_tokens as u64;
+        let mut smallest_covering_cap: Option<u64> = None;
+        for (key, entry) in &self.entries {
+            if entry.estimated_duration_ns == 0 {
+                continue;
+            }
+            if !matches!(
+                key.kind,
+                ProgramKind::Prefill | ProgramKind::TerminalPrefill | ProgramKind::ScoredPrefill
+            ) {
+                continue;
+            }
+            let cap = key.token_capacity.max(1);
+            if cap >= work {
+                smallest_covering_cap = Some(match smallest_covering_cap {
+                    Some(cur) => cur.min(cap),
+                    None => cap,
+                });
+            }
+        }
+
+        let mut best_rate: Option<f64> = None;
+        for (key, entry) in &self.entries {
+            if entry.estimated_duration_ns == 0 {
+                continue;
+            }
+            if !matches!(
+                key.kind,
+                ProgramKind::Prefill | ProgramKind::TerminalPrefill | ProgramKind::ScoredPrefill
+            ) {
+                continue;
+            }
+            let cap = key.token_capacity.max(1);
+            if let Some(min_cap) = smallest_covering_cap {
+                // Only inspect the smallest padding-dominant capacity doing identical `work`!
+                if cap != min_cap {
+                    continue;
+                }
+            }
+            let effective_work = work.min(cap);
+            let est_ms = self
+                .estimated_prefill_ms(key, effective_work, now_ns)
+                .unwrap_or((entry.estimated_duration_ns as f64) / 1_000_000.0);
+            if est_ms > 0.0 {
+                let rate = (effective_work as f64) / est_ms;
+                best_rate = Some(match best_rate {
+                    Some(cur) => cur.max(rate),
+                    None => rate,
+                });
+            }
+        }
+        best_rate
     }
 
     /// Fastest batch-feasible measured delivery interval `min(T_ms / min(B, k))` across
@@ -254,5 +386,61 @@ impl CostCatalog {
             });
         }
         best
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn prefill_key(cap: u64) -> GraphCostKey {
+        GraphCostKey {
+            kind: ProgramKind::TerminalPrefill,
+            batch_capacity: 1,
+            token_capacity: cap,
+            draft_tokens: 0,
+            prefill_capacity: cap,
+            packed_token_capacity: cap,
+        }
+    }
+
+    #[test]
+    fn prefill_normalizer_uses_smallest_padding_dominant_capacity() {
+        let mut costs = CostCatalog::new(DEFAULT_ESTIMATE_TTL_NS);
+        let k32 = prefill_key(32);
+        let k2048 = prefill_key(2048);
+        // 32-token bucket takes 10 ms; 2048-token bucket takes 20 ms (102.4 tok/ms at full fill).
+        costs.observe_with_fill(k32, 10_000_000, 0, 32, 1_000);
+        costs.observe_with_fill(k2048, 20_000_000, 0, 2048, 1_000);
+
+        // Short 8-token prompt must normalize ONLY against k32 (8 / 10ms = 0.8 tok/ms),
+        // NOT against k2048 (2048 / 20ms = 102.4 tok/ms).
+        let norm_short = costs.prefill_token_rate_normalizer(8, 2_000).unwrap();
+        assert!((norm_short - 0.8).abs() < 1e-6, "got {norm_short}");
+
+        // Long 3000-token prompt exceeds all capacities -> uses best full-capacity rate (2048/20ms = 102.4).
+        let norm_long = costs.prefill_token_rate_normalizer(3000, 2_000).unwrap();
+        assert!((norm_long - 102.4).abs() < 1e-6, "got {norm_long}");
+    }
+
+    #[test]
+    fn post_ttl_partial_prefill_extrapolation_is_capped_at_max_observed_fill() {
+        let mut costs = CostCatalog::new(10_000_000_000); // 10s TTL
+        let k2048 = prefill_key(2048);
+        // Observed partial fill of 64 tokens taking 5 ms.
+        costs.observe_with_fill(k2048, 5_000_000, 0, 64, 1_000);
+
+        // Fresh: extrapolating to 2048 scales up from 64.
+        let fresh_ms = costs.estimated_prefill_ms(&k2048, 2048, 2_000).unwrap();
+        assert!(fresh_ms > 5.0);
+
+        // Post-TTL (stale at 20s): extrapolation above max_observed_fill (64) is capped at base_ms (5 ms)!
+        let stale_ms = costs
+            .estimated_prefill_ms(&k2048, 2048, 20_000_000_000)
+            .unwrap();
+        assert!(
+            (stale_ms - 5.0).abs() < 1e-6,
+            "post-TTL partial-prefill extrapolation must cap at max_observed_fill: got {stale_ms}"
+        );
     }
 }
