@@ -160,9 +160,148 @@ pub struct PublisherProfile {
     pub name: String,
     pub namespace: String,
     /// Ed25519 verifying key bytes (32 bytes).
+    /// Accepts a 32-byte JSON array, 64-character hex string, or base64 string when deserializing.
+    #[serde(deserialize_with = "deserialize_public_key")]
     pub public_key: [u8; 32],
     #[serde(default)]
     pub development: bool,
+}
+
+fn deserialize_public_key<'de, D>(deserializer: D) -> Result<[u8; 32], D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct PublicKeyVisitor;
+
+    impl<'de> serde::de::Visitor<'de> for PublicKeyVisitor {
+        type Value = [u8; 32];
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a 32-byte array, 64-character hex string, or base64 string")
+        }
+
+        fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+        where
+            A: serde::de::SeqAccess<'de>,
+        {
+            let mut out = [0u8; 32];
+            let mut idx = 0usize;
+            while let Some(byte) = seq.next_element::<u8>()? {
+                if idx >= 32 {
+                    return Err(serde::de::Error::custom(
+                        "public_key array must have exactly 32 bytes (got more than 32)",
+                    ));
+                }
+                out[idx] = byte;
+                idx += 1;
+            }
+            if idx != 32 {
+                return Err(serde::de::Error::custom(format!(
+                    "public_key array must have exactly 32 bytes (got {idx})"
+                )));
+            }
+            Ok(out)
+        }
+
+        fn visit_str<E>(self, value: &str) -> Result<Self::Value, E>
+        where
+            E: serde::de::Error,
+        {
+            let trimmed = value.trim();
+            if trimmed.len() == 64 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+                let decoded = hex::decode(trimmed).map_err(|e| {
+                    serde::de::Error::custom(format!("invalid public_key hex: {e}"))
+                })?;
+                let arr: [u8; 32] = decoded.as_slice().try_into().map_err(|_| {
+                    serde::de::Error::custom("public_key hex must decode to 32 bytes")
+                })?;
+                return Ok(arr);
+            }
+            let decoded = decode_base64_key(trimmed).map_err(|e| {
+                serde::de::Error::custom(format!(
+                    "public_key string must be 64-char hex or base64 encoding 32 bytes: {e}"
+                ))
+            })?;
+            decoded.as_slice().try_into().map_err(|_| {
+                serde::de::Error::custom(format!(
+                    "public_key base64 must decode to 32 bytes (got {})",
+                    decoded.len()
+                ))
+            })
+        }
+    }
+
+    deserializer.deserialize_any(PublicKeyVisitor)
+}
+
+/// Minimal RFC 4648 base64 decoder accepting standard (`+`/`/`) and URL-safe (`-`/`_`)
+/// alphabets, with or without trailing `=` padding.
+fn decode_base64_key(input: &str) -> Result<Vec<u8>, String> {
+    if input.is_empty() {
+        return Err("empty base64 string".to_string());
+    }
+    let clean: Vec<u8> = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+    let mut padded = clean;
+    if padded.len() % 4 == 1 {
+        return Err(format!("invalid base64 length {}", padded.len()));
+    }
+    // Strip trailing '=' only after validating padding count and position.
+    let mut saw_pad = false;
+    let mut vals: Vec<u8> = Vec::with_capacity(padded.len());
+    for b in padded.drain(..) {
+        if b == b'=' {
+            saw_pad = true;
+            continue;
+        }
+        if saw_pad {
+            return Err("unexpected character after base64 padding".to_string());
+        }
+        let v = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' | b'-' => 62,
+            b'/' | b'_' => 63,
+            other => {
+                return Err(format!(
+                    "invalid base64 byte 0x{other:02x}"
+                ))
+            }
+        };
+        vals.push(v);
+    }
+    if vals.len() % 4 == 1 {
+        return Err("invalid base64 quantum".to_string());
+    }
+    let mut out = Vec::with_capacity((vals.len() * 3) / 4);
+    let mut i = 0;
+    while i + 4 <= vals.len() {
+        let a = vals[i];
+        let b = vals[i + 1];
+        let c = vals[i + 2];
+        let d = vals[i + 3];
+        out.push((a << 2) | (b >> 4));
+        out.push((b << 4) | (c >> 2));
+        out.push((c << 6) | d);
+        i += 4;
+    }
+    match vals.len() - i {
+        0 => {}
+        2 => {
+            let a = vals[i];
+            let b = vals[i + 1];
+            out.push((a << 2) | (b >> 4));
+        }
+        3 => {
+            let a = vals[i];
+            let b = vals[i + 1];
+            let c = vals[i + 2];
+            out.push((a << 2) | (b >> 4));
+            out.push((b << 4) | (c >> 2));
+        }
+        _ => return Err("invalid base64 remainder".to_string()),
+    }
+    Ok(out)
 }
 
 impl PublisherProfile {
@@ -185,6 +324,39 @@ pub struct PublisherTrustFile {
     pub revoked_fingerprints: Vec<String>,
 }
 
+/// Parse `publisher.json` supporting BOTH:
+/// - Top-level JSON array `[PublisherProfile, ...]` (standard HuggingFace `publisher.json` format), and
+/// - Object format `{"publishers": [...], "revoked_fingerprints": [...]}` (local trust store).
+pub fn parse_trust_file(bytes: &[u8]) -> Result<PublisherTrustFile, IngotError> {
+    let value: serde_json::Value = serde_json::from_slice(bytes)?;
+    match value {
+        serde_json::Value::Array(_) => {
+            let publishers: Vec<PublisherProfile> = serde_json::from_value(value)?;
+            Ok(PublisherTrustFile {
+                publishers,
+                revoked_fingerprints: Vec::new(),
+            })
+        }
+        serde_json::Value::Object(ref map) => {
+            if !map.is_empty()
+                && !map.contains_key("publishers")
+                && !map.contains_key("revoked_fingerprints")
+            {
+                return Err(IngotError::Signature(
+                    "publisher.json object must contain `publishers` and/or `revoked_fingerprints`"
+                        .to_string(),
+                ));
+            }
+            let doc: PublisherTrustFile = serde_json::from_value(value)?;
+            Ok(doc)
+        }
+        _ => Err(IngotError::Signature(
+            "publisher.json must be a JSON array of publisher profiles or a trust object"
+                .to_string(),
+        )),
+    }
+}
+
 /// Resolved offline trust store enforcing unique key bindings and key revocation.
 #[derive(Debug, Clone, Default)]
 pub struct PublisherTrustStore {
@@ -203,9 +375,9 @@ impl PublisherTrustStore {
         Self::from_json_slice(&bytes)
     }
 
-    /// Parse a `publisher.json` JSON slice.
+    /// Parse a `publisher.json` JSON slice (array or object format).
     pub fn from_json_slice(bytes: &[u8]) -> Result<Self, IngotError> {
-        let doc: PublisherTrustFile = serde_json::from_slice(bytes)?;
+        let doc = parse_trust_file(bytes)?;
         let mut store = Self::new();
         for fp_hex in doc.revoked_fingerprints {
             let decoded = hex::decode(&fp_hex).map_err(|e| {

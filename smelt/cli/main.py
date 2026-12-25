@@ -16,8 +16,11 @@ Subcommands:
 from __future__ import annotations
 
 import argparse
+import base64
 import importlib
 import json
+import shutil
+import subprocess
 import sys
 from collections.abc import Sequence
 from pathlib import Path
@@ -177,6 +180,104 @@ def _format_plan_text(
     return "\n".join(lines)
 
 
+def _looks_like_key_path(value: str) -> bool:
+    return (
+        "/" in value
+        or "\\" in value
+        or value.endswith((".pem", ".key", ".hex"))
+        or len(value) != 64
+        or not all(ch in "0123456789abcdefABCDEF" for ch in value)
+    )
+
+
+def _extract_ed25519_seed_from_pkcs8_pem(pem_text: str) -> str:
+    b64 = "".join(
+        line.strip()
+        for line in pem_text.strip().splitlines()
+        if not line.strip().startswith("-----")
+    )
+    der = base64.b64decode(b64, validate=True)
+    if len(der) >= 48 and der[-34] == 0x04 and der[-33] == 0x20:
+        seed = der[-32:]
+    elif len(der) == 32:
+        seed = der
+    else:
+        raise ValueError("unrecognized Ed25519 PKCS#8 PEM structure")
+    return seed.hex()
+
+
+def _resolve_signing_args(
+    signing_key: str | None,
+    passphrase_file: str | None,
+) -> tuple[str | None, Path | None]:
+    """Resolve ``--signing-key`` and ``--passphrase-file`` for ``smelt export``.
+
+    Returns ``(signing_key_hex, deferred_encrypted_key_path)``.
+    """
+    if signing_key is None:
+        if passphrase_file is not None:
+            raise ValueError("--passphrase-file requires --signing-key")
+        return None, None
+
+    stripped = signing_key.strip()
+    if not stripped:
+        raise ValueError("--signing-key must not be empty")
+
+    key_path = Path(stripped)
+    if key_path.is_file():
+        raw = key_path.read_text(encoding="utf-8")
+        if "BEGIN ENCRYPTED PRIVATE KEY" in raw:
+            if passphrase_file is not None and not Path(passphrase_file).is_file():
+                raise FileNotFoundError(f"Passphrase file not found: {passphrase_file}")
+            return None, key_path
+        if passphrase_file is not None:
+            raise ValueError(
+                "--passphrase-file is only valid with an encrypted PEM --signing-key file"
+            )
+        if "BEGIN PRIVATE KEY" in raw:
+            return _extract_ed25519_seed_from_pkcs8_pem(raw), None
+        hex_seed = raw.strip()
+        seed_bytes = bytes.fromhex(hex_seed)
+        if len(seed_bytes) != 32:
+            raise ValueError(f"hex signing key must decode to 32 bytes (got {len(seed_bytes)})")
+        return seed_bytes.hex(), None
+
+    if _looks_like_key_path(stripped):
+        raise FileNotFoundError(f"Signing key file not found: {stripped}")
+
+    if passphrase_file is not None:
+        raise ValueError(
+            "--passphrase-file is only valid with an encrypted PEM --signing-key file"
+        )
+    seed_bytes = bytes.fromhex(stripped)
+    if len(seed_bytes) != 32:
+        raise ValueError(f"hex signing key must decode to 32 bytes (got {len(seed_bytes)})")
+    return seed_bytes.hex(), None
+
+
+def _sign_with_superalloy_cli(
+    ingot_path: Path,
+    key_path: Path,
+    *,
+    publisher_id: str | None = None,
+    passphrase_file: str | None = None,
+) -> None:
+    cli_bin = shutil.which("superalloy")
+    if cli_bin is None:
+        raise RuntimeError(
+            "encrypted --signing-key requires the `superalloy` CLI on PATH to re-sign the exported ingot"
+        )
+    cmd = [cli_bin, "sign", str(ingot_path), "--key", str(key_path)]
+    if passphrase_file is not None:
+        cmd.extend(["--passphrase-file", str(passphrase_file)])
+    if publisher_id is not None:
+        cmd.extend(["--namespace", publisher_id])
+    proc = subprocess.run(cmd, check=False, capture_output=True, text=True)
+    if proc.returncode != 0:
+        detail = proc.stderr.strip() or proc.stdout.strip() or f"exit {proc.returncode}"
+        raise RuntimeError(f"`superalloy sign` failed: {detail}")
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="smelt",
@@ -208,6 +309,21 @@ def _build_parser() -> argparse.ArgumentParser:
     p_exp.add_argument("--context-limit", type=int, default=None, help="Override context token limit.")
     p_exp.add_argument("--max-active", type=int, default=None, help="Override max concurrent requests.")
     p_exp.add_argument("--poison-guard-bytes", type=int, default=0, help="Optional 256 B scratch poison redzone.")
+    p_exp.add_argument(
+        "--signing-key",
+        default=None,
+        help="Path to Ed25519 signing key file (encrypted PEM, legacy plaintext PEM, or 64-char hex seed) or raw 64-char hex seed.",
+    )
+    p_exp.add_argument(
+        "--publisher-id",
+        default=None,
+        help="Publisher namespace / ID bound to the exported ingot signature.",
+    )
+    p_exp.add_argument(
+        "--passphrase-file",
+        default=None,
+        help="Optional file containing passphrase for an encrypted --signing-key PEM.",
+    )
     p_exp.add_argument("--json", action="store_true", help="Emit machine-readable JSON.")
 
     # debug-serve
@@ -297,6 +413,15 @@ def main(
         return 0
 
     if parsed.command == "export":
+        try:
+            signing_key_hex, deferred_encrypted_key = _resolve_signing_args(
+                parsed.signing_key,
+                parsed.passphrase_file,
+            )
+        except (ValueError, FileNotFoundError) as exc:
+            print(f"smelt export: {exc}", file=sys.stderr)
+            return 2
+
         exporter = RuntimeCoreExporter(
             device=device,
             poison_guard_bytes=parsed.poison_guard_bytes,
@@ -320,7 +445,20 @@ def main(
             output_path=parsed.output,
             output_format=IngotOutputFormat(parsed.format),
             checkpoint_path=parsed.checkpoint,
+            signing_key_hex=signing_key_hex,
+            publisher_id=parsed.publisher_id,
         )
+        if deferred_encrypted_key is not None:
+            try:
+                _sign_with_superalloy_cli(
+                    result.output_path,
+                    deferred_encrypted_key,
+                    publisher_id=parsed.publisher_id,
+                    passphrase_file=parsed.passphrase_file,
+                )
+            except RuntimeError as exc:
+                print(f"smelt export: {exc}", file=sys.stderr)
+                return 2
         if parsed.json:
             print(json.dumps(result.to_dict(), indent=2, sort_keys=True))
         else:
