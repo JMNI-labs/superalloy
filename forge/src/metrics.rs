@@ -102,6 +102,8 @@ impl AtomicHistogram {
 #[derive(Debug)]
 pub struct ForgeMetrics {
     pub constrained_max_inflight: Arc<AtomicU64>,
+    pub max_inflight_observed: Arc<AtomicU64>,
+    pub pipelined_frames_total: Arc<AtomicU64>,
     pub kv_pages_total: AtomicU64,
     pub kv_pages_used: AtomicU64,
     pub kv_used_bytes: AtomicU64,
@@ -149,6 +151,8 @@ impl ForgeMetrics {
     ) -> Arc<Self> {
         Arc::new(Self {
             constrained_max_inflight,
+            max_inflight_observed: Arc::new(AtomicU64::new(0)),
+            pipelined_frames_total: Arc::new(AtomicU64::new(0)),
             kv_pages_total: AtomicU64::new(u64::from(kv_pages_total)),
             kv_pages_used: AtomicU64::new(0),
             kv_used_bytes: AtomicU64::new(0),
@@ -260,6 +264,12 @@ impl ForgeMetrics {
             "# HELP superalloy_constrained_max_inflight Maximum in-flight frames observed during constrained execution (must be <= 1)\n\
              # TYPE superalloy_constrained_max_inflight gauge\n\
              superalloy_constrained_max_inflight {}\n\
+             # HELP superalloy_max_inflight Maximum in-flight GPU frames observed (up to 2 under 2-frame pipelining)\n\
+             # TYPE superalloy_max_inflight gauge\n\
+             superalloy_max_inflight {}\n\
+             # HELP superalloy_pipelined_frames_total Total GPU frames submitted with inflight == 2 overlap\n\
+             # TYPE superalloy_pipelined_frames_total counter\n\
+             superalloy_pipelined_frames_total {}\n\
              # HELP superalloy_kv_pages_used Currently allocated logical KV pages\n\
              # TYPE superalloy_kv_pages_used gauge\n\
              superalloy_kv_pages_used {}\n\
@@ -339,6 +349,8 @@ impl ForgeMetrics {
              superalloy_scheduler_execution_nanoseconds_total{{reason=\"timing_refresh\"}} {}\n\
              superalloy_scheduler_execution_nanoseconds_total{{reason=\"acceptance_learning\"}} {}\n",
             self.constrained_max_inflight.load(Ordering::Acquire),
+            self.max_inflight_observed.load(Ordering::Acquire),
+            self.pipelined_frames_total.load(Ordering::Relaxed),
             self.kv_pages_used.load(Ordering::Relaxed),
             self.kv_pages_total.load(Ordering::Relaxed),
             self.kv_used_bytes.load(Ordering::Relaxed),

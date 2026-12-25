@@ -67,7 +67,7 @@ pub fn allocate_causal_frontier(
             if w >= lane.ceiling {
                 continue;
             }
-            let prob = survival_score(lane.profile.mean(w - 1), alpha);
+            let prob = survival_score(lane.profile.monotonic_mean(w - 1), alpha);
             let better = if (prob - best_prob).abs() > 1e-12 {
                 prob > best_prob
             } else if w != best_w {

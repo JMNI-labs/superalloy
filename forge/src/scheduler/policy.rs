@@ -1,6 +1,40 @@
 //! Useful-work-per-second policy selection, dominance pruning, and plan freezing.
 
-use superalloy_ingot::proto::{GraphContract, ProgramKind};
+use superalloy_ingot::proto::{GraphContract, ProgramKind, ValueSource};
+
+/// Returns `true` when a `Decode` or `Speculative` program requires host-staged per-step inputs
+/// whose values depend on the previous GPU frame's unknown output and therefore cannot safely
+/// overlap two frames (`inflight == 2`):
+/// - For `Decode` (`width == 1`): binding `PromptToken` or `PendingToken` requires reading the
+///   in-flight frame's sampled token on CPU before staging the next step. (`PromptPosition` and
+///   `ConsumedTokens` advance deterministically by `+1` per `Decode` frame and are projected in
+///   `ActiveRequestStageView`.)
+/// - For `Speculative` (`width >= 1`, variable `emit_n in 1..=K+1`): binding `PromptToken`,
+///   `PendingToken`, `PromptPosition`, or `ConsumedTokens` depends on the in-flight frame's
+///   stochastic accepted count and sampled anchor token. (`SpeculativePrefixLimit` is a
+///   deterministic host budget upper bound capped to projected `remaining_output_budget` and
+///   does NOT require host sync.)
+pub fn program_binds_host_decode_sync(contract: &GraphContract) -> bool {
+    let kind = ProgramKind::try_from(contract.kind).unwrap_or(ProgramKind::Unspecified);
+    match kind {
+        ProgramKind::Decode => contract.inputs.iter().any(|b| {
+            matches!(
+                ValueSource::try_from(b.source).unwrap_or(ValueSource::Unspecified),
+                ValueSource::PromptToken | ValueSource::PendingToken
+            )
+        }),
+        ProgramKind::Speculative => contract.inputs.iter().any(|b| {
+            matches!(
+                ValueSource::try_from(b.source).unwrap_or(ValueSource::Unspecified),
+                ValueSource::PromptToken
+                    | ValueSource::PendingToken
+                    | ValueSource::PromptPosition
+                    | ValueSource::ConsumedTokens
+            )
+        }),
+        _ => false,
+    }
+}
 
 use crate::scheduler::cost::{CostCatalog, EstimateFreshness, GraphCostKey, DEFAULT_ESTIMATE_TTL_NS};
 use crate::scheduler::learning::{optimistic_expected_output, AcceptanceProbeScore};
@@ -347,6 +381,7 @@ pub fn select_plan(
         .map(|c| (c.contract.token_capacity as usize).max(1))
         .max()
         .unwrap_or(0);
+    let active_balanced_decoders = !decoders.is_empty() && policy.decode_age_price > 0.0;
 
     let mut candidates: Vec<Candidate> = Vec::new();
 
@@ -608,9 +643,16 @@ pub fn select_plan(
                         let tokens_needed = if let Some(target) = pending_target {
                             target.saturating_sub(r.consumed_tokens).min(r.remaining_prompt_tokens)
                         } else if max_terminal_prefill_cap > 0 {
-                            if r.remaining_prompt_tokens <= max_terminal_prefill_cap {
-                                // Let TerminalPrefill handle the final chunk directly so
-                                // `state.prefill_last_normed` & first sampled token are produced.
+                            if !active_balanced_decoders
+                                && r.remaining_prompt_tokens <= max_terminal_prefill_cap
+                            {
+                                // When idle or in Throughput mode, let TerminalPrefill handle the
+                                // final chunk directly in a single pass.
+                                continue;
+                            }
+                            if cap >= r.remaining_prompt_tokens {
+                                // Always leave >= 1 token for TerminalPrefill so hidden state &
+                                // first sampled token are produced.
                                 continue;
                             }
                             r.remaining_prompt_tokens.saturating_sub(1)
@@ -620,7 +662,16 @@ pub fn select_plan(
                         if tokens_needed == 0 {
                             continue;
                         }
-                        if best_fit_prefill_cap(prog.kind, tokens_needed) != Some(cap) {
+                        let Some(best_cap) = best_fit_prefill_cap(prog.kind, tokens_needed) else {
+                            continue;
+                        };
+                        if active_balanced_decoders {
+                            // Under Balanced with active decoders, allow ALL smaller Prefill
+                            // buckets (`cap <= best_cap`) to compete via quadratic ITL penalty!
+                            if cap > best_cap {
+                                continue;
+                            }
+                        } else if cap != best_cap {
                             continue;
                         }
                         tokens_needed.min(cap)
@@ -628,6 +679,39 @@ pub fn select_plan(
 
                     if take == 0 {
                         continue;
+                    }
+                    // Under Balanced with actively streaming decoders, prevent chunk-1 cold
+                    // `token_rate_per_ms = 0.05` from selecting a >200 ms Prefill/TerminalPrefill
+                    // bucket when a smaller Prefill chunk bucket exists!
+                    if active_balanced_decoders && freshness != EstimateFreshness::Unknown {
+                        let req_est_ms = costs
+                            .estimated_prefill_ms(&prog.cost_key, take as u64, now_ns)
+                            .unwrap_or(est_ms);
+                        if req_est_ms > 200.0 {
+                            let max_smaller = if let Some(target) = pending_target {
+                                target.saturating_sub(r.consumed_tokens).min(r.remaining_prompt_tokens)
+                            } else if max_terminal_prefill_cap > 0 {
+                                r.remaining_prompt_tokens.saturating_sub(1)
+                            } else {
+                                r.remaining_prompt_tokens
+                            };
+                            let has_smaller_prefill = catalog.iter().any(|c| {
+                                if c.kind != ProgramKind::Prefill {
+                                    return false;
+                                }
+                                let c_cap = (c.contract.token_capacity as usize).max(1);
+                                if c_cap >= cap || c_cap > max_smaller {
+                                    return false;
+                                }
+                                let c_est_ms = costs
+                                    .estimated_prefill_ms(&c.cost_key, c_cap as u64, now_ns)
+                                    .unwrap_or(0.0);
+                                c_est_ms <= 200.0
+                            });
+                            if has_smaller_prefill {
+                                continue;
+                            }
+                        }
                     }
                     // #1113: normalize prefill token rate only from the smallest padding-dominant
                     // capacity doing identical work `take`.
@@ -650,6 +734,11 @@ pub fn select_plan(
                     let eff_est_ms = costs
                         .estimated_prefill_ms(&prog.cost_key, take as u64, now_ns)
                         .unwrap_or(est_ms);
+                    let eff_est_ns = if eff_est_ms > 0.0 {
+                        (eff_est_ms * 1_000_000.0).round() as u64
+                    } else {
+                        est_ns
+                    };
                     let rate = useful_value_rate(val, 0.0, eff_est_ms, total_active_age_coeff);
                     // Heavy prefill chunks stay at inflight == 1 (matching `ProgramExecutor::max_inflight`)
                     // so multi-second 2048-token prefill chunks never overlap in macOS's GPU watchdog.
@@ -668,7 +757,7 @@ pub fn select_plan(
                         prog,
                         vec![lane],
                         0,
-                        est_ns,
+                        eff_est_ns,
                         freshness,
                         val,
                         rate,
@@ -682,7 +771,7 @@ pub fn select_plan(
                 }
             }
             ProgramKind::Decode => {
-                if decoders.is_empty() || force_speculative_decode {
+                if decoders.is_empty() {
                     continue;
                 }
                 let b = (prog.contract.batch_capacity as usize).max(1);
@@ -705,15 +794,18 @@ pub fn select_plan(
                 unconstrained.sort_by(|a, b| (b.1 + b.2).total_cmp(&(a.1 + a.2)));
                 constrained_only.sort_by(|a, b| (b.1 + b.2).total_cmp(&(a.1 + a.2)));
 
-                // Unconstrained cohort up to `b` lanes.
-                if !unconstrained.is_empty() {
+                // Unconstrained cohort up to `b` lanes (gated by `!force_speculative_decode`,
+                // while constrained single-lane decoders remain eligible so they never starve!).
+                let prog_host_sync = program_binds_host_decode_sync(&prog.contract);
+                if !force_speculative_decode && !unconstrained.is_empty() {
                     let served = unconstrained.len().min(b);
                     let has_stops = unconstrained[..served]
                         .iter()
                         .any(|(r, _, _)| r.has_host_stops);
-                    let has_pending = unconstrained[..served]
-                        .iter()
-                        .any(|(r, _, _)| r.has_host_pending_tokens);
+                    let has_pending = prog_host_sync
+                        || unconstrained[..served]
+                            .iter()
+                            .any(|(r, _, _)| r.has_host_pending_tokens);
                     let req_empty =
                         has_stops || has_pending || freshness != EstimateFreshness::Fresh;
 
@@ -878,7 +970,7 @@ pub fn select_plan(
                 let mut lanes = Vec::with_capacity(alloc.lanes.len());
                 let mut constrained = false;
                 let mut has_stops = false;
-                let mut has_pending = false;
+                let mut has_pending = program_binds_host_decode_sync(&prog.contract);
                 for (req_idx, width) in alloc.lanes {
                     let r = &requests[req_idx];
                     constrained |= r.constrained;
@@ -1132,11 +1224,23 @@ pub fn select_plan(
     let ordinary_winner = &candidates[0];
 
     // 4. Funded timing refresh (takes precedence over acceptance learning when full credit exists).
+    // Under Balanced with actively streaming decoders, never force a TimingRefresh on a huge
+    // Prefill bucket (> 100 ms) that would inject an ITL spike.
     if ledgers.can_refresh_timing() {
         let mut stale_alts: Vec<&Candidate> = candidates
             .iter()
             .skip(1)
-            .filter(|c| c.freshness == EstimateFreshness::Stale)
+            .filter(|c| {
+                c.freshness == EstimateFreshness::Stale
+                    && !(active_balanced_decoders
+                        && matches!(
+                            c.plan.kind,
+                            ProgramKind::Prefill
+                                | ProgramKind::TerminalPrefill
+                                | ProgramKind::ScoredPrefill
+                        )
+                        && c.plan.estimated_duration_ns > 100_000_000)
+            })
             .collect();
         if !stale_alts.is_empty() {
             stale_alts.sort_by(|a, b| {
@@ -1187,7 +1291,7 @@ pub fn select_plan(
                     continue;
                 };
                 let ord_w = ord_width_map.get(&r.request_id).copied().unwrap_or(1);
-                if width > ord_w && r.remaining_output_budget > width {
+                if width > ord_w && r.remaining_output_budget >= width {
                     offers_deeper = true;
                     for d in (ord_w.saturating_sub(1))..(width - 1) {
                         min_added_weight = min_added_weight.min(r.acceptance.weight(d));
@@ -1959,5 +2063,291 @@ mod tests {
             plan.program_name, "spec_d5",
             "wakeup probe must select higher optimistic ValueRate spec_d5 over min-capacity spec_d1"
         );
+    }
+
+    #[test]
+    fn program_binds_host_decode_sync_distinguishes_gpu_propagated_vs_host_token_contracts() {
+        use superalloy_ingot::proto::{InputIndexing, ValueBinding};
+
+        let binding = |source: ValueSource| ValueBinding {
+            allocation_id: 1,
+            byte_offset: 0,
+            source: source as i32,
+            indexing: InputIndexing::SubmissionRow as i32,
+            value_offset: 0,
+            padding: 0,
+            core_parameter_index: 0,
+        };
+
+        // 1. Decode with PromptPosition + ConsumedTokens (GPU-propagated next token): pipelineable!
+        let mut dec_gpu_tok = make_prog(0, "decode_b1", ProgramKind::Decode, None, None);
+        dec_gpu_tok.contract.inputs = vec![
+            binding(ValueSource::RequestSlot),
+            binding(ValueSource::PromptPosition),
+            binding(ValueSource::ConsumedTokens),
+        ];
+        assert!(!program_binds_host_decode_sync(&dec_gpu_tok.contract));
+
+        // 2. Decode with PendingToken or PromptToken: requires host sync (inflight == 1)!
+        let mut dec_host_pending = dec_gpu_tok.clone();
+        dec_host_pending.contract.inputs.push(binding(ValueSource::PendingToken));
+        assert!(program_binds_host_decode_sync(&dec_host_pending.contract));
+
+        let mut dec_host_prompt = dec_gpu_tok.clone();
+        dec_host_prompt.contract.inputs.push(binding(ValueSource::PromptToken));
+        assert!(program_binds_host_decode_sync(&dec_host_prompt.contract));
+
+        // 3. Speculative with SpeculativePrefixLimit only (GPU-propagated token+pos): pipelineable!
+        let mut spec_gpu = make_prog(1, "spec_d3", ProgramKind::Speculative, Some(3), Some(4));
+        spec_gpu.contract.inputs = vec![
+            binding(ValueSource::RequestSlot),
+            binding(ValueSource::SpeculativePrefixLimit),
+        ];
+        assert!(!program_binds_host_decode_sync(&spec_gpu.contract));
+
+        // 4. Speculative with PendingToken, PromptPosition, or ConsumedTokens: requires host sync!
+        for src in [
+            ValueSource::PendingToken,
+            ValueSource::PromptToken,
+            ValueSource::PromptPosition,
+            ValueSource::ConsumedTokens,
+        ] {
+            let mut spec_host = spec_gpu.clone();
+            spec_host.contract.inputs.push(binding(src));
+            assert!(
+                program_binds_host_decode_sync(&spec_host.contract),
+                "Speculative binding {src:?} must force inflight == 1"
+            );
+        }
+
+        // 5. Verify select_plan honors inflight_count == 1 accordingly.
+        let mut costs = CostCatalog::new(DEFAULT_ESTIMATE_TTL_NS);
+        costs.register(dec_gpu_tok.cost_key);
+        costs.observe(dec_gpu_tok.cost_key, 5_000_000, 0, 1_000);
+        let ledgers = RefreshLedgers::new();
+        let pop = PopulationPrior::new();
+        let req = vec![make_decoder(AcceptanceProfile::from_population(&pop))];
+
+        let p_gpu = select_plan(
+            &[dec_gpu_tok],
+            &req,
+            &costs,
+            &ledgers,
+            &PolicyConfig::balanced(),
+            2_000,
+            1, // already 1 frame in flight!
+        );
+        assert!(p_gpu.is_some(), "GPU-propagated Decode must allow inflight == 2");
+        assert!(!p_gpu.unwrap().requires_empty_window);
+
+        let p_host = select_plan(
+            &[dec_host_pending],
+            &req,
+            &costs,
+            &ledgers,
+            &PolicyConfig::balanced(),
+            2_000,
+            1,
+        );
+        assert!(
+            p_host.is_none(),
+            "Host PendingToken Decode must refuse 2nd in-flight frame"
+        );
+    }
+
+    #[test]
+    fn mixed_c16_balanced_chunks_small_prefill_instead_of_4096_itl_stall() {
+        let mut decode_b16 = make_prog(0, "decode_b16", ProgramKind::Decode, None, None);
+        decode_b16.contract.batch_capacity = 16;
+        decode_b16.cost_key = GraphCostKey::from_contract(&decode_b16.contract);
+
+        let catalog = vec![
+            decode_b16.clone(),
+            make_prefill_prog(1, "prefill_128", ProgramKind::Prefill, 128),
+            make_prefill_prog(2, "prefill_512", ProgramKind::Prefill, 512),
+            make_prefill_prog(3, "prefill_2048", ProgramKind::Prefill, 2048),
+            make_prefill_prog(4, "prefill_4096", ProgramKind::Prefill, 4096),
+            make_prefill_prog(5, "terminal_512", ProgramKind::TerminalPrefill, 512),
+            make_prefill_prog(6, "terminal_4096", ProgramKind::TerminalPrefill, 4096),
+        ];
+        let mut costs = CostCatalog::new(DEFAULT_ESTIMATE_TTL_NS);
+        for p in &catalog {
+            costs.register(p.cost_key);
+        }
+        // Realistic M5 Ultra timings: decode_b16=15ms, prefill_128=25ms, prefill_512=90ms,
+        // prefill_2048=380ms, prefill_4096=772ms, terminal_512=95ms, terminal_4096=780ms.
+        costs.observe(catalog[0].cost_key, 15_000_000, 0, 1_000);
+        costs.observe(catalog[1].cost_key, 25_000_000, 0, 1_000);
+        costs.observe(catalog[2].cost_key, 90_000_000, 0, 1_000);
+        costs.observe(catalog[3].cost_key, 380_000_000, 0, 1_000);
+        costs.observe(catalog[4].cost_key, 772_000_000, 0, 1_000);
+        costs.observe(catalog[5].cost_key, 95_000_000, 0, 1_000);
+        costs.observe(catalog[6].cost_key, 780_000_000, 0, 1_000);
+
+        let ledgers = RefreshLedgers::new();
+        let pop = PopulationPrior::new();
+
+        // 16 actively streaming decoders + 1 brand-new cold prefiller (token_rate_per_ms=0.05).
+        let mut reqs: Vec<RunnableRequestView> = (0..16)
+            .map(|i| {
+                let mut d = make_decoder(AcceptanceProfile::from_population(&pop));
+                d.index = i;
+                d.request_id = (i + 1) as u64;
+                d.slot = i + 1;
+                d.service.record_interval(1, 15.0, 1.0, true, 100.0);
+                d
+            })
+            .collect();
+        let cold_prefiller = |rem: usize| RunnableRequestView {
+            index: 16,
+            request_id: 100,
+            slot: 17,
+            generation: 100,
+            needs_init: false,
+            needs_restore: false,
+            needs_resume: false,
+            needs_terminal_snapshot: false,
+            terminal_since_ns: 0,
+            consumed_tokens: 0,
+            remaining_prompt_tokens: rem,
+            next_checkpoint_target: None,
+            remaining_output_budget: 64,
+            constrained: false,
+            has_host_stops: false,
+            has_host_pending_tokens: false,
+            service: RequestServiceState::new(0),
+            acceptance: AcceptanceProfile::from_population(&pop),
+        };
+
+        // Case 1: 4096-token prompt alongside 16 streaming decoders under Balanced MUST pick a
+        // small Prefill chunk (<= 512 tok, <= 200 ms), NEVER prefill_4096 (772 ms) or terminal_4096!
+        reqs.push(cold_prefiller(4096));
+        let plan_4k = select_plan(
+            &catalog,
+            &reqs,
+            &costs,
+            &ledgers,
+            &PolicyConfig::balanced(),
+            2_000,
+            0,
+        )
+        .unwrap();
+        assert_eq!(plan_4k.kind, ProgramKind::Prefill);
+        assert!(
+            matches!(plan_4k.program_name.as_str(), "prefill_128" | "prefill_512"),
+            "expected small prefill chunk under Balanced C=16, got {} ({} ms)",
+            plan_4k.program_name,
+            plan_4k.estimated_duration_ns / 1_000_000
+        );
+        assert!(plan_4k.estimated_duration_ns <= 200_000_000);
+
+        // Case 2: 2500-token prompt (<= max_terminal_prefill_cap=4096) alongside 16 decoders under
+        // Balanced MUST still chunk via small Prefill (not 780 ms terminal_4096)!
+        reqs[16] = cold_prefiller(2500);
+        let plan_2500_bal = select_plan(
+            &catalog,
+            &reqs,
+            &costs,
+            &ledgers,
+            &PolicyConfig::balanced(),
+            2_000,
+            0,
+        )
+        .unwrap();
+        assert_eq!(plan_2500_bal.kind, ProgramKind::Prefill);
+        assert!(matches!(
+            plan_2500_bal.program_name.as_str(),
+            "prefill_128" | "prefill_512"
+        ));
+
+        // Case 3: Same 2500-token prompt with NO active decoders (or Throughput) uses terminal_4096 in 1 shot!
+        let plan_2500_idle = select_plan(
+            &catalog,
+            &[cold_prefiller(2500)],
+            &costs,
+            &ledgers,
+            &PolicyConfig::balanced(),
+            2_000,
+            0,
+        )
+        .unwrap();
+        assert_eq!(plan_2500_idle.kind, ProgramKind::TerminalPrefill);
+        assert_eq!(plan_2500_idle.program_name, "terminal_4096");
+
+        // Case 4: Even when TimingRefresh has full credit and prefill_4096 is Stale (>100 ms),
+        // Balanced with active decoders must NOT force a TimingRefresh on the huge 772 ms bucket!
+        let mut stale_ledgers = RefreshLedgers::new();
+        stale_ledgers.record_ordinary(3_000_000_000, 3_000_000_000);
+        // Refresh decode_b16 and prefill_128/512 at t = 40s so only prefill_4096/2048 are Stale.
+        let t_late = DEFAULT_ESTIMATE_TTL_NS + 10_000_000_000;
+        costs.observe(catalog[0].cost_key, 15_000_000, 0, t_late);
+        costs.observe(catalog[1].cost_key, 25_000_000, 0, t_late);
+        costs.observe(catalog[2].cost_key, 90_000_000, 0, t_late);
+        let plan_no_refresh = select_plan(
+            &catalog,
+            &reqs,
+            &costs,
+            &stale_ledgers,
+            &PolicyConfig::balanced(),
+            t_late + 1_000,
+            0,
+        )
+        .unwrap();
+        assert!(
+            plan_no_refresh.estimated_duration_ns <= 100_000_000,
+            "TimingRefresh must not select >100 ms stale Prefill while decoders stream: got {} ({} ms, {:?})",
+            plan_no_refresh.program_name,
+            plan_no_refresh.estimated_duration_ns / 1_000_000,
+            plan_no_refresh.reason
+        );
+    }
+
+    #[test]
+    fn constrained_decoder_not_starved_when_force_speculative_decode_is_true() {
+        let decode_p = make_prog(0, "decode_b1", ProgramKind::Decode, None, None);
+        let spec_p = make_prog(1, "spec_d3", ProgramKind::Speculative, Some(3), Some(4));
+        let catalog = vec![decode_p.clone(), spec_p.clone()];
+
+        let mut costs = CostCatalog::new(DEFAULT_ESTIMATE_TTL_NS);
+        costs.register(decode_p.cost_key);
+        costs.register(spec_p.cost_key);
+        costs.observe(decode_p.cost_key, 10_000_000, 0, 1_000);
+        costs.observe(spec_p.cost_key, 15_000_000, 0, 1_000);
+        let ledgers = RefreshLedgers::new();
+        let pop = PopulationPrior::new();
+
+        // Unconstrained decoder that already received fast service vs a starved constrained decoder.
+        let mut r_free = make_decoder(AcceptanceProfile::from_population(&pop));
+        r_free.index = 0;
+        r_free.request_id = 1;
+        r_free.slot = 1;
+        for f in 1..=20u64 {
+            r_free.service.record_interval(f, 10.0, 4.0, true, 100.0);
+        }
+
+        let mut r_const = make_decoder(AcceptanceProfile::from_population(&pop));
+        r_const.index = 1;
+        r_const.request_id = 2;
+        r_const.slot = 2;
+        r_const.constrained = true;
+
+        // `--no-mtp-adaptive-verification` sets `force_speculative_decode == true` because
+        // `r_free` is an eligible unconstrained decoder — yet `r_const` MUST NOT be starved!
+        let policy_no_adapt =
+            PolicyConfig::balanced().with_overrides(None, None, None, None, Some(false), None);
+        let plan = select_plan(
+            &catalog,
+            &[r_free, r_const],
+            &costs,
+            &ledgers,
+            &policy_no_adapt,
+            5_000_000_000, // 5 s elapsed so starved constrained decoder has high age urgency
+            0,
+        )
+        .unwrap();
+        assert_eq!(plan.kind, ProgramKind::Decode);
+        assert!(plan.constrained);
+        assert_eq!(plan.lanes.len(), 1);
+        assert_eq!(plan.lanes[0].request_id, 2);
     }
 }

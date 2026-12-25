@@ -3591,8 +3591,19 @@ async fn e2e_metal4_prompt_opened_think_and_multiturn_prefix_cache_hit() {
     .expect("compile tagged template");
     let tok = NativeTokenizer::byte_fallback(512, vec![256]);
 
-    let engine = EngineHandle::start(model, tok, tmpl, None, EngineConfig::default())
-        .expect("start engine");
+    let engine = EngineHandle::start(
+        model,
+        tok,
+        tmpl,
+        None,
+        EngineConfig {
+            // This E2E test uses a compact ~180-token prompt with only `prefill_64` +
+            // `terminal_prefill_256` to exercise page-aligned UMA snapshot/restore across turns.
+            policy: PolicyConfig::balanced().with_overrides(None, None, Some(1.0), None, None, None),
+            ..EngineConfig::default()
+        },
+    )
+    .expect("start engine");
     let app = build_router(engine.clone());
 
     let long_sys = "You are a careful mathematical assistant who explains every step clearly and verifies arithmetic.";
@@ -3911,6 +3922,681 @@ async fn e2e_metal4_prompt_opened_think_and_multiturn_prefix_cache_hit() {
     ] {
         assert!(mtext.contains(hist), "missing vLLM-parity histogram {hist} in /metrics");
     }
+
+    engine.shutdown_drain();
+}
+
+/// Real MSL 4.1 kernel verifying GPU-side autoregressive state propagation AND strict monotonic
+/// `decode_positions` / `consumed_tokens` validation across overlapped 2-frame Metal 4 pipelining!
+///
+/// If CPU ever stages a stale or duplicate position under `inflight == 2`, this kernel reports
+/// ABI 6 `CompletionStatus::Error` (`error_code = 42`), permanently poisoning the executor and
+/// failing the test immediately!
+const PIPELINED_DECODE_CHECK_MSL: &str = r#"
+#include <metal_stdlib>
+using namespace metal;
+
+kernel void pipelined_step(
+    device const uint* token_script     [[buffer(0)]],
+    device const int* frame_index_buf   [[buffer(1)]],
+    device const long* submission_seq   [[buffer(2)]],
+    device const int* request_slots     [[buffer(3)]],
+    device const long* request_gens     [[buffer(4)]],
+    device const int* decode_positions  [[buffer(5)]],
+    device const long* consumed_tokens  [[buffer(6)]],
+    device const int* query_lengths     [[buffer(7)]],
+    device long* completion_records     [[buffer(8)]],
+    device uint* scratch_buf            [[buffer(9)]],
+    device ulong* step_state            [[buffer(10)]],
+    uint tid                            [[thread_position_in_grid]])
+{
+    const uint C = 4u;
+    const uint T = 8u;
+    const uint STRIDE = 16u + T;
+    if (tid >= C) return;
+
+    // Exercise scratch writes (safe under 0x7FC0_DEAD poison_scratch).
+    scratch_buf[tid] = tid + 1u;
+
+    int frame = frame_index_buf[0] & 1;
+    long seq = submission_seq[0];
+    int slot = request_slots[tid];
+    long gen = request_gens[tid];
+
+    uint base = (uint(frame) * C + tid) * STRIDE;
+    for (uint i = 0; i < STRIDE; ++i) {
+        completion_records[base + i] = 0;
+    }
+    completion_records[base + 1] = seq;
+    completion_records[base + 4] = -1;
+    completion_records[base + 5] = 0; // Inactive
+    completion_records[base + 12] = -1;
+    completion_records[base + 13] = -1;
+    for (uint k = 0; k < T; ++k) {
+        completion_records[base + 16 + k] = -1;
+    }
+
+    if (slot <= 0) return;
+
+    // State per slot (`slot - 1`): [gen, emitted_count, expected_next_pos, last_tok]
+    uint sidx = uint(slot - 1) % C;
+    uint sb = sidx * 4u;
+    bool is_new = (step_state[sb + 0u] != ulong(gen));
+    ulong emitted = is_new ? 0ull : step_state[sb + 1u];
+    long expected_pos = is_new ? 0l : long(step_state[sb + 2u]);
+
+    long err_code = 0;
+    if (is_new) {
+        // TerminalPrefill: query_lengths[0] is prompt length P; next Decode step MUST start at pos == P.
+        int qlen = max(query_lengths[tid], 1);
+        expected_pos = long(qlen);
+    } else {
+        // Decode step: verify host-projected decode_positions[tid] and consumed_tokens[tid]
+        // advance strictly monotonically (+1 per pipelined frame) without stale duplicates!
+        int staged_pos = decode_positions[tid];
+        long staged_cons = consumed_tokens[tid];
+        if (long(staged_pos) != expected_pos || staged_cons != expected_pos) {
+            err_code = 42;
+        }
+        expected_pos += 1;
+    }
+
+    uint script_len = max(token_script[0], 1u);
+    uint tok_idx = uint(emitted % ulong(script_len));
+    uint tok = token_script[1u + tok_idx];
+    emitted += 1ull;
+
+    step_state[sb + 0u] = ulong(gen);
+    step_state[sb + 1u] = emitted;
+    step_state[sb + 2u] = ulong(expected_pos);
+    step_state[sb + 3u] = ulong(tok);
+
+    long status = (err_code != 0)
+        ? 4 // Error (poisons executor if position projection ever fails!)
+        : ((emitted >= ulong(script_len)) ? 2 : 1); // StoppedEos when script finishes, else Running
+
+    completion_records[base + 0] = gen;
+    completion_records[base + 1] = seq;
+    completion_records[base + 2] = expected_pos;
+    completion_records[base + 3] = long(emitted);
+    completion_records[base + 4] = long(tok);
+    completion_records[base + 5] = status;
+    completion_records[base + 6] = err_code;
+    completion_records[base + 7] = 0;
+    completion_records[base + 8] = 1;
+    completion_records[base + 9] = 0;
+    completion_records[base + 10] = 0;
+    completion_records[base + 11] = 0;
+    completion_records[base + 12] = -1;
+    completion_records[base + 13] = -1;
+    completion_records[base + 14] = 0;
+    completion_records[base + 15] = 1;
+    completion_records[base + 16] = long(tok);
+}
+"#;
+
+fn build_pipelined_metal4_ingot(
+    dir: &PathBuf,
+    script_bytes: &[u8],
+) -> (PathBuf, PublisherTrustStore, String) {
+    let dev = Device::open(0).expect("Metal 4 device required");
+    let comp = dev.create_compiler(true).expect("create compiler");
+    let lib = comp
+        .compile_library(PIPELINED_DECODE_CHECK_MSL, None)
+        .expect("compile pipelined MSL 4.1 fixture");
+    let _p0 = comp
+        .build_pipeline(&lib, "pipelined_step", "pipelined_step", 0, false)
+        .expect("build pipelined_step");
+    let archive_tmp = dir.join("pipelined.mtl4archive");
+    comp.flush_archive(&archive_tmp).expect("flush archive");
+    let archive_bytes = fs::read(&archive_tmp).expect("read archive");
+
+    let mut weight_buf = vec![0u8; 16_384];
+    weight_buf[0..4].copy_from_slice(&(script_bytes.len() as u32).to_le_bytes());
+    for (i, &b) in script_bytes.iter().enumerate() {
+        let off = 4 + i * 4;
+        weight_buf[off..off + 4].copy_from_slice(&u32::from(b).to_le_bytes());
+    }
+    let weight_id = sha256_bytes(&weight_buf);
+    let enc_archive =
+        encode_executable(1, ExecutableKind::Mtl4Archive, &archive_bytes).expect("encode archive");
+
+    let step_op = SymbolicOp::ComputeDispatch {
+        pipeline_idx: 0,
+        grid: [1, 1, 1],
+        tg: [4, 1, 1],
+        tg_mem_bytes: 0,
+        barrier_before: 0,
+        bindings: vec![
+            SymbolicArg::BufferOffset { slot: 0, allocation_id: 1, byte_offset: 0 },
+            SymbolicArg::BufferOffset { slot: 1, allocation_id: 2, byte_offset: 0 },
+            SymbolicArg::BufferOffset { slot: 2, allocation_id: 3, byte_offset: 0 },
+            SymbolicArg::BufferOffset { slot: 3, allocation_id: 4, byte_offset: 0 },
+            SymbolicArg::BufferOffset { slot: 4, allocation_id: 5, byte_offset: 0 },
+            SymbolicArg::BufferOffset { slot: 5, allocation_id: 12, byte_offset: 0 },
+            SymbolicArg::BufferOffset { slot: 6, allocation_id: 13, byte_offset: 0 },
+            SymbolicArg::BufferOffset { slot: 7, allocation_id: 14, byte_offset: 0 },
+            SymbolicArg::BufferOffset { slot: 8, allocation_id: 6, byte_offset: 0 },
+            SymbolicArg::BufferOffset { slot: 9, allocation_id: 7, byte_offset: 0 },
+            SymbolicArg::BufferOffset { slot: 10, allocation_id: 8, byte_offset: 0 },
+        ],
+    };
+
+    let bundle = SerializedProgramBundle {
+        version: PROGRAM_BUNDLE_VERSION,
+        pipelines: vec![PipelineSpec {
+            fn_name: "pipelined_step".to_string(),
+            archive_label: "pipelined_step".to_string(),
+            req_threads_x: 0,
+            support_icb: false,
+        }],
+        programs: vec![
+            SerializedProgram {
+                name: "terminal_prefill_256".to_string(),
+                ops: vec![step_op.clone()],
+            },
+            SerializedProgram {
+                name: "decode_b1".to_string(),
+                ops: vec![step_op.clone()],
+            },
+            SerializedProgram {
+                name: "decode_b4".to_string(),
+                ops: vec![step_op],
+            },
+        ],
+    };
+    let enc_prog = encode_executable(
+        2,
+        ExecutableKind::Program,
+        &bundle.to_bytes().expect("serialize bundle"),
+    )
+    .expect("encode program");
+
+    let vb = |allocation_id: u32, source: ValueSource, indexing: InputIndexing| ValueBinding {
+        allocation_id,
+        byte_offset: 0,
+        source: source as i32,
+        indexing: indexing as i32,
+        value_offset: 0,
+        padding: 0,
+        core_parameter_index: 0,
+    };
+
+    // Note: Decode binds PromptPosition + ConsumedTokens (projected deterministically by forge),
+    // and reads next token from GPU-resident `step_state` (NO PendingToken!).
+    let prefill_inputs = vec![
+        vb(2, ValueSource::FrameIndex, InputIndexing::Scalar),
+        vb(3, ValueSource::SubmissionSequence, InputIndexing::Scalar),
+        vb(4, ValueSource::RequestSlot, InputIndexing::SubmissionRow),
+        vb(5, ValueSource::RequestGeneration, InputIndexing::SubmissionRow),
+        vb(13, ValueSource::ConsumedTokens, InputIndexing::SubmissionRow),
+        vb(14, ValueSource::QueryLength, InputIndexing::SubmissionRow),
+        vb(15, ValueSource::GrammarMask, InputIndexing::SubmissionRow),
+    ];
+    let decode_inputs = vec![
+        vb(2, ValueSource::FrameIndex, InputIndexing::Scalar),
+        vb(3, ValueSource::SubmissionSequence, InputIndexing::Scalar),
+        vb(4, ValueSource::RequestSlot, InputIndexing::SubmissionRow),
+        vb(5, ValueSource::RequestGeneration, InputIndexing::SubmissionRow),
+        vb(12, ValueSource::PromptPosition, InputIndexing::SubmissionRow),
+        vb(13, ValueSource::ConsumedTokens, InputIndexing::SubmissionRow),
+        vb(15, ValueSource::GrammarMask, InputIndexing::SubmissionRow),
+    ];
+
+    let serving = ServingContract {
+        model_id: "org/pipelined-metal4-test".to_string(),
+        identity: "pipelined-metal4-v1".to_string(),
+        execution_abi: 6,
+        model_contract_version: 3,
+        payload_format_version: SUPPORTED_PAYLOAD_FORMAT_VERSION,
+        vocab: Some(VocabContract {
+            vocabulary: 512,
+            input_vocabulary: 512,
+            eos_token_ids: vec![256],
+            rejected_tokens: vec![],
+        }),
+        sampling_defaults: Some(DefaultSamplingParameters {
+            seed: Some(42),
+            temperature: 0.7,
+            top_k: 40,
+            top_p: 0.95,
+            min_p: 0.0,
+            repetition_penalty: 1.0,
+            presence_penalty: 0.0,
+            frequency_penalty: 0.0,
+            ranges: None,
+        }),
+        vision: Some(VisionCapacity::text_only()),
+        frontend: None,
+        cache_geometry: Some(CacheGeometry {
+            page_tokens: 64,
+            planes: vec![
+                PagePlane { name: "kv.layer0.k".to_string(), unit_bytes: 4096 },
+                PagePlane { name: "kv.layer0.v".to_string(), unit_bytes: 4096 },
+            ],
+            row_plane_name: "continuation.rows".to_string(),
+            row_bytes: 1024,
+        }),
+        continuation: Some(ContinuationLayout {
+            row_bytes: 1024,
+            regions: vec![StateRegion {
+                name: "final_hidden".to_string(),
+                offset_bytes: 0,
+                size_bytes: 1024,
+            }],
+            state_rows_per_request: 1,
+        }),
+        max_active: 4,
+        max_sequence_tokens: 4096,
+        prefill_chunk_size: 256,
+        page_tokens: 64,
+        completion_token_capacity: 8,
+        reserve_bytes: Some(64 * 1024 * 1024),
+        embedding_tables: vec![],
+        graphs: vec![
+            GraphContract {
+                name: "terminal_prefill_256".to_string(),
+                kind: ProgramKind::TerminalPrefill as i32,
+                batch_capacity: 1,
+                token_capacity: 256,
+                prefill_capacity: 256,
+                packed_token_capacity: 256,
+                state_rows_per_request: 1,
+                inputs: prefill_inputs,
+                ..GraphContract::default()
+            },
+            GraphContract {
+                name: "decode_b1".to_string(),
+                kind: ProgramKind::Decode as i32,
+                batch_capacity: 1,
+                token_capacity: 1,
+                packed_token_capacity: 1,
+                state_rows_per_request: 1,
+                inputs: decode_inputs.clone(),
+                ..GraphContract::default()
+            },
+            GraphContract {
+                name: "decode_b4".to_string(),
+                kind: ProgramKind::Decode as i32,
+                batch_capacity: 4,
+                token_capacity: 1,
+                packed_token_capacity: 4,
+                state_rows_per_request: 1,
+                inputs: decode_inputs,
+                ..GraphContract::default()
+            },
+        ],
+        startup_tuning: vec![],
+        tensors: vec![],
+        core_parameters: vec![],
+        speculative: None,
+    };
+
+    let alloc = |id: u32, name: &str, class: StorageClass, nbytes: u64, align: u64| Allocation {
+        id,
+        name: name.to_string(),
+        storage_class: class as i32,
+        nbytes,
+        alignment: align,
+        sizing: None,
+        relocations: vec![],
+    };
+
+    let allocations = vec![
+        alloc(1, "weights.script", StorageClass::PersistentWeights, 16_384, 16_384),
+        alloc(2, ALLOC_FRAME_INDEX, StorageClass::RetainedStorage, 256, 256),
+        alloc(3, ALLOC_SUBMISSION_SEQUENCE, StorageClass::RetainedStorage, 256, 256),
+        alloc(4, "retained.request_slots", StorageClass::RetainedStorage, 256, 256),
+        alloc(5, "retained.request_gens", StorageClass::RetainedStorage, 256, 256),
+        alloc(6, ALLOC_COMPLETION_RECORDS, StorageClass::RetainedStorage, 4096, 256),
+        alloc(7, "scratch.arena", StorageClass::ScratchArena, 16_384, 256),
+        alloc(8, "retained.step_state", StorageClass::RetainedStorage, 1024, 256),
+        Allocation {
+            id: 9,
+            name: "continuation.rows".to_string(),
+            storage_class: StorageClass::RetainedStorage as i32,
+            nbytes: 0,
+            alignment: 256,
+            sizing: Some(DynamicSizing {
+                group: DynamicCapacityGroup::StateRows as i32,
+                unit_bytes: 1024,
+                maximum: 64,
+            }),
+            relocations: vec![],
+        },
+        Allocation {
+            id: 10,
+            name: "kv.layer0.k".to_string(),
+            storage_class: StorageClass::RetainedStorage as i32,
+            nbytes: 0,
+            alignment: 16_384,
+            sizing: Some(DynamicSizing {
+                group: DynamicCapacityGroup::KvPages as i32,
+                unit_bytes: 4096,
+                maximum: 512,
+            }),
+            relocations: vec![],
+        },
+        Allocation {
+            id: 11,
+            name: "kv.layer0.v".to_string(),
+            storage_class: StorageClass::RetainedStorage as i32,
+            nbytes: 0,
+            alignment: 16_384,
+            sizing: Some(DynamicSizing {
+                group: DynamicCapacityGroup::KvPages as i32,
+                unit_bytes: 4096,
+                maximum: 512,
+            }),
+            relocations: vec![],
+        },
+        alloc(12, "retained.decode_positions", StorageClass::RetainedStorage, 256, 256),
+        alloc(13, "retained.consumed_tokens", StorageClass::RetainedStorage, 256, 256),
+        alloc(14, "retained.query_lengths", StorageClass::RetainedStorage, 256, 256),
+        alloc(15, "retained.grammar_mask", StorageClass::RetainedStorage, 256, 256),
+    ];
+
+    let rank_body = RankBody {
+        rank: 0,
+        deployment_id: "apple10-tp1".to_string(),
+        allocations,
+        initializers: vec![Initializer {
+            allocation_id: 1,
+            destination_offset: 0,
+            source: Some(PayloadUse {
+                slice: Some(PayloadSlice {
+                    payload_id: weight_id.to_vec(),
+                    offset: 0,
+                    nbytes: 16_384,
+                }),
+                role: PayloadRole::Weights as i32,
+            }),
+        }],
+        payloads: vec![
+            PayloadDescriptor { id: weight_id.to_vec(), nbytes: weight_buf.len() as u64 },
+            PayloadDescriptor {
+                id: enc_archive.payload_id.to_vec(),
+                nbytes: enc_archive.compressed_bytes.len() as u64,
+            },
+            PayloadDescriptor {
+                id: enc_prog.payload_id.to_vec(),
+                nbytes: enc_prog.compressed_bytes.len() as u64,
+            },
+        ],
+        resources: vec![enc_archive.resource, enc_prog.resource],
+    };
+
+    let dep_body = DeploymentBody {
+        deployment_id: "apple10-tp1".to_string(),
+        tensor_parallel: 1,
+        contract: Some(serving),
+        payloads: vec![],
+        ranks: vec![],
+    };
+    let namespace = "superalloy-test".to_string();
+    let core_body = CoreBody {
+        format_version: SUPPORTED_PAYLOAD_FORMAT_VERSION,
+        core_id: vec![0x66; 32],
+        model_identity: "pipelined-metal4-v1".to_string(),
+        hardware_identity: "apple10".to_string(),
+        publisher: Some(PublisherMetadata {
+            namespace: namespace.clone(),
+            official_source: "https://example.invalid/superalloy-test/pipelined".to_string(),
+            development: true,
+            license_name: "Apache-2.0".to_string(),
+            license_link: "https://www.apache.org/licenses/LICENSE-2.0".to_string(),
+            ranks: 1,
+        }),
+        payloads: vec![],
+        assets: vec![],
+        deployments: vec![],
+    };
+
+    let key = SigningKey::from_bytes(&[0x3Bu8; 32]);
+    let protected =
+        sign_protected_core(&key, core_body, vec![(dep_body, vec![rank_body])]).expect("sign");
+    let ingot_path = dir.join("pipelined.safetensors");
+    write_packed_ingot(
+        &ingot_path,
+        &protected,
+        vec!["apple10-tp1".to_string()],
+        &[
+            NamedPayload {
+                payload_id: weight_id,
+                directory_rel_path: String::new(),
+                packed_tensor_name: "weights.script".to_string(),
+                bytes: &weight_buf,
+            },
+            NamedPayload {
+                payload_id: enc_archive.payload_id,
+                directory_rel_path: String::new(),
+                packed_tensor_name: "exec.archive".to_string(),
+                bytes: &enc_archive.compressed_bytes,
+            },
+            NamedPayload {
+                payload_id: enc_prog.payload_id,
+                directory_rel_path: String::new(),
+                packed_tensor_name: "exec.program".to_string(),
+                bytes: &enc_prog.compressed_bytes,
+            },
+        ],
+    )
+    .expect("write_packed_ingot");
+
+    let mut trust = PublisherTrustStore::new();
+    trust
+        .add_profile(PublisherProfile {
+            name: "Local Test".to_string(),
+            namespace: namespace.clone(),
+            public_key: key.verifying_key().to_bytes(),
+            development: true,
+        })
+        .expect("add profile");
+    (ingot_path, trust, namespace)
+}
+
+#[tokio::test]
+async fn e2e_metal4_two_frame_pipelining_overlap_eos_trim_poison_scratch_and_fallback() {
+    let dir = temp_dir("pipelined_metal4");
+    let _cleanup = TempCleanup(dir.clone());
+
+    let script = b"0123456789ABCDEF";
+    let (ingot_path, trust, ns) = build_pipelined_metal4_ingot(&dir, script);
+    let verified = VerifiedCore::open(&ingot_path, &trust).expect("verify core");
+    let authorized = verified.authorize(&ns, true).expect("authorize core");
+
+    // Part A: Direct `ProgramExecutor` Metal 4 hardware overlap proof (`inflight == 2`) with
+    // `--poison-scratch` enabled and strict exclusive/3rd-frame rejection.
+    {
+        let cfg = ModelLoadConfig {
+            cache_dir: dir.join("verified_cache_a"),
+            poison_scratch: true,
+            ..ModelLoadConfig::default()
+        };
+        let model = NativeModel::load(&authorized, cfg).expect("load model A");
+        let res_before = model.residency_allocated_bytes();
+        let poison = PoisonState::new();
+        let constrained_max = std::sync::Arc::new(AtomicU64::new(0));
+        let mut exec =
+            ProgramExecutor::new(model, poison.clone(), constrained_max.clone()).expect("executor");
+
+        let tp_idx = exec.model().program_index("terminal_prefill_256").unwrap();
+        let dec_idx = exec.model().program_index("decode_b1").unwrap();
+
+        // Step 0: TerminalPrefill (prompt length 4) at inflight == 1.
+        exec.stage_input_write(4, 0, &[1i32, 0, 0, 0].iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>()).unwrap();
+        exec.stage_input_write(5, 0, &[1i64, 0, 0, 0].iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>()).unwrap();
+        exec.stage_input_write(14, 0, &[4i32, 0, 0, 0].iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>()).unwrap();
+        let f_tp = exec.submit(tp_idx, PipeliningContext::default()).expect("submit tp");
+        let done_tp = exec.wait_next_completion(5_000).unwrap().unwrap();
+        assert_eq!(done_tp.fence, f_tp);
+        assert_eq!(done_tp.records[0].tokens, vec![u32::from(b'0')]);
+
+        // Submit TWO consecutive Decode frames (frame 0 at pos 4, frame 1 at pos 5) BEFORE waiting!
+        let stage_decode = |exec: &mut ProgramExecutor, pos: i32| {
+            exec.stage_input_write(4, 0, &[1i32, 0, 0, 0].iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>()).unwrap();
+            exec.stage_input_write(5, 0, &[1i64, 0, 0, 0].iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>()).unwrap();
+            exec.stage_input_write(12, 0, &[pos, -1, -1, -1].iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>()).unwrap();
+            exec.stage_input_write(13, 0, &[i64::from(pos), 0, 0, 0].iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>()).unwrap();
+        };
+        stage_decode(&mut exec, 4);
+        let f1 = exec.submit(dec_idx, PipeliningContext::default()).expect("submit frame 0");
+        assert_eq!(exec.inflight_count(), 1);
+
+        // Exclusive/constrained submission MUST fail while 1 frame is in flight!
+        assert!(exec
+            .submit(
+                dec_idx,
+                PipeliningContext {
+                    has_active_grammar: true,
+                    ..Default::default()
+                },
+            )
+            .is_err());
+
+        stage_decode(&mut exec, 5);
+        let f2 = exec.submit(dec_idx, PipeliningContext::default()).expect("submit overlapped frame 1");
+        assert_eq!(exec.inflight_count(), 2);
+        assert_eq!(exec.max_inflight_observed(), 2);
+        assert_eq!(exec.pipelined_frames_total(), 1);
+
+        // 3rd simultaneous frame MUST be rejected!
+        assert!(exec.submit(dec_idx, PipeliningContext::default()).is_err());
+
+        let d1 = exec.wait_next_completion(5_000).unwrap().unwrap();
+        let d2 = exec.wait_next_completion(5_000).unwrap().unwrap();
+        assert_eq!(d1.fence, f1);
+        assert_eq!(d2.fence, f2);
+        assert_eq!(d1.records[0].tokens, vec![u32::from(b'1')]);
+        assert_eq!(d2.records[0].tokens, vec![u32::from(b'2')]);
+        assert!(!poison.is_poisoned());
+        assert_eq!(exec.model().residency_allocated_bytes(), res_before);
+        assert!(exec.shutdown_drain(Duration::from_secs(5)));
+    }
+
+    // Part B: Full `EngineHandle` + P-core worker + Axum HTTP E2E verifying real `inflight == 2`
+    // overlap, GPU-checked monotonic positions, exact EOS trim, exact `max_tokens` boundary,
+    // poison-scratch safety, and strict `inflight == 1` fallback on grammar & host stops!
+    let cfg = ModelLoadConfig {
+        cache_dir: dir.join("verified_cache_b"),
+        poison_scratch: true,
+        ..ModelLoadConfig::default()
+    };
+    let model = NativeModel::load(&authorized, cfg).expect("load model B");
+    let tok = NativeTokenizer::byte_fallback(512, vec![256]);
+    let tpl = ChatTemplate::new(
+        "{% for m in messages %}{{ m.role }}: {{ m.content }}\n{% endfor %}assistant: ".to_string(),
+    )
+    .expect("template");
+    let engine = EngineHandle::start(model, tok, tpl, None, EngineConfig::default())
+        .expect("start pipelined engine");
+    let app = build_router(engine.clone());
+
+    // 1. Unconstrained decode running through all 16 scripted tokens to EOS:
+    //    MUST achieve real `inflight == 2` overlap AND produce exact token parity with zero trailing tokens!
+    let r_full = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "messages": [{"role": "user", "content": "pipeline test"}],
+                        "max_tokens": 32
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_full.status(), StatusCode::OK);
+    let j_full: Value =
+        serde_json::from_slice(&r_full.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(j_full["choices"][0]["message"]["content"], "0123456789ABCDEF");
+    assert_eq!(j_full["choices"][0]["finish_reason"], "stop");
+    assert!(!engine.is_poisoned(), "GPU position assertion must never poison");
+    assert_eq!(
+        engine.metrics.max_inflight_observed.load(Ordering::Acquire),
+        2,
+        "unconstrained GPU-propagated decode MUST achieve inflight == 2 overlap"
+    );
+    assert!(
+        engine.metrics.pipelined_frames_total.load(Ordering::Relaxed) >= 1,
+        "expected >= 1 overlapped pipelined frame"
+    );
+
+    // 2. Exact `max_tokens` boundary under `inflight == 2` (6 tokens, no EOS): ZERO over-generation!
+    let r_len = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "messages": [{"role": "user", "content": "length boundary"}],
+                        "max_tokens": 6
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_len.status(), StatusCode::OK);
+    let j_len: Value =
+        serde_json::from_slice(&r_len.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(j_len["choices"][0]["message"]["content"], "012345");
+    assert_eq!(j_len["choices"][0]["finish_reason"], "length");
+
+    // 3. Host stop-sequence request MUST fall back to `inflight == 1` and trim cleanly!
+    let r_stop = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "messages": [{"role": "user", "content": "stop fallback"}],
+                        "stop": ["56"],
+                        "max_tokens": 32
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_stop.status(), StatusCode::OK);
+    let j_stop: Value =
+        serde_json::from_slice(&r_stop.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(j_stop["choices"][0]["message"]["content"], "01234");
+    assert_eq!(j_stop["choices"][0]["finish_reason"], "stop");
+
+    // 4. Verify Prometheus `/metrics` reports BOTH `superalloy_max_inflight 2` AND
+    //    `superalloy_constrained_max_inflight 1`!
+    let rm = app
+        .clone()
+        .oneshot(Request::builder().uri("/metrics").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(rm.status(), StatusCode::OK);
+    let mtext = String::from_utf8(rm.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap();
+    assert!(
+        mtext.contains("superalloy_max_inflight 2\n"),
+        "expected superalloy_max_inflight 2 in /metrics:\n{mtext}"
+    );
+    assert!(
+        mtext.contains("superalloy_constrained_max_inflight 1\n"),
+        "expected superalloy_constrained_max_inflight 1 in /metrics:\n{mtext}"
+    );
+    assert!(!engine.is_poisoned());
 
     engine.shutdown_drain();
 }
