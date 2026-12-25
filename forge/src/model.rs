@@ -24,9 +24,7 @@ use superalloy_quench::{
 
 use crate::error::ForgeError;
 use crate::limits::{KvCacheLimit, MemoryLimit};
-use crate::program_format::{
-    SerializedProgram, SerializedProgramBundle, SymbolicArg, SymbolicOp, PROGRAM_BUNDLE_VERSION,
-};
+use crate::program_format::{SerializedProgram, SerializedProgramBundle, SymbolicArg, SymbolicOp};
 
 /// Metal driver safety margin preserved when sizing dynamic `STATE_ROWS` and `KV_PAGES` (64 MiB).
 pub const METAL_DRIVER_MARGIN_BYTES: u64 = 64 * 1024 * 1024;
@@ -247,9 +245,20 @@ impl NativeModel {
                 device_info.name
             )));
         }
+        let hw_id = superalloy_ingot::contract::validate_hardware_identity(
+            &authorized.core_body().hardware_identity,
+        )?;
+        if hw_id.requires_apple10_nax() && !device_info.supports_apple10_nax {
+            return Err(ForgeError::Capacity(format!(
+                "device `{}` does not support Apple10 NAX required by hardware_identity `{}`",
+                device_info.name,
+                authorized.core_body().hardware_identity
+            )));
+        }
         let queue = device.create_queue("superalloy.forge.queue")?;
 
-        // 3. Materialize & open authenticated `.mtl4archive` (ZERO QuenchCompiler!).
+        // 3. Materialize & open authenticated `.mtl4archive` (ZERO QuenchCompiler on fast path;
+        //    transparent air64 fallback + local disk cache on cross-Mac/OS mismatch).
         let blob_cache = VerifiedBlobCache::open(&config.cache_dir)?;
         let program_bundle = decode_program_bundle(authorized, rank_body)?;
 
@@ -269,6 +278,7 @@ impl NativeModel {
                     )?;
                     pipelines.push(pso);
                 }
+                archive.flush_fallback_cache()?;
                 archive_opt = Some(archive);
             }
         }
@@ -1020,12 +1030,7 @@ fn decode_program_bundle(
     };
     let decoded = authorized.decode_executable(res)?;
     let bundle = SerializedProgramBundle::from_bytes(&decoded)?;
-    if bundle.version != PROGRAM_BUNDLE_VERSION {
-        return Err(ForgeError::Contract(format!(
-            "unsupported SerializedProgramBundle version {} (expected {PROGRAM_BUNDLE_VERSION})",
-            bundle.version
-        )));
-    }
+    bundle.validate().map_err(ForgeError::Contract)?;
     Ok(Some(bundle))
 }
 

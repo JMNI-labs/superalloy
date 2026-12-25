@@ -556,6 +556,65 @@ fn validate_vocab(v: &VocabContract) -> Result<(), IngotError> {
     Ok(())
 }
 
+/// Parsed `CoreBody.hardware_identity`.
+///
+/// Accepts legacy tags (`"apple10"`, `"apple10-metal4"`) and structured tags
+/// (`"apple10:<chip>:<os_build>"`), rejecting non-Apple or malformed identities.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HardwareIdentity {
+    pub family: String,
+    pub chip: Option<String>,
+    pub os_build: Option<String>,
+}
+
+impl HardwareIdentity {
+    /// Returns `true` when this identity requires Apple10 NAX hardware features.
+    #[inline]
+    pub fn requires_apple10_nax(&self) -> bool {
+        self.family == "apple10"
+    }
+}
+
+/// Validate a `CoreBody.hardware_identity` string.
+pub fn validate_hardware_identity(raw: &str) -> Result<HardwareIdentity, IngotError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(IngotError::ContractValidation(
+            "hardware_identity must be non-empty (expected \"apple10\", \"apple10-metal4\", or \"apple10:<chip>:<os_build>\")"
+                .to_string(),
+        ));
+    }
+    if trimmed == "apple10" || trimmed == "apple10-metal4" {
+        return Ok(HardwareIdentity {
+            family: "apple10".to_string(),
+            chip: None,
+            os_build: None,
+        });
+    }
+    let parts: Vec<&str> = trimmed.split(':').collect();
+    if parts.len() == 3 {
+        let (family, chip, os_build) = (parts[0], parts[1], parts[2]);
+        if family != "apple10" {
+            return Err(IngotError::ContractValidation(format!(
+                "unsupported hardware_identity family `{family}` in `{raw}` (only Apple10 Metal 4 is supported)"
+            )));
+        }
+        if chip.is_empty() || os_build.is_empty() {
+            return Err(IngotError::ContractValidation(format!(
+                "malformed hardware_identity `{raw}`: expected \"apple10:<chip>:<os_build>\" with non-empty chip and os_build"
+            )));
+        }
+        return Ok(HardwareIdentity {
+            family: family.to_string(),
+            chip: Some(chip.to_string()),
+            os_build: Some(os_build.to_string()),
+        });
+    }
+    Err(IngotError::ContractValidation(format!(
+        "unsupported or malformed hardware_identity `{raw}` (expected \"apple10\", \"apple10-metal4\", or \"apple10:<chip>:<os_build>\")"
+    )))
+}
+
 pub fn validate_sampling_defaults(p: &DefaultSamplingParameters) -> Result<(), IngotError> {
     if !p.temperature.is_finite() || p.temperature <= 0.0 {
         return Err(IngotError::ContractValidation(format!(
@@ -705,6 +764,11 @@ impl DefaultSamplingParameters {
                 if !v.is_finite() {
                     return Err(IngotError::ContractValidation(format!(
                         "sampling parameter `{name}` must be finite (got {v})"
+                    )));
+                }
+                if name == "temperature" && v < 0.0 {
+                    return Err(IngotError::ContractValidation(format!(
+                        "sampling parameter `temperature` must be >= 0.0 (got {v})"
                     )));
                 }
             }
@@ -1357,4 +1421,117 @@ fn validate_graph_contract(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::proto::SamplingRanges;
+
+    fn sample_defaults(temp: f32) -> DefaultSamplingParameters {
+        DefaultSamplingParameters {
+            seed: None,
+            temperature: temp,
+            top_k: 40,
+            top_p: 0.9,
+            min_p: 0.0,
+            repetition_penalty: 1.0,
+            presence_penalty: 0.0,
+            frequency_penalty: 0.0,
+            ranges: Some(SamplingRanges {
+                temperature: Some(SamplingFloatRange {
+                    min: Some(0.01),
+                    max: Some(2.0),
+                }),
+                top_k: Some(SamplingIntRange {
+                    min: Some(0),
+                    max: Some(128),
+                }),
+                top_p: None,
+                min_p: None,
+                repetition_penalty: None,
+                presence_penalty: None,
+                frequency_penalty: None,
+            }),
+        }
+    }
+
+    #[test]
+    fn hardware_identity_accepts_legacy_and_structured_and_rejects_incompatible() {
+        let legacy = validate_hardware_identity("apple10").expect("legacy apple10");
+        assert_eq!(legacy.family, "apple10");
+        assert!(legacy.chip.is_none());
+        assert!(legacy.os_build.is_none());
+        assert!(legacy.requires_apple10_nax());
+
+        let legacy_m4 = validate_hardware_identity("apple10-metal4").expect("apple10-metal4");
+        assert_eq!(legacy_m4.family, "apple10");
+        assert!(legacy_m4.requires_apple10_nax());
+
+        let structured =
+            validate_hardware_identity("apple10:m5-pro:25D2128").expect("structured apple10");
+        assert_eq!(structured.family, "apple10");
+        assert_eq!(structured.chip.as_deref(), Some("m5-pro"));
+        assert_eq!(structured.os_build.as_deref(), Some("25D2128"));
+        assert!(structured.requires_apple10_nax());
+
+        for bad in [
+            "",
+            "   ",
+            "cuda",
+            "rocm:mi300x:rocm6",
+            "apple9",
+            "apple9:m4-max:24D100",
+            "apple10::25D2128",
+            "apple10:m5-pro:",
+            "apple10:m5-pro",
+            "apple10:m5-pro:25D2128:extra",
+        ] {
+            assert!(
+                validate_hardware_identity(bad).is_err(),
+                "expected hardware_identity `{bad}` to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn sampling_contract_requires_positive_temp_and_request_clamps_zero() {
+        // Core contract strictly enforces temperature > 0.0 (Hyperflare docs/api.md).
+        let mut greedy_default = sample_defaults(0.0);
+        greedy_default.ranges.as_mut().unwrap().temperature = Some(SamplingFloatRange {
+            min: Some(0.0),
+            max: Some(2.0),
+        });
+        assert!(validate_sampling_defaults(&greedy_default).is_err());
+
+        // Caller requesting finite temperature == 0.0 clamps into the core's inclusive min (> 0.0),
+        // or falls back to default (> 0.0) when no range is declared.
+        let base = sample_defaults(0.7);
+        let resolved = base
+            .try_resolve_request(Some(0.0), None, None, None, None, None, None)
+            .expect("temperature == 0.0 must clamp cleanly");
+        assert_eq!(resolved.temperature, 0.01);
+
+        let mut rangeless = sample_defaults(0.7);
+        rangeless.ranges = None;
+        let resolved_rangeless = rangeless
+            .try_resolve_request(Some(0.0), None, None, None, None, None, None)
+            .expect("temperature == 0.0 must fall back to fixed default");
+        assert_eq!(resolved_rangeless.temperature, 0.7);
+
+        // Negative, NaN, and Inf are strictly rejected.
+        for bad in [-0.1_f32, -1.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert!(
+                base.try_resolve_request(Some(bad), None, None, None, None, None, None)
+                    .is_err(),
+                "temperature={bad} must be rejected"
+            );
+            let mut invalid_def = sample_defaults(bad);
+            invalid_def.ranges = None;
+            assert!(
+                validate_sampling_defaults(&invalid_def).is_err(),
+                "default temperature={bad} must be rejected"
+            );
+        }
+    }
 }

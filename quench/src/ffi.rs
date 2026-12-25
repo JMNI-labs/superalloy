@@ -334,6 +334,12 @@ unsafe extern "C" {
         verified_file_path: *const c_char,
         out: *mut *mut QuenchArchive,
     ) -> QuenchStatus;
+    pub fn quench_archive_open_with_cache(
+        dev: *mut QuenchDevice,
+        verified_file_path: *const c_char,
+        fallback_cache_path: *const c_char,
+        out: *mut *mut QuenchArchive,
+    ) -> QuenchStatus;
     pub fn quench_archive_load_pipeline(
         arch: *mut QuenchArchive,
         fn_name: *const c_char,
@@ -342,6 +348,9 @@ unsafe extern "C" {
         support_icb: bool,
         out: *mut *mut QuenchPipeline,
     ) -> QuenchStatus;
+    pub fn quench_archive_flush_fallback_cache(arch: *mut QuenchArchive) -> QuenchStatus;
+    pub fn quench_archive_fallback_compiled_count(arch: *const QuenchArchive) -> u32;
+    pub fn quench_archive_used_fallback_cache(arch: *const QuenchArchive) -> bool;
     pub fn quench_archive_destroy(arch: *mut QuenchArchive);
 
     pub fn quench_pipeline_max_total_threads(pso: *const QuenchPipeline) -> u32;
