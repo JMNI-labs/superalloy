@@ -32,7 +32,7 @@ use crate::scheduler::policy::{
     select_plan, CatalogProgram, PlannedPhase, PolicyConfig, RunnableRequestView, ScheduledPlan,
     SelectionReason,
 };
-use crate::scheduler::refresh::RefreshLedgers;
+use crate::scheduler::refresh::{ACCEPTANCE_PROBE_MIN_CHARGE_NS, RefreshLedgers};
 use crate::scheduler::service::RequestServiceState;
 use crate::scheduler::speculation::{AcceptanceProfile, PopulationPrior};
 
@@ -1388,7 +1388,9 @@ impl UsefulWorkScheduler {
         self.prefix_tree
             .advance_completed(Fence(self.last_completed_fence));
 
-        // 1. Update duration estimator and exploration ledgers.
+        // 1. Update duration estimator. (Exploration ledgers update right after Step 2 so
+        //    AcceptanceLearning probes can be charged strictly on net excess GPU cost over
+        //    counterfactual ordinary decode using actual emitted tokens.)
         let raw_gpu_ns = timing.gpu_duration_ns;
         let credited_ns = if timing.was_isolated {
             raw_gpu_ns.max(timing.wall_duration_ns)
@@ -1413,21 +1415,10 @@ impl UsefulWorkScheduler {
             self.costs
                 .observe_with_fill(committed.plan.cost_key, raw_gpu_ns, 0, fill, self.now_ns);
         }
-        match committed.plan.reason {
-            SelectionReason::Ordinary => {
-                self.ledgers.record_ordinary(credited_ns, raw_gpu_ns.max(1));
-            }
-            SelectionReason::TimingRefresh => {
-                self.ledgers.timing.finish_episode(credited_ns);
-            }
-            SelectionReason::AcceptanceLearning => {
-                self.ledgers.acceptance.finish_episode(raw_gpu_ns.max(1));
-            }
-            SelectionReason::Discovery => {}
-        }
 
         // 2. Apply lane transitions & collect committed token deltas per request.
         let mut committed_tokens_by_id: HashMap<u64, f64> = HashMap::new();
+        let mut probe_emitted_tokens: u64 = 0;
         let mut bursts = Vec::new();
         let mut slots_to_retire: Vec<(usize, bool)> = Vec::new();
         let mut checkpoints_to_publish: Vec<(usize, usize, RetentionRole)> = Vec::new();
@@ -1645,6 +1636,8 @@ impl UsefulWorkScheduler {
                             .speculative_accepted_tokens_total
                             .saturating_add(accepted);
                     }
+                    probe_emitted_tokens = probe_emitted_tokens
+                        .saturating_add((emitted.len() + usize::from(hit_eos)) as u64);
                     if res.generated_tokens.len() >= res.max_output_tokens {
                         finished = true;
                         finish_reason.get_or_insert(FinishReason::Length);
@@ -1670,6 +1663,46 @@ impl UsefulWorkScheduler {
                     }
                 }
             }
+        }
+
+        // 2a. Update exploration ledgers (using measured counterfactual decode excess for
+        //     AcceptanceLearning probes, floored at `ACCEPTANCE_PROBE_MIN_CHARGE_NS` capped by
+        //     `spec_ns` so profitable probes stay gently rate-limited while re-arming in ~3-4 steps).
+        match committed.plan.reason {
+            SelectionReason::Ordinary => {
+                self.ledgers.record_ordinary(credited_ns, raw_gpu_ns.max(1));
+            }
+            SelectionReason::TimingRefresh => {
+                self.ledgers.timing.finish_episode(credited_ns);
+            }
+            SelectionReason::AcceptanceLearning => {
+                let active_decoders = self
+                    .resident
+                    .values()
+                    .filter(|r| !r.cancelled && r.remaining_prompt() == 0)
+                    .count()
+                    .max(committed.plan.lanes.len());
+                let charge_ns = match self.best_counterfactual_decode_throughput(active_decoders) {
+                    Some((dec_lanes, dec_ns)) if dec_lanes > 0 && dec_ns > 0 => {
+                        let spec_ns = raw_gpu_ns as u128;
+                        let emitted = probe_emitted_tokens as u128;
+                        let excess_ns = if emitted.saturating_mul(dec_ns as u128)
+                            >= (dec_lanes as u128).saturating_mul(spec_ns)
+                        {
+                            0u64
+                        } else {
+                            let equiv_decode_ns =
+                                (dec_ns as u128).saturating_mul(emitted) / (dec_lanes as u128);
+                            spec_ns.saturating_sub(equiv_decode_ns) as u64
+                        };
+                        let floor_ns = ACCEPTANCE_PROBE_MIN_CHARGE_NS.min(raw_gpu_ns.max(1));
+                        excess_ns.max(floor_ns)
+                    }
+                    _ => raw_gpu_ns.max(1),
+                };
+                self.ledgers.acceptance.finish_episode(charge_ns);
+            }
+            SelectionReason::Discovery => {}
         }
 
         // 2b. Publish page-aligned prefill checkpoints reached in this frame and queue UMA snapshots.
@@ -2300,6 +2333,41 @@ impl UsefulWorkScheduler {
                     retire_after: fence,
                 });
         }
+    }
+
+    /// Returns `(served_lanes, estimated_duration_ns)` for the highest-throughput measured
+    /// ordinary `Decode` program at `active_decoders` concurrency.
+    fn best_counterfactual_decode_throughput(&self, active_decoders: usize) -> Option<(usize, u64)> {
+        if active_decoders == 0 {
+            return None;
+        }
+        let mut best: Option<(usize, u64)> = None;
+        for prog in &self.catalog {
+            if prog.kind != ProgramKind::Decode {
+                continue;
+            }
+            let est_ns = self
+                .costs
+                .get(&prog.cost_key)
+                .map(|e| e.estimated_duration_ns)
+                .unwrap_or(0);
+            if est_ns == 0 {
+                continue;
+            }
+            let served = active_decoders.min((prog.contract.batch_capacity as usize).max(1));
+            let is_better = match best {
+                None => true,
+                Some((b_served, b_ns)) => {
+                    let lhs = (served as u128).saturating_mul(b_ns as u128);
+                    let rhs = (b_served as u128).saturating_mul(est_ns as u128);
+                    lhs > rhs || (lhs == rhs && est_ns < b_ns)
+                }
+            };
+            if is_better {
+                best = Some((served, est_ns));
+            }
+        }
+        best
     }
 
     #[inline]
@@ -3136,6 +3204,254 @@ mod tests {
         assert_eq!(
             sched_on.waiting[0].prefix_history.as_ref().unwrap().key_at(64),
             first_key
+        );
+    }
+
+    #[test]
+    fn acceptance_probe_charges_floor_when_profitable_and_net_excess_when_unprofitable_and_clears_on_idle(
+    ) {
+        let graphs = vec![
+            GraphContract {
+                name: "terminal_prefill_64".to_string(),
+                kind: ProgramKind::TerminalPrefill as i32,
+                batch_capacity: 1,
+                token_capacity: 64,
+                prefill_capacity: 64,
+                packed_token_capacity: 64,
+                state_rows_per_request: 1,
+                ..GraphContract::default()
+            },
+            GraphContract {
+                name: "decode_b1".to_string(),
+                kind: ProgramKind::Decode as i32,
+                batch_capacity: 1,
+                token_capacity: 1,
+                packed_token_capacity: 1,
+                state_rows_per_request: 1,
+                ..GraphContract::default()
+            },
+            GraphContract {
+                name: "spec_b1_d3".to_string(),
+                kind: ProgramKind::Speculative as i32,
+                batch_capacity: 1,
+                token_capacity: 4,
+                draft_tokens: Some(3),
+                verify_tokens: Some(4),
+                packed_token_capacity: 4,
+                state_rows_per_request: 1,
+                ..GraphContract::default()
+            },
+        ];
+        let mut sched = UsefulWorkScheduler::new(
+            "test-probe-debt",
+            &graphs,
+            2,
+            256,
+            64,
+            1024,
+            256,
+            16,
+            3,
+            4,
+            8,
+            PolicyConfig::balanced(),
+            None,
+        )
+        .unwrap();
+        let tp_k = sched.catalog[0].cost_key;
+        let dec_k = sched.catalog[1].cost_key;
+        let spec_k = sched.catalog[2].cost_key;
+        sched.costs.observe(tp_k, 10_000_000, 0, 10);
+        sched.costs.observe(dec_k, 8_500_000, 0, 10); // 8.5 ms
+        sched.costs.observe(spec_k, 15_400_000, 0, 10); // 15.4 ms
+
+        let mut req = make_req(1, vec![5; 8]);
+        req.max_output_tokens = 256;
+        sched.enqueue_request(req).unwrap();
+        sched.advance_to(100).unwrap();
+
+        let dec_timing = FrameTiming {
+            fence: 1,
+            frame_index: 0,
+            gpu_duration_ns: 8_500_000,
+            wall_duration_ns: 8_500_000,
+            was_isolated: true,
+        };
+        let spec_timing = FrameTiming {
+            fence: 1,
+            frame_index: 0,
+            gpu_duration_ns: 15_400_000,
+            wall_duration_ns: 15_400_000,
+            was_isolated: true,
+        };
+
+        let mut fence = 1u64;
+        let mut now_ns = 1_000u64;
+        let p_tp = sched.plan().unwrap();
+        sched.commit(&p_tp, fence).unwrap();
+        let bursts = sched
+            .complete(fence, &[dummy_rec(0, p_tp.lanes[0].generation, fence, 10)], dec_timing, now_ns)
+            .unwrap();
+        for b in &bursts {
+            sched.published_output(b.handle, fence, now_ns);
+        }
+
+        // Drive Request 1 into ordinary Decode fallback via speculative rejections.
+        loop {
+            fence += 1;
+            now_ns += 15_400_000;
+            let p = sched.plan().unwrap();
+            if p.kind == ProgramKind::Decode {
+                break;
+            }
+            sched.commit(&p, fence).unwrap();
+            let mut rec = dummy_rec(0, p.lanes[0].generation, fence, 11);
+            rec.offered_drafts = 3;
+            rec.accepted_drafts = 0;
+            rec.verification_width = 4;
+            let bursts = sched.complete(fence, &[rec], spec_timing, now_ns).unwrap();
+            for b in &bursts {
+                sched.published_output(b.handle, fence, now_ns);
+            }
+        }
+
+        // Run ordinary Decode steps until an AcceptanceLearning wakeup probe fires.
+        let mut probe_plan = None;
+        for _ in 0..80 {
+            fence += 1;
+            now_ns += 8_500_000;
+            let p = sched.plan().unwrap();
+            if p.reason == SelectionReason::AcceptanceLearning {
+                probe_plan = Some(p);
+                break;
+            }
+            sched.commit(&p, fence).unwrap();
+            let rec = dummy_rec(0, p.lanes[0].generation, fence, 12);
+            let bursts = sched.complete(fence, &[rec], dec_timing, now_ns).unwrap();
+            for b in &bursts {
+                sched.published_output(b.handle, fence, now_ns);
+            }
+        }
+        let p_prof = probe_plan.expect("wakeup probe must fire after decode fallback");
+        let credit_before_profitable = sched.ledgers.acceptance.credit_ns();
+
+        // 1. Profitable probe: emits 3 tokens in 15.4 ms (3/15.4 = 0.195 > 1/8.5 = 0.118) ->
+        //    charges only the 1 ms floor (capped by spec_ns) so probes stay gently rate-limited
+        //    while re-arming in ~3-4 ordinary steps (~30 ms, zero lockout!).
+        sched.commit(&p_prof, fence).unwrap();
+        let mut rec_good = dummy_rec(0, p_prof.lanes[0].generation, fence, 20);
+        rec_good.tokens = vec![20, 21, 22];
+        rec_good.emitted_count = 3;
+        rec_good.offered_drafts = 3;
+        rec_good.accepted_drafts = 2;
+        rec_good.verification_width = 4;
+        now_ns += 15_400_000;
+        let bursts = sched.complete(fence, &[rec_good], spec_timing, now_ns).unwrap();
+        for b in &bursts {
+            sched.published_output(b.handle, fence, now_ns);
+        }
+        let charged_prof = credit_before_profitable - sched.ledgers.acceptance.credit_ns();
+        assert!(
+            (charged_prof - (ACCEPTANCE_PROBE_MIN_CHARGE_NS as f64)).abs() < 1e-6,
+            "profitable probe must charge 1 ms floor (got {:.3} ms)",
+            charged_prof / 1_000_000.0
+        );
+        assert!(
+            !sched.ledgers.can_probe_acceptance(),
+            "profitable probe must drop slightly below cap so probing stays gently rate-limited"
+        );
+        // Fast re-arming check: ~3-4 ordinary steps (~30 ms) fully re-arm the ledger (zero lockout).
+        let mut rearm_steps = 0usize;
+        while !sched.ledgers.can_probe_acceptance() {
+            fence += 1;
+            let p = sched.plan().unwrap();
+            assert_eq!(p.reason, SelectionReason::Ordinary);
+            let step_timing = if p.kind == ProgramKind::Speculative {
+                spec_timing
+            } else {
+                dec_timing
+            };
+            now_ns += step_timing.gpu_duration_ns;
+            sched.commit(&p, fence).unwrap();
+            let rec = dummy_rec(0, p.lanes[0].generation, fence, 25);
+            let bursts = sched.complete(fence, &[rec], step_timing, now_ns).unwrap();
+            for b in &bursts {
+                sched.published_output(b.handle, fence, now_ns);
+            }
+            rearm_steps += 1;
+            assert!(
+                rearm_steps <= 4,
+                "profitable probe floor must re-arm within 4 ordinary steps (zero lockout)"
+            );
+        }
+        assert!(
+            (3..=4).contains(&rearm_steps),
+            "expected 3-4 ordinary steps (~30 ms) to re-arm after 1 ms floor, got {rearm_steps}"
+        );
+        assert!(sched.ledgers.can_probe_acceptance());
+
+        // 2. Unprofitable probe: drive back into Decode fallback, wait for next AcceptanceLearning
+        //    probe, and reject all drafts (1 token emitted in 15.4 ms) -> charges ONLY 6.9 ms excess!
+        let slot = *sched.resident.keys().next().unwrap();
+        for _ in 0..10 {
+            sched
+                .resident
+                .get_mut(&slot)
+                .unwrap()
+                .acceptance
+                .observe_binary(3, 0, false, &mut sched.population_prior);
+        }
+        let mut probe_fail = None;
+        for _ in 0..80 {
+            fence += 1;
+            now_ns += 8_500_000;
+            let p = sched.plan().unwrap();
+            if p.reason == SelectionReason::AcceptanceLearning {
+                probe_fail = Some(p);
+                break;
+            }
+            sched.commit(&p, fence).unwrap();
+            let rec = dummy_rec(0, p.lanes[0].generation, fence, 13);
+            let bursts = sched.complete(fence, &[rec], dec_timing, now_ns).unwrap();
+            for b in &bursts {
+                sched.published_output(b.handle, fence, now_ns);
+            }
+        }
+        let p_unprof = probe_fail.expect("second wakeup probe must fire");
+        let credit_before_unprof = sched.ledgers.acceptance.credit_ns();
+        sched.commit(&p_unprof, fence).unwrap();
+        let mut rec_bad = dummy_rec(0, p_unprof.lanes[0].generation, fence, 30);
+        rec_bad.offered_drafts = 3;
+        rec_bad.accepted_drafts = 0;
+        rec_bad.verification_width = 4;
+        now_ns += 15_400_000;
+        let bursts = sched.complete(fence, &[rec_bad], spec_timing, now_ns).unwrap();
+        for b in &bursts {
+            sched.published_output(b.handle, fence, now_ns);
+        }
+        let charged = credit_before_unprof - sched.ledgers.acceptance.credit_ns();
+        assert!(
+            (charged - 6_900_000.0).abs() < 1e-3,
+            "unprofitable probe must charge only net excess 6.9 ms (15.4 - 8.5), got {:.3} ms",
+            charged / 1_000_000.0
+        );
+        assert!(
+            sched.ledgers.acceptance.credit_ns() > 0.0,
+            "with 10 ms cap and 6.9 ms excess charge, credit remains positive (no lockout!)"
+        );
+
+        // 3. Even if acceptance ledger enters negative debt, finishing Request 1 and going idle
+        //    clears negative debt so Request 2 starts completely fresh!
+        sched.ledgers.acceptance.start_episode();
+        sched.ledgers.acceptance.finish_episode(20_000_000);
+        assert!(sched.ledgers.acceptance.credit_ns() < 0.0);
+        assert!(sched.cancel_request(1));
+        assert_eq!(sched.active_count(), 0);
+        sched.advance_to(now_ns + 1_000).unwrap();
+        assert_eq!(
+            sched.ledgers.acceptance.credit_ns(),
+            0.0,
+            "on_idle() must clear negative acceptance debt between requests"
         );
     }
 }
