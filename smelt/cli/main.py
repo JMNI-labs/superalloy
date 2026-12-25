@@ -441,13 +441,15 @@ def main(
 
         raw_out = Path(parsed.output)
         out_format = IngotOutputFormat(parsed.format)
-        candidate_paths = {raw_out}
-        if out_format == IngotOutputFormat.PACKED and raw_out.suffix != ".safetensors":
-            candidate_paths.add(raw_out.with_suffix(".safetensors"))
-        pre_existing_outputs = {p.resolve() for p in candidate_paths if p.exists()}
-        pre_existing_dir_entries: set[Path] = (
-            {p.resolve() for p in raw_out.rglob("*")} if raw_out.is_dir() else set()
-        )
+        pre_existing_outputs: set[Path] = set()
+        pre_existing_dir_entries: set[Path] = set()
+        if deferred_encrypted_key is not None:
+            candidate_paths = {raw_out}
+            if out_format == IngotOutputFormat.PACKED and raw_out.suffix != ".safetensors":
+                candidate_paths.add(raw_out.with_suffix(".safetensors"))
+            pre_existing_outputs = {p.resolve() for p in candidate_paths if p.exists()}
+            if raw_out.is_dir():
+                pre_existing_dir_entries = {p.resolve() for p in raw_out.rglob("*")}
 
         exporter = RuntimeCoreExporter(
             device=device,

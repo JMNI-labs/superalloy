@@ -294,6 +294,7 @@ struct QuenchArchive {
     id<MTL4PipelineDataSetSerializer> fallback_serializer;
     std::vector<FallbackCachedSpec> cache_hit_specs;
     bool fallback_dirty;
+    bool fallback_incomplete;
     bool used_fallback_cache;
     uint32_t fallback_compiled_count;
 };
@@ -1472,6 +1473,12 @@ static QuenchStatus flush_archive_fallback_cache_locked(QuenchArchive* arch) {
     if (!arch || !arch->fallback_dirty || arch->fallback_serializer == nil) {
         return QUENCH_OK;
     }
+    if (arch->fallback_incomplete) {
+        arch->fallback_dirty = false;
+        set_last_error(
+            "quench_archive_flush_fallback_cache: refusing to overwrite cache with incomplete recaptured dataset");
+        return QUENCH_ERR_ARCHIVE;
+    }
     const std::string cache_path = resolve_archive_cache_path(arch);
     if (cache_path.empty()) {
         arch->fallback_dirty = false;
@@ -1552,6 +1559,7 @@ extern "C" QuenchStatus quench_archive_open_with_cache(
         handle->fallback_compiler = nil;
         handle->fallback_serializer = nil;
         handle->fallback_dirty = false;
+        handle->fallback_incomplete = false;
         handle->used_fallback_cache = false;
         handle->fallback_compiled_count = 0;
         *out = handle;
@@ -1658,8 +1666,11 @@ extern "C" QuenchStatus quench_archive_load_pipeline(
                                                                    compilerTaskOptions:nil
                                                                                  error:&rec_err] != nil) {
                         arch->fallback_dirty = true;
-                    } else if (rec_err != nil) {
-                        set_ns_error("fallback cache-hit recapture", rec_err);
+                    } else {
+                        arch->fallback_incomplete = true;
+                        if (rec_err != nil) {
+                            set_ns_error("fallback cache-hit recapture", rec_err);
+                        }
                     }
                 } else {
                     arch->cache_hit_specs.push_back(FallbackCachedSpec{
@@ -1712,9 +1723,11 @@ extern "C" QuenchStatus quench_archive_load_pipeline(
                 NSError* prior_err = nil;
                 if ([arch->fallback_compiler newComputePipelineStateWithDescriptor:pp
                                                                compilerTaskOptions:nil
-                                                                             error:&prior_err] == nil &&
-                    prior_err != nil) {
-                    set_ns_error("fallback prior cache-hit recapture", prior_err);
+                                                                             error:&prior_err] == nil) {
+                    arch->fallback_incomplete = true;
+                    if (prior_err != nil) {
+                        set_ns_error("fallback prior cache-hit recapture", prior_err);
+                    }
                 }
             }
             arch->cache_hit_specs.clear();
