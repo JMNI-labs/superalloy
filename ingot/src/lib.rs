@@ -38,9 +38,9 @@ pub use safetensors::{
     FORMAT_METADATA_VALUE, INGOT_ALIGNMENT, MAX_HEADER_BYTES,
 };
 pub use signing::{
-    key_fingerprint, sha256_bytes, sign_protected_core, AuthorizedCore, CoreClaim,
-    PublisherProfile, PublisherTrustFile, PublisherTrustStore, VerifiedCore, VerifiedDeployment,
-    SIGNATURE_DOMAIN,
+    key_fingerprint, parse_trust_file, sha256_bytes, sign_protected_core, AuthorizedCore,
+    CoreClaim, PublisherProfile, PublisherTrustFile, PublisherTrustStore, VerifiedCore,
+    VerifiedDeployment, SIGNATURE_DOMAIN,
 };
 
 #[cfg(test)]
@@ -1590,5 +1590,152 @@ mod tests {
             cache_geometry_fingerprint_for_ranks(&geo, 1),
             cache_geometry_fingerprint_for_ranks(&geo, 2)
         );
+    }
+
+    #[test]
+    fn publisher_json_supports_array_and_object_formats_and_rejects_invalid_schemas() {
+        // 1. Live upstream array-form publisher.json (32-byte JSON array public_key).
+        let live_array_json = br#"[
+          {
+            "name": "JMNI Labs",
+            "namespace": "JMNI-Labs",
+            "public_key": [
+              36, 157, 115, 201, 154, 201, 208, 193,
+              40, 225, 68, 2, 235, 213, 73, 254,
+              122, 142, 178, 179, 43, 37, 205, 151,
+              104, 234, 129, 238, 107, 149, 240, 39
+            ],
+            "development": false
+          }
+        ]"#;
+        let expected_pk: [u8; 32] = [
+            36, 157, 115, 201, 154, 201, 208, 193, 40, 225, 68, 2, 235, 213, 73, 254, 122, 142,
+            178, 179, 43, 37, 205, 151, 104, 234, 129, 238, 107, 149, 240, 39,
+        ];
+        let expected_fp = sha256_bytes(&expected_pk);
+        let store = PublisherTrustStore::from_json_slice(live_array_json)
+            .expect("array-form publisher.json must parse");
+        let (profile, vk) = store
+            .resolve_key(&expected_fp, "JMNI-Labs")
+            .expect("resolve live publisher");
+        assert_eq!(profile.name, "JMNI Labs");
+        assert!(!profile.development);
+        assert_eq!(vk.to_bytes(), expected_pk);
+
+        // 2. Array-form with hex string public_key and optional extra fields.
+        let hex_key = test_signing_key(0x31);
+        let hex_pk_str = hex::encode(hex_key.verifying_key().to_bytes());
+        let hex_fp = key_fingerprint(&hex_key.verifying_key());
+        let hex_array_json = format!(
+            r#"[{{
+                "name": "Hex Publisher",
+                "namespace": "hex-org",
+                "public_key": "{hex_pk_str}",
+                "official_source": "https://example.invalid/hex-org/core",
+                "key_id": "k1",
+                "development": true
+            }}]"#
+        );
+        let hex_store = PublisherTrustStore::from_json_slice(hex_array_json.as_bytes())
+            .expect("hex array publisher.json must parse");
+        let (hp, hvk) = hex_store.resolve_key(&hex_fp, "hex-org").unwrap();
+        assert_eq!(hp.name, "Hex Publisher");
+        assert!(hp.development);
+        assert_eq!(hvk.to_bytes(), hex_key.verifying_key().to_bytes());
+
+        // 3. Array-form with standard base64 (padded) and URL-safe base64 (unpadded) public_key.
+        // Precomputed known base64 encodings of [0x24, 0x9d, ..., 0x27] (live_array_json key).
+        let b64_std = "JJ1zyZrJ0MEo4UQC69VJ/nqOsrMrJc2XaOqB7muV8Cc=";
+        let b64_url_nopad = "JJ1zyZrJ0MEo4UQC69VJ_nqOsrMrJc2XaOqB7muV8Cc";
+        for (idx, enc) in [b64_std, b64_url_nopad].iter().enumerate() {
+            let j = format!(
+                r#"[{{"name": "B64 Pub", "namespace": "b64-org-{idx}", "public_key": "{enc}"}}]"#
+            );
+            let s = PublisherTrustStore::from_json_slice(j.as_bytes())
+                .expect("base64 public_key must parse");
+            let (_, vk) = s
+                .resolve_key(&expected_fp, &format!("b64-org-{idx}"))
+                .expect("resolve base64 key");
+            assert_eq!(vk.to_bytes(), expected_pk);
+        }
+
+        // 4. Legacy object-form with revocation still works and blocks revoked keys.
+        let obj_json = format!(
+            r#"{{
+                "publishers": [
+                    {{"name": "Revoked Org", "namespace": "rev-org", "public_key": "{hex_pk_str}", "development": false}}
+                ],
+                "revoked_fingerprints": ["{}"]
+            }}"#,
+            hex::encode(hex_fp)
+        );
+        let obj_store = PublisherTrustStore::from_json_slice(obj_json.as_bytes())
+            .expect("object-form publisher.json must parse");
+        let rev_err = obj_store
+            .resolve_key(&hex_fp, "rev-org")
+            .expect_err("revoked key must be rejected");
+        assert!(rev_err.to_string().contains("revoked"));
+
+        // 5. Empty object-form is valid (empty trust store).
+        assert!(PublisherTrustStore::from_json_slice(b"{}").is_ok());
+
+        // 6. Invalid schemas fail closed.
+        let invalid_cases: &[&[u8]] = &[
+            b"not json",
+            br#""just a string""#,
+            br#"42"#,
+            br#"null"#,
+            br#"{"unknown_key": []}"#,
+            br#"[{"name": "NoKey", "namespace": "ns"}]"#,
+            br#"[{"name": "BadLen", "namespace": "ns", "public_key": [1, 2, 3]}]"#,
+            br#"[{"name": "TooLong", "namespace": "ns", "public_key": [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]}]"#,
+            br#"[{"name": "OutOfRange", "namespace": "ns", "public_key": [256,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]}]"#,
+            br#"[{"name": "NegByte", "namespace": "ns", "public_key": [-1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]}]"#,
+            br#"[{"name": "BadStr", "namespace": "ns", "public_key": "not-hex-or-valid-32b-b64!"}]"#,
+            br#"[{"name": "EmptyNs", "namespace": "", "public_key": "0000000000000000000000000000000000000000000000000000000000000000"}]"#,
+            br#"{"publishers": [], "revoked_fingerprints": ["abcd"]}"#,
+            br#"{"publishers": [], "revoked_fingerprints": ["zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"]}"#,
+        ];
+        for (i, case) in invalid_cases.iter().enumerate() {
+            assert!(
+                PublisherTrustStore::from_json_slice(case).is_err(),
+                "invalid schema case {i} must fail: {}",
+                String::from_utf8_lossy(case)
+            );
+        }
+
+        // 7. Conflicting attributes for same fingerprint in array-form rejected.
+        let conflict = format!(
+            r#"[
+                {{"name": "A", "namespace": "ns-a", "public_key": "{hex_pk_str}"}},
+                {{"name": "A", "namespace": "ns-b", "public_key": "{hex_pk_str}"}}
+            ]"#
+        );
+        assert!(PublisherTrustStore::from_json_slice(conflict.as_bytes()).is_err());
+
+        // 8. Signed container round-trip verifies against live array-form publisher.json.
+        let dir = temp_dir("array_trust_verify");
+        let _cleanup = TempCleanup(dir.clone());
+        let (protected, payloads, _) = build_signed_fixture(&hex_key);
+        let named: Vec<NamedPayload<'_>> = payloads
+            .iter()
+            .map(|(rel, tname, pid, bytes)| NamedPayload {
+                payload_id: *pid,
+                directory_rel_path: rel.clone(),
+                packed_tensor_name: tname.clone(),
+                bytes: bytes.as_slice(),
+            })
+            .collect();
+        let packed = dir.join("core.safetensors");
+        write_packed_ingot(&packed, &protected, vec!["apple10-tp1".to_string()], &named).unwrap();
+        let trust_json = format!(
+            r#"[{{"name": "Test Org", "namespace": "superalloy-official", "public_key": "{hex_pk_str}", "development": false}}]"#
+        );
+        let trust_path = dir.join("publisher.json");
+        fs::write(&trust_path, trust_json).unwrap();
+        let loaded_trust = PublisherTrustStore::from_json_file(&trust_path).unwrap();
+        let verified = VerifiedCore::open(&packed, &loaded_trust)
+            .expect("array publisher.json must verify signed ingot");
+        assert!(verified.authorize("superalloy-official", true).is_ok());
     }
 }

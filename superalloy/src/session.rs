@@ -1,11 +1,13 @@
 //! Serving session lifecycle, ingot inspection, and offline re-signing helpers.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
+use std::fs;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use prost::Message;
+use superalloy_flux::{align_up, DirectFile};
 use superalloy_forge::frontend::{ChatTemplate, NativeTokenizer};
 use superalloy_forge::{
     parse_pool_address_kind, serve, EmbeddingTableRuntimeConfig, EmbeddingTableStorage,
@@ -13,11 +15,17 @@ use superalloy_forge::{
     PolicyConfig, PolicyPreset, PoolAddress, DEFAULT_MIN_CACHED_TOKENS_PER_ACTIVE,
     DEFAULT_OPS_PER_CB_SPLIT,
 };
-use superalloy_ingot::proto::{CoreBody, DeploymentBody, PublisherMetadata, RankBody};
+use superalloy_ingot::proto::{
+    CoreBody, DeploymentBody, PayloadDescriptor, PublisherMetadata, RankBody,
+};
+use superalloy_ingot::safetensors::{
+    resolve_safe_relative_path, ALIGN_TENSOR_PREFIX, TENSOR_LOCATIONS, TENSOR_MANIFEST,
+};
 use superalloy_ingot::{
     build_inspect_report_with_options, inspect_json, inspect_json_with_options,
-    sign_protected_core, write_directory_ingot, write_packed_ingot, ContainerForm, CoreClaim,
-    IngotContainer, InspectOptions, InspectReport, NamedPayload, PublisherTrustStore, VerifiedCore,
+    sign_protected_core, ContainerForm, CoreClaim, IngotContainer, InspectOptions, InspectReport,
+    PublisherTrustStore, VerifiedCore, FORMAT_METADATA_VALUE, INGOT_ALIGNMENT, MAX_HEADER_BYTES,
+    SUPPORTED_PAYLOAD_FORMAT_VERSION,
 };
 use superalloy_temper::{
     CacheGeometry as TemperCacheGeometry, DiskStoreConfig, HostStoreBuilder, OffloadIdentity,
@@ -25,7 +33,7 @@ use superalloy_temper::{
 };
 
 use crate::error::SuperalloyError;
-use crate::trust::load_signing_key;
+use crate::trust::load_signing_key_with_passphrase;
 
 /// Complete configuration for starting a `superalloy run` serving session.
 #[derive(Debug, Clone)]
@@ -146,8 +154,20 @@ pub struct ServingSession {
 impl ServingSession {
     /// Open, cryptographically verify, load zero-JIT onto Metal 4, and start the P-core worker.
     pub fn start(cfg: SessionConfig) -> Result<Self, SuperalloyError> {
-        // Validate Tier 2 embedding table runtime configuration upfront.
-        let _embedding_cfg = cfg.embedding_table_config()?;
+        // Validate Tier 2 embedding table runtime configuration upfront and fail closed
+        // on non-default overrides until wired into the Metal 4 runtime.
+        let embedding_cfg = cfg.embedding_table_config()?;
+        let default_emb = EmbeddingTableRuntimeConfig::default();
+        if embedding_cfg.storage != default_emb.storage
+            || embedding_cfg.cache_size_bytes != default_emb.cache_size_bytes
+            || embedding_cfg.resident_scales != default_emb.resident_scales
+            || embedding_cfg.worker_threads != default_emb.worker_threads
+        {
+            return Err(SuperalloyError::Config(
+                "non-default --embedding-table-* options (storage/cache-size/resident-scales/workers) are not yet wired into the Metal 4 runtime"
+                    .to_string(),
+            ));
+        }
 
         // Validate prefix-cache pool address (and probe local Unix broker socket when `unix:PATH`).
         if let Some(ref pool_addr) = cfg.prefix_cache_pool {
@@ -170,8 +190,15 @@ impl ServingSession {
                         )));
                     }
                 }
-                PoolAddress::TcpPlaintext(_) | PoolAddress::TcpTls(_) => {
-                    // Validated syntax; remote TCP/TLS pool transport is wired in M4/M5 lattice.
+                PoolAddress::TcpPlaintext(addr) => {
+                    return Err(SuperalloyError::Config(format!(
+                        "remote TCP prefix-cache pool `{addr}` is not yet implemented; only local unix:PATH pools are supported"
+                    )));
+                }
+                PoolAddress::TcpTls(addr) => {
+                    return Err(SuperalloyError::Config(format!(
+                        "remote TLS prefix-cache pool `tls:{addr}` is not yet implemented; only local unix:PATH pools are supported"
+                    )));
                 }
             }
         }
@@ -408,8 +435,10 @@ pub fn inspect_unverified_claim(path: impl AsRef<Path>) -> Result<CoreClaim, Sup
     Ok(CoreClaim::read(container.protected_core())?)
 }
 
-/// Sign or re-sign an existing ingot container using an Ed25519 private key file (PEM or hex),
-/// preserving all payloads verbatim and writing a 16 KiB-aligned signed ingot to `output_path`.
+const STREAM_COPY_CHUNK_BYTES: usize = 4 * 1024 * 1024;
+
+/// Sign or re-sign an existing ingot container using an Ed25519 private key file (legacy plaintext
+/// PEM or 64-char hex seed). Use [`sign_ingot_file_with_passphrase`] for encrypted keys.
 pub fn sign_ingot_file(
     input_path: impl AsRef<Path>,
     key_path: impl AsRef<Path>,
@@ -417,12 +446,63 @@ pub fn sign_ingot_file(
     namespace_override: Option<&str>,
     development: Option<bool>,
 ) -> Result<String, SuperalloyError> {
-    let signing_key = load_signing_key(key_path)?;
+    let (fp, _legacy) = sign_ingot_file_with_passphrase(
+        input_path,
+        key_path,
+        None,
+        output_path,
+        namespace_override,
+        development,
+    )?;
+    Ok(fp)
+}
+
+/// Sign or re-sign an existing ingot container in streaming, zero-OOM, atomic fashion:
+/// - Verifies every source payload's SHA-256 digest in 4 MiB chunks before re-signing.
+/// - Matches deployments and ranks explicitly by `SignedDeployment.index`.
+/// - Generates a fresh random 32-byte `core_id` on every re-sign.
+/// - Writes 16 KiB-aligned outputs atomically via temp file/dir + `sync_all` + `rename`.
+/// - Hard-links (or stream-copies preserving permissions) directory companion files.
+///
+/// Returns `(signer_fingerprint_hex, used_legacy_plaintext_key)`.
+pub fn sign_ingot_file_with_passphrase(
+    input_path: impl AsRef<Path>,
+    key_path: impl AsRef<Path>,
+    passphrase: Option<&str>,
+    output_path: impl AsRef<Path>,
+    namespace_override: Option<&str>,
+    development: Option<bool>,
+) -> Result<(String, bool), SuperalloyError> {
+    let (signing_key, is_legacy_key) = load_signing_key_with_passphrase(key_path, passphrase)?;
     let container = IngotContainer::open(input_path.as_ref())?;
     let protected_in = container.protected_core();
 
+    if protected_in.version != SUPPORTED_PAYLOAD_FORMAT_VERSION {
+        return Err(SuperalloyError::Ingot(
+            superalloy_ingot::IngotError::Signature(format!(
+                "unsupported ProtectedCore version {} (expected {SUPPORTED_PAYLOAD_FORMAT_VERSION})",
+                protected_in.version
+            )),
+        ));
+    }
+
     let mut core_body = CoreBody::decode(protected_in.core_body.as_slice())
         .map_err(|e| SuperalloyError::Ingot(superalloy_ingot::IngotError::ProtobufDecode(e)))?;
+    if core_body.format_version != SUPPORTED_PAYLOAD_FORMAT_VERSION {
+        return Err(SuperalloyError::Ingot(
+            superalloy_ingot::IngotError::Signature(format!(
+                "unsupported CoreBody format_version {} (expected {SUPPORTED_PAYLOAD_FORMAT_VERSION})",
+                core_body.format_version
+            )),
+        ));
+    }
+
+    // Generate a fresh random 32-byte core_id on every sign/re-sign.
+    let mut fresh_core_id = [0u8; 32];
+    getrandom::getrandom(&mut fresh_core_id)
+        .map_err(|e| SuperalloyError::SigningKey(format!("failed to generate core_id: {e}")))?;
+    core_body.core_id = fresh_core_id.to_vec();
+
     if let Some(ns) = namespace_override {
         let meta = core_body.publisher.get_or_insert(PublisherMetadata {
             namespace: ns.to_string(),
@@ -440,56 +520,556 @@ pub fn sign_ingot_file(
         }
     }
 
-    let mut deps = Vec::with_capacity(protected_in.deployments.len());
-    for (dep_idx, sd) in protected_in.deployments.iter().enumerate() {
+    // Match deployments and ranks explicitly by `sd.index` (never blind enumeration).
+    let mut seen_dep_indices: HashSet<u32> = HashSet::with_capacity(protected_in.deployments.len());
+    let mut indexed_deps: Vec<(u32, DeploymentBody, Vec<RankBody>)> =
+        Vec::with_capacity(protected_in.deployments.len());
+    let mut matched_rank_count = 0usize;
+
+    for sd in &protected_in.deployments {
+        if !seen_dep_indices.insert(sd.index) {
+            return Err(SuperalloyError::Ingot(
+                superalloy_ingot::IngotError::Signature(format!(
+                    "duplicate SignedDeployment index {} in source ingot",
+                    sd.index
+                )),
+            ));
+        }
         let dep_body = DeploymentBody::decode(sd.body.as_slice())
             .map_err(|e| SuperalloyError::Ingot(superalloy_ingot::IngotError::ProtobufDecode(e)))?;
         let mut ranks = Vec::new();
-        for sr in protected_in
-            .ranks
-            .iter()
-            .filter(|r| r.deployment == dep_idx as u32)
-        {
+        for sr in protected_in.ranks.iter().filter(|r| r.deployment == sd.index) {
             let rb = RankBody::decode(sr.body.as_slice()).map_err(|e| {
                 SuperalloyError::Ingot(superalloy_ingot::IngotError::ProtobufDecode(e))
             })?;
             ranks.push(rb);
+            matched_rank_count += 1;
         }
-        deps.push((dep_body, ranks));
+        indexed_deps.push((sd.index, dep_body, ranks));
+    }
+    if matched_rank_count != protected_in.ranks.len() {
+        return Err(SuperalloyError::Ingot(
+            superalloy_ingot::IngotError::Signature(format!(
+                "source ingot contains orphan SignedRank entries ({} matched, {} total)",
+                matched_rank_count,
+                protected_in.ranks.len()
+            )),
+        ));
+    }
+    indexed_deps.sort_by_key(|(idx, _, _)| *idx);
+    for (expected_idx, (actual_idx, _, _)) in indexed_deps.iter().enumerate() {
+        if *actual_idx as usize != expected_idx {
+            return Err(SuperalloyError::Ingot(
+                superalloy_ingot::IngotError::Signature(format!(
+                    "non-contiguous SignedDeployment index {actual_idx} (expected {expected_idx})"
+                )),
+            ));
+        }
     }
 
-    let new_protected = sign_protected_core(&signing_key, core_body, deps)?;
-
-    let mut loaded_payloads: Vec<([u8; 32], String, String, Vec<u8>)> = Vec::new();
+    // Fail closed: verify every source payload's length and streaming SHA-256 before re-signing.
+    let mut verified_pids: HashSet<[u8; 32]> = HashSet::new();
+    let mut verify_desc = |descs: &[PayloadDescriptor]| -> Result<(), SuperalloyError> {
+        for desc in descs {
+            let pid: [u8; 32] = desc.id.as_slice().try_into().map_err(|_| {
+                SuperalloyError::Ingot(superalloy_ingot::IngotError::Signature(
+                    "PayloadDescriptor.id must be 32 bytes".to_string(),
+                ))
+            })?;
+            let actual_len = container.payload_len(&pid)?;
+            if actual_len != desc.nbytes {
+                return Err(SuperalloyError::Ingot(
+                    superalloy_ingot::IngotError::Signature(format!(
+                        "source payload {} length mismatch: container has {actual_len}, descriptor expects {}",
+                        hex::encode(pid),
+                        desc.nbytes
+                    )),
+                ));
+            }
+            if verified_pids.insert(pid) {
+                let actual_hash = container.hash_payload(&pid)?;
+                if actual_hash != pid {
+                    return Err(SuperalloyError::Ingot(
+                        superalloy_ingot::IngotError::Signature(format!(
+                            "source payload {} SHA-256 mismatch (corrupted or tampered source)",
+                            hex::encode(pid)
+                        )),
+                    ));
+                }
+            }
+        }
+        Ok(())
+    };
+    verify_desc(&core_body.payloads)?;
+    for (_, dep, ranks) in &indexed_deps {
+        verify_desc(&dep.payloads)?;
+        for rb in ranks {
+            verify_desc(&rb.payloads)?;
+        }
+    }
+    // Also verify any payloads listed in location_set even if not referenced in a body descriptor.
     for loc in &container.location_set().locations {
         let pid: [u8; 32] = loc.payload_id.as_slice().try_into().map_err(|_| {
             SuperalloyError::Ingot(superalloy_ingot::IngotError::Safetensors(
-                "invalid payload_id length".to_string(),
+                "invalid payload_id length in location_set".to_string(),
             ))
         })?;
-        let bytes = container.read_payload(&pid)?;
-        loaded_payloads.push((pid, loc.file.clone(), loc.tensor.clone(), bytes));
-    }
-
-    let named: Vec<NamedPayload<'_>> = loaded_payloads
-        .iter()
-        .map(|(pid, rel, tname, bytes)| NamedPayload {
-            payload_id: *pid,
-            directory_rel_path: rel.clone(),
-            packed_tensor_name: tname.clone(),
-            bytes: bytes.as_slice(),
-        })
-        .collect();
-
-    let avail = container.location_set().available_deployments.clone();
-    match container.form() {
-        ContainerForm::Packed => write_packed_ingot(output_path, &new_protected, avail, &named)?,
-        ContainerForm::Directory => {
-            write_directory_ingot(output_path, &new_protected, avail, &named)?
+        if verified_pids.insert(pid) {
+            let actual_hash = container.hash_payload(&pid)?;
+            if actual_hash != pid {
+                return Err(SuperalloyError::Ingot(
+                    superalloy_ingot::IngotError::Signature(format!(
+                        "source payload {} SHA-256 mismatch (corrupted or tampered source)",
+                        hex::encode(pid)
+                    )),
+                ));
+            }
         }
     }
 
-    Ok(hex::encode(superalloy_ingot::key_fingerprint(
-        &signing_key.verifying_key(),
-    )))
+    let deps: Vec<(DeploymentBody, Vec<RankBody>)> = indexed_deps
+        .into_iter()
+        .map(|(_, dep, ranks)| (dep, ranks))
+        .collect();
+    let new_protected = sign_protected_core(&signing_key, core_body, deps)?;
+    let new_manifest_bytes = new_protected.encode_to_vec();
+    let loc_bytes = container.location_set().encode_to_vec();
+
+    match container.form() {
+        ContainerForm::Packed => {
+            stream_rewrite_primary_atomic(
+                container.primary().path(),
+                container.primary().header(),
+                output_path.as_ref(),
+                "packed",
+                &new_manifest_bytes,
+                &loc_bytes,
+            )?;
+        }
+        ContainerForm::Directory => {
+            let src_dir = fs::canonicalize(container.root_dir())?;
+            let out_ref = output_path.as_ref();
+            let dst_dir_path = if out_ref.file_name().and_then(|n| n.to_str()) == Some("model.safetensors") {
+                out_ref.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."))
+            } else {
+                out_ref
+            };
+            let in_place = fs::canonicalize(dst_dir_path)
+                .map(|c| c == src_dir)
+                .unwrap_or(false);
+
+            if in_place {
+                let target_primary = dst_dir_path.join("model.safetensors");
+                stream_rewrite_primary_atomic(
+                    container.primary().path(),
+                    container.primary().header(),
+                    &target_primary,
+                    "directory",
+                    &new_manifest_bytes,
+                    &loc_bytes,
+                )?;
+            } else {
+                stream_write_directory_atomic(
+                    &src_dir,
+                    container.primary().path(),
+                    container.primary().header(),
+                    container.location_set(),
+                    dst_dir_path,
+                    &new_manifest_bytes,
+                    &loc_bytes,
+                )?;
+            }
+        }
+    }
+
+    Ok((
+        hex::encode(superalloy_ingot::key_fingerprint(
+            &signing_key.verifying_key(),
+        )),
+        is_legacy_key,
+    ))
+}
+
+fn random_suffix() -> Result<String, SuperalloyError> {
+    let mut b = [0u8; 8];
+    getrandom::getrandom(&mut b)
+        .map_err(|e| SuperalloyError::SigningKey(format!("CSPRNG failed: {e}")))?;
+    Ok(format!("{}.{}", std::process::id(), hex::encode(b)))
+}
+
+struct TempFileCleanup(Option<PathBuf>);
+impl Drop for TempFileCleanup {
+    fn drop(&mut self) {
+        if let Some(p) = self.0.take() {
+            let _ = fs::remove_file(p);
+        }
+    }
+}
+
+struct TempDirCleanup(Option<PathBuf>);
+impl Drop for TempDirCleanup {
+    fn drop(&mut self) {
+        if let Some(p) = self.0.take() {
+            let _ = fs::remove_dir_all(p);
+        }
+    }
+}
+
+fn insert_tensor_meta_json(
+    map: &mut serde_json::Map<String, serde_json::Value>,
+    name: &str,
+    begin: u64,
+    end: u64,
+) {
+    let mut entry = serde_json::Map::new();
+    entry.insert("dtype".to_string(), serde_json::Value::String("U8".to_string()));
+    entry.insert(
+        "shape".to_string(),
+        serde_json::Value::Array(vec![serde_json::Value::from(end - begin)]),
+    );
+    entry.insert(
+        "data_offsets".to_string(),
+        serde_json::Value::Array(vec![
+            serde_json::Value::from(begin),
+            serde_json::Value::from(end),
+        ]),
+    );
+    map.insert(name.to_string(), serde_json::Value::Object(entry));
+}
+
+#[inline]
+const fn align_up_u64(n: u64, align: u64) -> u64 {
+    (n + (align - 1)) & !(align - 1)
+}
+
+fn stream_copy_file_range(
+    src: &DirectFile,
+    mut src_off: u64,
+    dst: &DirectFile,
+    mut dst_off: u64,
+    mut remaining: u64,
+    buf: &mut [u8],
+) -> Result<u64, SuperalloyError> {
+    while remaining > 0 {
+        let take = (remaining as usize).min(buf.len());
+        src.pread_exact(src_off, &mut buf[..take])?;
+        dst.pwrite_exact(dst_off, &buf[..take])?;
+        src_off += take as u64;
+        dst_off += take as u64;
+        remaining -= take as u64;
+    }
+    Ok(dst_off)
+}
+
+fn write_zero_padding(
+    dst: &DirectFile,
+    mut dst_off: u64,
+    mut pad_len: usize,
+) -> Result<u64, SuperalloyError> {
+    let zero_block = [0u8; INGOT_ALIGNMENT];
+    while pad_len > 0 {
+        let chunk = pad_len.min(zero_block.len());
+        dst.pwrite_exact(dst_off, &zero_block[..chunk])?;
+        dst_off += chunk as u64;
+        pad_len -= chunk;
+    }
+    Ok(dst_off)
+}
+
+/// Stream-rewrite a 16 KiB-aligned primary `.safetensors` file (packed or `model.safetensors`),
+/// replacing `ingot.manifest` and `ingot.locations` and copying every other non-`align.*` tensor
+/// verbatim in 4 MiB `F_NOCACHE` chunks into a same-directory temp file, then `sync_all` + atomic `rename`.
+fn stream_rewrite_primary_atomic(
+    src_path: &Path,
+    src_header: &superalloy_ingot::SafetensorsHeader,
+    dst_path: &Path,
+    form_label: &str,
+    manifest_bytes: &[u8],
+    locations_bytes: &[u8],
+) -> Result<(), SuperalloyError> {
+    let parent = dst_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
+    let fname = dst_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("model.safetensors");
+    let tmp_path = parent.join(format!(".{fname}.sign-tmp.{}", random_suffix()?));
+    let mut cleanup = TempFileCleanup(Some(tmp_path.clone()));
+
+    enum StreamSeg<'a> {
+        Mem(&'a [u8]),
+        Copy { src_off: u64, len: u64 },
+        Pad(usize),
+    }
+
+    let mut meta_obj = serde_json::Map::new();
+    for (k, v) in &src_header.metadata {
+        meta_obj.insert(k.clone(), serde_json::Value::String(v.clone()));
+    }
+    meta_obj.insert(
+        "format".to_string(),
+        serde_json::Value::String(FORMAT_METADATA_VALUE.to_string()),
+    );
+    meta_obj.insert(
+        "form".to_string(),
+        serde_json::Value::String(form_label.to_string()),
+    );
+
+    let mut header_map = serde_json::Map::new();
+    header_map.insert("__metadata__".to_string(), serde_json::Value::Object(meta_obj));
+
+    let mut segments: Vec<StreamSeg<'_>> = Vec::new();
+    let mut cursor: u64 = 0;
+    let mut pad_idx: usize = 0;
+
+    // 1. Place new manifest & locations tensors first.
+    for (name, bytes) in [
+        (TENSOR_MANIFEST, manifest_bytes),
+        (TENSOR_LOCATIONS, locations_bytes),
+    ] {
+        let aligned = align_up_u64(cursor, INGOT_ALIGNMENT as u64);
+        if aligned > cursor {
+            let pad_len = (aligned - cursor) as usize;
+            insert_tensor_meta_json(
+                &mut header_map,
+                &format!("{ALIGN_TENSOR_PREFIX}{pad_idx}"),
+                cursor,
+                aligned,
+            );
+            pad_idx += 1;
+            segments.push(StreamSeg::Pad(pad_len));
+            cursor = aligned;
+        }
+        let end = cursor + bytes.len() as u64;
+        insert_tensor_meta_json(&mut header_map, name, cursor, end);
+        segments.push(StreamSeg::Mem(bytes));
+        cursor = end;
+    }
+
+    // 2. Preserve every non-manifest, non-location, non-align tensor in original offset order.
+    let mut preserved: Vec<(&str, u64, u64)> = src_header
+        .tensors
+        .values()
+        .filter(|e| {
+            e.name != TENSOR_MANIFEST
+                && e.name != TENSOR_LOCATIONS
+                && !e.name.starts_with(ALIGN_TENSOR_PREFIX)
+        })
+        .map(|e| (e.name.as_str(), src_header.data_start + e.offset, e.len))
+        .collect();
+    preserved.sort_unstable_by_key(|(_, off, _)| *off);
+
+    for (name, abs_src_off, len) in preserved {
+        let aligned = align_up_u64(cursor, INGOT_ALIGNMENT as u64);
+        if aligned > cursor {
+            let pad_len = (aligned - cursor) as usize;
+            insert_tensor_meta_json(
+                &mut header_map,
+                &format!("{ALIGN_TENSOR_PREFIX}{pad_idx}"),
+                cursor,
+                aligned,
+            );
+            pad_idx += 1;
+            segments.push(StreamSeg::Pad(pad_len));
+            cursor = aligned;
+        }
+        let end = cursor.checked_add(len).ok_or_else(|| {
+            SuperalloyError::Ingot(superalloy_ingot::IngotError::Safetensors(
+                "payload offset overflow".to_string(),
+            ))
+        })?;
+        insert_tensor_meta_json(&mut header_map, name, cursor, end);
+        segments.push(StreamSeg::Copy {
+            src_off: abs_src_off,
+            len,
+        });
+        cursor = end;
+    }
+
+    // 3. Pad trailing extent to 16 KiB boundary.
+    let final_aligned = align_up_u64(cursor.max(1), INGOT_ALIGNMENT as u64);
+    if final_aligned > cursor {
+        let pad_len = (final_aligned - cursor) as usize;
+        insert_tensor_meta_json(
+            &mut header_map,
+            &format!("{ALIGN_TENSOR_PREFIX}{pad_idx}"),
+            cursor,
+            final_aligned,
+        );
+        segments.push(StreamSeg::Pad(pad_len));
+    }
+
+    let mut header_bytes = serde_json::to_vec(&serde_json::Value::Object(header_map))?;
+    let total_header_span = align_up(8 + header_bytes.len(), INGOT_ALIGNMENT);
+    let padded_header_len = total_header_span - 8;
+    if padded_header_len > MAX_HEADER_BYTES {
+        return Err(SuperalloyError::Ingot(
+            superalloy_ingot::IngotError::Safetensors(format!(
+                "safetensors header length {padded_header_len} exceeds 128 MiB cap ({MAX_HEADER_BYTES})"
+            )),
+        ));
+    }
+    header_bytes.resize(padded_header_len, b' ');
+
+    let src_df = DirectFile::open_readonly(src_path)?;
+    let dst_df = DirectFile::create_readwrite(&tmp_path)?;
+    let mut write_off = 0u64;
+    let header_len_le = (padded_header_len as u64).to_le_bytes();
+    dst_df.pwrite_exact(write_off, &header_len_le)?;
+    write_off += header_len_le.len() as u64;
+    dst_df.pwrite_exact(write_off, &header_bytes)?;
+    write_off += header_bytes.len() as u64;
+
+    let mut copy_buf = vec![0u8; STREAM_COPY_CHUNK_BYTES];
+    for seg in segments {
+        match seg {
+            StreamSeg::Mem(bytes) => {
+                if !bytes.is_empty() {
+                    dst_df.pwrite_exact(write_off, bytes)?;
+                    write_off += bytes.len() as u64;
+                }
+            }
+            StreamSeg::Copy { src_off, len } => {
+                write_off = stream_copy_file_range(&src_df, src_off, &dst_df, write_off, len, &mut copy_buf)?;
+            }
+            StreamSeg::Pad(pad_len) => {
+                write_off = write_zero_padding(&dst_df, write_off, pad_len)?;
+            }
+        }
+    }
+    dst_df.as_file().sync_all()?;
+    drop(dst_df);
+    drop(src_df);
+
+    fs::rename(&tmp_path, dst_path)?;
+    cleanup.0 = None;
+    Ok(())
+}
+
+fn hard_link_or_stream_copy(src: &Path, dst: &Path) -> Result<(), SuperalloyError> {
+    if let Some(parent) = dst.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    if fs::hard_link(src, dst).is_ok() {
+        return Ok(());
+    }
+    let src_meta = fs::metadata(src)?;
+    let src_df = DirectFile::open_readonly(src)?;
+    let dst_df = DirectFile::create_readwrite(dst)?;
+    let mut buf = vec![0u8; STREAM_COPY_CHUNK_BYTES];
+    let _ = stream_copy_file_range(&src_df, 0, &dst_df, 0, src_meta.len(), &mut buf)?;
+    dst_df.as_file().sync_all()?;
+    drop(dst_df);
+    fs::set_permissions(dst, src_meta.permissions())?;
+    Ok(())
+}
+
+fn copy_extra_dir_files(
+    src_root: &Path,
+    cur_src: &Path,
+    dst_root: &Path,
+    already_placed: &mut HashSet<PathBuf>,
+) -> Result<(), SuperalloyError> {
+    for entry in fs::read_dir(cur_src)? {
+        let entry = entry?;
+        let src_path = entry.path();
+        let file_type = entry.file_type()?;
+        if file_type.is_symlink() {
+            continue;
+        }
+        if file_type.is_dir() {
+            copy_extra_dir_files(src_root, &src_path, dst_root, already_placed)?;
+            continue;
+        }
+        if !file_type.is_file() {
+            continue;
+        }
+        let rel = src_path.strip_prefix(src_root).map_err(|_| {
+            SuperalloyError::Ingot(superalloy_ingot::IngotError::PathSecurity {
+                path: src_path.clone(),
+                detail: "failed to strip source directory prefix".to_string(),
+            })
+        })?;
+        if rel == Path::new("model.safetensors") || already_placed.contains(rel) {
+            continue;
+        }
+        let dst_path = dst_root.join(rel);
+        hard_link_or_stream_copy(&src_path, &dst_path)?;
+        already_placed.insert(rel.to_path_buf());
+    }
+    Ok(())
+}
+
+fn stream_write_directory_atomic(
+    src_dir: &Path,
+    src_primary: &Path,
+    src_header: &superalloy_ingot::SafetensorsHeader,
+    location_set: &superalloy_ingot::proto::LocationSet,
+    dst_dir: &Path,
+    manifest_bytes: &[u8],
+    locations_bytes: &[u8],
+) -> Result<(), SuperalloyError> {
+    let parent = dst_dir
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
+    let dname = dst_dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("ingot");
+    let suffix = random_suffix()?;
+    let staging = parent.join(format!(".{dname}.sign-tmp.{suffix}"));
+    fs::create_dir_all(&staging)?;
+    let mut cleanup = TempDirCleanup(Some(staging.clone()));
+
+    let mut placed: HashSet<PathBuf> = HashSet::new();
+    for loc in &location_set.locations {
+        if loc.file.is_empty() {
+            continue;
+        }
+        let src_comp = resolve_safe_relative_path(src_dir, &loc.file)?;
+        let dst_comp = resolve_safe_relative_path(&staging, &loc.file)?;
+        let rel = dst_comp
+            .strip_prefix(&staging)
+            .unwrap_or(Path::new(&loc.file))
+            .to_path_buf();
+        if placed.insert(rel) {
+            hard_link_or_stream_copy(&src_comp, &dst_comp)?;
+        }
+    }
+
+    // Preserve any additional companion files (including executable companions) from source dir.
+    copy_extra_dir_files(src_dir, src_dir, &staging, &mut placed)?;
+
+    // Write re-signed model.safetensors inside staging directory.
+    let staged_primary = staging.join("model.safetensors");
+    stream_rewrite_primary_atomic(
+        src_primary,
+        src_header,
+        &staged_primary,
+        "directory",
+        manifest_bytes,
+        locations_bytes,
+    )?;
+
+    // Atomic directory swap (with rollback backup if dst_dir already exists).
+    if dst_dir.exists() {
+        let backup = parent.join(format!(".{dname}.sign-bak.{suffix}"));
+        fs::rename(dst_dir, &backup)?;
+        if let Err(e) = fs::rename(&staging, dst_dir) {
+            let _ = fs::rename(&backup, dst_dir);
+            return Err(e.into());
+        }
+        cleanup.0 = None;
+        let _ = fs::remove_dir_all(&backup);
+    } else {
+        fs::rename(&staging, dst_dir)?;
+        cleanup.0 = None;
+    }
+
+    Ok(())
 }
