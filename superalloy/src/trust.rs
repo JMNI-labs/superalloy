@@ -1,14 +1,37 @@
-//! Offline `publisher.json` trust store management and Ed25519 PEM/hex key parsing.
+//! Offline `publisher.json` trust store management, passphrase-encrypted Ed25519
+//! private key PEM storage (`scrypt` + `AES-256-GCM`), and key parsing.
 
-use std::fs::{self, File};
-use std::io::Write;
+use std::fs::{self, File, OpenOptions};
+use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 
+use aes_gcm::aead::{Aead, KeyInit, Payload};
+use aes_gcm::{Aes256Gcm, Nonce};
 use base64::Engine;
 use ed25519_dalek::{SigningKey, VerifyingKey};
-use superalloy_ingot::{PublisherProfile, PublisherTrustFile, PublisherTrustStore};
+use superalloy_ingot::{parse_trust_file, PublisherProfile, PublisherTrustFile, PublisherTrustStore};
+use zeroize::Zeroizing;
 
 use crate::error::SuperalloyError;
+
+/// Minimum UTF-8 byte length required for key encryption passphrases.
+pub const MIN_PASSPHRASE_BYTES: usize = 16;
+
+/// Default `scrypt` work factor (`N = 2^15 = 32768`, `r = 8`, `p = 1`).
+pub const DEFAULT_SCRYPT_LOG_N: u8 = 15;
+pub const DEFAULT_SCRYPT_R: u32 = 8;
+pub const DEFAULT_SCRYPT_P: u32 = 1;
+
+const ENC_MAGIC: &[u8; 12] = b"SA-ENCKEY-V1";
+const ENC_HEADER_LEN: usize = 12 + 1 + 4 + 4 + 32 + 12; // 65 bytes
+const MIN_SCRYPT_LOG_N: u8 = 10;
+const MAX_SCRYPT_LOG_N: u8 = 20;
+const MAX_SCRYPT_R: u32 = 32;
+const MAX_SCRYPT_P: u32 = 16;
+
+const PKCS8_ED25519_PREFIX: [u8; 16] = [
+    0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04, 0x20,
+];
 
 /// Default trust store location (`$HOME/.superalloy/publisher.json`).
 pub fn default_trust_path() -> PathBuf {
@@ -29,7 +52,98 @@ fn default_state_root() -> PathBuf {
     }
 }
 
-/// Manages a `publisher.json` trust store file on disk.
+/// Create `dir` (and missing ancestors) with POSIX `0700` permissions when it does not exist.
+/// If `dir` already exists and is the default `~/.superalloy` state root, tighten it to `0700`.
+pub fn ensure_private_dir(dir: &Path) -> Result<(), SuperalloyError> {
+    if dir.as_os_str().is_empty() {
+        return Ok(());
+    }
+    let existed = dir.exists();
+    if !existed {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            let mut builder = fs::DirBuilder::new();
+            builder.recursive(true).mode(0o700);
+            builder.create(dir)?;
+        }
+        #[cfg(not(unix))]
+        {
+            fs::create_dir_all(dir)?;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+        }
+    } else if dir == default_state_root() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+        }
+    }
+    Ok(())
+}
+
+/// Enforce POSIX `0600` permissions on a sensitive file (private key or `publisher.json`).
+pub fn set_private_file_perms(path: &Path) -> Result<(), SuperalloyError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+    }
+    let _ = path;
+    Ok(())
+}
+
+fn open_private_temp_file(path: &Path) -> Result<File, SuperalloyError> {
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    Ok(opts.open(path)?)
+}
+
+fn atomic_write_private_file(path: &Path, data: &[u8]) -> Result<(), SuperalloyError> {
+    if let Some(parent) = path.parent() {
+        ensure_private_dir(parent)?;
+    }
+    let parent_dir = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let fname = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("file");
+    let mut nonce = [0u8; 8];
+    getrandom::getrandom(&mut nonce)
+        .map_err(|e| SuperalloyError::SigningKey(format!("CSPRNG failed: {e}")))?;
+    let tmp = parent_dir.join(format!(
+        ".{fname}.tmp.{}.{}",
+        std::process::id(),
+        hex::encode(nonce)
+    ));
+    let write_res = (|| -> Result<(), SuperalloyError> {
+        let mut f = open_private_temp_file(&tmp)?;
+        f.write_all(data)?;
+        f.sync_all()?;
+        drop(f);
+        set_private_file_perms(&tmp)?;
+        fs::rename(&tmp, path)?;
+        Ok(())
+    })();
+    if write_res.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    write_res
+}
+
+/// Manages a `publisher.json` trust store file on disk (supports both array and object forms).
 #[derive(Debug, Clone)]
 pub struct TrustManager {
     path: PathBuf,
@@ -49,30 +163,20 @@ impl TrustManager {
             return Ok(PublisherTrustFile::default());
         }
         let bytes = fs::read(&self.path)?;
-        Ok(serde_json::from_slice(&bytes)?)
+        Ok(parse_trust_file(&bytes)?)
     }
 
     pub fn save_file(&self, file: &PublisherTrustFile) -> Result<(), SuperalloyError> {
-        if let Some(parent) = self.path.parent() {
-            if !parent.as_os_str().is_empty() {
-                fs::create_dir_all(parent)?;
-            }
-        }
         let json_bytes = serde_json::to_vec_pretty(file)?;
-        let tmp = self.path.with_extension(format!("json.tmp.{}", std::process::id()));
-        {
-            let mut f = File::create(&tmp)?;
-            f.write_all(&json_bytes)?;
-            f.sync_data()?;
-        }
-        fs::rename(&tmp, &self.path)?;
-        Ok(())
+        atomic_write_private_file(&self.path, &json_bytes)
     }
 
     pub fn load_store(&self) -> Result<PublisherTrustStore, SuperalloyError> {
-        let doc = self.load_file()?;
-        let raw = serde_json::to_vec(&doc)?;
-        Ok(PublisherTrustStore::from_json_slice(&raw)?)
+        if !self.path.is_file() {
+            return Ok(PublisherTrustStore::new());
+        }
+        let bytes = fs::read(&self.path)?;
+        Ok(PublisherTrustStore::from_json_slice(&bytes)?)
     }
 
     pub fn list_publishers(&self) -> Result<PublisherTrustFile, SuperalloyError> {
@@ -121,25 +225,376 @@ impl TrustManager {
     }
 }
 
-/// Parse an Ed25519 private signing key from either:
-/// - PKCS#8 PEM (`-----BEGIN PRIVATE KEY-----` with standard 48-byte Ed25519 DER encoding), or
-/// - 64-character hex string (raw 32-byte Ed25519 secret seed).
-pub fn load_signing_key(path: impl AsRef<Path>) -> Result<SigningKey, SuperalloyError> {
+/// Validate that a key encryption passphrase meets the minimum UTF-8 byte requirement.
+pub fn validate_passphrase(passphrase: &str) -> Result<(), SuperalloyError> {
+    if passphrase.len() < MIN_PASSPHRASE_BYTES {
+        return Err(SuperalloyError::SigningKey(format!(
+            "passphrase must be at least {MIN_PASSPHRASE_BYTES} UTF-8 bytes (got {})",
+            passphrase.len()
+        )));
+    }
+    Ok(())
+}
+
+/// Generate a fresh Ed25519 signing key from the OS CSPRNG.
+pub fn generate_signing_key() -> Result<SigningKey, SuperalloyError> {
+    let mut seed = Zeroizing::new([0u8; 32]);
+    getrandom::getrandom(seed.as_mut())
+        .map_err(|e| SuperalloyError::SigningKey(format!("OS CSPRNG failed: {e}")))?;
+    Ok(SigningKey::from_bytes(&seed))
+}
+
+/// Returns `true` if `input` contains an encrypted private key PEM envelope.
+pub fn is_encrypted_signing_key_pem(input: &str) -> bool {
+    input.contains("BEGIN ENCRYPTED PRIVATE KEY")
+}
+
+/// Returns `true` if the file at `path` contains an encrypted private key PEM envelope.
+pub fn is_encrypted_signing_key_file(path: impl AsRef<Path>) -> Result<bool, SuperalloyError> {
     let raw = fs::read_to_string(path.as_ref())?;
-    parse_signing_key_str(&raw)
+    Ok(is_encrypted_signing_key_pem(&raw))
+}
+
+/// Encode an Ed25519 [`SigningKey`] into a passphrase-encrypted PEM envelope
+/// (`-----BEGIN ENCRYPTED PRIVATE KEY-----`) using `scrypt` (`N=2^15, r=8, p=1`) + `AES-256-GCM`
+/// with header parameters authenticated as AAD.
+pub fn encode_encrypted_signing_key_pem(
+    key: &SigningKey,
+    passphrase: &str,
+) -> Result<String, SuperalloyError> {
+    encode_encrypted_signing_key_pem_with_params(
+        key,
+        passphrase,
+        DEFAULT_SCRYPT_LOG_N,
+        DEFAULT_SCRYPT_R,
+        DEFAULT_SCRYPT_P,
+    )
+}
+
+/// Encode an Ed25519 [`SigningKey`] with explicit validated `scrypt` parameters.
+pub fn encode_encrypted_signing_key_pem_with_params(
+    key: &SigningKey,
+    passphrase: &str,
+    log_n: u8,
+    r: u32,
+    p: u32,
+) -> Result<String, SuperalloyError> {
+    validate_passphrase(passphrase)?;
+    if !(MIN_SCRYPT_LOG_N..=MAX_SCRYPT_LOG_N).contains(&log_n)
+        || !(1..=MAX_SCRYPT_R).contains(&r)
+        || !(1..=MAX_SCRYPT_P).contains(&p)
+    {
+        return Err(SuperalloyError::SigningKey(format!(
+            "invalid scrypt parameters (log_n={log_n}, r={r}, p={p})"
+        )));
+    }
+    let params = scrypt::Params::new(log_n, r, p, 32)
+        .map_err(|e| SuperalloyError::SigningKey(format!("invalid scrypt params: {e}")))?;
+
+    let mut salt = [0u8; 32];
+    let mut nonce_bytes = [0u8; 12];
+    getrandom::getrandom(&mut salt)
+        .map_err(|e| SuperalloyError::SigningKey(format!("OS CSPRNG failed: {e}")))?;
+    getrandom::getrandom(&mut nonce_bytes)
+        .map_err(|e| SuperalloyError::SigningKey(format!("OS CSPRNG failed: {e}")))?;
+
+    let mut derived = Zeroizing::new([0u8; 32]);
+    scrypt::scrypt(passphrase.as_bytes(), &salt, &params, derived.as_mut())
+        .map_err(|e| SuperalloyError::SigningKey(format!("scrypt key derivation failed: {e}")))?;
+
+    let mut header = [0u8; ENC_HEADER_LEN];
+    header[0..12].copy_from_slice(ENC_MAGIC);
+    header[12] = log_n;
+    header[13..17].copy_from_slice(&r.to_le_bytes());
+    header[17..21].copy_from_slice(&p.to_le_bytes());
+    header[21..53].copy_from_slice(&salt);
+    header[53..65].copy_from_slice(&nonce_bytes);
+
+    let mut pkcs8_der = Zeroizing::new(Vec::with_capacity(48));
+    pkcs8_der.extend_from_slice(&PKCS8_ED25519_PREFIX);
+    pkcs8_der.extend_from_slice(key.as_bytes());
+
+    let cipher = Aes256Gcm::new_from_slice(derived.as_ref())
+        .map_err(|e| SuperalloyError::SigningKey(format!("AES-256-GCM init failed: {e}")))?;
+    let ciphertext = cipher
+        .encrypt(
+            Nonce::from_slice(&nonce_bytes),
+            Payload {
+                msg: pkcs8_der.as_slice(),
+                aad: &header,
+            },
+        )
+        .map_err(|e| SuperalloyError::SigningKey(format!("key encryption failed: {e}")))?;
+
+    let mut envelope = Vec::with_capacity(ENC_HEADER_LEN + ciphertext.len());
+    envelope.extend_from_slice(&header);
+    envelope.extend_from_slice(&ciphertext);
+
+    let b64 = base64::engine::general_purpose::STANDARD.encode(&envelope);
+    let mut pem = String::from("-----BEGIN ENCRYPTED PRIVATE KEY-----\n");
+    for chunk in b64.as_bytes().chunks(64) {
+        pem.push_str(std::str::from_utf8(chunk).expect("base64 is valid ASCII"));
+        pem.push('\n');
+    }
+    pem.push_str("-----END ENCRYPTED PRIVATE KEY-----\n");
+    Ok(pem)
+}
+
+/// Parse and decrypt a passphrase-encrypted Ed25519 PEM envelope.
+pub fn parse_encrypted_signing_key_pem(
+    input: &str,
+    passphrase: &str,
+) -> Result<SigningKey, SuperalloyError> {
+    if passphrase.is_empty() {
+        return Err(SuperalloyError::SigningKey(
+            "passphrase is required to decrypt encrypted private key".to_string(),
+        ));
+    }
+    let trimmed = input.trim();
+    if !trimmed.contains("BEGIN ENCRYPTED PRIVATE KEY")
+        || !trimmed.contains("END ENCRYPTED PRIVATE KEY")
+    {
+        return Err(SuperalloyError::SigningKey(
+            "malformed encrypted private key PEM markers".to_string(),
+        ));
+    }
+    let b64: String = trimmed
+        .lines()
+        .filter(|l| !l.trim().starts_with("-----"))
+        .map(str::trim)
+        .collect();
+    let envelope = base64::engine::general_purpose::STANDARD
+        .decode(&b64)
+        .map_err(|e| SuperalloyError::SigningKey(format!("invalid encrypted PEM base64: {e}")))?;
+    if envelope.len() < ENC_HEADER_LEN + 48 + 16 {
+        return Err(SuperalloyError::SigningKey(format!(
+            "encrypted private key envelope too short ({} bytes)",
+            envelope.len()
+        )));
+    }
+    let header = &envelope[..ENC_HEADER_LEN];
+    if &header[0..12] != ENC_MAGIC {
+        return Err(SuperalloyError::SigningKey(
+            "unsupported encrypted private key envelope format".to_string(),
+        ));
+    }
+    let log_n = header[12];
+    let r = u32::from_le_bytes(header[13..17].try_into().unwrap());
+    let p = u32::from_le_bytes(header[17..21].try_into().unwrap());
+    if !(MIN_SCRYPT_LOG_N..=MAX_SCRYPT_LOG_N).contains(&log_n)
+        || !(1..=MAX_SCRYPT_R).contains(&r)
+        || !(1..=MAX_SCRYPT_P).contains(&p)
+    {
+        return Err(SuperalloyError::SigningKey(format!(
+            "encrypted key scrypt parameters out of safe bounds (log_n={log_n}, r={r}, p={p})"
+        )));
+    }
+    let salt = &header[21..53];
+    let nonce_bytes = &header[53..65];
+    let ciphertext = &envelope[ENC_HEADER_LEN..];
+
+    let params = scrypt::Params::new(log_n, r, p, 32)
+        .map_err(|e| SuperalloyError::SigningKey(format!("invalid scrypt params: {e}")))?;
+    let mut derived = Zeroizing::new([0u8; 32]);
+    scrypt::scrypt(passphrase.as_bytes(), salt, &params, derived.as_mut())
+        .map_err(|e| SuperalloyError::SigningKey(format!("scrypt key derivation failed: {e}")))?;
+
+    let cipher = Aes256Gcm::new_from_slice(derived.as_ref())
+        .map_err(|e| SuperalloyError::SigningKey(format!("AES-256-GCM init failed: {e}")))?;
+    let plaintext = Zeroizing::new(
+        cipher
+            .decrypt(
+                Nonce::from_slice(nonce_bytes),
+                Payload {
+                    msg: ciphertext,
+                    aad: header,
+                },
+            )
+            .map_err(|_| {
+                SuperalloyError::SigningKey(
+                    "failed to decrypt signing key (wrong passphrase or tampered key file)"
+                        .to_string(),
+                )
+            })?,
+    );
+    if plaintext.len() != 48 || plaintext[..16] != PKCS8_ED25519_PREFIX {
+        return Err(SuperalloyError::SigningKey(
+            "decrypted payload is not a valid RFC 8410 Ed25519 PKCS#8 key".to_string(),
+        ));
+    }
+    let mut seed = Zeroizing::new([0u8; 32]);
+    seed.copy_from_slice(&plaintext[16..48]);
+    Ok(SigningKey::from_bytes(&seed))
+}
+
+/// Atomically save an Ed25519 signing key as a passphrase-encrypted PEM file with
+/// `0700` on newly created parent directories and `0600` on the key file.
+pub fn save_encrypted_signing_key_file(
+    path: impl AsRef<Path>,
+    key: &SigningKey,
+    passphrase: &str,
+) -> Result<(), SuperalloyError> {
+    let pem = Zeroizing::new(encode_encrypted_signing_key_pem(key, passphrase)?);
+    atomic_write_private_file(path.as_ref(), pem.as_bytes())
+}
+
+/// Read a passphrase from a file, stripping only a single trailing `\n` or `\r\n`.
+pub fn read_passphrase_from_file(path: impl AsRef<Path>) -> Result<Zeroizing<String>, SuperalloyError> {
+    let mut raw = Zeroizing::new(fs::read_to_string(path.as_ref())?);
+    if raw.ends_with('\n') {
+        raw.pop();
+        if raw.ends_with('\r') {
+            raw.pop();
+        }
+    }
+    Ok(raw)
+}
+
+/// Read a passphrase from stdin without echoing when attached to a POSIX TTY,
+/// or read a single line from piped stdin for non-interactive automation.
+pub fn read_passphrase_interactive(prompt: &str) -> Result<Zeroizing<String>, SuperalloyError> {
+    use std::io::IsTerminal;
+
+    let stdin = std::io::stdin();
+    let is_tty = stdin.is_terminal();
+    if is_tty {
+        eprint!("{prompt}");
+        let _ = std::io::stderr().flush();
+    }
+
+    #[cfg(unix)]
+    struct EchoGuard {
+        fd: libc::c_int,
+        orig: libc::termios,
+        active: bool,
+    }
+    #[cfg(unix)]
+    impl Drop for EchoGuard {
+        fn drop(&mut self) {
+            if self.active {
+                // SAFETY: fd is stdin and orig was populated by tcgetattr.
+                unsafe {
+                    let _ = libc::tcsetattr(self.fd, libc::TCSANOW, &self.orig);
+                }
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    let _guard = if is_tty {
+        use std::os::fd::AsRawFd;
+        let fd = stdin.as_raw_fd();
+        let mut term: libc::termios = unsafe { std::mem::zeroed() };
+        if unsafe { libc::tcgetattr(fd, &mut term) } != 0 {
+            return Err(SuperalloyError::SigningKey(
+                "failed to query terminal attributes for passphrase prompt".to_string(),
+            ));
+        }
+        let orig = term;
+        term.c_lflag &= !libc::ECHO;
+        if unsafe { libc::tcsetattr(fd, libc::TCSANOW, &term) } != 0 {
+            return Err(SuperalloyError::SigningKey(
+                "failed to disable terminal echo for passphrase prompt".to_string(),
+            ));
+        }
+        Some(EchoGuard {
+            fd,
+            orig,
+            active: true,
+        })
+    } else {
+        None
+    };
+
+    let mut line = Zeroizing::new(String::new());
+    stdin.lock().read_line(&mut line)?;
+    if is_tty {
+        eprintln!();
+    }
+    if line.ends_with('\n') {
+        line.pop();
+        if line.ends_with('\r') {
+            line.pop();
+        }
+    }
+    Ok(line)
+}
+
+/// Build a ready-to-paste Hyperflare-compatible `publisher.json` array entry.
+pub fn publisher_json_entry(
+    name: &str,
+    namespace: &str,
+    verifying_key: &VerifyingKey,
+    development: bool,
+) -> serde_json::Value {
+    serde_json::json!([
+        {
+            "name": name,
+            "namespace": namespace,
+            "public_key": verifying_key.to_bytes().to_vec(),
+            "development": development,
+        }
+    ])
+}
+
+/// Load an Ed25519 private signing key from disk, handling both encrypted PEM files
+/// (`-----BEGIN ENCRYPTED PRIVATE KEY-----`) and legacy plaintext dev keys.
+///
+/// Returns `(signing_key, is_legacy_plaintext)`.
+pub fn load_signing_key_with_passphrase(
+    path: impl AsRef<Path>,
+    passphrase: Option<&str>,
+) -> Result<(SigningKey, bool), SuperalloyError> {
+    let raw = Zeroizing::new(fs::read_to_string(path.as_ref())?);
+    if is_encrypted_signing_key_pem(&raw) {
+        let pass = passphrase.ok_or_else(|| {
+            SuperalloyError::SigningKey(
+                "signing key is encrypted; supply a passphrase via --passphrase-file or interactive prompt"
+                    .to_string(),
+            )
+        })?;
+        let key = parse_encrypted_signing_key_pem(&raw, pass)?;
+        return Ok((key, false));
+    }
+    if passphrase.is_some() {
+        return Err(SuperalloyError::SigningKey(
+            "signing key file is unencrypted legacy plaintext, but a passphrase was supplied; remove --passphrase-file or encrypt the key with `superalloy key-password`"
+                .to_string(),
+        ));
+    }
+    let key = parse_signing_key_str(&raw)?;
+    Ok((key, true))
+}
+
+/// Parse an Ed25519 private signing key from either:
+/// - Legacy plaintext PKCS#8 PEM (`-----BEGIN PRIVATE KEY-----`), or
+/// - 64-character hex string (raw 32-byte Ed25519 secret seed).
+///
+/// Encrypted keys must be loaded via [`load_signing_key_with_passphrase`].
+pub fn load_signing_key(path: impl AsRef<Path>) -> Result<SigningKey, SuperalloyError> {
+    let (key, _legacy) = load_signing_key_with_passphrase(path, None)?;
+    Ok(key)
 }
 
 pub fn parse_signing_key_str(input: &str) -> Result<SigningKey, SuperalloyError> {
     let trimmed = input.trim();
+    if is_encrypted_signing_key_pem(trimmed) {
+        return Err(SuperalloyError::SigningKey(
+            "signing key is encrypted; use parse_encrypted_signing_key_pem with a passphrase"
+                .to_string(),
+        ));
+    }
     if trimmed.contains("BEGIN PRIVATE KEY") {
         let b64: String = trimmed
             .lines()
             .filter(|l| !l.trim().starts_with("-----"))
             .map(str::trim)
             .collect();
-        let der = base64::engine::general_purpose::STANDARD
-            .decode(&b64)
-            .map_err(|e| SuperalloyError::SigningKey(format!("invalid PEM base64: {e}")))?;
+        let der = Zeroizing::new(
+            base64::engine::general_purpose::STANDARD
+                .decode(&b64)
+                .map_err(|e| SuperalloyError::SigningKey(format!("invalid PEM base64: {e}")))?,
+        );
         // RFC 8410 Ed25519 PKCS#8 v1 DER is 48 bytes with the 32-byte seed in the final 32 bytes
         // preceded by OID 1.3.101.112 (`06 03 2B 65 70`) and OCTET STRING header `04 22 04 20`.
         if der.len() < 34 {
@@ -149,44 +604,43 @@ pub fn parse_signing_key_str(input: &str) -> Result<SigningKey, SuperalloyError>
             )));
         }
         // Locate RFC 8410 curvePrivateKey tag `04 20` followed by 32 bytes.
-        let seed_slice = if der.len() >= 48 && der[der.len() - 34] == 0x04 && der[der.len() - 33] == 0x20 {
-            &der[der.len() - 32..]
-        } else if der.len() == 32 {
-            &der[..]
-        } else {
-            return Err(SuperalloyError::SigningKey(
-                "unrecognized Ed25519 PKCS#8 PEM structure".to_string(),
-            ));
-        };
-        let seed: [u8; 32] = seed_slice.try_into().unwrap();
+        let seed_slice =
+            if der.len() >= 48 && der[der.len() - 34] == 0x04 && der[der.len() - 33] == 0x20 {
+                &der[der.len() - 32..]
+            } else if der.len() == 32 {
+                &der[..]
+            } else {
+                return Err(SuperalloyError::SigningKey(
+                    "unrecognized Ed25519 PKCS#8 PEM structure".to_string(),
+                ));
+            };
+        let mut seed = Zeroizing::new([0u8; 32]);
+        seed.copy_from_slice(seed_slice);
         return Ok(SigningKey::from_bytes(&seed));
     }
 
-    let bytes = hex::decode(trimmed).map_err(|e| {
+    let bytes = Zeroizing::new(hex::decode(trimmed).map_err(|e| {
         SuperalloyError::SigningKey(format!(
-            "key must be Ed25519 PKCS#8 PEM or 64-char hex seed: {e}"
+            "key must be encrypted PEM, legacy Ed25519 PKCS#8 PEM, or 64-char hex seed: {e}"
         ))
-    })?;
-    let seed: [u8; 32] = bytes.as_slice().try_into().map_err(|_| {
+    })?);
+    let mut seed = Zeroizing::new([0u8; 32]);
+    let arr: &[u8; 32] = bytes.as_slice().try_into().map_err(|_| {
         SuperalloyError::SigningKey(format!(
             "hex signing key must be 32 bytes, got {}",
             bytes.len()
         ))
     })?;
+    seed.copy_from_slice(arr);
     Ok(SigningKey::from_bytes(&seed))
 }
 
-/// Encode an Ed25519 [`SigningKey`] as standard RFC 8410 PKCS#8 PEM.
+/// Encode an Ed25519 [`SigningKey`] as standard RFC 8410 PKCS#8 PEM (legacy plaintext format).
 pub fn encode_signing_key_pem(key: &SigningKey) -> String {
-    // Standard 16-byte PKCS#8 v1 prefix for Ed25519 followed by 32-byte raw seed.
-    const PKCS8_ED25519_PREFIX: [u8; 16] = [
-        0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04,
-        0x20,
-    ];
-    let mut der = Vec::with_capacity(48);
+    let mut der = Zeroizing::new(Vec::with_capacity(48));
     der.extend_from_slice(&PKCS8_ED25519_PREFIX);
     der.extend_from_slice(key.as_bytes());
-    let b64 = base64::engine::general_purpose::STANDARD.encode(&der);
+    let b64 = base64::engine::general_purpose::STANDARD.encode(der.as_slice());
     format!("-----BEGIN PRIVATE KEY-----\n{b64}\n-----END PRIVATE KEY-----\n")
 }
 

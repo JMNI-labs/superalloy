@@ -9,10 +9,14 @@ name = "superalloy"
 path = "src/lib.rs"
 
 [dependencies]
+aes-gcm = "0.10"
 base64 = "0.22"
 ed25519-dalek = { version = "2", default-features = false, features = ["std"] }
+getrandom = "0.2"
 hex = "0.4"
+libc = "0.2"
 prost = "0.14"
+scrypt = { version = "0.11", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 superalloy-flux = { path = "../flux" }
@@ -23,3 +27,4 @@ superalloy-quench = { path = "../quench" }
 superalloy-temper = { path = "../temper" }
 thiserror = "2"
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
+zeroize = "1"

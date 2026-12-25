@@ -5,6 +5,7 @@
 //! CLI arguments or on-disk config/trust files (`~/.config/superalloy/config.toml`).
 
 use std::fs;
+use std::io::IsTerminal;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::num::NonZeroU32;
 use std::path::PathBuf;
@@ -13,10 +14,13 @@ use std::time::Duration;
 
 use clap::{ArgAction, Args, Parser, Subcommand, ValueEnum};
 use superalloy::{
-    build_ingot_inspect_report, default_cache_dir, default_trust_path,
-    inspect_ingot_json_with_options, inspect_unverified_claim, parse_public_key, run_doctor,
-    sign_ingot_file, ModelCacheManager, ServingSession, SessionConfig, SuperalloyConfig,
-    SuperalloyError, TrustManager,
+    build_ingot_inspect_report, default_cache_dir, default_trust_path, generate_signing_key,
+    inspect_ingot_json_with_options, inspect_unverified_claim, is_encrypted_signing_key_file,
+    load_signing_key_with_passphrase, parse_public_key, publisher_json_entry,
+    read_passphrase_from_file, read_passphrase_interactive, run_doctor,
+    save_encrypted_signing_key_file, sign_ingot_file_with_passphrase, validate_passphrase,
+    ModelCacheManager, ServingSession, SessionConfig, SuperalloyConfig, SuperalloyError,
+    TrustManager,
 };
 use superalloy_forge::{
     parse_drain_on_shutdown, parse_duration, parse_pool_address, parse_size,
@@ -128,8 +132,12 @@ enum Command {
     Run(RunArgs),
     /// Verify and inspect a signed ingot core's contract, deployments, and allocations.
     Inspect(InspectArgs),
-    /// Sign or re-sign an ingot core with an Ed25519 private key (PKCS#8 PEM or 64-hex seed).
+    /// Sign or re-sign an ingot core with an Ed25519 private key (encrypted PEM or legacy dev key).
     Sign(SignArgs),
+    /// Generate a passphrase-encrypted Ed25519 publisher signing key and print its `publisher.json` entry.
+    Keygen(KeygenArgs),
+    /// Encrypt a legacy plaintext key or rotate the passphrase on an encrypted Ed25519 signing key.
+    KeyPassword(KeyPasswordArgs),
     /// Run Apple Silicon OS (`flux`) and Metal 4 GPU (`quench`) readiness diagnostics.
     Doctor(DoctorArgs),
     /// Inspect, verify, or garbage-collect the local `.verified` core blob cache.
@@ -470,10 +478,13 @@ struct InspectArgs {
 struct SignArgs {
     /// Input ingot path (packed `.safetensors` or directory ingot).
     ingot_path: PathBuf,
-    /// Path to Ed25519 private signing key (PKCS#8 PEM or 64-char hex seed).
+    /// Path to Ed25519 private signing key (encrypted PEM, legacy plaintext PEM, or 64-char hex seed).
     #[arg(long)]
     key: PathBuf,
-    /// Output path for signed ingot (defaults to overwriting `ingot_path` via temp file).
+    /// File containing the passphrase for an encrypted signing key PEM.
+    #[arg(long, value_name = "PATH")]
+    passphrase_file: Option<PathBuf>,
+    /// Output path for signed ingot (defaults to overwriting `ingot_path` atomically).
     #[arg(long)]
     output: Option<PathBuf>,
     /// Optional publisher namespace override.
@@ -482,6 +493,38 @@ struct SignArgs {
     /// Mark signed core as a development build.
     #[arg(long)]
     development: Option<bool>,
+}
+
+#[derive(Debug, Args)]
+struct KeygenArgs {
+    /// Destination path for the encrypted Ed25519 private key PEM (written with mode `0600`).
+    #[arg(long, value_name = "PATH")]
+    output: PathBuf,
+    /// Human-readable publisher display name for `publisher.json`.
+    #[arg(long, value_name = "NAME")]
+    publisher_name: String,
+    /// Publisher namespace bound to this signing key.
+    #[arg(long, value_name = "NS")]
+    namespace: String,
+    /// Mark the generated publisher profile as a development key.
+    #[arg(long, default_value_t = false)]
+    development: bool,
+    /// File containing the encryption passphrase (>= 16 UTF-8 bytes); omits interactive prompt.
+    #[arg(long, value_name = "PATH")]
+    passphrase_file: Option<PathBuf>,
+}
+
+#[derive(Debug, Args)]
+struct KeyPasswordArgs {
+    /// Path to the Ed25519 private key PEM (or legacy 64-char hex seed) to encrypt or re-key.
+    #[arg(long, value_name = "PATH")]
+    key: PathBuf,
+    /// File containing the current passphrase when `--key` is already encrypted.
+    #[arg(long, value_name = "PATH")]
+    old_passphrase_file: Option<PathBuf>,
+    /// File containing the new encryption passphrase (>= 16 UTF-8 bytes); omits interactive prompt.
+    #[arg(long, value_name = "PATH")]
+    passphrase_file: Option<PathBuf>,
 }
 
 #[derive(Debug, Args)]
@@ -995,18 +1038,119 @@ async fn dispatch(cli: Cli) -> Result<(), SuperalloyError> {
         }
         Command::Sign(args) => {
             let output = args.output.unwrap_or_else(|| args.ingot_path.clone());
-            let fp = sign_ingot_file(
+            let pass_buf = if let Some(ref pf) = args.passphrase_file {
+                Some(read_passphrase_from_file(pf)?)
+            } else if is_encrypted_signing_key_file(&args.key)? {
+                Some(read_passphrase_interactive("Passphrase for signing key: ")?)
+            } else {
+                None
+            };
+            let (fp, is_legacy) = sign_ingot_file_with_passphrase(
                 &args.ingot_path,
                 &args.key,
+                pass_buf.as_deref().map(String::as_str),
                 &output,
                 args.namespace.as_deref(),
                 args.development,
             )?;
+            if is_legacy {
+                eprintln!(
+                    "warning: signed with an unencrypted legacy plaintext key; encrypt it with `superalloy key-password --key {}`",
+                    args.key.display()
+                );
+            }
             println!(
                 "Signed `{}` -> `{}` (signer fingerprint: {fp})",
                 args.ingot_path.display(),
                 output.display()
             );
+            Ok(())
+        }
+        Command::Keygen(args) => {
+            if args.publisher_name.trim().is_empty() {
+                return Err(SuperalloyError::Config(
+                    "--publisher-name must not be empty".to_string(),
+                ));
+            }
+            if args.namespace.trim().is_empty() {
+                return Err(SuperalloyError::Config(
+                    "--namespace must not be empty".to_string(),
+                ));
+            }
+            let pass = if let Some(ref pf) = args.passphrase_file {
+                read_passphrase_from_file(pf)?
+            } else {
+                let p1 = read_passphrase_interactive("Enter new passphrase (>= 16 bytes): ")?;
+                if std::io::stdin().is_terminal() {
+                    let p2 = read_passphrase_interactive("Confirm passphrase: ")?;
+                    if p1.as_str() != p2.as_str() {
+                        return Err(SuperalloyError::SigningKey(
+                            "passphrases do not match".to_string(),
+                        ));
+                    }
+                }
+                p1
+            };
+            validate_passphrase(pass.as_str())?;
+            let key = generate_signing_key()?;
+            save_encrypted_signing_key_file(&args.output, &key, pass.as_str())?;
+            let vk = key.verifying_key();
+            let pub_hex = hex::encode(vk.to_bytes());
+            let fp_hex = hex::encode(superalloy_ingot::key_fingerprint(&vk));
+            let entry = publisher_json_entry(
+                &args.publisher_name,
+                &args.namespace,
+                &vk,
+                args.development,
+            );
+            println!("Encrypted signing key saved to `{}` (mode 0600)", args.output.display());
+            println!("Public key (hex):   {pub_hex}");
+            println!("SHA-256 fingerprint: {fp_hex}");
+            println!("publisher.json entry:");
+            println!("{}", serde_json::to_string_pretty(&entry)?);
+            Ok(())
+        }
+        Command::KeyPassword(args) => {
+            let encrypted = is_encrypted_signing_key_file(&args.key)?;
+            let old_pass = if let Some(ref opf) = args.old_passphrase_file {
+                Some(read_passphrase_from_file(opf)?)
+            } else if encrypted {
+                Some(read_passphrase_interactive("Current passphrase: ")?)
+            } else {
+                None
+            };
+            let (key, was_legacy) = load_signing_key_with_passphrase(
+                &args.key,
+                old_pass.as_deref().map(String::as_str),
+            )?;
+            let new_pass = if let Some(ref npf) = args.passphrase_file {
+                read_passphrase_from_file(npf)?
+            } else {
+                let p1 = read_passphrase_interactive("Enter new passphrase (>= 16 bytes): ")?;
+                if std::io::stdin().is_terminal() {
+                    let p2 = read_passphrase_interactive("Confirm new passphrase: ")?;
+                    if p1.as_str() != p2.as_str() {
+                        return Err(SuperalloyError::SigningKey(
+                            "passphrases do not match".to_string(),
+                        ));
+                    }
+                }
+                p1
+            };
+            validate_passphrase(new_pass.as_str())?;
+            save_encrypted_signing_key_file(&args.key, &key, new_pass.as_str())?;
+            let fp_hex = hex::encode(superalloy_ingot::key_fingerprint(&key.verifying_key()));
+            if was_legacy {
+                println!(
+                    "Encrypted legacy plaintext key `{}` (mode 0600, fingerprint: {fp_hex})",
+                    args.key.display()
+                );
+            } else {
+                println!(
+                    "Updated passphrase for `{}` (mode 0600, fingerprint: {fp_hex})",
+                    args.key.display()
+                );
+            }
             Ok(())
         }
         Command::Doctor(args) => {
@@ -1324,13 +1468,40 @@ mod tests {
         ])
         .is_err());
 
-        // Sign, doctor, models, trust still parse cleanly.
+        // Sign, keygen, key-password, doctor, models, trust still parse cleanly.
         assert!(Cli::try_parse_from([
             "superalloy",
             "sign",
             "/tmp/core.safetensors",
             "--key",
             "/tmp/key.pem",
+            "--passphrase-file",
+            "/tmp/pass.txt",
+        ])
+        .is_ok());
+        assert!(Cli::try_parse_from([
+            "superalloy",
+            "keygen",
+            "--output",
+            "/tmp/publisher.pem",
+            "--publisher-name",
+            "Example Org",
+            "--namespace",
+            "example-org",
+            "--development",
+            "--passphrase-file",
+            "/tmp/pass.txt",
+        ])
+        .is_ok());
+        assert!(Cli::try_parse_from([
+            "superalloy",
+            "key-password",
+            "--key",
+            "/tmp/publisher.pem",
+            "--old-passphrase-file",
+            "/tmp/old.txt",
+            "--passphrase-file",
+            "/tmp/new.txt",
         ])
         .is_ok());
         assert!(Cli::try_parse_from(["superalloy", "doctor", "--json"]).is_ok());
