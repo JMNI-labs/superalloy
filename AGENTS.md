@@ -15,7 +15,7 @@
 - **`temper`** (`temper/`, `temper-mgr/`) — Unified-memory-native tiered prefix cache + `F_NOCACHE` NVMe SSD tier (`selene` / `selene-manager`).
 - **`flux`** (`flux/`) — Host OS primitives: `mmap`, `F_NOCACHE`, locks, P-core pinning (`eos`).
 - **`lattice`** (`lattice/`) — Multi-Mac signed-grant control plane and TB5 RDMA/JACCL transport (`orbit` + `roce`).
-- **`control`** (`control/`) — `superalloy-ctl` single-host Apple silicon model controller and `launchd` service manager (replaces `llama-swap`).
+- **`control`** (`control/`) — `superalloy-ctl` single-host Apple silicon model controller and curses TUI (replaces `llama-swap`).
 - **`clink`** (`clink/`) — Standalone Rust benchmark and Apple silicon hardware telemetry observatory.
 
 ## Worktree, PR, and `alloy-bot` workflow
@@ -39,7 +39,7 @@ Every PR description must stand on its own without the diff or conversation and 
 
 - **`grain` (`65e2472`):** **241 MSL 4.1 PSOs**, **`1,299/1,299` `grain_gate` PASSED**, `7/7` pytest (`-W error`). Includes L2/SLC `GROUP_M=8` swizzling, lossless `qmv_bf12_csr_bm{1,4,8}`, `qmv8_mxfp8` / `qmv8_q8_0`, `fq4_g256` NAX W4A8 + v4 fused kernels, full **Mistral 5 NemoChonk-Nano** kernel suite (20 entry points: Multi-Householder GDP `H=3`, 3-stream wide residual + inline Cobalt DUO v5 steering, NoPE Sparse MQA `fp8_block128` + 2-stage planar-FP8 DSA `55.38 µs` @ `T=4, L=4096`, Shortcut Latent `clamped_relu2(16.0)` MXFP4 MoE `bm1` / split `bm4_phase0/1` `423.29 µs` / grouped NAX), and M5 Ultra 96/256 GB tuning profiles.
 - **`superalloy` (`2f0c03a`):** All 11 Rust crates compiling cleanly under `RUSTFLAGS="-D warnings"` with **zero `libpython`** (`85/85` `forge` release unit + Metal 4 e2e tests; `160/160` `smelt` preparation tests including `test_core_boundary.py`). Includes `DELIMITED_ARGS_JSON` (`ToolParserKind=9`), `TAGGED_CALL_BRACE` (`10`), `RecipientHeaders` + ATEM, `THINK_TAGS` `terminal_markers`, compile-time-gated segmented templates (`{% mark %}`, `fromjson`, segmented `ChatPrefixCache`, structured multimodal `content_parts`), `NativeTokenizer` `ignore_merges` + case-aware `Split` regex, `reasoning_effort` (`none..max`), repeatable `--core-parameter`, `fractional_q4` and `mistral_consolidated` (`qscale_weight` MXFP8 + Tekken v15 → HF `tokenizer.json`) loaders, and `superalloy-ctl`.
-- **`alloys` (`36eb4f1`):** 12 model recipes (`qwen3_dense`, `qwen3_5_gdn`, `gpt_oss`, `qwen4_moe`, `inkling2_mini`, `mistral5`, `muse_glimmer`, `gemma4`, `qwen38_dense`, `nemotron_h`, `glm53`, `deepseek41`), shared `alloys/components/{mlp,steering,stride,weights,window_attention}.py`. Live-verified end-to-end on M5 Pro via zero-Python `superalloy run` + `clink` (`0 MB` swap growth):
+- **`alloys`** ([`nero-/alloys`](https://github.com/nero-/alloys)): 12 registered recipes (11 implemented: `qwen3_dense`, `gpt_oss`, `qwen4_moe`, `inkling2_mini`, `mistral5`, `muse_glimmer`, `gemma4`, `qwen38_dense`, `nemotron_h`, `glm53`, `deepseek41`; 1 planned reference-only: `qwen3_5_gdn`), shared `alloys/components/{attention,embedding,linear,mlp,rmsnorm,rope,steering,stride,vocabulary,weights,window_attention}.py` (`36eb4f1`). Live-verified end-to-end on M5 Pro via zero-Python `superalloy run` + `clink` (`0 MB` swap growth):
   - `Qwen4-35B-A3B-NVFP4` (`1M` ctx, `--ple-storage uma`): cold prefill `1,975 tok/s` (`2K`), warm prefix cache `26.43×` speedup, C1 decode `59.1–60.8 tok/s` (`none`), built-in MTP `63.2–79.4 tok/s`, DFlash2 up to `159.9 tok/s` (`2.70×`).
   - `Inkling-2-Mini` (`1M` ingot, looped-core): cold prefill `1,058 tok/s` (`2K`), C1 decode `26.4–26.9 tok/s` (`none`), DSpark `42.4 tok/s` (`1.59×`), DFlash2 `44.3–63.6 tok/s` (`2.16–2.38×`).
 - **Next active bring-up (Mac Studio M5 Ultra 96 GB):** **Mistral 5 NemoChonk-Nano-95B-A7B** (`54.14 GiB` resident text+MTP with BF12+CSR `lm_head`, `5.16–6.29 GiB` 1M KV, zero offload — see [research/MISTRAL5-NANO-M5U.md](research/MISTRAL5-NANO-M5U.md)).
@@ -75,8 +75,8 @@ Every PR description must stand on its own without the diff or conversation and 
 
 ```sh
 # Rust build + tests (zero warnings, zero libpython)
-RUSTFLAGS="-D warnings" cargo test --locked --release -p superalloy-forge
-RUSTFLAGS="-D warnings" cargo build --locked --release --bin superalloy
+RUSTFLAGS="-D warnings" cargo test --locked --release --manifest-path forge/Cargo.toml
+RUSTFLAGS="-D warnings" cargo build --locked --release --manifest-path superalloy-cli/Cargo.toml --bin superalloy
 otool -L superalloy-cli/target/release/superalloy | grep -i python && exit 1 || echo "OK: zero libpython"
 
 # Rebuild PyO3 bridge after any edit to crucible / ingot / flux / quench
