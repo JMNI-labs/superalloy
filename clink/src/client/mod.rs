@@ -623,6 +623,7 @@ impl ForgeClient {
         let mut first_token_at: Option<Instant> = None;
         let mut first_answer_at: Option<Instant> = None;
         let mut prev_token_at: Option<Instant> = None;
+        let mut finish_at: Option<Instant> = None;
         let mut content_chunks_seen = 0usize;
         let mut aborted_intentionally = false;
         let mut in_think_block = false;
@@ -664,10 +665,11 @@ impl ForgeClient {
                     continue;
                 };
                 let data = data.trim();
+                let now = Instant::now();
                 if data == "[DONE]" {
+                    finish_at.get_or_insert(now);
                     continue;
                 }
-                let now = Instant::now();
                 let parsed: Value = match serde_json::from_str(data) {
                     Ok(v) => v,
                     Err(_) => {
@@ -722,6 +724,9 @@ impl ForgeClient {
                     first_answer_at = Some(now);
                     obs.ttfa_ms = Some((now - start).as_secs_f64() * 1000.0);
                 }
+                if obs.finish_reason.is_some() {
+                    finish_at.get_or_insert(now);
+                }
 
                 if let Some(limit) = abort_after_chunks
                     && content_chunks_seen >= limit
@@ -744,7 +749,7 @@ impl ForgeClient {
             obs.tool_calls_seen = obs.tool_calls.len();
         }
 
-        let end = Instant::now();
+        let end = finish_at.unwrap_or_else(Instant::now);
         obs.ok = obs.error.is_none();
         finalize_observation(&mut obs, start, first_token_at, end);
         obs
@@ -941,8 +946,8 @@ fn route_inline_think_text(
                 if !before.is_empty() {
                     obs.reasoning_text.push_str(before);
                     obs.reasoning_tokens_est += 1;
-                    got_any = true;
                 }
+                got_any = true;
                 *in_think_block = false;
                 rest = &rest[end_idx + "</think>".len()..];
             } else {
@@ -956,9 +961,9 @@ fn route_inline_think_text(
             if !before.is_empty() {
                 obs.full_text.push_str(before);
                 obs.answer_tokens_est += 1;
-                got_any = true;
                 got_answer = true;
             }
+            got_any = true;
             *in_think_block = true;
             rest = &rest[start_idx + "<think>".len()..];
         } else {
@@ -991,6 +996,7 @@ fn parse_sse_chunk(
 
     match protocol {
         ApiProtocol::ChatCompletions => {
+            let has_usage = val.get("usage").is_some_and(|u| u.is_object());
             if let Some(usage) = val.get("usage").filter(|u| u.is_object()) {
                 if let Some(pt) = usage["prompt_tokens"].as_u64() {
                     obs.prompt_tokens = Some(pt);
@@ -1000,9 +1006,11 @@ fn parse_sse_chunk(
                 }
             }
             for choice in val["choices"].as_array().into_iter().flatten() {
+                let is_terminal = choice["finish_reason"].as_str().is_some();
                 if let Some(fr) = choice["finish_reason"].as_str() {
                     obs.finish_reason = Some(fr.to_string());
                 }
+                let prev_ids_len = obs.token_ids_seen.len();
                 collect_token_ids(choice, &mut obs.token_ids_seen);
                 if let Some(delta) = choice.get("delta") {
                     collect_token_ids(delta, &mut obs.token_ids_seen);
@@ -1035,11 +1043,38 @@ fn parse_sse_chunk(
                             got_any = true;
                         }
                     }
+                    // Active non-terminal decode burst whose visible text was suppressed/buffered
+                    // (e.g. `thinking_token_budget` exhausted on `forge`, which emits `delta: {}`
+                    // or `delta: {"role": "assistant"}` with `finish_reason: null` per GPU step).
+                    // Excludes OpenAI/vLLM `{"role": "assistant", "content": ""}` preambles.
+                    if !got_any && !is_terminal && !has_usage {
+                        let emitted_ids = obs.token_ids_seen.len() > prev_ids_len;
+                        let is_suppressed_burst = delta.as_object().is_some_and(|map| {
+                            if map.is_empty() {
+                                true
+                            } else if map.len() == 1 && map.contains_key("role") {
+                                true
+                            } else {
+                                !map.contains_key("role")
+                                    && map.iter().all(|(k, v)| {
+                                        matches!(
+                                            k.as_str(),
+                                            "content" | "reasoning_content" | "reasoning"
+                                        ) && v.as_str().is_some_and(str::is_empty)
+                                    })
+                            }
+                        });
+                        if emitted_ids || is_suppressed_burst {
+                            obs.reasoning_tokens_est += 1;
+                            got_any = true;
+                        }
+                    }
                 }
                 collect_chat_logprobs(choice, &mut obs.top_logprobs_sample);
             }
         }
         ApiProtocol::Completions => {
+            let has_usage = val.get("usage").is_some_and(|u| u.is_object());
             if let Some(usage) = val.get("usage").filter(|u| u.is_object()) {
                 if let Some(pt) = usage["prompt_tokens"].as_u64() {
                     obs.prompt_tokens = Some(pt);
@@ -1049,16 +1084,20 @@ fn parse_sse_chunk(
                 }
             }
             for choice in val["choices"].as_array().into_iter().flatten() {
+                let is_terminal = choice["finish_reason"].as_str().is_some();
                 if let Some(fr) = choice["finish_reason"].as_str() {
                     obs.finish_reason = Some(fr.to_string());
                 }
-                if let Some(t) = choice["text"].as_str()
-                    && !t.is_empty()
-                {
-                    obs.full_text.push_str(t);
-                    obs.answer_tokens_est += 1;
-                    got_any = true;
-                    got_answer = true;
+                if let Some(t) = choice["text"].as_str() {
+                    if !t.is_empty() {
+                        obs.full_text.push_str(t);
+                        obs.answer_tokens_est += 1;
+                        got_any = true;
+                        got_answer = true;
+                    } else if !is_terminal && !has_usage {
+                        obs.reasoning_tokens_est += 1;
+                        got_any = true;
+                    }
                 }
             }
         }
@@ -1251,33 +1290,49 @@ fn finalize_observation(
     first_token_at: Option<Instant>,
     end: Instant,
 ) {
-    obs.total_ms = (end - start).as_secs_f64() * 1000.0;
+    obs.first_token_instant = first_token_at;
+    obs.finish_instant = Some(end);
+    obs.total_ms = end.saturating_duration_since(start).as_secs_f64() * 1000.0;
     if !obs.itl_ms.is_empty() {
         obs.itl_stats = Some(stats::summarize(&obs.itl_ms));
     }
 
-    let total_chunks = obs.reasoning_tokens_est + obs.answer_tokens_est;
-    let effective_completion = obs.completion_tokens.unwrap_or(total_chunks as u64);
+    let chunk_count = obs
+        .token_instants
+        .len()
+        .max(obs.reasoning_tokens_est + obs.answer_tokens_est);
+    let effective_completion = obs.completion_tokens.unwrap_or(chunk_count as u64);
 
     if let Some(first) = first_token_at {
-        let decode_s = (end - first).as_secs_f64();
+        let decode_s = end.saturating_duration_since(first).as_secs_f64();
         if decode_s > 0.001 && effective_completion > 1 {
             obs.decode_tok_s = Some((effective_completion.saturating_sub(1)) as f64 / decode_s);
         }
-        let toks_per_chunk = if total_chunks > 0 {
-            (effective_completion as f64 / total_chunks as f64).clamp(0.5, 16.0)
+        let instant_count = obs.token_instants.len();
+        let last_tok_gap = obs
+            .token_instants
+            .last()
+            .map(|lt| end.saturating_duration_since(*lt).as_secs_f64())
+            .unwrap_or(0.0);
+        let chunks_cover_stream = instant_count >= 2
+            && (decode_s <= 0.001 || last_tok_gap <= 0.25_f64.max(0.20 * decode_s));
+
+        let toks_per_chunk = if instant_count > 0 && effective_completion > 0 {
+            (effective_completion as f64 / instant_count as f64).clamp(0.5, 16.0)
         } else {
             1.0
         };
-        let rel_all: Vec<f64> = obs
-            .token_instants
-            .iter()
-            .map(|t| t.saturating_duration_since(start).as_secs_f64())
-            .collect();
-        obs.peak_1s_tok_s = stats::peak_window_rate(&rel_all, toks_per_chunk, 1.0);
-        obs.peak_3s_tok_s = stats::peak_window_rate(&rel_all, toks_per_chunk, 3.0);
+        if chunks_cover_stream {
+            let rel_all: Vec<f64> = obs
+                .token_instants
+                .iter()
+                .map(|t| t.saturating_duration_since(start).as_secs_f64())
+                .collect();
+            obs.peak_1s_tok_s = stats::peak_window_rate(&rel_all, toks_per_chunk, 1.0);
+            obs.peak_3s_tok_s = stats::peak_window_rate(&rel_all, toks_per_chunk, 3.0);
+        }
 
-        if obs.answer_instants.len() >= 2 {
+        if obs.answer_instants.len() >= 2 && chunks_cover_stream {
             let ans_span = obs
                 .answer_instants
                 .last()
@@ -1416,5 +1471,111 @@ superalloy_scheduler_executions_total{reason=\"discovery\"} 3
         assert!(a2 && ans2 && !in_think);
         assert_eq!(obs.reasoning_text, "internal plan step2");
         assert_eq!(obs.full_text, "Final answer");
+    }
+
+    #[test]
+    fn counts_suppressed_empty_delta_decode_bursts_without_counting_terminal_or_preamble() {
+        let mut obs = RequestObservation::default();
+        let mut in_think = false;
+        let mut tools = BTreeMap::new();
+
+        // OpenAI/vLLM initial role preamble with empty content string -> ignored
+        let preamble = json!({
+            "id": "chatcmpl-1",
+            "choices": [{"index": 0, "delta": {"role": "assistant", "content": ""}, "finish_reason": null}]
+        });
+        assert_eq!(
+            parse_sse_chunk(
+                ApiProtocol::ChatCompletions,
+                &preamble,
+                &mut obs,
+                &mut in_think,
+                &mut tools
+            ),
+            (false, false)
+        );
+
+        // Forge first suppressed burst (delayed role only, no content key) -> counted as reasoning
+        let forge_role_burst = json!({
+            "id": "chatcmpl-1",
+            "choices": [{"index": 0, "delta": {"role": "assistant"}, "finish_reason": null}]
+        });
+        assert_eq!(
+            parse_sse_chunk(
+                ApiProtocol::ChatCompletions,
+                &forge_role_burst,
+                &mut obs,
+                &mut in_think,
+                &mut tools
+            ),
+            (true, false)
+        );
+
+        // Forge suppressed thinking burst after thinking_token_budget exhausted -> counted
+        let empty_burst = json!({
+            "id": "chatcmpl-1",
+            "choices": [{"index": 0, "delta": {}, "finish_reason": null}]
+        });
+        assert_eq!(
+            parse_sse_chunk(
+                ApiProtocol::ChatCompletions,
+                &empty_burst,
+                &mut obs,
+                &mut in_think,
+                &mut tools
+            ),
+            (true, false)
+        );
+
+        // Pure `<think>` and `</think>` marker chunks -> counted as reasoning
+        let open_think = json!({
+            "id": "chatcmpl-1",
+            "choices": [{"index": 0, "delta": {"content": "<think>"}, "finish_reason": null}]
+        });
+        assert_eq!(
+            parse_sse_chunk(
+                ApiProtocol::ChatCompletions,
+                &open_think,
+                &mut obs,
+                &mut in_think,
+                &mut tools
+            ),
+            (true, false)
+        );
+        assert!(in_think);
+        let close_think = json!({
+            "id": "chatcmpl-1",
+            "choices": [{"index": 0, "delta": {"content": "</think>"}, "finish_reason": null}]
+        });
+        assert_eq!(
+            parse_sse_chunk(
+                ApiProtocol::ChatCompletions,
+                &close_think,
+                &mut obs,
+                &mut in_think,
+                &mut tools
+            ),
+            (true, false)
+        );
+        assert!(!in_think);
+
+        // Terminal finish + usage chunk -> NOT counted as a burst, but records usage & finish_reason
+        let terminal = json!({
+            "id": "chatcmpl-1",
+            "choices": [{"index": 0, "delta": {}, "finish_reason": "length"}],
+            "usage": {"prompt_tokens": 120, "completion_tokens": 1024}
+        });
+        assert_eq!(
+            parse_sse_chunk(
+                ApiProtocol::ChatCompletions,
+                &terminal,
+                &mut obs,
+                &mut in_think,
+                &mut tools
+            ),
+            (false, false)
+        );
+        assert_eq!(obs.finish_reason.as_deref(), Some("length"));
+        assert_eq!(obs.completion_tokens, Some(1024));
     }
 }

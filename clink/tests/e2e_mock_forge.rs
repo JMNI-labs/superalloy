@@ -463,3 +463,255 @@ async fn headless_clink_run_and_multi_compare_against_mock_forge() {
 
     server.abort();
 }
+
+#[derive(Default)]
+struct TimedMockState {
+    prefill_tokens: AtomicU64,
+    decode_tokens: AtomicU64,
+    spec_drafted: AtomicU64,
+    spec_accepted: AtomicU64,
+    spec_steps: AtomicU64,
+    sched_execs: AtomicU64,
+    active_requests: AtomicU64,
+}
+
+async fn timed_metrics(State(st): State<Arc<TimedMockState>>) -> String {
+    format!(
+        "# TYPE superalloy_prefill_tokens_total counter\n\
+         superalloy_prefill_tokens_total {}\n\
+         # TYPE superalloy_decode_tokens_total counter\n\
+         superalloy_decode_tokens_total {}\n\
+         # TYPE superalloy_speculative_drafted_tokens_total counter\n\
+         superalloy_speculative_drafted_tokens_total {}\n\
+         # TYPE superalloy_speculative_accepted_tokens_total counter\n\
+         superalloy_speculative_accepted_tokens_total {}\n\
+         # TYPE superalloy_speculative_steps_total counter\n\
+         superalloy_speculative_steps_total {}\n\
+         # TYPE superalloy_scheduler_executions_total counter\n\
+         superalloy_scheduler_executions_total{{reason=\"ordinary\"}} {}\n\
+         superalloy_active_requests {}\n\
+         superalloy_kv_pages_used 2\n\
+         superalloy_kv_pages_total 64\n",
+        st.prefill_tokens.load(Ordering::Relaxed),
+        st.decode_tokens.load(Ordering::Relaxed),
+        st.spec_drafted.load(Ordering::Relaxed),
+        st.spec_accepted.load(Ordering::Relaxed),
+        st.spec_steps.load(Ordering::Relaxed),
+        st.sched_execs.load(Ordering::Relaxed),
+        st.active_requests.load(Ordering::Relaxed),
+    )
+}
+
+async fn timed_chat_spec_suppressed(
+    State(st): State<Arc<TimedMockState>>,
+    Json(body): Json<Value>,
+) -> Response {
+    let max_tokens = body["max_tokens"].as_u64().unwrap_or(64);
+    let thinking_budget = body["thinking_token_budget"].as_u64().unwrap_or(16);
+    let is_warmup = max_tokens <= 32;
+
+    st.prefill_tokens.fetch_add(64, Ordering::Relaxed);
+    st.sched_execs.fetch_add(1, Ordering::Relaxed);
+
+    if is_warmup {
+        st.decode_tokens.fetch_add(max_tokens, Ordering::Relaxed);
+        let evs: Vec<Result<Event, Infallible>> = vec![
+            Ok(Event::default().data(
+                json!({"id":"warm","choices":[{"index":0,"delta":{"role":"assistant","content":"ok"},"finish_reason":null}]}).to_string(),
+            )),
+            Ok(Event::default().data(
+                json!({"id":"warm","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":64,"completion_tokens":max_tokens}}).to_string(),
+            )),
+            Ok(Event::default().data("[DONE]")),
+        ];
+        return Sse::new(stream::iter(evs)).into_response();
+    }
+
+    let my_slot = st.active_requests.fetch_add(1, Ordering::SeqCst) + 1;
+    let st_clone = Arc::clone(&st);
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<Result<Event, Infallible>>();
+
+    tokio::spawn(async move {
+        let mut emitted = 0u64;
+        // Let concurrent peers enter so active_requests reflects concurrency.
+        tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        let concurrency = st_clone.active_requests.load(Ordering::SeqCst);
+        let speculative = concurrency == 1;
+        let step_delay = std::time::Duration::from_millis(12);
+
+        // First token from prefill (with delayed role)
+        emitted += 1;
+        st_clone.decode_tokens.fetch_add(1, Ordering::Relaxed);
+        let _ = tx.send(Ok(Event::default().data(
+            json!({
+                "id": "chatcmpl-timed",
+                "choices": [{"index": 0, "delta": {"role": "assistant", "reasoning_content": "r0 "}, "finish_reason": null}]
+            })
+            .to_string(),
+        )));
+
+        let mut step_idx = 0u64;
+        while emitted < max_tokens {
+            tokio::time::sleep(step_delay).await;
+            step_idx += 1;
+            let burst_toks = if speculative {
+                // Alternating 2 and 3 tokens/burst => mean alpha = 2.5
+                let want = if step_idx % 2 == 0 { 3 } else { 2 };
+                want.min(max_tokens - emitted)
+            } else {
+                1u64.min(max_tokens - emitted)
+            };
+            emitted += burst_toks;
+            st_clone.decode_tokens.fetch_add(burst_toks, Ordering::Relaxed);
+            if speculative {
+                st_clone.sched_execs.fetch_add(1, Ordering::Relaxed);
+                st_clone.spec_steps.fetch_add(1, Ordering::Relaxed);
+                st_clone.spec_drafted.fetch_add(3, Ordering::Relaxed);
+                st_clone.spec_accepted.fetch_add(burst_toks, Ordering::Relaxed);
+            } else if my_slot == 1 {
+                // One leader increments shared GPU batch step counter per batch step
+                st_clone.sched_execs.fetch_add(1, Ordering::Relaxed);
+            }
+
+            // After thinking_token_budget tokens, emit forge-style suppressed empty-delta burst!
+            let delta = if emitted <= thinking_budget {
+                json!({"reasoning_content": format!("r{step_idx} ")})
+            } else {
+                json!({})
+            };
+            if tx
+                .send(Ok(Event::default().data(
+                    json!({
+                        "id": "chatcmpl-timed",
+                        "choices": [{"index": 0, "delta": delta, "finish_reason": null}]
+                    })
+                    .to_string(),
+                )))
+                .is_err()
+            {
+                break;
+            }
+        }
+
+        st_clone.active_requests.fetch_sub(1, Ordering::SeqCst);
+        let _ = tx.send(Ok(Event::default().data(
+            json!({
+                "id": "chatcmpl-timed",
+                "choices": [{"index": 0, "delta": {}, "finish_reason": "length"}],
+                "usage": {"prompt_tokens": 64, "completion_tokens": emitted}
+            })
+            .to_string(),
+        )));
+        let _ = tx.send(Ok(Event::default().data("[DONE]")));
+    });
+
+    let sse_stream = stream::unfold(rx, |mut rx| async move {
+        rx.recv().await.map(|item| (item, rx))
+    });
+    Sse::new(sse_stream).into_response()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn decode_agg_and_steps_remain_accurate_with_suppressed_deltas_and_spec_bursts() {
+    let state = Arc::new(TimedMockState::default());
+    let app = Router::new()
+        .route("/health", get(health))
+        .route("/metrics", get(timed_metrics))
+        .route("/v1/models", get(models))
+        .route("/v1/chat/completions", post(timed_chat_spec_suppressed))
+        .with_state(state);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let json_ovl = tmp.path().join("timed_ovl.json");
+    let json_sus = tmp.path().join("timed_sus.json");
+    let bin = env!("CARGO_BIN_EXE_clink");
+
+    for (mode, out_path) in [("overlap", &json_ovl), ("sustained", &json_sus)] {
+        let out = Command::new(bin)
+            .args([
+                "--url",
+                &format!("http://{addr}"),
+                "--profile",
+                "quick",
+                "--concurrencies",
+                "1,4",
+                "--decode-tokens",
+                "48",
+                "--c1-decode-tokens",
+                "100",
+                "--thinking-budget",
+                "12",
+                "--agg-mode",
+                mode,
+                "--no-ssh-telemetry",
+                "run",
+                "--suites",
+                "decode",
+                "--json",
+                out_path.to_str().unwrap(),
+            ])
+            .output()
+            .await
+            .expect("execute clink timed decode");
+
+        assert!(
+            out.status.success(),
+            "clink decode ({mode}) failed:\nSTDOUT:\n{}\nSTDERR:\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+
+        let report: ClinkReport =
+            serde_json::from_str(&std::fs::read_to_string(out_path).unwrap()).unwrap();
+        let decode = report.decode.as_ref().expect("decode suite result");
+        let c1_cells: Vec<_> = decode.cells.iter().filter(|c| c.concurrency == 1).collect();
+        let c4_cells: Vec<_> = decode.cells.iter().filter(|c| c.concurrency == 4).collect();
+        assert_eq!(c1_cells.len(), 4);
+        assert_eq!(c4_cells.len(), 4);
+
+        for c1 in c1_cells {
+            let req = c1.request_decode_tok_s.mean;
+            let agg = c1.aggregate_tok_s;
+            let rel_err = (agg - req).abs() / req.max(1.0);
+            assert!(
+                rel_err < 0.02,
+                "C1 ({mode}) agg={agg:.1} must match /Req={req:.1} within 2% (err={rel_err:.4})"
+            );
+            let alpha = c1.speculative_alpha.expect("C1 speculative alpha");
+            assert!(
+                (2.3..=2.65).contains(&alpha),
+                "C1 ({mode}) expected alpha ~2.5, got {alpha}"
+            );
+            let steps_s = c1.verify_steps_per_sec.expect("C1 steps/s");
+            let expected_steps_s = 1000.0 / c1.itl_ms.p50.max(1.0);
+            assert!(
+                steps_s < expected_steps_s * 1.4 && steps_s > expected_steps_s * 0.6,
+                "C1 ({mode}) steps/s={steps_s:.1} inconsistent with 1000/ITL_p50={expected_steps_s:.1}"
+            );
+        }
+
+        for c4 in c4_cells {
+            let req = c4.request_decode_tok_s.mean;
+            let agg = c4.aggregate_tok_s;
+            let expected = 4.0 * req;
+            let rel_err = (agg - expected).abs() / expected.max(1.0);
+            assert!(
+                rel_err < 0.15,
+                "C4 ({mode}) agg={agg:.1} should be ~4x /Req ({expected:.1}), err={rel_err:.3}"
+            );
+            let alpha = c4.speculative_alpha.expect("C4 non-spec alpha");
+            assert!(
+                (alpha - 1.0).abs() < 1e-6,
+                "C4 ({mode}) non-spec batched decode must report alpha=1.00, got {alpha}"
+            );
+        }
+    }
+
+    server.abort();
+}

@@ -56,6 +56,21 @@ pub struct ForgeMetrics {
     pub scheduler_executions_total: u64,
 }
 
+impl ForgeMetrics {
+    /// Returns the primary monotonic GPU step counter consistent with [`ForgeMetricsDelta::between`]:
+    /// explicit `verify_steps` (legacy `helios`) > `scheduler_executions_total` (live `forge`) >
+    /// `speculative_steps` (fallback for servers/mocks without scheduler execution counters).
+    pub fn effective_steps_counter(&self) -> u64 {
+        if self.verify_steps > 0 {
+            self.verify_steps
+        } else if self.scheduler_executions_total > 0 {
+            self.scheduler_executions_total
+        } else {
+            self.speculative_steps
+        }
+    }
+}
+
 /// Delta computed between two `forge` metric snapshots (after - before).
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -107,10 +122,10 @@ impl ForgeMetricsDelta {
             .saturating_sub(before.scheduler_executions_total);
         let verify_steps = if raw_verify_steps > 0 {
             raw_verify_steps
-        } else if speculative_steps > 0 {
-            speculative_steps
-        } else {
+        } else if sched_steps > 0 {
             sched_steps
+        } else {
+            speculative_steps
         };
 
         let draft_steps = after.draft_steps.saturating_sub(before.draft_steps);
@@ -136,7 +151,9 @@ impl ForgeMetricsDelta {
         let tokens_per_verify_step =
             (verify_steps > 0 && generated_tokens > 0).then_some(generated_tokens as f64 / verify_steps as f64);
 
-        // Speculative acceptance length alpha = accepted_tokens / steps (fallback to tokens_per_verify_step).
+        // Speculative acceptance length alpha = accepted_tokens / spec_steps.
+        // For non-speculative decode (including C>1 batched decode where `tokens_per_verify_step`
+        // reflects batch size rather than speculation), per-lane acceptance length is 1.00.
         let effective_spec_steps = if speculative_steps > 0 {
             speculative_steps
         } else {
@@ -144,8 +161,10 @@ impl ForgeMetricsDelta {
         };
         let speculative_alpha = if effective_spec_steps > 0 && speculative_accepted_tokens > 0 {
             Some(speculative_accepted_tokens as f64 / effective_spec_steps as f64)
+        } else if verify_steps > 0 && generated_tokens > 0 {
+            Some(1.0)
         } else {
-            tokens_per_verify_step
+            None
         };
 
         let effective_weight_bandwidth_gb_s = match (verify_steps_per_sec, decode_weight_bytes) {
@@ -620,6 +639,10 @@ pub struct RequestObservation {
     pub peak_1s_tok_s: Option<f64>,
     pub answer_peak_1s_tok_s: Option<f64>,
     pub peak_3s_tok_s: Option<f64>,
+    #[serde(skip)]
+    pub first_token_instant: Option<std::time::Instant>,
+    #[serde(skip)]
+    pub finish_instant: Option<std::time::Instant>,
     #[serde(skip)]
     pub token_instants: Vec<std::time::Instant>,
     #[serde(skip)]
@@ -1264,6 +1287,52 @@ mod tests {
         assert!((delta.speculative_alpha.unwrap() - 3.0).abs() < 1e-6);
         assert!((delta.speculative_acceptance_rate.unwrap() - 1.0).abs() < 1e-6);
         assert!((delta.verify_steps_per_sec.unwrap() - 50.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn non_spec_batched_decode_reports_alpha_one_and_true_scheduler_steps_per_sec() {
+        // C=8 non-speculative batched decode: 4096 tokens across 527 GPU scheduler steps in 14.5s.
+        // Previously `speculative_alpha` fell back to `4096 / 527 = 7.77` (batch size!).
+        let before = ForgeMetrics {
+            generated_tokens: 100,
+            scheduler_executions_total: 20,
+            ..Default::default()
+        };
+        let after = ForgeMetrics {
+            generated_tokens: 4196,
+            scheduler_executions_total: 547,
+            ..Default::default()
+        };
+        let delta = ForgeMetricsDelta::between(&before, &after, 14.5);
+        assert_eq!(delta.verify_steps, 527);
+        assert!((delta.verify_steps_per_sec.unwrap() - (527.0 / 14.5)).abs() < 1e-6);
+        assert!((delta.speculative_alpha.unwrap() - 1.0).abs() < 1e-6);
+        assert!((delta.tokens_per_verify_step.unwrap() - (4096.0 / 527.0)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn mixed_batched_decode_with_few_tail_spec_steps_uses_scheduler_steps_for_steps_per_sec() {
+        // C=16 decode with 520 GPU scheduler steps over 14.5s and only 5 speculative tail steps.
+        // Previously `verify_steps` picked `speculative_steps = 5`, reporting `0.34 steps/s`!
+        let before = ForgeMetrics {
+            generated_tokens: 0,
+            scheduler_executions_total: 100,
+            speculative_steps: 10,
+            speculative_accepted_tokens: 22,
+            ..Default::default()
+        };
+        let after = ForgeMetrics {
+            generated_tokens: 8192,
+            scheduler_executions_total: 620,
+            speculative_steps: 15,
+            speculative_accepted_tokens: 34,
+            ..Default::default()
+        };
+        let delta = ForgeMetricsDelta::between(&before, &after, 14.5);
+        assert_eq!(delta.verify_steps, 520);
+        assert!((delta.verify_steps_per_sec.unwrap() - (520.0 / 14.5)).abs() < 1e-6);
+        // Speculative alpha reflects the speculative steps (12 / 5 = 2.40).
+        assert!((delta.speculative_alpha.unwrap() - 2.4).abs() < 1e-6);
     }
 
     #[test]

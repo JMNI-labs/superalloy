@@ -278,11 +278,10 @@ pub async fn run_mixed_suite(
     let min_free_pages = Arc::new(Mutex::new(None::<u64>));
     let step_samples = Arc::new(Mutex::new(Vec::<(f64, u64)>::new()));
     if let Some(ref b) = before {
-        let steps_0 = b
-            .verify_steps
-            .max(b.speculative_steps)
-            .max(b.scheduler_executions_total);
-        step_samples.lock().unwrap().push((0.0, steps_0));
+        step_samples
+            .lock()
+            .unwrap()
+            .push((0.0, b.effective_steps_counter()));
     }
 
     let poll_cancel = CancellationToken::new();
@@ -309,10 +308,7 @@ pub async fn run_mixed_suite(
                             {
                                 *g = Some(g.map_or(m.free_pages, |cur| cur.min(m.free_pages)));
                             }
-                            let steps_n = m
-                                .verify_steps
-                                .max(m.speculative_steps)
-                                .max(m.scheduler_executions_total);
+                            let steps_n = m.effective_steps_counter();
                             if let Ok(mut g) = ss.lock() {
                                 g.push((t, steps_n));
                             }
@@ -522,11 +518,10 @@ pub async fn run_mixed_suite(
     let _ = poll_handle.await;
     let after = client.fetch_metrics().await.ok();
     if let Some(ref a) = after {
-        let steps_n = a
-            .verify_steps
-            .max(a.speculative_steps)
-            .max(a.scheduler_executions_total);
-        step_samples.lock().unwrap().push((wall_s, steps_n));
+        step_samples
+            .lock()
+            .unwrap()
+            .push((wall_s, a.effective_steps_counter()));
     }
 
     let weight = if total_chunks > 0 && total_completion_tokens > 0 {
