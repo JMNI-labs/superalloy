@@ -13,8 +13,8 @@ pub use parser::{
     MAX_TOOL_ENVELOPE_BYTES, MAX_TOTAL_TOOL_BYTES,
 };
 pub use template::{
-    format_utc_strftime, ChatMessage, ChatPrefixCache, ChatTemplate, MessageCut, RenderedPrompt,
-    CHAT_PREFIX_CACHE_MAX_BYTES, CHAT_PREFIX_CACHE_MAX_ENTRIES,
+    format_utc_strftime, ChatMessage, ChatPrefixCache, ChatTemplate, ImageTokenSpan, MessageCut,
+    RenderedPrompt, CHAT_PREFIX_CACHE_MAX_BYTES, CHAT_PREFIX_CACHE_MAX_ENTRIES,
 };
 pub use tokenizer::{read_verified_asset, NativeTokenizer};
 pub use vision::{

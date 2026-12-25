@@ -45,3 +45,15 @@ kv_cache_limit = "memory"
 steering_scale = 0.0
 hf_repo = "meta-models/Muse-Glimmer-1.5-30B-INT4"
 extra_args = ["--min-cached-tokens-per-active", "64"]
+
+[[models]]
+name = "nemochonk-nano"
+display = "Mistral 5 NemoChonk-Nano-95B-A7B (MXFP4/MXFP8 + BF12 lm_head + MTP-3 + Cobalt DUO v5)"
+port = 8000
+desired = false
+ingot = "~/.cache/superalloy/ingots/nemochonk-nano-95b-mxfp4-bf12-mtp3"
+memory_limit = "-10G"
+kv_cache_limit = "memory"
+steering_scale = 0.0
+hf_repo = "mistralai/NemoChonk-Nano-95B-A7B-Preview"
+extra_args = ["--min-cached-tokens-per-active", "64"]

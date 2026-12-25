@@ -432,17 +432,21 @@ fn normalize_chat_messages(
     let mut messages = Vec::with_capacity(inputs.len());
     let mut image_urls = Vec::new();
     for m in inputs {
+        let mut content_parts: Option<Vec<Value>> = None;
         let text = match &m.content {
             Value::Null => String::new(),
             Value::String(s) => s.clone(),
             Value::Array(parts) => {
                 let mut buf = String::new();
+                let mut structured = Vec::with_capacity(parts.len());
+                let mut has_image = false;
                 for part in parts {
                     let ptype = part.get("type").and_then(Value::as_str).unwrap_or("");
                     match ptype {
                         "text" | "input_text" => {
                             if let Some(t) = part.get("text").and_then(Value::as_str) {
                                 buf.push_str(t);
+                                structured.push(json!({"type": "text", "text": t}));
                             }
                         }
                         "image_url" | "input_image" => {
@@ -458,8 +462,14 @@ fn normalize_chat_messages(
                                             .to_string(),
                                     )
                                 })?;
+                            let img_idx = image_urls.len();
                             image_urls.push(url.to_string());
                             buf.push_str("<image>");
+                            structured.push(json!({
+                                "type": "image",
+                                "image_index": img_idx,
+                            }));
+                            has_image = true;
                         }
                         other => {
                             return Err(ForgeError::InvalidRequest(format!(
@@ -467,6 +477,9 @@ fn normalize_chat_messages(
                             )));
                         }
                     }
+                }
+                if has_image {
+                    content_parts = Some(structured);
                 }
                 buf
             }
@@ -479,6 +492,7 @@ fn normalize_chat_messages(
         messages.push(ChatMessage {
             role: m.role.clone(),
             content: text,
+            content_parts,
             reasoning_content: m.reasoning_content.clone(),
             name: m.name.clone(),
             tool_call_id: m.tool_call_id.clone(),
@@ -709,18 +723,84 @@ fn extract_thinking_budget(
         .map(|n| n as usize)
 }
 
+/// Supported `reasoning_effort` levels (`#1336`).
+pub const REASONING_EFFORT_VALUES: [&str; 7] = [
+    "none", "minimal", "low", "medium", "high", "xhigh", "max",
+];
+
+fn validate_reasoning_effort(effort: Option<String>) -> Result<Option<String>, ForgeError> {
+    let Some(raw) = effort else {
+        return Ok(None);
+    };
+    let norm = raw.trim().to_ascii_lowercase();
+    if REASONING_EFFORT_VALUES.contains(&norm.as_str()) {
+        Ok(Some(norm))
+    } else {
+        Err(ForgeError::InvalidRequest(format!(
+            "unsupported reasoning_effort `{raw}` (expected one of: none, minimal, low, medium, high, xhigh, max)"
+        )))
+    }
+}
+
+/// Normalize `/v1/responses` `text.format` into standard `response_format` shape so templates
+/// reading either `json_schema` or `response_format.json_schema.schema` receive the schema.
+fn normalize_responses_text_format(text: Option<&Value>) -> Option<Value> {
+    let fmt = text?.get("format")?;
+    if fmt.is_null() {
+        return None;
+    }
+    if fmt.get("type").and_then(Value::as_str) == Some("json_schema") {
+        if fmt.get("json_schema").is_some() {
+            return Some(fmt.clone());
+        }
+        if let Some(schema) = fmt.get("schema") {
+            let mut inner = serde_json::Map::new();
+            inner.insert("schema".to_string(), schema.clone());
+            for key in ["name", "strict", "description"] {
+                if let Some(v) = fmt.get(key) {
+                    inner.insert(key.to_string(), v.clone());
+                }
+            }
+            return Some(json!({
+                "type": "json_schema",
+                "json_schema": Value::Object(inner),
+            }));
+        }
+    }
+    Some(fmt.clone())
+}
+
 fn build_template_kwargs(
     reasoning_effort: Option<String>,
     enable_thinking: Option<bool>,
     preserve_thinking: Option<bool>,
     thinking: Option<Value>,
     tool_choice: Option<&Value>,
+    response_format: Option<&Value>,
     chat_template_kwargs: Option<BTreeMap<String, Value>>,
 ) -> Option<BTreeMap<String, Value>> {
     let mut map = chat_template_kwargs.unwrap_or_default();
     if let Some(tc) = tool_choice {
         if !tc.is_null() {
             map.insert("tool_choice".to_string(), tc.clone());
+        }
+    }
+    if let Some(rf) = response_format {
+        if !rf.is_null() {
+            if !map.contains_key("response_format") {
+                map.insert("response_format".to_string(), rf.clone());
+            }
+            if !map.contains_key("json_schema")
+                && rf.get("type").and_then(Value::as_str) == Some("json_schema")
+            {
+                if let Some(schema) = rf
+                    .get("json_schema")
+                    .and_then(|j| j.get("schema"))
+                    .or_else(|| rf.get("schema"))
+                {
+                    map.insert("json_schema".to_string(), schema.clone());
+                }
+            }
         }
     }
     if let Some(t) = thinking {
@@ -803,6 +883,8 @@ struct TokenizeRequest {
     tools: Option<Value>,
     #[serde(default)]
     tool_choice: Option<Value>,
+    #[serde(default)]
+    response_format: Option<Value>,
     #[serde(default = "default_true")]
     add_generation_prompt: bool,
     #[serde(default)]
@@ -844,12 +926,17 @@ async fn tokenize_handler(
                     Ok(p) => p,
                     Err(e) => return error_response(e),
                 };
+            let validated_effort = match validate_reasoning_effort(req.reasoning_effort) {
+                Ok(e) => e,
+                Err(e) => return error_response(e),
+            };
             let kwargs = build_template_kwargs(
-                req.reasoning_effort,
+                validated_effort,
                 req.enable_thinking,
                 req.preserve_thinking,
                 req.thinking,
                 req.tool_choice.as_ref(),
+                req.response_format.as_ref(),
                 req.chat_template_kwargs,
             );
             let rendered = match engine.chat_template.render_with_cuts_and_kwargs(
@@ -951,12 +1038,17 @@ async fn chat_completions_handler(
     } else {
         req.enable_thinking
     };
+    let validated_effort = match validate_reasoning_effort(req.reasoning_effort) {
+        Ok(e) => e,
+        Err(e) => return error_response(e),
+    };
     let template_kwargs = build_template_kwargs(
-        req.reasoning_effort,
+        validated_effort,
         effective_enable_thinking,
         req.preserve_thinking,
         req.thinking,
         req.tool_choice.as_ref(),
+        req.response_format.as_ref(),
         req.chat_template_kwargs,
     );
     let rendered = match engine.chat_template.render_with_cuts_and_kwargs(
@@ -1535,6 +1627,10 @@ struct ResponsesRequest {
     #[serde(default)]
     text: Option<Value>,
     #[serde(default)]
+    reasoning: Option<Value>,
+    #[serde(default)]
+    reasoning_effort: Option<String>,
+    #[serde(default)]
     thinking: Option<Value>,
     #[serde(default)]
     thinking_token_budget: Option<usize>,
@@ -1544,31 +1640,47 @@ struct ResponsesRequest {
     core_parameters: Option<BTreeMap<String, f32>>,
 }
 
-fn extract_responses_content(content_val: &Value) -> String {
+fn extract_responses_content(
+    content_val: &Value,
+    next_image_index: &mut usize,
+) -> (String, Option<Vec<Value>>) {
     match content_val {
-        Value::String(s) => s.clone(),
+        Value::String(s) => (s.clone(), None),
         Value::Array(parts) => {
             let mut buf = String::new();
+            let mut structured = Vec::with_capacity(parts.len());
+            let mut has_image = false;
             for part in parts {
                 if let Some(s) = part.as_str() {
                     buf.push_str(s);
+                    structured.push(json!({"type": "text", "text": s}));
                 } else {
                     let ptype = part.get("type").and_then(Value::as_str).unwrap_or("");
                     match ptype {
                         "input_text" | "text" | "output_text" | "" => {
                             if let Some(t) = part.get("text").and_then(Value::as_str) {
                                 buf.push_str(t);
+                                structured.push(json!({"type": "text", "text": t}));
                             }
                         }
-                        "input_image" | "image_url" => buf.push_str("<image>"),
+                        "input_image" | "image_url" => {
+                            let img_idx = *next_image_index;
+                            *next_image_index += 1;
+                            buf.push_str("<image>");
+                            structured.push(json!({
+                                "type": "image",
+                                "image_index": img_idx,
+                            }));
+                            has_image = true;
+                        }
                         _ => {}
                     }
                 }
             }
-            buf
+            (buf, has_image.then_some(structured))
         }
-        Value::Null => String::new(),
-        other => other.to_string(),
+        Value::Null => (String::new(), None),
+        other => (other.to_string(), None),
     }
 }
 
@@ -1577,6 +1689,7 @@ fn input_value_to_messages(input: &Value) -> Vec<ChatMessage> {
         return vec![ChatMessage {
             role: "user".to_string(),
             content: s.to_string(),
+            content_parts: None,
             reasoning_content: None,
             name: None,
             tool_call_id: None,
@@ -1585,19 +1698,22 @@ fn input_value_to_messages(input: &Value) -> Vec<ChatMessage> {
     }
     if let Some(arr) = input.as_array() {
         let mut msgs = Vec::with_capacity(arr.len());
+        let mut next_image_index = 0usize;
         for item in arr {
             let role = item
                 .get("role")
                 .and_then(Value::as_str)
                 .unwrap_or("user")
                 .to_string();
-            let content = match item.get("content") {
-                Some(c) => extract_responses_content(c),
-                None => item
-                    .get("text")
-                    .and_then(Value::as_str)
-                    .map(str::to_string)
-                    .unwrap_or_else(|| item.to_string()),
+            let (content, content_parts) = match item.get("content") {
+                Some(c) => extract_responses_content(c, &mut next_image_index),
+                None => (
+                    item.get("text")
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                        .unwrap_or_else(|| item.to_string()),
+                    None,
+                ),
             };
             let reasoning_content = item
                 .get("reasoning_content")
@@ -1607,6 +1723,7 @@ fn input_value_to_messages(input: &Value) -> Vec<ChatMessage> {
             msgs.push(ChatMessage {
                 role,
                 content,
+                content_parts,
                 reasoning_content,
                 name: None,
                 tool_call_id: None,
@@ -1620,6 +1737,7 @@ fn input_value_to_messages(input: &Value) -> Vec<ChatMessage> {
     vec![ChatMessage {
         role: "user".to_string(),
         content: input.to_string(),
+        content_parts: None,
         reasoning_content: None,
         name: None,
         tool_call_id: None,
@@ -1659,9 +1777,14 @@ async fn responses_http_handler(
         };
     // H8: compile grammar BEFORE template rendering so structured `text.format.schema` disables
     // thinking and forces `OutputStart::Content`!
-    let grammar = match req.text.as_ref().and_then(|t| t.get("format")) {
+    let normalized_response_format = normalize_responses_text_format(req.text.as_ref());
+    let grammar = match normalized_response_format.as_ref() {
         Some(fmt) => {
-            if let Some(schema) = fmt.get("schema") {
+            if let Some(schema) = fmt
+                .get("json_schema")
+                .and_then(|j| j.get("schema"))
+                .or_else(|| fmt.get("schema"))
+            {
                 match CompiledGrammar::from_json_schema(schema.clone()) {
                     Ok(g) => Some(g),
                     Err(e) => return error_response(e),
@@ -1679,13 +1802,25 @@ async fn responses_http_handler(
     };
     let thinking_token_budget =
         extract_thinking_budget(req.thinking_token_budget, req.thinking.as_ref());
+    let raw_effort = req.reasoning_effort.or_else(|| {
+        req.reasoning
+            .as_ref()
+            .and_then(|r| r.get("effort"))
+            .and_then(Value::as_str)
+            .map(str::to_string)
+    });
+    let validated_effort = match validate_reasoning_effort(raw_effort) {
+        Ok(e) => e,
+        Err(e) => return error_response(e),
+    };
     let enable_thinking = if grammar.is_some() { Some(false) } else { None };
     let template_kwargs = build_template_kwargs(
-        None,
+        validated_effort,
         enable_thinking,
         None,
         req.thinking,
         req.tool_choice.as_ref(),
+        normalized_response_format.as_ref(),
         None,
     );
     let msgs = input_value_to_messages(&req.input);
@@ -2346,6 +2481,7 @@ fn anthropic_to_chat_messages(
         out.push(ChatMessage {
             role: "system".to_string(),
             content: sys.to_string(),
+            content_parts: None,
             reasoning_content: None,
             name: None,
             tool_call_id: None,
@@ -2374,6 +2510,7 @@ fn anthropic_to_chat_messages(
         out.push(ChatMessage {
             role: m.role.clone(),
             content,
+            content_parts: None,
             reasoning_content: (!reasoning_parts.is_empty()).then_some(reasoning_parts),
             name: None,
             tool_call_id: None,
@@ -2391,15 +2528,32 @@ async fn messages_count_tokens_handler(
     if let Err(e) = check_auth(&engine, &headers) {
         return error_response(e);
     }
+    let (_parsed_tc, effective_tools) =
+        match parse_and_resolve_tool_choice(req.tool_choice.as_ref(), req.tools.as_ref()) {
+            Ok(pair) => pair,
+            Err(e) => return error_response(e),
+        };
     let system_text = match extract_anthropic_system(req.system.as_ref()) {
         Ok(s) => s,
         Err(e) => return error_response(e),
     };
+    let template_kwargs = build_template_kwargs(
+        None,
+        None,
+        None,
+        req.thinking,
+        req.tool_choice.as_ref(),
+        None,
+        None,
+    );
     let chat = anthropic_to_chat_messages(system_text.as_deref(), &req.messages);
-    let rendered = match engine
-        .chat_template
-        .render_with_cuts(&chat, req.tools.as_ref(), true, &engine.tokenizer)
-    {
+    let rendered = match engine.chat_template.render_with_cuts_and_kwargs(
+        &chat,
+        effective_tools.as_ref(),
+        true,
+        template_kwargs.as_ref(),
+        &engine.tokenizer,
+    ) {
         Ok(r) => r,
         Err(e) => return error_response(e),
     };
@@ -2462,6 +2616,7 @@ async fn messages_handler(
         None,
         req.thinking,
         req.tool_choice.as_ref(),
+        None,
         None,
     );
     let chat = anthropic_to_chat_messages(system_text.as_deref(), &req.messages);
@@ -3062,5 +3217,118 @@ mod tests {
         let s1 = default_request_seed();
         let s2 = default_request_seed();
         assert_ne!(s1, s2);
+    }
+
+    #[test]
+    fn reasoning_effort_vocabulary_and_template_kwargs_forwarding() {
+        for effort in REASONING_EFFORT_VALUES {
+            assert_eq!(
+                validate_reasoning_effort(Some(effort.to_string())).unwrap(),
+                Some(effort.to_string())
+            );
+            assert_eq!(
+                validate_reasoning_effort(Some(format!(" {} ", effort.to_uppercase()))).unwrap(),
+                Some(effort.to_string())
+            );
+        }
+        assert_eq!(validate_reasoning_effort(None).unwrap(), None);
+        assert!(validate_reasoning_effort(Some("turbo".to_string())).is_err());
+
+        let rf = json!({
+            "type": "json_schema",
+            "json_schema": { "schema": { "type": "object" } }
+        });
+        let kw = build_template_kwargs(
+            Some("xhigh".to_string()),
+            Some(false),
+            None,
+            None,
+            None,
+            Some(&rf),
+            None,
+        )
+        .unwrap();
+        assert_eq!(kw.get("reasoning_effort"), Some(&json!("xhigh")));
+        assert_eq!(kw.get("enable_thinking"), Some(&json!(false)));
+        assert_eq!(kw.get("response_format"), Some(&rf));
+        assert_eq!(kw.get("json_schema"), Some(&json!({ "type": "object" })));
+    }
+
+    #[test]
+    fn responses_json_schema_normalization_and_multimodal_parts_preservation() {
+        // `/v1/responses` `text.format` with top-level `schema` normalizes into
+        // `{"type": "json_schema", "json_schema": {"schema": ...}}` and forwards `json_schema`.
+        let responses_text = json!({
+            "format": {
+                "type": "json_schema",
+                "name": "answer_schema",
+                "strict": true,
+                "schema": {
+                    "type": "object",
+                    "properties": {"answer": {"type": "string"}},
+                    "required": ["answer"]
+                }
+            }
+        });
+        let normalized_rf = normalize_responses_text_format(Some(&responses_text)).unwrap();
+        assert_eq!(normalized_rf["type"], json!("json_schema"));
+        assert_eq!(normalized_rf["json_schema"]["name"], json!("answer_schema"));
+        assert_eq!(
+            normalized_rf["json_schema"]["schema"]["required"],
+            json!(["answer"])
+        );
+
+        let kw = build_template_kwargs(
+            Some("low".to_string()),
+            Some(false),
+            None,
+            None,
+            None,
+            Some(&normalized_rf),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            kw.get("response_format").and_then(|v| v.get("json_schema")).and_then(|v| v.get("schema")),
+            Some(&responses_text["format"]["schema"])
+        );
+        assert_eq!(kw.get("json_schema"), Some(&responses_text["format"]["schema"]));
+
+        // Multimodal `normalize_chat_messages` preserves structured `content_parts` with `image_index`
+        // while keeping plain-text messages `content_parts: None`.
+        let inputs = vec![
+            ChatMessageInput {
+                role: "user".to_string(),
+                content: json!("plain text"),
+                reasoning_content: None,
+                name: None,
+                tool_call_id: None,
+                tool_calls: None,
+            },
+            ChatMessageInput {
+                role: "user".to_string(),
+                content: json!([
+                    {"type": "text", "text": "Inspect"},
+                    {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}},
+                    {"type": "image_url", "image_url": {"url": "data:image/png;base64,BB=="}}
+                ]),
+                reasoning_content: None,
+                name: None,
+                tool_call_id: None,
+                tool_calls: None,
+            },
+        ];
+        let (msgs, urls) = normalize_chat_messages(&inputs).unwrap();
+        assert_eq!(urls.len(), 2);
+        assert!(msgs[0].content_parts.is_none());
+        let parts = msgs[1].content_parts.as_ref().expect("structured parts preserved");
+        assert_eq!(
+            parts,
+            &vec![
+                json!({"type": "text", "text": "Inspect"}),
+                json!({"type": "image", "image_index": 0}),
+                json!({"type": "image", "image_index": 1}),
+            ]
+        );
     }
 }

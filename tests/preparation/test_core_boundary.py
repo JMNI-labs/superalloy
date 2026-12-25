@@ -61,7 +61,8 @@ FORBIDDEN_RUST_PATTERN = re.compile(
     r"\b("
     r"alloys|"
     r"qwen3_dense|qwen4_moe|gpt_oss|inkling2|glm53|deepseek41|"
-    r"qwen3|qwen4|gpt-oss|inkling-2|glm-5|deepseek-v4"
+    r"qwen3|qwen4|gpt-oss|inkling-2|glm-5|deepseek-v4|"
+    r"mistral5|nemochonk|tekken|pixtral"
     r")\b",
     re.IGNORECASE,
 )

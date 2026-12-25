@@ -26,8 +26,9 @@ pub use frontend::{
     format_utc_strftime, is_recipient_headers_contract, is_tml_contract,
     lower_pydantic_decimal_pattern, normalize_atem_tool_name, pack_image_data_uris,
     parse_image_data_uri, parse_jpeg_exif_orientation, ChatMessage, ChatPrefixCache, ChatTemplate,
-    CompiledGrammar, MessageCut, NativeTokenizer, OutputStart, PackedVisionInput, ParsedToolCall,
-    ParserDelta, RenderedPrompt, ResolvedToolFormat, RgbImage, StopConfig, StreamingOutputParser,
+    CompiledGrammar, ImageTokenSpan, MessageCut, NativeTokenizer, OutputStart, PackedVisionInput,
+    ParsedToolCall, ParserDelta, RenderedPrompt, ResolvedToolFormat, RgbImage, StopConfig,
+    StreamingOutputParser,
 };
 pub use limits::{
     parse_drain_on_shutdown, parse_duration, parse_pool_address, parse_pool_address_kind,

@@ -77,6 +77,21 @@ from smelt.preparation.loaders.gguf import (
     unpack_gguf_q4_k,
     unpack_gguf_q5_k,
 )
+from smelt.preparation.loaders.mistral_consolidated import (
+    CONSOLIDATED_INDEX_FILENAME,
+    CONSOLIDATED_SINGLE_FILENAME,
+    PARAMS_FILENAME,
+    TEKKEN_FILENAME,
+    TEKKEN_V15_REQUIRED_SPECIAL_TOKENS,
+    MistralConsolidatedLoader,
+    PackedMxfp8Weight,
+    convert_tekken_v15_to_hf_tokenizer,
+    dequantize_mxfp8_fp64,
+    is_mistral_consolidated_checkpoint,
+    open_mistral_consolidated,
+    quantize_bf16_with_qscale_to_mxfp8,
+    validate_tekken_v15_special_tokens,
+)
 from smelt.preparation.loaders.mlx_affine import (
     MLX_LOSSLESS_BITS,
     MLX_PROMOTABLE_BITS,
@@ -209,6 +224,7 @@ class CheckpointFormat(str, Enum):
     MXFP4_GPT_OSS = "mxfp4_gpt_oss"
     MXFP4_CSF = "mxfp4_csf"
     FRACTIONAL_Q4 = "fractional_q4"
+    MISTRAL_CONSOLIDATED = "mistral_consolidated"
 
 
 @dataclass(frozen=True, slots=True)
@@ -243,9 +259,14 @@ def inspect_checkpoint(path: str | Path) -> CheckpointInspection:
     if root.is_file():
         if root.suffix.lower() == ".gguf" or _file_has_gguf_magic(root):
             return _inspect_gguf_file(root)
+        if is_mistral_consolidated_checkpoint(root):
+            return _inspect_mistral_consolidated_path(root)
         return _inspect_safetensors_path(root)
 
     # Directory path
+    if is_mistral_consolidated_checkpoint(root):
+        return _inspect_mistral_consolidated_path(root)
+
     has_st = (root / "model.safetensors.index.json").is_file() or any(root.glob("*.safetensors"))
     if has_st:
         return _inspect_safetensors_path(root)
@@ -289,6 +310,32 @@ def _inspect_gguf_file(path: Path) -> CheckpointInspection:
                 "supported": len(unsupported) == 0,
                 "unsupported_quant_types": unsupported,
             },
+        )
+
+
+def _inspect_mistral_consolidated_path(path: Path) -> CheckpointInspection:
+    with open_mistral_consolidated(path) as loader:
+        metas = tuple(loader.iter_tensor_meta())
+        dtype_hist: dict[str, int] = {}
+        for meta in metas:
+            dtype_hist[meta.dtype] = dtype_hist.get(meta.dtype, 0) + 1
+        quant_summary: dict[str, Any] = {
+            "dtypes": dict(sorted(dtype_hist.items())),
+        }
+        qcfg = loader.params.get("quantization")
+        if isinstance(qcfg, dict):
+            quant_summary["quantization"] = dict(qcfg)
+        return CheckpointInspection(
+            format=CheckpointFormat.MISTRAL_CONSOLIDATED,
+            root=loader.root,
+            files=loader.shard_files,
+            tensor_count=len(metas),
+            total_payload_bytes=loader.total_payload_bytes(),
+            tensors=metas,
+            metadata=dict(loader.metadata),
+            config=dict(loader.params),
+            auxiliary_files=dict(loader.auxiliary_files),
+            quantization=quant_summary,
         )
 
 
@@ -343,6 +390,8 @@ def _inspect_safetensors_path(path: Path) -> CheckpointInspection:
 
 __all__ = [
     "AUXILIARY_FILE_NAMES",
+    "CONSOLIDATED_INDEX_FILENAME",
+    "CONSOLIDATED_SINGLE_FILENAME",
     "CheckpointFormat",
     "CheckpointInspection",
     "CheckpointOverlayLoader",
@@ -385,6 +434,7 @@ __all__ = [
     "MlxAffineLoader",
     "MlxQuantLayerSpec",
     "MlxRepackedLayer",
+    "MistralConsolidatedLoader",
     "Mxfp4CheckpointLoader",
     "Mxfp4LayerSpec",
     "Mxfp4RepackedLayer",
@@ -398,6 +448,7 @@ __all__ = [
     "OverlayContractError",
     "OverlayEntry",
     "PACKED_QUANT_CONFIG_FILENAME",
+    "PARAMS_FILENAME",
     "PQA8_PROTECTIVE_MAX",
     "PackedBlockInt8",
     "PackedFractionalQ4",
@@ -405,6 +456,7 @@ __all__ = [
     "PackedInt8SymmetricG32",
     "PackedMxfp4",
     "PackedMxfp4MoE",
+    "PackedMxfp8Weight",
     "PackedNvfp4",
     "PackedPqa8",
     "PackedQa8",
@@ -415,11 +467,14 @@ __all__ = [
     "SAFETENSORS_STANDARD_HEADER_CAP_BYTES",
     "SUPPORTED_OVERLAY_SCHEMAS",
     "SignedNaxFractionalQ4",
+    "TEKKEN_FILENAME",
+    "TEKKEN_V15_REQUIRED_SPECIAL_TOKENS",
     "UnsupportedGgufQuantError",
     "UnsupportedMlxQuantError",
     "VISION_PTQ_GROUP_SIZE",
     "bf16_u16_to_f32",
     "compute_file_sha256",
+    "convert_tekken_v15_to_hf_tokenizer",
     "dequantize_block_int8",
     "dequantize_fp4_e2m1",
     "dequantize_fractional_q4_fp64",
@@ -429,6 +484,7 @@ __all__ = [
     "dequantize_mlx_affine_reference_fp64",
     "dequantize_mxfp4",
     "dequantize_mxfp4_tensor",
+    "dequantize_mxfp8_fp64",
     "dequantize_nvfp4",
     "dequantize_pqa8",
     "dequantize_qa8_signed",
@@ -442,13 +498,16 @@ __all__ = [
     "fq4_g32_bytes_per_head",
     "inspect_checkpoint",
     "is_fractional_q4_checkpoint",
+    "is_mistral_consolidated_checkpoint",
     "is_mlx_affine_config",
     "is_nvfp4_modelopt_checkpoint",
+    "mistral_consolidated",
     "mxfp4_quark",
     "nvfp4_modelopt",
     "open_checkpoint_overlay",
     "open_gguf",
     "open_hf_safetensors",
+    "open_mistral_consolidated",
     "open_mlx_affine",
     "open_mxfp4_checkpoint",
     "open_nvfp4_modelopt",
@@ -461,6 +520,7 @@ __all__ = [
     "pack_qa8_from_signed_nibbles",
     "pack_qa8_signed",
     "pack_w8a8_int8",
+    "quantize_bf16_with_qscale_to_mxfp8",
     "quantize_fp4_e2m1",
     "quantize_fp8_e4m3",
     "quantize_fractional_q4",
@@ -492,5 +552,6 @@ __all__ = [
     "unpack_signed_nibbles_even_low",
     "unsigned_to_signed_qa8",
     "validate_safetensors_header",
+    "validate_tekken_v15_special_tokens",
     "w4a8_fractional_q4_matmul_fp64",
 ]

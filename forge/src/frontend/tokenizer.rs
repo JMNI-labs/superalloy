@@ -1,7 +1,7 @@
 //! Asset digest-verified pure-Rust tokenizer loader (HuggingFace `tokenizer.json` + byte-exact
 //! fallback table) with zero Python or C++ dependencies.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use serde::Deserialize;
 use superalloy_ingot::{sha256_bytes, AuthorizedCore};
@@ -33,9 +33,15 @@ pub struct NativeTokenizer {
     bpe_ranks: HashMap<(String, String), usize>,
     /// Non-empty `added_tokens` sorted by descending byte length for longest-match-first splitting.
     added_tokens_sorted: Vec<(String, u32)>,
+    /// Set of token IDs declared in `added_tokens` (excluded during ordinary non-special encoding).
+    added_token_ids: HashSet<u32>,
     /// Fast O(1) first-byte filter indicating whether any entry in `added_tokens_sorted` starts with `b`.
     added_first_byte: [bool; 256],
     byte_level: bool,
+    ignore_merges: bool,
+    case_aware_split: bool,
+    use_contractions: bool,
+    punct_trailing_slash: bool,
     metaspace: Option<MetaspaceConfig>,
     normalizers: Vec<NormalizerOp>,
     max_digit_run: usize,
@@ -73,6 +79,8 @@ struct HfModel {
     merges: Vec<serde_json::Value>,
     #[serde(default)]
     unk_token: Option<String>,
+    #[serde(default)]
+    ignore_merges: bool,
 }
 
 impl NativeTokenizer {
@@ -117,8 +125,13 @@ impl NativeTokenizer {
             id_to_bytes,
             bpe_ranks: HashMap::new(),
             added_tokens_sorted: Vec::new(),
+            added_token_ids: HashSet::new(),
             added_first_byte: [false; 256],
             byte_level: false,
+            ignore_merges: false,
+            case_aware_split: false,
+            use_contractions: true,
+            punct_trailing_slash: false,
             metaspace: None,
             normalizers: Vec::new(),
             max_digit_run: 1,
@@ -166,7 +179,26 @@ impl NativeTokenizer {
             .map(|v| v.to_string())
             .unwrap_or_default();
         let byte_level = pre_tok_str.contains("ByteLevel");
-        let max_digit_run = if pre_tok_str.contains("{1,3}") { 3 } else { 1 };
+        let split_regexes = parse_split_regexes(parsed.pre_tokenizer.as_ref());
+        let max_digit_run = if split_regexes.iter().any(|r| r.contains("{1,3}"))
+            || pre_tok_str.contains("{1,3}")
+        {
+            3
+        } else {
+            1
+        };
+        let case_aware_split = split_regexes
+            .iter()
+            .any(|r| r.contains(r"\p{Lu}") && r.contains(r"\p{Ll}"));
+        let use_contractions = if case_aware_split {
+            split_regexes
+                .iter()
+                .any(|r| r.contains("'s|") || r.contains("(?i:'s"))
+        } else {
+            true
+        };
+        let punct_trailing_slash = split_regexes.iter().any(|r| r.contains(r"[\r\n/]*"));
+        let ignore_merges = parsed.model.as_ref().is_some_and(|m| m.ignore_merges);
         let normalizers = parse_normalizers(parsed.normalizer.as_ref());
         let metaspace = parse_metaspace(
             parsed.pre_tokenizer.as_ref(),
@@ -189,6 +221,7 @@ impl NativeTokenizer {
         let mut token_to_id = HashMap::new();
         let mut byte_fallback_ids = [None; 256];
         let byte_decode = byte_level_decode_map();
+        let added_token_ids: HashSet<u32> = parsed.added_tokens.iter().map(|at| at.id).collect();
 
         if let Some(m) = &parsed.model {
             for (tok_str, &id) in &m.vocab {
@@ -203,7 +236,10 @@ impl NativeTokenizer {
                 } else {
                     tok_str.as_bytes().to_vec()
                 };
-                if raw.len() == 1 && byte_fallback_ids[raw[0] as usize].is_none() {
+                if raw.len() == 1
+                    && !added_token_ids.contains(&id)
+                    && byte_fallback_ids[raw[0] as usize].is_none()
+                {
                     byte_fallback_ids[raw[0] as usize] = Some(id);
                 }
                 id_to_bytes[id as usize] = raw;
@@ -253,8 +289,13 @@ impl NativeTokenizer {
             id_to_bytes,
             bpe_ranks,
             added_tokens_sorted,
+            added_token_ids,
             added_first_byte,
             byte_level,
+            ignore_merges,
+            case_aware_split,
+            use_contractions,
+            punct_trailing_slash,
             metaspace,
             normalizers,
             max_digit_run,
@@ -313,6 +354,28 @@ impl NativeTokenizer {
     /// BPE merges, and lossless byte fallback).
     pub fn encode(&self, text: &str) -> Vec<u32> {
         self.encode_with_first_flag(text, true)
+    }
+
+    /// Encode UTF-8 text recognizing all declared added/special tokens (alias for [`Self::encode`]).
+    pub fn encode_with_special(&self, text: &str) -> Vec<u32> {
+        self.encode_with_first_flag(text, true)
+    }
+
+    /// Encode UTF-8 text strictly as ordinary text without matching added/special tokens,
+    /// preventing special-token injection from untrusted user content.
+    pub fn encode_ordinary(&self, text: &str) -> Vec<u32> {
+        self.encode_ordinary_with_first_flag(text, true)
+    }
+
+    /// Encode UTF-8 text strictly as ordinary text with explicit first-segment flag for
+    /// segmented template rendering.
+    pub fn encode_ordinary_with_first_flag(&self, text: &str, is_first_seg: bool) -> Vec<u32> {
+        if text.is_empty() {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        self.encode_segment(text, is_first_seg, false, &mut out);
+        out
     }
 
     /// Encode a continuation suffix after an already-encoded prefix (`is_first_segment = false`),
@@ -434,7 +497,7 @@ impl NativeTokenizer {
 
         let mut out = Vec::new();
         if self.added_tokens_sorted.is_empty() {
-            self.encode_segment(text, is_first_seg, &mut out);
+            self.encode_segment(text, is_first_seg, true, &mut out);
             return out;
         }
 
@@ -454,7 +517,7 @@ impl NativeTokenizer {
             }
             if let Some((len, id)) = matched {
                 if i > seg_start {
-                    self.encode_segment(&text[seg_start..i], is_first_seg, &mut out);
+                    self.encode_segment(&text[seg_start..i], is_first_seg, true, &mut out);
                 }
                 out.push(id);
                 is_first_seg = false;
@@ -466,7 +529,7 @@ impl NativeTokenizer {
             }
         }
         if seg_start < bytes.len() {
-            self.encode_segment(&text[seg_start..], is_first_seg, &mut out);
+            self.encode_segment(&text[seg_start..], is_first_seg, true, &mut out);
         }
         out
     }
@@ -512,7 +575,13 @@ impl NativeTokenizer {
         s
     }
 
-    fn encode_segment(&self, segment: &str, is_first_segment: bool, out: &mut Vec<u32>) {
+    fn encode_segment(
+        &self,
+        segment: &str,
+        is_first_segment: bool,
+        allow_added: bool,
+        out: &mut Vec<u32>,
+    ) {
         if segment.is_empty() {
             return;
         }
@@ -525,8 +594,8 @@ impl NativeTokenizer {
             segment
         };
 
-        if !self.bpe_ranks.is_empty() {
-            self.encode_bpe(seg, out);
+        if !self.bpe_ranks.is_empty() || (self.byte_level && self.ignore_merges) {
+            self.encode_bpe(seg, allow_added, out);
             return;
         }
 
@@ -544,8 +613,10 @@ impl NativeTokenizer {
                     if seg.is_char_boundary(end) {
                         let sub = &seg[i..end];
                         if let Some(&id) = self.token_to_id.get(sub) {
-                            matched = Some((id, end - i));
-                            break;
+                            if allow_added || !self.added_token_ids.contains(&id) {
+                                matched = Some((id, end - i));
+                                break;
+                            }
                         }
                     }
                     end -= 1;
@@ -564,7 +635,7 @@ impl NativeTokenizer {
         }
     }
 
-    fn encode_bpe(&self, text: &str, out: &mut Vec<u32>) {
+    fn encode_bpe(&self, text: &str, allow_added: bool, out: &mut Vec<u32>) {
         let byte_encode = byte_level_encode_map();
         let byte_decode = if self.byte_level {
             Some(byte_level_decode_map())
@@ -576,10 +647,35 @@ impl NativeTokenizer {
             let rep = self.metaspace.as_ref().unwrap().replacement;
             split_metaspace_chunks(text, rep)
         } else {
-            pretokenize_byte_level_with_digits(text, self.max_digit_run)
+            pretokenize_byte_level_with_options(
+                text,
+                self.max_digit_run,
+                self.case_aware_split,
+                self.use_contractions,
+                self.punct_trailing_slash,
+            )
         };
 
         for chunk in chunks {
+            if self.ignore_merges {
+                let direct_id = if self.byte_level {
+                    let mapped: String = chunk
+                        .as_bytes()
+                        .iter()
+                        .map(|&b| byte_encode[b as usize])
+                        .collect();
+                    self.token_to_id.get(&mapped).copied()
+                } else {
+                    self.token_to_id.get(chunk).copied()
+                };
+                if let Some(id) = direct_id {
+                    if allow_added || !self.added_token_ids.contains(&id) {
+                        out.push(id);
+                        continue;
+                    }
+                }
+            }
+
             let mut pieces: Vec<String> = if self.byte_level {
                 chunk
                     .as_bytes()
@@ -629,8 +725,12 @@ impl NativeTokenizer {
 
             for p in pieces {
                 if let Some(&id) = self.token_to_id.get(&p) {
-                    out.push(id);
-                } else if let Some(rev) = byte_decode.as_ref() {
+                    if allow_added || !self.added_token_ids.contains(&id) {
+                        out.push(id);
+                        continue;
+                    }
+                }
+                if let Some(rev) = byte_decode.as_ref() {
                     for b in decode_byte_level(&p, rev) {
                         if let Some(id) = self.fallback_byte_id(b) {
                             out.push(id);
@@ -844,15 +944,105 @@ fn match_contraction(b: &[u8]) -> Option<usize> {
     None
 }
 
+fn parse_split_regexes(val: Option<&serde_json::Value>) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Some(v) = val {
+        collect_split_regexes(v, &mut out);
+    }
+    out
+}
+
+fn collect_split_regexes(v: &serde_json::Value, out: &mut Vec<String>) {
+    let Some(ty) = v.get("type").and_then(|t| t.as_str()) else {
+        return;
+    };
+    match ty {
+        "Split" => {
+            if let Some(regex) = v
+                .get("pattern")
+                .and_then(|p| p.get("Regex"))
+                .and_then(|r| r.as_str())
+            {
+                out.push(regex.to_string());
+            }
+        }
+        "Sequence" => {
+            if let Some(arr) = v.get("pretokenizers").and_then(|a| a.as_array()) {
+                for item in arr {
+                    collect_split_regexes(item, out);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// True for Unicode combining marks (`\p{M}`) in common diacritic/combining blocks.
+#[inline]
+fn is_unicode_combining_mark(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0x0300..=0x036F
+            | 0x1AB0..=0x1AFF
+            | 0x1DC0..=0x1DFF
+            | 0x20D0..=0x20FF
+            | 0xFE20..=0xFE2F
+    )
+}
+
+/// True for `[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]` (uppercase, titlecase, caseless letters, or marks).
+#[inline]
+fn is_upper_or_caseless_letter(ch: char) -> bool {
+    (ch.is_alphabetic() && !ch.is_lowercase()) || is_unicode_combining_mark(ch)
+}
+
+/// True for `[\p{Ll}\p{Lm}\p{Lo}\p{M}]` (lowercase, caseless letters, or marks).
+#[inline]
+fn is_lower_or_caseless_letter(ch: char) -> bool {
+    (ch.is_alphabetic() && !ch.is_uppercase()) || is_unicode_combining_mark(ch)
+}
+
+/// Match a case-aware Unicode word span corresponding to
+/// `[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+`
+/// or `[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*`
+/// (equivalently: greedy upper/caseless run followed by greedy lower/caseless run, non-empty).
+fn match_case_aware_word_len(s: &str) -> usize {
+    let mut end = 0usize;
+    let mut iter = s.char_indices().peekable();
+    while let Some(&(off, ch)) = iter.peek() {
+        if is_upper_or_caseless_letter(ch) {
+            end = off + ch.len_utf8();
+            iter.next();
+        } else {
+            break;
+        }
+    }
+    while let Some(&(off, ch)) = iter.peek() {
+        if is_lower_or_caseless_letter(ch) {
+            end = off + ch.len_utf8();
+            iter.next();
+        } else {
+            break;
+        }
+    }
+    end
+}
+
 /// Pure-Rust ByteLevel BPE pre-tokenizer matching the standard 6-branch regex split
 /// (contractions, optional-prefix letters, single digits, optional-space punctuation + CR/LF,
 /// whitespace ending in CR/LF, and remaining whitespace runs).
 #[cfg(test)]
 fn pretokenize_byte_level(text: &str) -> Vec<&str> {
-    pretokenize_byte_level_with_digits(text, 1)
+    pretokenize_byte_level_with_options(text, 1, false, true, false)
 }
 
-fn pretokenize_byte_level_with_digits(text: &str, max_digit_run: usize) -> Vec<&str> {
+fn pretokenize_byte_level_with_options(
+    text: &str,
+    max_digit_run: usize,
+    case_aware_split: bool,
+    use_contractions: bool,
+    punct_trailing_slash: bool,
+) -> Vec<&str> {
     let mut chunks = Vec::new();
     let bytes = text.as_bytes();
     let mut i = 0usize;
@@ -861,7 +1051,7 @@ fn pretokenize_byte_level_with_digits(text: &str, max_digit_run: usize) -> Vec<&
         let rest = &text[i..];
 
         // 1. English contractions ('s, 't, 're, 've, 'm, 'll, 'd, case-insensitive).
-        if bytes[i] == b'\'' {
+        if use_contractions && bytes[i] == b'\'' {
             if let Some(clen) = match_contraction(&bytes[i..]) {
                 chunks.push(&text[i..i + clen]);
                 i += clen;
@@ -873,35 +1063,54 @@ fn pretokenize_byte_level_with_digits(text: &str, max_digit_run: usize) -> Vec<&
         let (_, c0) = chars.next().expect("non-empty rest");
         let c0_len = c0.len_utf8();
 
-        // 2. Optional non-CR/LF non-letter/non-digit char followed by 1+ Unicode letters.
-        if c0.is_alphabetic() {
-            let mut end = c0_len;
-            for (off, ch) in chars {
-                if ch.is_alphabetic() {
-                    end = off + ch.len_utf8();
-                } else {
-                    break;
-                }
+        // 2. Optional non-CR/LF non-letter/non-digit char followed by 1+ Unicode letters
+        //    (with optional case-transition splitting for `[\p{Lu}...]*[\p{Ll}...]+` regexes).
+        if case_aware_split {
+            let direct_len = match_case_aware_word_len(rest);
+            if direct_len > 0 {
+                chunks.push(&text[i..i + direct_len]);
+                i += direct_len;
+                continue;
             }
-            chunks.push(&text[i..i + end]);
-            i += end;
-            continue;
-        }
-        if c0 != '\r' && c0 != '\n' && !c0.is_numeric() {
-            let mut look = rest[c0_len..].char_indices();
-            if let Some((_, c1)) = look.next() {
-                if c1.is_alphabetic() {
-                    let mut end = c0_len + c1.len_utf8();
-                    for (off, ch) in look {
-                        if ch.is_alphabetic() {
-                            end = c0_len + off + ch.len_utf8();
-                        } else {
-                            break;
-                        }
-                    }
+            if c0 != '\r' && c0 != '\n' && !c0.is_alphabetic() && !c0.is_numeric() {
+                let tail_len = match_case_aware_word_len(&rest[c0_len..]);
+                if tail_len > 0 {
+                    let end = c0_len + tail_len;
                     chunks.push(&text[i..i + end]);
                     i += end;
                     continue;
+                }
+            }
+        } else {
+            if c0.is_alphabetic() {
+                let mut end = c0_len;
+                for (off, ch) in chars {
+                    if ch.is_alphabetic() {
+                        end = off + ch.len_utf8();
+                    } else {
+                        break;
+                    }
+                }
+                chunks.push(&text[i..i + end]);
+                i += end;
+                continue;
+            }
+            if c0 != '\r' && c0 != '\n' && !c0.is_numeric() {
+                let mut look = rest[c0_len..].char_indices();
+                if let Some((_, c1)) = look.next() {
+                    if c1.is_alphabetic() {
+                        let mut end = c0_len + c1.len_utf8();
+                        for (off, ch) in look {
+                            if ch.is_alphabetic() {
+                                end = c0_len + off + ch.len_utf8();
+                            } else {
+                                break;
+                            }
+                        }
+                        chunks.push(&text[i..i + end]);
+                        i += end;
+                        continue;
+                    }
                 }
             }
         }
@@ -922,7 +1131,7 @@ fn pretokenize_byte_level_with_digits(text: &str, max_digit_run: usize) -> Vec<&
             continue;
         }
 
-        // 4. Optional leading ASCII space + 1+ punctuation chars + trailing \r/\n.
+        // 4. Optional leading ASCII space + 1+ punctuation chars + trailing \r/\n (and optional /).
         let punct_start = if c0 == ' ' {
             Some(c0_len)
         } else if !c0.is_whitespace() {
@@ -944,7 +1153,7 @@ fn pretokenize_byte_level_with_digits(text: &str, max_digit_run: usize) -> Vec<&
             if matched_punct {
                 let tail_start = end;
                 for (off, ch) in rest[tail_start..].char_indices() {
-                    if ch == '\r' || ch == '\n' {
+                    if ch == '\r' || ch == '\n' || (punct_trailing_slash && ch == '/') {
                         end = tail_start + off + ch.len_utf8();
                     } else {
                         break;
@@ -1312,5 +1521,140 @@ mod tests {
         assert_eq!(tok.encode("Hello world"), vec![10, 12]);
         assert_eq!(tok.encode("<|turn|>Hello world"), vec![50, 10, 12]);
         assert_eq!(tok.encode_continuation("Hello world"), vec![10, 12]);
+    }
+
+    #[test]
+    fn ignore_merges_direct_chunk_hit_and_special_token_guard() {
+        let enc = byte_level_encode_map();
+        let mut vocab = serde_json::Map::new();
+        for b in 0..=255u8 {
+            vocab.insert(enc[b as usize].to_string(), serde_json::json!(100 + u32::from(b)));
+        }
+        // Whole-chunk vocabulary entries that have NO BPE merge chain constructing them!
+        let space = enc[b' ' as usize];
+        vocab.insert("direct".to_string(), serde_json::json!(400));
+        vocab.insert(format!("{space}chunk"), serde_json::json!(401));
+        // Added/special token that is a single punctuation chunk (`<|>`), to verify
+        // `ignore_merges: true` NEVER bypasses `!allow_added` during `encode_ordinary`!
+        vocab.insert("<|>".to_string(), serde_json::json!(5));
+        // Regular merge pair to verify BPE fallback still works on direct-lookup miss.
+        vocab.insert("ab".to_string(), serde_json::json!(402));
+
+        let json = serde_json::json!({
+            "version": "1.0",
+            "pre_tokenizer": {
+                "type": "Sequence",
+                "pretokenizers": [
+                    {
+                        "type": "Split",
+                        "pattern": {
+                            "Regex": r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+"
+                        },
+                        "behavior": "Isolated",
+                        "invert": false
+                    },
+                    { "type": "ByteLevel", "add_prefix_space": false, "trim_offsets": false, "use_regex": false }
+                ]
+            },
+            "decoder": { "type": "ByteLevel", "add_prefix_space": false, "trim_offsets": false, "use_regex": false },
+            "added_tokens": [
+                { "id": 5, "content": "<|>", "special": true }
+            ],
+            "model": {
+                "type": "BPE",
+                "ignore_merges": true,
+                "vocab": vocab,
+                "merges": [["a", "b"]]
+            }
+        });
+        let tok = NativeTokenizer::from_tokenizer_json(
+            &serde_json::to_vec(&json).unwrap(),
+            512,
+            vec![],
+        )
+        .unwrap();
+
+        // Direct whole-chunk hits succeed without merge entries, and misses fall back to BPE merges.
+        assert_eq!(tok.encode("direct chunk"), vec![400, 401]);
+        assert_eq!(tok.encode("abc"), vec![402, 100 + u32::from(b'c')]);
+        assert_eq!(tok.decode_tokens(&tok.encode("direct chunk abc")), "direct chunk abc");
+
+        // Trusted encode recognizes added token `<|>` (5).
+        assert_eq!(tok.encode_with_special("<|>"), vec![5]);
+        // Untrusted ordinary encode MUST NOT hit added token 5 via `ignore_merges` direct lookup!
+        let ordinary_ids = tok.encode_ordinary("<|>");
+        assert!(!ordinary_ids.contains(&5), "encode_ordinary leaked special token ID 5");
+        assert_eq!(
+            ordinary_ids,
+            vec![
+                100 + u32::from(b'<'),
+                100 + u32::from(b'|'),
+                100 + u32::from(b'>'),
+            ]
+        );
+        assert_eq!(tok.decode_tokens(&ordinary_ids), "<|>");
+    }
+
+    #[test]
+    fn case_aware_split_pretokenizer_splits_camel_case_transitions() {
+        let enc = byte_level_encode_map();
+        let mut vocab = serde_json::Map::new();
+        for b in 0..=255u8 {
+            vocab.insert(enc[b as usize].to_string(), serde_json::json!(100 + u32::from(b)));
+        }
+        let space = enc[b' ' as usize];
+        vocab.insert("Camel".to_string(), serde_json::json!(500));
+        vocab.insert("Case".to_string(), serde_json::json!(501));
+        vocab.insert(format!("{space}Hello"), serde_json::json!(502));
+        vocab.insert("World".to_string(), serde_json::json!(503));
+        vocab.insert("parse".to_string(), serde_json::json!(504));
+        vocab.insert("HTML".to_string(), serde_json::json!(505));
+
+        // Direct pre-tokenizer split check matching Unicode case-transition regex.
+        assert_eq!(
+            pretokenize_byte_level_with_options("CamelCase", 1, true, false, true),
+            vec!["Camel", "Case"]
+        );
+        assert_eq!(
+            pretokenize_byte_level_with_options("camelCase parseHTML HelloWorld", 1, true, false, true),
+            vec!["camel", "Case", " parse", "HTML", " Hello", "World"]
+        );
+
+        let json = serde_json::json!({
+            "version": "1.0",
+            "pre_tokenizer": {
+                "type": "Sequence",
+                "pretokenizers": [
+                    {
+                        "type": "Split",
+                        "pattern": {
+                            "Regex": r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+"
+                        },
+                        "behavior": "Isolated",
+                        "invert": false
+                    },
+                    { "type": "ByteLevel", "add_prefix_space": false, "trim_offsets": false, "use_regex": false }
+                ]
+            },
+            "decoder": { "type": "ByteLevel", "add_prefix_space": false, "trim_offsets": false, "use_regex": false },
+            "added_tokens": [],
+            "model": {
+                "type": "BPE",
+                "ignore_merges": true,
+                "vocab": vocab,
+                "merges": []
+            }
+        });
+        let tok = NativeTokenizer::from_tokenizer_json(
+            &serde_json::to_vec(&json).unwrap(),
+            520,
+            vec![],
+        )
+        .unwrap();
+
+        assert_eq!(tok.encode("CamelCase"), vec![500, 501]);
+        assert_eq!(tok.encode(" HelloWorld"), vec![502, 503]);
+        assert_eq!(tok.encode("parseHTML"), vec![504, 505]);
+        assert_eq!(tok.decode_tokens(&tok.encode("CamelCase parseHTML HelloWorld")), "CamelCase parseHTML HelloWorld");
     }
 }

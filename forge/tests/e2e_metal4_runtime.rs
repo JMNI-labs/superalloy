@@ -1306,6 +1306,7 @@ fn frontend_utf8_retraction_free_streaming_reasoning_tools_stops_and_grammar() {
                 ChatMessage {
                     role: "system".into(),
                     content: "sys".into(),
+                    content_parts: None,
                     reasoning_content: None,
                     name: None,
                     tool_call_id: None,
@@ -1314,6 +1315,7 @@ fn frontend_utf8_retraction_free_streaming_reasoning_tools_stops_and_grammar() {
                 ChatMessage {
                     role: "user".into(),
                     content: "hi".into(),
+                    content_parts: None,
                     reasoning_content: None,
                     name: None,
                     tool_call_id: None,

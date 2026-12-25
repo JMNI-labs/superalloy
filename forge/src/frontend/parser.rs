@@ -508,6 +508,8 @@ pub struct StreamingOutputParser {
     reasoning_close: Option<String>,
     reasoning_open_id: Option<u32>,
     reasoning_close_id: Option<u32>,
+    reasoning_terminal_token_ids: Vec<u32>,
+    reasoning_terminal_text_markers: Vec<String>,
     reasoning_wrapping_newlines: usize,
     trim_leading_newlines: usize,
     tool_format: Option<ResolvedToolFormat>,
@@ -567,6 +569,8 @@ impl StreamingOutputParser {
         let mut reasoning_close = None;
         let mut reasoning_open_id = None;
         let mut reasoning_close_id = None;
+        let mut reasoning_terminal_token_ids = Vec::new();
+        let mut reasoning_terminal_text_markers = Vec::new();
         let mut reasoning_wrapping_newlines = 0usize;
         let mut tool_format = None;
         let mut tool_open = None;
@@ -622,6 +626,8 @@ impl StreamingOutputParser {
                 reasoning_close: None,
                 reasoning_open_id: None,
                 reasoning_close_id: None,
+                reasoning_terminal_token_ids: Vec::new(),
+                reasoning_terminal_text_markers: Vec::new(),
                 reasoning_wrapping_newlines: 0,
                 trim_leading_newlines: 0,
                 tool_format: Some(ResolvedToolFormat::TmlJson),
@@ -741,6 +747,8 @@ impl StreamingOutputParser {
                 reasoning_close: None,
                 reasoning_open_id: None,
                 reasoning_close_id: None,
+                reasoning_terminal_token_ids: Vec::new(),
+                reasoning_terminal_text_markers: Vec::new(),
                 reasoning_wrapping_newlines,
                 trim_leading_newlines: trim_leading,
                 tool_format: rh_tool_format,
@@ -794,6 +802,18 @@ impl StreamingOutputParser {
                         if let Some(tok) = tokenizer {
                             reasoning_open_id = tok.single_token_id(&open);
                             reasoning_close_id = tok.single_token_id(&close);
+                        }
+                        for tm in &r.terminal_markers {
+                            if tm.is_empty() {
+                                continue;
+                            }
+                            if let Some(id) = tokenizer.and_then(|tok| tok.single_token_id(tm)) {
+                                if !reasoning_terminal_token_ids.contains(&id) {
+                                    reasoning_terminal_token_ids.push(id);
+                                }
+                            } else if !reasoning_terminal_text_markers.iter().any(|x| x == tm) {
+                                reasoning_terminal_text_markers.push(tm.clone());
+                            }
                         }
                         reasoning_wrapping_newlines = r.wrapping_newlines as usize;
                         reasoning_open = Some(open);
@@ -857,6 +877,8 @@ impl StreamingOutputParser {
             reasoning_close,
             reasoning_open_id,
             reasoning_close_id,
+            reasoning_terminal_token_ids,
+            reasoning_terminal_text_markers,
             reasoning_wrapping_newlines,
             trim_leading_newlines,
             tool_format,
@@ -1171,6 +1193,23 @@ impl StreamingOutputParser {
                 self.trim_leading_newlines = self.reasoning_wrapping_newlines;
             }
             return Ok(delta);
+        }
+        if self.mode == ParserMode::Reasoning
+            && self.reasoning_terminal_token_ids.contains(&token_id)
+        {
+            self.flush_utf8_lossy_into_pending();
+            if self.reasoning_wrapping_newlines > 0 && self.text_pending.ends_with('\n') {
+                self.text_pending.pop();
+            }
+            self.drain_pending(&mut delta, true)?;
+            self.reasoning_in_budget_pending = 0;
+            if self.stopped {
+                return Ok(delta);
+            }
+            self.mode = ParserMode::Content;
+            self.trim_leading_newlines = 0;
+            // Fall through WITHOUT consuming `token_bytes` so `ParserMode::Content` re-processes
+            // the terminal marker (e.g., `[TOOL_CALLS]`) and transitions cleanly to `ParserMode::Tool`.
         }
 
         let was_in_reasoning = self.mode == ParserMode::Reasoning;
@@ -2156,18 +2195,39 @@ impl StreamingOutputParser {
                     if self.text_pending.is_empty() {
                         break;
                     }
+                    let term_pos = self
+                        .reasoning_terminal_text_markers
+                        .iter()
+                        .filter_map(|m| self.text_pending.find(m.as_str()))
+                        .min();
                     if self.reasoning_close_id.is_some() {
-                        // Single-token gated: check string stops before emitting text.
-                        if let Some((stop_pos, stop_len, stop_str)) = self.find_earliest_string_stop()
-                        {
-                            let before = self.text_pending[..stop_pos].to_string();
-                            self.text_pending.drain(..stop_pos + stop_len);
-                            self.push_reasoning_text(delta, &before);
+                        // Single-token close gated: check string stops and any text terminal markers.
+                        let stop_opt = self.find_earliest_string_stop();
+                        if let Some((stop_pos, stop_len, stop_str)) = stop_opt {
+                            let term_is_earlier = term_pos.is_some_and(|tp| tp <= stop_pos);
+                            if !term_is_earlier {
+                                let before = self.text_pending[..stop_pos].to_string();
+                                self.text_pending.drain(..stop_pos + stop_len);
+                                self.push_reasoning_text(delta, &before);
+                                self.reasoning_in_budget_pending = 0;
+                                self.stopped = true;
+                                delta.matched_stop = true;
+                                delta.matched_stop_text = Some(stop_str);
+                                return Ok(());
+                            }
+                        }
+                        if let Some(pos) = term_pos {
+                            if pos > 0 {
+                                let mut before: String = self.text_pending.drain(..pos).collect();
+                                if self.reasoning_wrapping_newlines > 0 && before.ends_with('\n') {
+                                    before.pop();
+                                }
+                                self.push_reasoning_text(delta, &before);
+                            }
                             self.reasoning_in_budget_pending = 0;
-                            self.stopped = true;
-                            delta.matched_stop = true;
-                            delta.matched_stop_text = Some(stop_str);
-                            return Ok(());
+                            self.mode = ParserMode::Content;
+                            self.trim_leading_newlines = 0;
+                            continue;
                         }
                         let hold = if eof {
                             0
@@ -2176,7 +2236,18 @@ impl StreamingOutputParser {
                                 self.reasoning_wrapping_newlines > 0
                                     && self.text_pending.ends_with('\n'),
                             );
-                            self.longest_stop_prefix_suffix().max(wrap_hold)
+                            let mut h = self.longest_stop_prefix_suffix().max(wrap_hold);
+                            for tm in &self.reasoning_terminal_text_markers {
+                                h = h.max(longest_partial_marker_suffix(&self.text_pending, tm));
+                                if self.reasoning_wrapping_newlines > 0 {
+                                    let nl_tm = format!("\n{tm}");
+                                    h = h.max(longest_partial_marker_suffix(
+                                        &self.text_pending,
+                                        &nl_tm,
+                                    ));
+                                }
+                            }
+                            h
                         };
                         let emit_len = self.text_pending.len().saturating_sub(hold);
                         if emit_len == 0 {
@@ -2188,11 +2259,17 @@ impl StreamingOutputParser {
                     }
                     if let Some(close) = self.reasoning_close.clone() {
                         let close_pos = self.text_pending.find(&close);
+                        let earliest_exit = match (close_pos, term_pos) {
+                            (Some(cp), Some(tp)) => Some(cp.min(tp)),
+                            (Some(cp), None) => Some(cp),
+                            (None, Some(tp)) => Some(tp),
+                            (None, None) => None,
+                        };
                         let stop_opt = self.find_earliest_string_stop();
-                        // H7: compare earliest byte offset between `</think>` and string stops!
+                        // H7: compare earliest byte offset between reasoning close/terminal and string stops!
                         if let Some((stop_pos, stop_len, stop_str)) = stop_opt {
-                            let close_is_earlier = close_pos.is_some_and(|cp| cp <= stop_pos);
-                            if !close_is_earlier {
+                            let exit_is_earlier = earliest_exit.is_some_and(|ep| ep <= stop_pos);
+                            if !exit_is_earlier {
                                 let before = self.text_pending[..stop_pos].to_string();
                                 self.text_pending.drain(..stop_pos + stop_len);
                                 self.push_reasoning_text(delta, &before);
@@ -2201,6 +2278,25 @@ impl StreamingOutputParser {
                                 delta.matched_stop = true;
                                 delta.matched_stop_text = Some(stop_str);
                                 return Ok(());
+                            }
+                        }
+                        if let Some(tp) = term_pos {
+                            let close_before_or_at_term = close_pos.is_some_and(|cp| cp <= tp);
+                            if !close_before_or_at_term {
+                                if tp > 0 {
+                                    let mut before: String =
+                                        self.text_pending.drain(..tp).collect();
+                                    if self.reasoning_wrapping_newlines > 0 && before.ends_with('\n')
+                                    {
+                                        before.pop();
+                                    }
+                                    self.push_reasoning_text(delta, &before);
+                                }
+                                // Do NOT consume the terminal marker; re-process it in `ParserMode::Content`.
+                                self.reasoning_in_budget_pending = 0;
+                                self.mode = ParserMode::Content;
+                                self.trim_leading_newlines = 0;
+                                continue;
                             }
                         }
                         if let Some(pos) = close_pos {
@@ -2229,6 +2325,16 @@ impl StreamingOutputParser {
                                     &self.text_pending,
                                     &nl_close,
                                 ));
+                            }
+                            for tm in &self.reasoning_terminal_text_markers {
+                                h = h.max(longest_partial_marker_suffix(&self.text_pending, tm));
+                                if self.reasoning_wrapping_newlines > 0 {
+                                    let nl_tm = format!("\n{tm}");
+                                    h = h.max(longest_partial_marker_suffix(
+                                        &self.text_pending,
+                                        &nl_tm,
+                                    ));
+                                }
                             }
                             h
                         };
@@ -4250,5 +4356,231 @@ mod tests {
             .unwrap();
         assert_eq!(d4b.reasoning, "");
         assert_eq!(d4b.content, "ok");
+    }
+
+    #[test]
+    fn delimited_args_json_with_bracketed_think_tags_streaming_and_non_streaming() {
+        // Generic tokenizer with single-token `[THINK]` (34), `[/THINK]` (35),
+        // `[TOOL_CALLS]` (9), `[ARGS]` (32), `[CALL_ID]` (33), `[/INST]` (4).
+        let tok = NativeTokenizer::from_byte_table(
+            260,
+            &[
+                (4, b"[/INST]"),
+                (9, b"[TOOL_CALLS]"),
+                (32, b"[ARGS]"),
+                (33, b"[CALL_ID]"),
+                (34, b"[THINK]"),
+                (35, b"[/THINK]"),
+            ],
+            vec![2],
+        );
+
+        let fc = FrontendContract {
+            reasoning: Some(ReasoningParser {
+                kind: ReasoningParserKind::ThinkTags as i32,
+                open: "[THINK]".to_string(),
+                close: "[/THINK]".to_string(),
+                wrapping_newlines: 0,
+                terminal_markers: vec!["[TOOL_CALLS]".to_string()],
+            }),
+            tools: Some(ToolParser {
+                kind: ToolParserKind::DelimitedArgsJson as i32,
+                wrapping_newlines: 0,
+                tag_separator: String::new(),
+            }),
+            image_preprocessor: None,
+            image_layout: None,
+            position_dimensions: 1,
+            assistant_marker: "[/INST]".to_string(),
+            message_end_markers: vec!["</s>".to_string(), "[/TOOL_RESULTS]".to_string()],
+        };
+
+        // 1. Suppressed-thinking prefill `[/INST][THINK][/THINK]` starts in Content, NOT Reasoning.
+        let suppressed_prompt = "<s>[INST]hi[/INST][THINK][/THINK]";
+        let suppressed_toks = tok.encode(suppressed_prompt);
+        assert_eq!(
+            detect_output_start(Some(&fc), suppressed_prompt, &suppressed_toks, &tok),
+            OutputStart::Content
+        );
+
+        // Model emitting `[THINK][/THINK]Direct answer` yields empty reasoning and clean content.
+        let mut p_sup = StreamingOutputParser::from_contract(
+            Some(&fc),
+            false,
+            StopConfig::default(),
+            OutputStart::Content,
+            Some(&tok),
+        );
+        let mut sup_r = String::new();
+        let mut sup_c = String::new();
+        for (id, bytes) in [
+            (34u32, b"[THINK]".as_slice()),
+            (35u32, b"[/THINK]".as_slice()),
+            (100u32, b"Direct ".as_slice()),
+            (101u32, b"answer".as_slice()),
+        ] {
+            let d = p_sup.push_token(id, bytes).unwrap();
+            sup_r.push_str(&d.reasoning);
+            sup_c.push_str(&d.content);
+        }
+        let tail = p_sup.finish().unwrap();
+        sup_r.push_str(&tail.reasoning);
+        sup_c.push_str(&tail.content);
+        assert_eq!(sup_r, "");
+        assert_eq!(sup_c, "Direct answer");
+
+        // 2. Streaming token-by-token: `[THINK]...[/THINK]` + prose + multiple `[TOOL_CALLS]`
+        //    (one without `[CALL_ID]` and one with explicit `[CALL_ID]`).
+        let stream_tokens: &[(u32, &[u8])] = &[
+            (34, b"[THINK]"),
+            (200, b"First check weather "),
+            (201, b"and clock."),
+            (35, b"[/THINK]"),
+            (202, b"Calling "),
+            (203, b"tools:"),
+            (9, b"[TOOL_CALLS]"),
+            (204, b"get_weather"),
+            (32, b"[ARGS]"),
+            (205, br#"{"city":"#),
+            (206, br#""Paris","meta":{"unit":"c"}}"#),
+            (9, b"[TOOL_CALLS]"),
+            (207, b"get_time"),
+            (33, b"[CALL_ID]"),
+            (208, b"cid_42"),
+            (32, b"[ARGS]"),
+            (209, br#"{"tz":"UTC"}"#),
+        ];
+        let mut p_stream = StreamingOutputParser::from_contract(
+            Some(&fc),
+            false,
+            StopConfig::default(),
+            OutputStart::Content,
+            Some(&tok),
+        );
+        let mut st_r = String::new();
+        let mut st_c = String::new();
+        let mut st_tools = Vec::new();
+        for &(id, bytes) in stream_tokens {
+            let d = p_stream.push_token(id, bytes).unwrap();
+            st_r.push_str(&d.reasoning);
+            st_c.push_str(&d.content);
+            st_tools.extend(d.tool_calls);
+        }
+        let st_tail = p_stream.finish().unwrap();
+        st_r.push_str(&st_tail.reasoning);
+        st_c.push_str(&st_tail.content);
+        st_tools.extend(st_tail.tool_calls);
+
+        assert_eq!(st_r, "First check weather and clock.");
+        assert_eq!(st_c, "Calling tools:");
+        assert_eq!(st_tools.len(), 2);
+        assert_eq!(st_tools[0].index, 0);
+        assert_eq!(st_tools[0].id, "call_0");
+        assert_eq!(st_tools[0].name, "get_weather");
+        assert_eq!(st_tools[0].arguments, r#"{"city":"Paris","meta":{"unit":"c"}}"#);
+        assert_eq!(st_tools[1].index, 1);
+        assert_eq!(st_tools[1].id, "cid_42");
+        assert_eq!(st_tools[1].name, "get_time");
+        assert_eq!(st_tools[1].arguments, r#"{"tz":"UTC"}"#);
+
+        // 3. Non-streaming (single bulk payload without single-token gating) produces identical parse.
+        let bulk = concat!(
+            "[THINK]Plan two lookups.[/THINK]",
+            "Running:",
+            r#"[TOOL_CALLS]search[ARGS]{"q":"alpha"}"#,
+            r#"[TOOL_CALLS]fetch[CALL_ID]req99[ARGS]{"id":7}"#,
+        );
+        let mut p_bulk = StreamingOutputParser::from_contract(
+            Some(&fc),
+            false,
+            StopConfig::default(),
+            OutputStart::Content,
+            None,
+        );
+        let d_bulk = p_bulk.push_token(1, bulk.as_bytes()).unwrap();
+        let d_end = p_bulk.finish().unwrap();
+        let bulk_r = format!("{}{}", d_bulk.reasoning, d_end.reasoning);
+        let bulk_c = format!("{}{}", d_bulk.content, d_end.content);
+        let mut bulk_tools = d_bulk.tool_calls;
+        bulk_tools.extend(d_end.tool_calls);
+
+        assert_eq!(bulk_r, "Plan two lookups.");
+        assert_eq!(bulk_c, "Running:");
+        assert_eq!(bulk_tools.len(), 2);
+        assert_eq!(bulk_tools[0].name, "search");
+        assert_eq!(bulk_tools[0].id, "call_0");
+        assert_eq!(bulk_tools[0].arguments, r#"{"q":"alpha"}"#);
+        assert_eq!(bulk_tools[1].name, "fetch");
+        assert_eq!(bulk_tools[1].id, "req99");
+        assert_eq!(bulk_tools[1].arguments, r#"{"id":7}"#);
+
+        // 4. Unclosed `[THINK]` terminated by `terminal_markers` (`[TOOL_CALLS]`):
+        //    `[THINK]plan[TOOL_CALLS]fn[ARGS]{"x":1}` must emit reasoning `"plan"` AND
+        //    tool call `fn({"x":1})` cleanly in BOTH streaming (token-ID gated) and non-streaming modes!
+        let mut p_unclosed_stream = StreamingOutputParser::from_contract(
+            Some(&fc),
+            false,
+            StopConfig::default(),
+            OutputStart::Content,
+            Some(&tok),
+        );
+        let mut us_r = String::new();
+        let mut us_c = String::new();
+        let mut us_tools = Vec::new();
+        for &(id, bytes) in &[
+            (34u32, b"[THINK]".as_slice()),
+            (210u32, b"pl".as_slice()),
+            (211u32, b"an".as_slice()),
+            (9u32, b"[TOOL_CALLS]".as_slice()),
+            (212u32, b"fn".as_slice()),
+            (32u32, b"[ARGS]".as_slice()),
+            (213u32, br#"{"x":1}"#.as_slice()),
+        ] {
+            let d = p_unclosed_stream.push_token(id, bytes).unwrap();
+            us_r.push_str(&d.reasoning);
+            us_c.push_str(&d.content);
+            us_tools.extend(d.tool_calls);
+        }
+        let us_end = p_unclosed_stream.finish().unwrap();
+        us_r.push_str(&us_end.reasoning);
+        us_c.push_str(&us_end.content);
+        us_tools.extend(us_end.tool_calls);
+        assert_eq!(us_r, "plan");
+        assert_eq!(us_c, "");
+        assert_eq!(us_tools.len(), 1);
+        assert_eq!(us_tools[0].name, "fn");
+        assert_eq!(us_tools[0].arguments, r#"{"x":1}"#);
+
+        // Non-streaming (single bulk payload) AND split across `[TOOL` + `_CALLS]` boundary!
+        for chunks in [
+            vec![r#"[THINK]plan[TOOL_CALLS]fn[ARGS]{"x":1}"#],
+            vec!["[THINK]plan[TOOL", r#"_CALLS]fn[ARGS]{"x":1}"#],
+        ] {
+            let mut p_unclosed_text = StreamingOutputParser::from_contract(
+                Some(&fc),
+                false,
+                StopConfig::default(),
+                OutputStart::Content,
+                None,
+            );
+            let mut ut_r = String::new();
+            let mut ut_c = String::new();
+            let mut ut_tools = Vec::new();
+            for chunk in chunks {
+                let d = p_unclosed_text.push_token(1, chunk.as_bytes()).unwrap();
+                ut_r.push_str(&d.reasoning);
+                ut_c.push_str(&d.content);
+                ut_tools.extend(d.tool_calls);
+            }
+            let ut_end = p_unclosed_text.finish().unwrap();
+            ut_r.push_str(&ut_end.reasoning);
+            ut_c.push_str(&ut_end.content);
+            ut_tools.extend(ut_end.tool_calls);
+            assert_eq!(ut_r, "plan");
+            assert_eq!(ut_c, "");
+            assert_eq!(ut_tools.len(), 1);
+            assert_eq!(ut_tools[0].name, "fn");
+            assert_eq!(ut_tools[0].arguments, r#"{"x":1}"#);
+        }
     }
 }
