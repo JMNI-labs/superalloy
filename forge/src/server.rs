@@ -2,22 +2,26 @@
 //!
 //! Routes:
 //! - `GET /health` (`200` healthy, `503` if `Poisoned` or draining)
-//! - `GET /metrics` (cardinal-safe Prometheus exposition)
+//! - `GET /metrics` (cardinal-safe Prometheus exposition + vLLM-parity histograms `#548`)
 //! - `GET /v1/models`, `GET /v1/models/{model}`, `GET /api/tags`, `POST /api/show`
+//! - `POST /tokenize` (`#1037`)
 //! - `POST /v1/chat/completions` (JSON + SSE with 15 s keepalive, delayed role delta until
-//!   first visible token resolves, `return_token_ids`, `return_token_timestamps`, strict tool
-//!   JSON-schema grammar activation)
+//!   first visible token resolves, `return_token_ids`, `return_token_timestamps`, `tool_choice`
+//!   `#1281`, `Cache-Control: no-store` `#1198`, `cache_salt` `#1141`, `thinking_token_budget` `#1264`)
 //! - `POST /v1/completions` (JSON + SSE)
 //! - `POST /v1/responses` (JSON + SSE) & `GET /v1/responses` (WebSocket `#899`)
 //! - `POST /v1/messages` & `POST /v1/messages/count_tokens`
 
+use std::collections::hash_map::RandomState;
 use std::collections::{BTreeMap, VecDeque};
 use std::convert::Infallible;
+use std::hash::{BuildHasher, Hasher};
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::extract::ws::{Message as WsMessage, WebSocket, WebSocketUpgrade};
-use axum::extract::{Path, State};
+use axum::extract::{DefaultBodyLimit, Path, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
@@ -29,12 +33,15 @@ use serde_json::{json, Value};
 
 use crate::error::ForgeError;
 use crate::frontend::{
-    detect_output_start, pack_image_data_uris, ChatMessage, CompiledGrammar, OutputStart,
-    ParsedToolCall, StopConfig,
+    detect_output_start, detect_recipient_start_name, pack_image_data_uris, ChatMessage,
+    CompiledGrammar, OutputStart, ParsedToolCall, StopConfig,
 };
 use crate::runtime::{EngineHandle, InferenceRequest, StreamEvent};
 use crate::scheduler::FinishReason;
 use superalloy_ingot::proto::{ImageLayoutKind, ImagePreprocessorKind};
+
+/// Maximum HTTP request body size (64 MiB, M4).
+const MAX_HTTP_BODY_BYTES: usize = 64 * 1024 * 1024;
 
 /// Build the complete Axum [`Router`] backed by [`EngineHandle`].
 pub fn build_router(engine: EngineHandle) -> Router {
@@ -45,6 +52,7 @@ pub fn build_router(engine: EngineHandle) -> Router {
         .route("/v1/models/{model}", get(get_model_handler))
         .route("/api/tags", get(ollama_tags_handler))
         .route("/api/show", post(ollama_show_handler))
+        .route("/tokenize", post(tokenize_handler))
         .route("/v1/chat/completions", post(chat_completions_handler))
         .route("/v1/completions", post(completions_handler))
         .route(
@@ -53,6 +61,7 @@ pub fn build_router(engine: EngineHandle) -> Router {
         )
         .route("/v1/messages", post(messages_handler))
         .route("/v1/messages/count_tokens", post(messages_count_tokens_handler))
+        .layer(DefaultBodyLimit::max(MAX_HTTP_BODY_BYTES))
         .with_state(engine)
 }
 
@@ -94,8 +103,76 @@ async fn wait_for_shutdown_signal() {
 }
 
 // ============================================================================
-// Auth & Typed Error Mapping (`400 / 401 / 429 / 503 / 500`)
+// Auth, Cancellation Guard, Cache-Control, Seed Entropy & Typed Error Mapping
 // ============================================================================
+
+/// Shared drop guard attached to EVERY HTTP / SSE / WebSocket generation route (H8) so
+/// client disconnects immediately cancel the in-flight worker request.
+struct CancelGuard {
+    req_id: u64,
+    engine: EngineHandle,
+    completed: bool,
+}
+
+impl CancelGuard {
+    fn new(req_id: u64, engine: EngineHandle) -> Self {
+        Self {
+            req_id,
+            engine,
+            completed: false,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.completed = true;
+    }
+}
+
+impl Drop for CancelGuard {
+    fn drop(&mut self) {
+        if !self.completed {
+            self.engine.cancel(self.req_id);
+        }
+    }
+}
+
+/// Constant-time byte slice equality to prevent API key timing side-channels (M4).
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    let max_len = a.len().max(b.len());
+    let mut diff = a.len() ^ b.len();
+    for i in 0..max_len {
+        let ab = *a.get(i).unwrap_or(&0);
+        let bb = *b.get(i).unwrap_or(&0);
+        diff |= usize::from(ab ^ bb);
+    }
+    diff == 0
+}
+
+/// Per-request random entropy seed when `seed` is omitted (`M4`, replaces hardcoded `42`).
+fn default_request_seed() -> u64 {
+    static COUNTER: AtomicU64 = AtomicU64::new(1);
+    let mut hasher = RandomState::new().build_hasher();
+    hasher.write_u64(COUNTER.fetch_add(1, Ordering::Relaxed));
+    if let Ok(d) = SystemTime::now().duration_since(UNIX_EPOCH) {
+        hasher.write_u128(d.as_nanos());
+    }
+    hasher.finish()
+}
+
+/// RFC 9111 `Cache-Control: no-store` header check (`#1198`): suppresses writing new prefix
+/// checkpoints for batch/eval traffic without preventing reads.
+fn has_cache_control_no_store(headers: &HeaderMap) -> bool {
+    for val in headers.get_all(header::CACHE_CONTROL) {
+        if let Ok(s) = val.to_str() {
+            for directive in s.split(',') {
+                if directive.trim().eq_ignore_ascii_case("no-store") {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
 
 fn check_auth(engine: &EngineHandle, headers: &HeaderMap) -> Result<(), ForgeError> {
     let Some(expected) = engine.api_key() else {
@@ -103,13 +180,13 @@ fn check_auth(engine: &EngineHandle, headers: &HeaderMap) -> Result<(), ForgeErr
     };
     if let Some(val) = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()) {
         if let Some(token) = val.strip_prefix("Bearer ") {
-            if token == expected {
+            if constant_time_eq(token.as_bytes(), expected.as_bytes()) {
                 return Ok(());
             }
         }
     }
     if let Some(val) = headers.get("x-api-key").and_then(|v| v.to_str().ok()) {
-        if val == expected {
+        if constant_time_eq(val.as_bytes(), expected.as_bytes()) {
             return Ok(());
         }
     }
@@ -355,17 +432,21 @@ fn normalize_chat_messages(
     let mut messages = Vec::with_capacity(inputs.len());
     let mut image_urls = Vec::new();
     for m in inputs {
+        let mut content_parts: Option<Vec<Value>> = None;
         let text = match &m.content {
             Value::Null => String::new(),
             Value::String(s) => s.clone(),
             Value::Array(parts) => {
                 let mut buf = String::new();
+                let mut structured = Vec::with_capacity(parts.len());
+                let mut has_image = false;
                 for part in parts {
                     let ptype = part.get("type").and_then(Value::as_str).unwrap_or("");
                     match ptype {
                         "text" | "input_text" => {
                             if let Some(t) = part.get("text").and_then(Value::as_str) {
                                 buf.push_str(t);
+                                structured.push(json!({"type": "text", "text": t}));
                             }
                         }
                         "image_url" | "input_image" => {
@@ -381,8 +462,14 @@ fn normalize_chat_messages(
                                             .to_string(),
                                     )
                                 })?;
+                            let img_idx = image_urls.len();
                             image_urls.push(url.to_string());
                             buf.push_str("<image>");
+                            structured.push(json!({
+                                "type": "image",
+                                "image_index": img_idx,
+                            }));
+                            has_image = true;
                         }
                         other => {
                             return Err(ForgeError::InvalidRequest(format!(
@@ -390,6 +477,9 @@ fn normalize_chat_messages(
                             )));
                         }
                     }
+                }
+                if has_image {
+                    content_parts = Some(structured);
                 }
                 buf
             }
@@ -402,6 +492,7 @@ fn normalize_chat_messages(
         messages.push(ChatMessage {
             role: m.role.clone(),
             content: text,
+            content_parts,
             reasoning_content: m.reasoning_content.clone(),
             name: m.name.clone(),
             tool_call_id: m.tool_call_id.clone(),
@@ -445,6 +536,8 @@ struct ChatCompletionsRequest {
     #[serde(default)]
     tools: Option<Value>,
     #[serde(default)]
+    tool_choice: Option<Value>,
+    #[serde(default)]
     response_format: Option<Value>,
     #[serde(default)]
     return_token_ids: bool,
@@ -453,6 +546,8 @@ struct ChatCompletionsRequest {
     #[serde(default)]
     core_parameters: Option<BTreeMap<String, f32>>,
     #[serde(default)]
+    cache_salt: Option<String>,
+    #[serde(default)]
     reasoning_effort: Option<String>,
     #[serde(default)]
     enable_thinking: Option<bool>,
@@ -461,7 +556,218 @@ struct ChatCompletionsRequest {
     #[serde(default)]
     thinking: Option<Value>,
     #[serde(default)]
+    thinking_token_budget: Option<usize>,
+    #[serde(default)]
     chat_template_kwargs: Option<BTreeMap<String, Value>>,
+}
+
+/// Normalized `tool_choice` parsed across OpenAI, Responses, and Anthropic formats (`C4 + #1281`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ParsedToolChoice {
+    None,
+    Auto,
+    Required,
+    Named(String),
+}
+
+fn tool_name_from_def(tool: &Value) -> Option<&str> {
+    tool.get("function")
+        .and_then(|f| f.get("name"))
+        .and_then(Value::as_str)
+        .or_else(|| tool.get("name").and_then(Value::as_str))
+}
+
+fn extract_registered_tool_names(tools: Option<&Value>) -> Vec<String> {
+    tools
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(tool_name_from_def)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn parse_and_resolve_tool_choice(
+    tool_choice: Option<&Value>,
+    tools: Option<&Value>,
+) -> Result<(ParsedToolChoice, Option<Value>), ForgeError> {
+    let parsed = match tool_choice {
+        None | Some(Value::Null) => ParsedToolChoice::Auto,
+        Some(Value::String(s)) => match s.as_str() {
+            "none" => ParsedToolChoice::None,
+            "auto" => ParsedToolChoice::Auto,
+            "required" | "any" => ParsedToolChoice::Required,
+            other => {
+                return Err(ForgeError::InvalidRequest(format!(
+                    "unsupported tool_choice `{other}` (expected `none`, `auto`, `required`, or function object)"
+                )));
+            }
+        },
+        Some(Value::Object(obj)) => {
+            let ty = obj.get("type").and_then(Value::as_str).unwrap_or("");
+            match ty {
+                "none" => ParsedToolChoice::None,
+                "auto" => ParsedToolChoice::Auto,
+                "any" | "required" => ParsedToolChoice::Required,
+                "function" => {
+                    let name = obj
+                        .get("function")
+                        .and_then(|f| f.get("name"))
+                        .and_then(Value::as_str)
+                        .or_else(|| obj.get("name").and_then(Value::as_str))
+                        .ok_or_else(|| {
+                            ForgeError::InvalidRequest(
+                                "tool_choice function object missing `function.name`".to_string(),
+                            )
+                        })?;
+                    ParsedToolChoice::Named(name.to_string())
+                }
+                "tool" => {
+                    let name = obj.get("name").and_then(Value::as_str).ok_or_else(|| {
+                        ForgeError::InvalidRequest(
+                            "tool_choice tool object missing `name`".to_string(),
+                        )
+                    })?;
+                    ParsedToolChoice::Named(name.to_string())
+                }
+                other => {
+                    return Err(ForgeError::InvalidRequest(format!(
+                        "unsupported tool_choice object type `{other}`"
+                    )));
+                }
+            }
+        }
+        Some(_) => {
+            return Err(ForgeError::InvalidRequest(
+                "tool_choice must be a string or object".to_string(),
+            ));
+        }
+    };
+
+    match &parsed {
+        ParsedToolChoice::None => Ok((parsed, None)),
+        ParsedToolChoice::Auto => Ok((parsed, tools.cloned())),
+        ParsedToolChoice::Required => {
+            let has_tools = tools
+                .and_then(Value::as_array)
+                .is_some_and(|arr| !arr.is_empty());
+            if !has_tools {
+                return Err(ForgeError::InvalidRequest(
+                    "tool_choice `required` requires a non-empty `tools` list".to_string(),
+                ));
+            }
+            Ok((parsed, tools.cloned()))
+        }
+        ParsedToolChoice::Named(target) => {
+            let arr = tools
+                .and_then(Value::as_array)
+                .ok_or_else(|| {
+                    ForgeError::InvalidRequest(format!(
+                        "tool_choice requested tool `{target}` but `tools` is missing or empty"
+                    ))
+                })?;
+            let matched: Vec<Value> = arr
+                .iter()
+                .filter(|t| tool_name_from_def(t) == Some(target.as_str()))
+                .cloned()
+                .collect();
+            if matched.is_empty() {
+                return Err(ForgeError::InvalidRequest(format!(
+                    "tool_choice requested unknown tool `{target}`"
+                )));
+            }
+            Ok((parsed, Some(Value::Array(matched))))
+        }
+    }
+}
+
+/// If `tool_choice` required a named tool and the model emitted raw JSON arguments without
+/// wrapping in `<tool_call>` tags, recover the structured tool call cleanly without breaking
+/// `<think>`/`<tool_call>` envelopes (`C4 + #1281`).
+fn enforce_tool_choice_compliance(
+    choice: &ParsedToolChoice,
+    content: &mut String,
+    tool_calls: &mut Vec<ParsedToolCall>,
+) {
+    if !tool_calls.is_empty() {
+        return;
+    }
+    if let ParsedToolChoice::Named(target) = choice {
+        let trimmed = content.trim();
+        if trimmed.starts_with('{') && trimmed.ends_with('}') {
+            if serde_json::from_str::<Value>(trimmed).is_ok() {
+                tool_calls.push(ParsedToolCall {
+                    index: 0,
+                    id: "call_0".to_string(),
+                    name: target.clone(),
+                    arguments: trimmed.to_string(),
+                });
+                content.clear();
+            }
+        }
+    }
+}
+
+fn extract_thinking_budget(
+    explicit_budget: Option<usize>,
+    thinking: Option<&Value>,
+) -> Option<usize> {
+    if explicit_budget.is_some() {
+        return explicit_budget;
+    }
+    thinking
+        .and_then(|t| t.get("budget_tokens"))
+        .and_then(Value::as_u64)
+        .map(|n| n as usize)
+}
+
+/// Supported `reasoning_effort` levels (`#1336`).
+pub const REASONING_EFFORT_VALUES: [&str; 7] = [
+    "none", "minimal", "low", "medium", "high", "xhigh", "max",
+];
+
+fn validate_reasoning_effort(effort: Option<String>) -> Result<Option<String>, ForgeError> {
+    let Some(raw) = effort else {
+        return Ok(None);
+    };
+    let norm = raw.trim().to_ascii_lowercase();
+    if REASONING_EFFORT_VALUES.contains(&norm.as_str()) {
+        Ok(Some(norm))
+    } else {
+        Err(ForgeError::InvalidRequest(format!(
+            "unsupported reasoning_effort `{raw}` (expected one of: none, minimal, low, medium, high, xhigh, max)"
+        )))
+    }
+}
+
+/// Normalize `/v1/responses` `text.format` into standard `response_format` shape so templates
+/// reading either `json_schema` or `response_format.json_schema.schema` receive the schema.
+fn normalize_responses_text_format(text: Option<&Value>) -> Option<Value> {
+    let fmt = text?.get("format")?;
+    if fmt.is_null() {
+        return None;
+    }
+    if fmt.get("type").and_then(Value::as_str) == Some("json_schema") {
+        if fmt.get("json_schema").is_some() {
+            return Some(fmt.clone());
+        }
+        if let Some(schema) = fmt.get("schema") {
+            let mut inner = serde_json::Map::new();
+            inner.insert("schema".to_string(), schema.clone());
+            for key in ["name", "strict", "description"] {
+                if let Some(v) = fmt.get(key) {
+                    inner.insert(key.to_string(), v.clone());
+                }
+            }
+            return Some(json!({
+                "type": "json_schema",
+                "json_schema": Value::Object(inner),
+            }));
+        }
+    }
+    Some(fmt.clone())
 }
 
 fn build_template_kwargs(
@@ -469,9 +775,34 @@ fn build_template_kwargs(
     enable_thinking: Option<bool>,
     preserve_thinking: Option<bool>,
     thinking: Option<Value>,
+    tool_choice: Option<&Value>,
+    response_format: Option<&Value>,
     chat_template_kwargs: Option<BTreeMap<String, Value>>,
 ) -> Option<BTreeMap<String, Value>> {
     let mut map = chat_template_kwargs.unwrap_or_default();
+    if let Some(tc) = tool_choice {
+        if !tc.is_null() {
+            map.insert("tool_choice".to_string(), tc.clone());
+        }
+    }
+    if let Some(rf) = response_format {
+        if !rf.is_null() {
+            if !map.contains_key("response_format") {
+                map.insert("response_format".to_string(), rf.clone());
+            }
+            if !map.contains_key("json_schema")
+                && rf.get("type").and_then(Value::as_str) == Some("json_schema")
+            {
+                if let Some(schema) = rf
+                    .get("json_schema")
+                    .and_then(|j| j.get("schema"))
+                    .or_else(|| rf.get("schema"))
+                {
+                    map.insert("json_schema".to_string(), schema.clone());
+                }
+            }
+        }
+    }
     if let Some(t) = thinking {
         if !map.contains_key("enable_thinking") {
             if let Some(b) = t.as_bool() {
@@ -518,10 +849,11 @@ impl StopField {
     }
 }
 
-fn extract_grammar(
-    response_format: Option<&Value>,
-    tools: Option<&Value>,
-) -> Result<Option<CompiledGrammar>, ForgeError> {
+/// Compile a root JSON grammar ONLY for explicit `response_format` (`json_schema` / `json_object`).
+///
+/// C4 + `#1281`: NEVER compile `tools[].function.strict == true` as a raw-JSON root grammar,
+/// which would block `<think>` and `<tool_call>` envelopes!
+fn extract_grammar(response_format: Option<&Value>) -> Result<Option<CompiledGrammar>, ForgeError> {
     if let Some(rf) = response_format {
         if let Some(js) = rf.get("json_schema").and_then(|j| j.get("schema")) {
             return Ok(Some(CompiledGrammar::from_json_schema(js.clone())?));
@@ -532,21 +864,111 @@ fn extract_grammar(
             )?));
         }
     }
-    if let Some(arr) = tools.and_then(Value::as_array) {
-        for tool in arr {
-            let strict = tool
-                .get("function")
-                .and_then(|f| f.get("strict"))
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            if strict {
-                if let Some(params) = tool.get("function").and_then(|f| f.get("parameters")) {
-                    return Ok(Some(CompiledGrammar::from_json_schema(params.clone())?));
-                }
-            }
-        }
-    }
     Ok(None)
+}
+
+// ============================================================================
+// POST /tokenize (`#1037`)
+// ============================================================================
+
+#[derive(Debug, Deserialize)]
+struct TokenizeRequest {
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
+    prompt: Option<String>,
+    #[serde(default)]
+    messages: Option<Vec<ChatMessageInput>>,
+    #[serde(default)]
+    tools: Option<Value>,
+    #[serde(default)]
+    tool_choice: Option<Value>,
+    #[serde(default)]
+    response_format: Option<Value>,
+    #[serde(default = "default_true")]
+    add_generation_prompt: bool,
+    #[serde(default)]
+    reasoning_effort: Option<String>,
+    #[serde(default)]
+    enable_thinking: Option<bool>,
+    #[serde(default)]
+    preserve_thinking: Option<bool>,
+    #[serde(default)]
+    thinking: Option<Value>,
+    #[serde(default)]
+    chat_template_kwargs: Option<BTreeMap<String, Value>>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+async fn tokenize_handler(
+    State(engine): State<EngineHandle>,
+    headers: HeaderMap,
+    Json(req): Json<TokenizeRequest>,
+) -> Response {
+    if let Err(e) = check_auth(&engine, &headers) {
+        return error_response(e);
+    }
+    if let Err(e) = resolve_requested_model(&engine, req.model.as_deref()) {
+        return error_response(e);
+    }
+    let tokens = match (req.prompt, req.messages) {
+        (Some(prompt), None) => engine.tokenizer.encode(&prompt),
+        (None, Some(msgs)) => {
+            let (normalized, _images) = match normalize_chat_messages(&msgs) {
+                Ok(p) => p,
+                Err(e) => return error_response(e),
+            };
+            let (_tc, effective_tools) =
+                match parse_and_resolve_tool_choice(req.tool_choice.as_ref(), req.tools.as_ref()) {
+                    Ok(p) => p,
+                    Err(e) => return error_response(e),
+                };
+            let validated_effort = match validate_reasoning_effort(req.reasoning_effort) {
+                Ok(e) => e,
+                Err(e) => return error_response(e),
+            };
+            let kwargs = build_template_kwargs(
+                validated_effort,
+                req.enable_thinking,
+                req.preserve_thinking,
+                req.thinking,
+                req.tool_choice.as_ref(),
+                req.response_format.as_ref(),
+                req.chat_template_kwargs,
+            );
+            let rendered = match engine.chat_template.render_with_cuts_and_kwargs(
+                &normalized,
+                effective_tools.as_ref(),
+                req.add_generation_prompt,
+                kwargs.as_ref(),
+                &engine.tokenizer,
+            ) {
+                Ok(r) => r,
+                Err(e) => return error_response(e),
+            };
+            rendered.tokens
+        }
+        (Some(_), Some(_)) => {
+            return error_response(ForgeError::InvalidRequest(
+                "specify either `prompt` or `messages`, not both".to_string(),
+            ));
+        }
+        (None, None) => {
+            return error_response(ForgeError::InvalidRequest(
+                "missing `prompt` or `messages` field".to_string(),
+            ));
+        }
+    };
+
+    Json(json!({
+        "count": tokens.len(),
+        "max_model_len": engine.info.effective_max_context,
+        "tokens": tokens,
+    }))
+    .into_response()
 }
 
 async fn chat_completions_handler(
@@ -557,6 +979,7 @@ async fn chat_completions_handler(
     if let Err(e) = check_auth(&engine, &headers) {
         return error_response(e);
     }
+    let skip_prefix_cache_write = has_cache_control_no_store(&headers);
     let sampling = match engine.resolve_sampling(
         req.temperature,
         req.top_k,
@@ -573,6 +996,11 @@ async fn chat_completions_handler(
         Ok(cp) => cp,
         Err(e) => return error_response(e),
     };
+    let (parsed_tool_choice, effective_tools) =
+        match parse_and_resolve_tool_choice(req.tool_choice.as_ref(), req.tools.as_ref()) {
+            Ok(pair) => pair,
+            Err(e) => return error_response(e),
+        };
     let (normalized_messages, image_urls) = match normalize_chat_messages(&req.messages) {
         Ok(pair) => pair,
         Err(e) => return error_response(e),
@@ -599,25 +1027,33 @@ async fn chat_completions_handler(
             Err(e) => return error_response(e),
         }
     };
-    let grammar = match extract_grammar(req.response_format.as_ref(), req.tools.as_ref()) {
+    let grammar = match extract_grammar(req.response_format.as_ref()) {
         Ok(g) => g,
         Err(e) => return error_response(e),
     };
+    let thinking_token_budget =
+        extract_thinking_budget(req.thinking_token_budget, req.thinking.as_ref());
     let effective_enable_thinking = if grammar.is_some() && req.enable_thinking.is_none() {
         Some(false)
     } else {
         req.enable_thinking
     };
+    let validated_effort = match validate_reasoning_effort(req.reasoning_effort) {
+        Ok(e) => e,
+        Err(e) => return error_response(e),
+    };
     let template_kwargs = build_template_kwargs(
-        req.reasoning_effort,
+        validated_effort,
         effective_enable_thinking,
         req.preserve_thinking,
         req.thinking,
+        req.tool_choice.as_ref(),
+        req.response_format.as_ref(),
         req.chat_template_kwargs,
     );
     let rendered = match engine.chat_template.render_with_cuts_and_kwargs(
         &normalized_messages,
-        req.tools.as_ref(),
+        effective_tools.as_ref(),
         true,
         template_kwargs.as_ref(),
         &engine.tokenizer,
@@ -654,6 +1090,12 @@ async fn chat_completions_handler(
         Ok(m) => m,
         Err(e) => return error_response(e),
     };
+    let initial_recipient = if grammar.is_some() {
+        None
+    } else {
+        detect_recipient_start_name(engine.info.frontend_contract.as_ref(), &rendered.text)
+    };
+    let registered_tool_names = extract_registered_tool_names(effective_tools.as_ref());
     let infer = InferenceRequest {
         prompt_tokens: rendered.tokens,
         message_cuts: rendered.message_cuts,
@@ -661,7 +1103,13 @@ async fn chat_completions_handler(
         max_output_tokens: max_output,
         sampling,
         core_parameters,
-        seed: req.seed.unwrap_or(42),
+        cache_salt: req.cache_salt,
+        skip_prefix_cache_write,
+        thinking_token_budget,
+        disable_tool_parsing: parsed_tool_choice == ParsedToolChoice::None,
+        registered_tool_names,
+        initial_recipient,
+        seed: req.seed.unwrap_or_else(default_request_seed),
         verbatim: false,
         stops,
         grammar,
@@ -694,7 +1142,8 @@ async fn chat_completions_handler(
             .into_response();
     }
 
-    // Non-streaming JSON accumulation.
+    // Non-streaming JSON accumulation (with CancelGuard for client disconnects, H8).
+    let mut guard = CancelGuard::new(req_id, engine.clone());
     let mut full_content = String::new();
     let mut full_reasoning = String::new();
     let mut full_tools: Vec<ParsedToolCall> = Vec::new();
@@ -730,6 +1179,7 @@ async fn chat_completions_handler(
                 cached_prompt_tokens: cpt,
                 completion_tokens: ct,
             } => {
+                guard.disarm();
                 finish_reason = fr;
                 prompt_tokens = pt;
                 cached_prompt_tokens = cpt;
@@ -737,6 +1187,7 @@ async fn chat_completions_handler(
                 break;
             }
             StreamEvent::Error { message, poisoned } => {
+                guard.disarm();
                 return error_response(if poisoned {
                     ForgeError::Poisoned(message)
                 } else {
@@ -745,6 +1196,8 @@ async fn chat_completions_handler(
             }
         }
     }
+
+    enforce_tool_choice_compliance(&parsed_tool_choice, &mut full_content, &mut full_tools);
 
     let mut message = json!({
         "role": "assistant",
@@ -798,24 +1251,7 @@ fn build_chat_sse_stream(
     rx: tokio::sync::mpsc::UnboundedReceiver<StreamEvent>,
     cancel_engine: EngineHandle,
 ) -> impl Stream<Item = Result<Event, Infallible>> {
-    struct CancelGuard {
-        req_id: u64,
-        engine: EngineHandle,
-        completed: bool,
-    }
-    impl Drop for CancelGuard {
-        fn drop(&mut self) {
-            if !self.completed {
-                self.engine.cancel(self.req_id);
-            }
-        }
-    }
-
-    let guard = CancelGuard {
-        req_id,
-        engine: cancel_engine,
-        completed: false,
-    };
+    let guard = CancelGuard::new(req_id, cancel_engine);
 
     futures_util::stream::unfold(
         (rx, false, false, 0u8, guard),
@@ -963,6 +1399,8 @@ struct CompletionsRequest {
     return_token_ids: bool,
     #[serde(default)]
     core_parameters: Option<BTreeMap<String, f32>>,
+    #[serde(default)]
+    cache_salt: Option<String>,
 }
 
 async fn completions_handler(
@@ -973,6 +1411,7 @@ async fn completions_handler(
     if let Err(e) = check_auth(&engine, &headers) {
         return error_response(e);
     }
+    let skip_prefix_cache_write = has_cache_control_no_store(&headers);
     let sampling = match engine.resolve_sampling(
         req.temperature,
         req.top_k,
@@ -1006,7 +1445,13 @@ async fn completions_handler(
         max_output_tokens: req.max_tokens.unwrap_or(128).max(1),
         sampling,
         core_parameters,
-        seed: req.seed.unwrap_or(42),
+        cache_salt: req.cache_salt,
+        skip_prefix_cache_write,
+        thinking_token_budget: None,
+        disable_tool_parsing: true,
+        registered_tool_names: Vec::new(),
+        initial_recipient: None,
+        seed: req.seed.unwrap_or_else(default_request_seed),
         verbatim: true,
         stops,
         grammar: None,
@@ -1020,57 +1465,73 @@ async fn completions_handler(
     let created = unix_timestamp_s();
 
     if req.stream {
-        let stream = futures_util::stream::unfold((rx, 0u8), move |(mut rx, mut done_stage)| {
-            let id = id.clone();
-            let model_name = model_name.clone();
-            async move {
-                if done_stage == 2 {
-                    return None;
-                }
-                if done_stage == 1 {
-                    done_stage = 2;
-                    return Some((Ok::<Event, Infallible>(Event::default().data("[DONE]")), (rx, done_stage)));
-                }
-                match rx.recv().await {
-                    Some(StreamEvent::Delta { content, .. }) => {
-                        let chunk = json!({
-                            "id": id,
-                            "object": "text_completion",
-                            "created": created,
-                            "model": model_name,
-                            "choices": [{"index": 0, "text": content, "finish_reason": Value::Null}],
-                        });
-                        Some((Ok(Event::default().data(chunk.to_string())), (rx, done_stage)))
+        let guard = CancelGuard::new(req_id, engine.clone());
+        let stream = futures_util::stream::unfold(
+            (rx, 0u8, guard),
+            move |(mut rx, mut done_stage, mut guard)| {
+                let id = id.clone();
+                let model_name = model_name.clone();
+                async move {
+                    if done_stage == 2 {
+                        return None;
                     }
-                    Some(StreamEvent::Done { finish_reason, .. }) => {
-                        done_stage = 1;
-                        let chunk = json!({
-                            "id": id,
-                            "object": "text_completion",
-                            "created": created,
-                            "model": model_name,
-                            "choices": [{"index": 0, "text": "", "finish_reason": finish_reason_str(finish_reason, false)}],
-                        });
-                        Some((Ok(Event::default().data(chunk.to_string())), (rx, done_stage)))
-                    }
-                    Some(StreamEvent::Error { message, .. }) => {
+                    if done_stage == 1 {
                         done_stage = 2;
-                        Some((
-                            Ok(Event::default()
-                                .event("error")
-                                .data(json!({"error": {"message": message}}).to_string())),
-                            (rx, done_stage),
-                        ))
+                        return Some((
+                            Ok::<Event, Infallible>(Event::default().data("[DONE]")),
+                            (rx, done_stage, guard),
+                        ));
                     }
-                    None => None,
+                    match rx.recv().await {
+                        Some(StreamEvent::Delta { content, .. }) => {
+                            let chunk = json!({
+                                "id": id,
+                                "object": "text_completion",
+                                "created": created,
+                                "model": model_name,
+                                "choices": [{"index": 0, "text": content, "finish_reason": Value::Null}],
+                            });
+                            Some((
+                                Ok(Event::default().data(chunk.to_string())),
+                                (rx, done_stage, guard),
+                            ))
+                        }
+                        Some(StreamEvent::Done { finish_reason, .. }) => {
+                            guard.disarm();
+                            done_stage = 1;
+                            let chunk = json!({
+                                "id": id,
+                                "object": "text_completion",
+                                "created": created,
+                                "model": model_name,
+                                "choices": [{"index": 0, "text": "", "finish_reason": finish_reason_str(finish_reason, false)}],
+                            });
+                            Some((
+                                Ok(Event::default().data(chunk.to_string())),
+                                (rx, done_stage, guard),
+                            ))
+                        }
+                        Some(StreamEvent::Error { message, .. }) => {
+                            guard.disarm();
+                            done_stage = 2;
+                            Some((
+                                Ok(Event::default()
+                                    .event("error")
+                                    .data(json!({"error": {"message": message}}).to_string())),
+                                (rx, done_stage, guard),
+                            ))
+                        }
+                        None => None,
+                    }
                 }
-            }
-        });
+            },
+        );
         return Sse::new(stream)
             .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
             .into_response();
     }
 
+    let mut guard = CancelGuard::new(req_id, engine.clone());
     let mut text = String::new();
     let mut token_ids = Vec::new();
     let mut finish_reason = FinishReason::Stop;
@@ -1095,6 +1556,7 @@ async fn completions_handler(
                 cached_prompt_tokens,
                 completion_tokens,
             } => {
+                guard.disarm();
                 finish_reason = fr;
                 pt = prompt_tokens;
                 cached_pt = cached_prompt_tokens;
@@ -1102,6 +1564,7 @@ async fn completions_handler(
                 break;
             }
             StreamEvent::Error { message, poisoned } => {
+                guard.disarm();
                 return error_response(if poisoned {
                     ForgeError::Poisoned(message)
                 } else {
@@ -1154,9 +1617,71 @@ struct ResponsesRequest {
     #[serde(default)]
     temperature: Option<f32>,
     #[serde(default)]
+    top_p: Option<f32>,
+    #[serde(default)]
+    seed: Option<u64>,
+    #[serde(default)]
+    tools: Option<Value>,
+    #[serde(default)]
+    tool_choice: Option<Value>,
+    #[serde(default)]
     text: Option<Value>,
     #[serde(default)]
+    reasoning: Option<Value>,
+    #[serde(default)]
+    reasoning_effort: Option<String>,
+    #[serde(default)]
+    thinking: Option<Value>,
+    #[serde(default)]
+    thinking_token_budget: Option<usize>,
+    #[serde(default)]
+    cache_salt: Option<String>,
+    #[serde(default)]
     core_parameters: Option<BTreeMap<String, f32>>,
+}
+
+fn extract_responses_content(
+    content_val: &Value,
+    next_image_index: &mut usize,
+) -> (String, Option<Vec<Value>>) {
+    match content_val {
+        Value::String(s) => (s.clone(), None),
+        Value::Array(parts) => {
+            let mut buf = String::new();
+            let mut structured = Vec::with_capacity(parts.len());
+            let mut has_image = false;
+            for part in parts {
+                if let Some(s) = part.as_str() {
+                    buf.push_str(s);
+                    structured.push(json!({"type": "text", "text": s}));
+                } else {
+                    let ptype = part.get("type").and_then(Value::as_str).unwrap_or("");
+                    match ptype {
+                        "input_text" | "text" | "output_text" | "" => {
+                            if let Some(t) = part.get("text").and_then(Value::as_str) {
+                                buf.push_str(t);
+                                structured.push(json!({"type": "text", "text": t}));
+                            }
+                        }
+                        "input_image" | "image_url" => {
+                            let img_idx = *next_image_index;
+                            *next_image_index += 1;
+                            buf.push_str("<image>");
+                            structured.push(json!({
+                                "type": "image",
+                                "image_index": img_idx,
+                            }));
+                            has_image = true;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            (buf, has_image.then_some(structured))
+        }
+        Value::Null => (String::new(), None),
+        other => (other.to_string(), None),
+    }
 }
 
 fn input_value_to_messages(input: &Value) -> Vec<ChatMessage> {
@@ -1164,6 +1689,7 @@ fn input_value_to_messages(input: &Value) -> Vec<ChatMessage> {
         return vec![ChatMessage {
             role: "user".to_string(),
             content: s.to_string(),
+            content_parts: None,
             reasoning_content: None,
             name: None,
             tool_call_id: None,
@@ -1172,17 +1698,23 @@ fn input_value_to_messages(input: &Value) -> Vec<ChatMessage> {
     }
     if let Some(arr) = input.as_array() {
         let mut msgs = Vec::with_capacity(arr.len());
+        let mut next_image_index = 0usize;
         for item in arr {
             let role = item
                 .get("role")
                 .and_then(Value::as_str)
                 .unwrap_or("user")
                 .to_string();
-            let content = item
-                .get("content")
-                .and_then(Value::as_str)
-                .map(str::to_string)
-                .unwrap_or_else(|| item.to_string());
+            let (content, content_parts) = match item.get("content") {
+                Some(c) => extract_responses_content(c, &mut next_image_index),
+                None => (
+                    item.get("text")
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                        .unwrap_or_else(|| item.to_string()),
+                    None,
+                ),
+            };
             let reasoning_content = item
                 .get("reasoning_content")
                 .or_else(|| item.get("reasoning"))
@@ -1191,6 +1723,7 @@ fn input_value_to_messages(input: &Value) -> Vec<ChatMessage> {
             msgs.push(ChatMessage {
                 role,
                 content,
+                content_parts,
                 reasoning_content,
                 name: None,
                 tool_call_id: None,
@@ -1204,6 +1737,7 @@ fn input_value_to_messages(input: &Value) -> Vec<ChatMessage> {
     vec![ChatMessage {
         role: "user".to_string(),
         content: input.to_string(),
+        content_parts: None,
         reasoning_content: None,
         name: None,
         tool_call_id: None,
@@ -1219,8 +1753,16 @@ async fn responses_http_handler(
     if let Err(e) = check_auth(&engine, &headers) {
         return error_response(e);
     }
-    let sampling = match engine.resolve_sampling(req.temperature, None, None, None, None, None, None)
-    {
+    let skip_prefix_cache_write = has_cache_control_no_store(&headers);
+    let sampling = match engine.resolve_sampling(
+        req.temperature,
+        None,
+        req.top_p,
+        None,
+        None,
+        None,
+        None,
+    ) {
         Ok(s) => s,
         Err(e) => return error_response(e),
     };
@@ -1228,37 +1770,91 @@ async fn responses_http_handler(
         Ok(cp) => cp,
         Err(e) => return error_response(e),
     };
-    let msgs = input_value_to_messages(&req.input);
-    let rendered = match engine
-        .chat_template
-        .render_with_cuts(&msgs, None, true, &engine.tokenizer)
-    {
-        Ok(r) => r,
+    let (parsed_tc, effective_tools) =
+        match parse_and_resolve_tool_choice(req.tool_choice.as_ref(), req.tools.as_ref()) {
+            Ok(pair) => pair,
+            Err(e) => return error_response(e),
+        };
+    // H8: compile grammar BEFORE template rendering so structured `text.format.schema` disables
+    // thinking and forces `OutputStart::Content`!
+    let normalized_response_format = normalize_responses_text_format(req.text.as_ref());
+    let grammar = match normalized_response_format.as_ref() {
+        Some(fmt) => {
+            if let Some(schema) = fmt
+                .get("json_schema")
+                .and_then(|j| j.get("schema"))
+                .or_else(|| fmt.get("schema"))
+            {
+                match CompiledGrammar::from_json_schema(schema.clone()) {
+                    Ok(g) => Some(g),
+                    Err(e) => return error_response(e),
+                }
+            } else if fmt.get("type").and_then(Value::as_str) == Some("json_object") {
+                match CompiledGrammar::from_json_schema(json!({"type": "object"})) {
+                    Ok(g) => Some(g),
+                    Err(e) => return error_response(e),
+                }
+            } else {
+                None
+            }
+        }
+        None => None,
+    };
+    let thinking_token_budget =
+        extract_thinking_budget(req.thinking_token_budget, req.thinking.as_ref());
+    let raw_effort = req.reasoning_effort.or_else(|| {
+        req.reasoning
+            .as_ref()
+            .and_then(|r| r.get("effort"))
+            .and_then(Value::as_str)
+            .map(str::to_string)
+    });
+    let validated_effort = match validate_reasoning_effort(raw_effort) {
+        Ok(e) => e,
         Err(e) => return error_response(e),
     };
-    let grammar = match req
-        .text
-        .as_ref()
-        .and_then(|t| t.get("format"))
-        .and_then(|f| f.get("schema"))
-    {
-        Some(schema) => match CompiledGrammar::from_json_schema(schema.clone()) {
-            Ok(g) => Some(g),
-            Err(e) => return error_response(e),
-        },
-        None => None,
+    let enable_thinking = if grammar.is_some() { Some(false) } else { None };
+    let template_kwargs = build_template_kwargs(
+        validated_effort,
+        enable_thinking,
+        None,
+        req.thinking,
+        req.tool_choice.as_ref(),
+        normalized_response_format.as_ref(),
+        None,
+    );
+    let msgs = input_value_to_messages(&req.input);
+    let rendered = match engine.chat_template.render_with_cuts_and_kwargs(
+        &msgs,
+        effective_tools.as_ref(),
+        true,
+        template_kwargs.as_ref(),
+        &engine.tokenizer,
+    ) {
+        Ok(r) => r,
+        Err(e) => return error_response(e),
     };
 
     let model_name = match resolve_requested_model(&engine, req.model.as_deref()) {
         Ok(m) => m,
         Err(e) => return error_response(e),
     };
-    let initial_start = detect_output_start(
-        engine.info.frontend_contract.as_ref(),
-        &rendered.text,
-        &rendered.tokens,
-        &engine.tokenizer,
-    );
+    let initial_start = if grammar.is_some() {
+        OutputStart::Content
+    } else {
+        detect_output_start(
+            engine.info.frontend_contract.as_ref(),
+            &rendered.text,
+            &rendered.tokens,
+            &engine.tokenizer,
+        )
+    };
+    let initial_recipient = if grammar.is_some() {
+        None
+    } else {
+        detect_recipient_start_name(engine.info.frontend_contract.as_ref(), &rendered.text)
+    };
+    let registered_tool_names = extract_registered_tool_names(effective_tools.as_ref());
     let infer = InferenceRequest {
         prompt_tokens: rendered.tokens,
         message_cuts: rendered.message_cuts,
@@ -1266,7 +1862,13 @@ async fn responses_http_handler(
         max_output_tokens: req.max_output_tokens.unwrap_or(256).max(1),
         sampling,
         core_parameters,
-        seed: 42,
+        cache_salt: req.cache_salt,
+        skip_prefix_cache_write,
+        thinking_token_budget,
+        disable_tool_parsing: parsed_tc == ParsedToolChoice::None,
+        registered_tool_names,
+        initial_recipient,
+        seed: req.seed.unwrap_or_else(default_request_seed),
         verbatim: false,
         stops: StopConfig::default(),
         grammar,
@@ -1280,16 +1882,17 @@ async fn responses_http_handler(
     let resp_id = format!("resp_{req_id}");
 
     if req.stream {
+        let guard = CancelGuard::new(req_id, engine.clone());
         let stream = futures_util::stream::unfold(
-            (rx, false, false, String::new(), VecDeque::<Event>::new()),
-            move |(mut rx, mut created_sent, mut done, mut acc, mut pending)| {
+            (rx, false, false, String::new(), VecDeque::<Event>::new(), guard),
+            move |(mut rx, mut created_sent, mut done, mut acc, mut pending, mut guard)| {
                 let resp_id = resp_id.clone();
                 let model_name = model_name.clone();
                 async move {
                     if let Some(ev) = pending.pop_front() {
                         return Some((
                             Ok::<Event, Infallible>(ev),
-                            (rx, created_sent, done, acc, pending),
+                            (rx, created_sent, done, acc, pending, guard),
                         ));
                     }
                     if done {
@@ -1308,13 +1911,16 @@ async fn responses_http_handler(
                             );
                         return Some((
                             Ok::<Event, Infallible>(ev),
-                            (rx, created_sent, done, acc, pending),
+                            (rx, created_sent, done, acc, pending, guard),
                         ));
                     }
                     loop {
                         match rx.recv().await {
                             Some(StreamEvent::Delta {
-                                content, reasoning, ..
+                                content,
+                                reasoning,
+                                tool_calls,
+                                ..
                             }) => {
                                 if !reasoning.is_empty() {
                                     pending.push_back(
@@ -1345,8 +1951,30 @@ async fn responses_http_handler(
                                             ),
                                     );
                                 }
+                                for tc in tool_calls {
+                                    pending.push_back(
+                                        Event::default()
+                                            .event("response.output_item.done")
+                                            .data(
+                                                json!({
+                                                    "type": "response.output_item.done",
+                                                    "response_id": resp_id,
+                                                    "item": {
+                                                        "type": "function_call",
+                                                        "call_id": tc.id,
+                                                        "name": tc.name,
+                                                        "arguments": tc.arguments,
+                                                    },
+                                                })
+                                                .to_string(),
+                                            ),
+                                    );
+                                }
                                 if let Some(ev) = pending.pop_front() {
-                                    return Some((Ok(ev), (rx, created_sent, done, acc, pending)));
+                                    return Some((
+                                        Ok(ev),
+                                        (rx, created_sent, done, acc, pending, guard),
+                                    ));
                                 }
                             }
                             Some(StreamEvent::Done {
@@ -1355,6 +1983,7 @@ async fn responses_http_handler(
                                 completion_tokens,
                                 ..
                             }) => {
+                                guard.disarm();
                                 done = true;
                                 let ev = Event::default()
                                     .event("response.completed")
@@ -1377,14 +2006,21 @@ async fn responses_http_handler(
                                         })
                                         .to_string(),
                                     );
-                                return Some((Ok(ev), (rx, created_sent, done, acc, pending)));
+                                return Some((
+                                    Ok(ev),
+                                    (rx, created_sent, done, acc, pending, guard),
+                                ));
                             }
                             Some(StreamEvent::Error { message, .. }) => {
+                                guard.disarm();
                                 done = true;
                                 let ev = Event::default()
                                     .event("error")
                                     .data(json!({"type": "error", "message": message}).to_string());
-                                return Some((Ok(ev), (rx, created_sent, done, acc, pending)));
+                                return Some((
+                                    Ok(ev),
+                                    (rx, created_sent, done, acc, pending, guard),
+                                ));
                             }
                             None => return None,
                         }
@@ -1397,18 +2033,24 @@ async fn responses_http_handler(
             .into_response();
     }
 
+    let mut guard = CancelGuard::new(req_id, engine.clone());
     let mut text = String::new();
     let mut reasoning_acc = String::new();
+    let mut full_tools: Vec<ParsedToolCall> = Vec::new();
     let mut pt = 0;
     let mut cached_pt = 0;
     let mut ct = 0;
     while let Some(ev) = rx.recv().await {
         match ev {
             StreamEvent::Delta {
-                content, reasoning, ..
+                content,
+                reasoning,
+                tool_calls,
+                ..
             } => {
                 text.push_str(&content);
                 reasoning_acc.push_str(&reasoning);
+                full_tools.extend(tool_calls);
             }
             StreamEvent::Done {
                 prompt_tokens,
@@ -1416,12 +2058,14 @@ async fn responses_http_handler(
                 completion_tokens,
                 ..
             } => {
+                guard.disarm();
                 pt = prompt_tokens;
                 cached_pt = cached_prompt_tokens;
                 ct = completion_tokens;
                 break;
             }
             StreamEvent::Error { message, poisoned } => {
+                guard.disarm();
                 return error_response(if poisoned {
                     ForgeError::Poisoned(message)
                 } else {
@@ -1431,6 +2075,8 @@ async fn responses_http_handler(
         }
     }
 
+    enforce_tool_choice_compliance(&parsed_tc, &mut text, &mut full_tools);
+
     let mut output_items = Vec::new();
     if !reasoning_acc.is_empty() {
         output_items.push(json!({
@@ -1438,11 +2084,21 @@ async fn responses_http_handler(
             "summary": [{"type": "summary_text", "text": reasoning_acc}],
         }));
     }
-    output_items.push(json!({
-        "type": "message",
-        "role": "assistant",
-        "content": [{"type": "output_text", "text": text}],
-    }));
+    if !text.is_empty() || full_tools.is_empty() {
+        output_items.push(json!({
+            "type": "message",
+            "role": "assistant",
+            "content": [{"type": "output_text", "text": text}],
+        }));
+    }
+    for tc in &full_tools {
+        output_items.push(json!({
+            "type": "function_call",
+            "call_id": tc.id,
+            "name": tc.name,
+            "arguments": tc.arguments,
+        }));
+    }
 
     Json(json!({
         "id": resp_id,
@@ -1542,11 +2198,29 @@ async fn handle_responses_websocket(mut socket: WebSocket, engine: EngineHandle)
                 continue;
             }
         };
+        let (ws_parsed_tc, ws_effective_tools) = match parse_and_resolve_tool_choice(
+            payload.get("tool_choice"),
+            payload.get("tools"),
+        ) {
+            Ok(pair) => pair,
+            Err(e) => {
+                let _ = socket
+                    .send(WsMessage::Text(
+                        json!({"type": "error", "message": e.to_string()})
+                            .to_string()
+                            .into(),
+                    ))
+                    .await;
+                continue;
+            }
+        };
         let msgs = input_value_to_messages(&input);
-        let rendered = match engine
-            .chat_template
-            .render_with_cuts(&msgs, None, true, &engine.tokenizer)
-        {
+        let rendered = match engine.chat_template.render_with_cuts(
+            &msgs,
+            ws_effective_tools.as_ref(),
+            true,
+            &engine.tokenizer,
+        ) {
             Ok(r) => r,
             Err(e) => {
                 let _ = socket
@@ -1569,6 +2243,9 @@ async fn handle_responses_websocket(mut socket: WebSocket, engine: EngineHandle)
             .get("max_output_tokens")
             .and_then(Value::as_u64)
             .unwrap_or(128) as usize;
+        let initial_recipient =
+            detect_recipient_start_name(engine.info.frontend_contract.as_ref(), &rendered.text);
+        let registered_tool_names = extract_registered_tool_names(ws_effective_tools.as_ref());
         let infer = InferenceRequest {
             prompt_tokens: rendered.tokens,
             message_cuts: rendered.message_cuts,
@@ -1576,7 +2253,22 @@ async fn handle_responses_websocket(mut socket: WebSocket, engine: EngineHandle)
             max_output_tokens: max_out.max(1),
             sampling,
             core_parameters,
-            seed: 42,
+            cache_salt: payload
+                .get("cache_salt")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            skip_prefix_cache_write: false,
+            thinking_token_budget: payload
+                .get("thinking_token_budget")
+                .and_then(Value::as_u64)
+                .map(|n| n as usize),
+            disable_tool_parsing: ws_parsed_tc == ParsedToolChoice::None,
+            registered_tool_names,
+            initial_recipient,
+            seed: payload
+                .get("seed")
+                .and_then(Value::as_u64)
+                .unwrap_or_else(default_request_seed),
             verbatim: false,
             stops: StopConfig::default(),
             grammar: None,
@@ -1623,6 +2315,7 @@ async fn handle_responses_websocket(mut socket: WebSocket, engine: EngineHandle)
             ))
             .await;
 
+        let mut ws_guard = CancelGuard::new(req_id, engine.clone());
         let mut acc = String::new();
         while let Some(ev) = rx.recv().await {
             match ev {
@@ -1643,7 +2336,6 @@ async fn handle_responses_websocket(mut socket: WebSocket, engine: EngineHandle)
                             .await
                             .is_err()
                         {
-                            engine.cancel(req_id);
                             return;
                         }
                     }
@@ -1662,7 +2354,6 @@ async fn handle_responses_websocket(mut socket: WebSocket, engine: EngineHandle)
                             .await
                             .is_err()
                         {
-                            engine.cancel(req_id);
                             return;
                         }
                     }
@@ -1673,6 +2364,7 @@ async fn handle_responses_websocket(mut socket: WebSocket, engine: EngineHandle)
                     completion_tokens,
                     ..
                 } => {
+                    ws_guard.disarm();
                     let _ = socket
                         .send(WsMessage::Text(
                             json!({
@@ -1698,6 +2390,7 @@ async fn handle_responses_websocket(mut socket: WebSocket, engine: EngineHandle)
                     break;
                 }
                 StreamEvent::Error { message, .. } => {
+                    ws_guard.disarm();
                     let _ = socket
                         .send(WsMessage::Text(
                             json!({"type": "error", "message": message})
@@ -1726,8 +2419,9 @@ struct AnthropicMessage {
 struct AnthropicMessagesRequest {
     #[serde(default)]
     model: Option<String>,
+    /// Accepts both plain string and array of Anthropic text blocks (H8).
     #[serde(default)]
-    system: Option<String>,
+    system: Option<Value>,
     messages: Vec<AnthropicMessage>,
     #[serde(default)]
     max_tokens: Option<usize>,
@@ -1740,9 +2434,42 @@ struct AnthropicMessagesRequest {
     #[serde(default)]
     top_p: Option<f32>,
     #[serde(default)]
+    seed: Option<u64>,
+    #[serde(default)]
+    tools: Option<Value>,
+    #[serde(default)]
+    tool_choice: Option<Value>,
+    #[serde(default)]
+    thinking: Option<Value>,
+    #[serde(default)]
+    thinking_token_budget: Option<usize>,
+    #[serde(default)]
+    cache_salt: Option<String>,
+    #[serde(default)]
     stop_sequences: Option<Vec<String>>,
     #[serde(default)]
     core_parameters: Option<BTreeMap<String, f32>>,
+}
+
+fn extract_anthropic_system(system: Option<&Value>) -> Result<Option<String>, ForgeError> {
+    match system {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => Ok(Some(s.clone())),
+        Some(Value::Array(blocks)) => {
+            let mut buf = String::new();
+            for b in blocks {
+                if let Some(s) = b.as_str() {
+                    buf.push_str(s);
+                } else if let Some(t) = b.get("text").and_then(Value::as_str) {
+                    buf.push_str(t);
+                }
+            }
+            Ok(Some(buf))
+        }
+        Some(_) => Err(ForgeError::InvalidRequest(
+            "Anthropic `system` field must be a string or array of content blocks".to_string(),
+        )),
+    }
 }
 
 fn anthropic_to_chat_messages(
@@ -1754,6 +2481,7 @@ fn anthropic_to_chat_messages(
         out.push(ChatMessage {
             role: "system".to_string(),
             content: sys.to_string(),
+            content_parts: None,
             reasoning_content: None,
             name: None,
             tool_call_id: None,
@@ -1782,6 +2510,7 @@ fn anthropic_to_chat_messages(
         out.push(ChatMessage {
             role: m.role.clone(),
             content,
+            content_parts: None,
             reasoning_content: (!reasoning_parts.is_empty()).then_some(reasoning_parts),
             name: None,
             tool_call_id: None,
@@ -1799,11 +2528,32 @@ async fn messages_count_tokens_handler(
     if let Err(e) = check_auth(&engine, &headers) {
         return error_response(e);
     }
-    let chat = anthropic_to_chat_messages(req.system.as_deref(), &req.messages);
-    let rendered = match engine
-        .chat_template
-        .render_with_cuts(&chat, None, true, &engine.tokenizer)
-    {
+    let (_parsed_tc, effective_tools) =
+        match parse_and_resolve_tool_choice(req.tool_choice.as_ref(), req.tools.as_ref()) {
+            Ok(pair) => pair,
+            Err(e) => return error_response(e),
+        };
+    let system_text = match extract_anthropic_system(req.system.as_ref()) {
+        Ok(s) => s,
+        Err(e) => return error_response(e),
+    };
+    let template_kwargs = build_template_kwargs(
+        None,
+        None,
+        None,
+        req.thinking,
+        req.tool_choice.as_ref(),
+        None,
+        None,
+    );
+    let chat = anthropic_to_chat_messages(system_text.as_deref(), &req.messages);
+    let rendered = match engine.chat_template.render_with_cuts_and_kwargs(
+        &chat,
+        effective_tools.as_ref(),
+        true,
+        template_kwargs.as_ref(),
+        &engine.tokenizer,
+    ) {
         Ok(r) => r,
         Err(e) => return error_response(e),
     };
@@ -1811,6 +2561,13 @@ async fn messages_count_tokens_handler(
         "input_tokens": rendered.tokens.len(),
     }))
     .into_response()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AnthropicOpenBlock {
+    None,
+    Thinking(usize),
+    Text(usize),
 }
 
 async fn messages_handler(
@@ -1821,6 +2578,7 @@ async fn messages_handler(
     if let Err(e) = check_auth(&engine, &headers) {
         return error_response(e);
     }
+    let skip_prefix_cache_write = has_cache_control_no_store(&headers);
     let sampling = match engine.resolve_sampling(
         req.temperature,
         req.top_k,
@@ -1837,15 +2595,38 @@ async fn messages_handler(
         Ok(cp) => cp,
         Err(e) => return error_response(e),
     };
+    let (parsed_tc, effective_tools) =
+        match parse_and_resolve_tool_choice(req.tool_choice.as_ref(), req.tools.as_ref()) {
+            Ok(pair) => pair,
+            Err(e) => return error_response(e),
+        };
+    let system_text = match extract_anthropic_system(req.system.as_ref()) {
+        Ok(s) => s,
+        Err(e) => return error_response(e),
+    };
     let stops = match StopConfig::new(vec![], req.stop_sequences.unwrap_or_default()) {
         Ok(s) => s,
         Err(e) => return error_response(e),
     };
-    let chat = anthropic_to_chat_messages(req.system.as_deref(), &req.messages);
-    let rendered = match engine
-        .chat_template
-        .render_with_cuts(&chat, None, true, &engine.tokenizer)
-    {
+    let thinking_token_budget =
+        extract_thinking_budget(req.thinking_token_budget, req.thinking.as_ref());
+    let template_kwargs = build_template_kwargs(
+        None,
+        None,
+        None,
+        req.thinking,
+        req.tool_choice.as_ref(),
+        None,
+        None,
+    );
+    let chat = anthropic_to_chat_messages(system_text.as_deref(), &req.messages);
+    let rendered = match engine.chat_template.render_with_cuts_and_kwargs(
+        &chat,
+        effective_tools.as_ref(),
+        true,
+        template_kwargs.as_ref(),
+        &engine.tokenizer,
+    ) {
         Ok(r) => r,
         Err(e) => return error_response(e),
     };
@@ -1859,6 +2640,10 @@ async fn messages_handler(
         &rendered.tokens,
         &engine.tokenizer,
     );
+    let input_token_count = rendered.tokens.len();
+    let initial_recipient =
+        detect_recipient_start_name(engine.info.frontend_contract.as_ref(), &rendered.text);
+    let registered_tool_names = extract_registered_tool_names(effective_tools.as_ref());
     let infer = InferenceRequest {
         prompt_tokens: rendered.tokens,
         message_cuts: rendered.message_cuts,
@@ -1866,7 +2651,13 @@ async fn messages_handler(
         max_output_tokens: req.max_tokens.unwrap_or(256).max(1),
         sampling,
         core_parameters,
-        seed: 42,
+        cache_salt: req.cache_salt,
+        skip_prefix_cache_write,
+        thinking_token_budget,
+        disable_tool_parsing: parsed_tc == ParsedToolChoice::None,
+        registered_tool_names,
+        initial_recipient,
+        seed: req.seed.unwrap_or_else(default_request_seed),
         verbatim: false,
         stops,
         grammar: None,
@@ -1879,16 +2670,35 @@ async fn messages_handler(
     let msg_id = format!("msg_{req_id}");
 
     if req.stream {
+        let guard = CancelGuard::new(req_id, engine.clone());
         let stream = futures_util::stream::unfold(
-            (rx, false, false, false, VecDeque::<Event>::new()),
-            move |(mut rx, mut started, mut saw_thinking, mut done, mut pending)| {
+            (
+                rx,
+                false,
+                AnthropicOpenBlock::None,
+                0usize,
+                false,
+                false,
+                VecDeque::<Event>::new(),
+                guard,
+            ),
+            move |(
+                mut rx,
+                mut started,
+                mut open_block,
+                mut next_idx,
+                mut had_tools,
+                mut done,
+                mut pending,
+                mut guard,
+            )| {
                 let msg_id = msg_id.clone();
                 let model_name = model_name.clone();
                 async move {
                     if let Some(ev) = pending.pop_front() {
                         return Some((
                             Ok::<Event, Infallible>(ev),
-                            (rx, started, saw_thinking, done, pending),
+                            (rx, started, open_block, next_idx, had_tools, done, pending, guard),
                         ));
                     }
                     if done {
@@ -1905,27 +2715,68 @@ async fn messages_handler(
                                     "role": "assistant",
                                     "model": model_name,
                                     "content": [],
+                                    "stop_reason": Value::Null,
+                                    "usage": {
+                                        "input_tokens": input_token_count,
+                                        "output_tokens": 0,
+                                    }
                                 }
                             })
                             .to_string(),
                         );
                         return Some((
                             Ok::<Event, Infallible>(ev),
-                            (rx, started, saw_thinking, done, pending),
+                            (rx, started, open_block, next_idx, had_tools, done, pending, guard),
                         ));
                     }
                     loop {
                         match rx.recv().await {
                             Some(StreamEvent::Delta {
-                                content, reasoning, ..
+                                content,
+                                reasoning,
+                                tool_calls,
+                                ..
                             }) => {
                                 if !reasoning.is_empty() {
-                                    saw_thinking = true;
+                                    let idx = match open_block {
+                                        AnthropicOpenBlock::Thinking(i) => i,
+                                        other => {
+                                            if let AnthropicOpenBlock::Text(prev) = other {
+                                                pending.push_back(
+                                                    Event::default()
+                                                        .event("content_block_stop")
+                                                        .data(
+                                                            json!({
+                                                                "type": "content_block_stop",
+                                                                "index": prev,
+                                                            })
+                                                            .to_string(),
+                                                        ),
+                                                );
+                                            }
+                                            let i = next_idx;
+                                            next_idx += 1;
+                                            open_block = AnthropicOpenBlock::Thinking(i);
+                                            pending.push_back(
+                                                Event::default()
+                                                    .event("content_block_start")
+                                                    .data(
+                                                        json!({
+                                                            "type": "content_block_start",
+                                                            "index": i,
+                                                            "content_block": {"type": "thinking", "thinking": ""},
+                                                        })
+                                                        .to_string(),
+                                                    ),
+                                            );
+                                            i
+                                        }
+                                    };
                                     pending.push_back(
                                         Event::default().event("content_block_delta").data(
                                             json!({
                                                 "type": "content_block_delta",
-                                                "index": 0,
+                                                "index": idx,
                                                 "delta": {"type": "thinking_delta", "thinking": reasoning}
                                             })
                                             .to_string(),
@@ -1933,22 +2784,118 @@ async fn messages_handler(
                                     );
                                 }
                                 if !content.is_empty() {
-                                    let text_idx = usize::from(saw_thinking);
+                                    let idx = match open_block {
+                                        AnthropicOpenBlock::Text(i) => i,
+                                        other => {
+                                            if let AnthropicOpenBlock::Thinking(prev) = other {
+                                                pending.push_back(
+                                                    Event::default()
+                                                        .event("content_block_stop")
+                                                        .data(
+                                                            json!({
+                                                                "type": "content_block_stop",
+                                                                "index": prev,
+                                                            })
+                                                            .to_string(),
+                                                        ),
+                                                );
+                                            }
+                                            let i = next_idx;
+                                            next_idx += 1;
+                                            open_block = AnthropicOpenBlock::Text(i);
+                                            pending.push_back(
+                                                Event::default()
+                                                    .event("content_block_start")
+                                                    .data(
+                                                        json!({
+                                                            "type": "content_block_start",
+                                                            "index": i,
+                                                            "content_block": {"type": "text", "text": ""},
+                                                        })
+                                                        .to_string(),
+                                                    ),
+                                            );
+                                            i
+                                        }
+                                    };
                                     pending.push_back(
                                         Event::default().event("content_block_delta").data(
                                             json!({
                                                 "type": "content_block_delta",
-                                                "index": text_idx,
+                                                "index": idx,
                                                 "delta": {"type": "text_delta", "text": content}
                                             })
                                             .to_string(),
                                         ),
                                     );
                                 }
+                                if !tool_calls.is_empty() {
+                                    had_tools = true;
+                                    match open_block {
+                                        AnthropicOpenBlock::Thinking(prev)
+                                        | AnthropicOpenBlock::Text(prev) => {
+                                            pending.push_back(
+                                                Event::default().event("content_block_stop").data(
+                                                    json!({
+                                                        "type": "content_block_stop",
+                                                        "index": prev,
+                                                    })
+                                                    .to_string(),
+                                                ),
+                                            );
+                                            open_block = AnthropicOpenBlock::None;
+                                        }
+                                        AnthropicOpenBlock::None => {}
+                                    }
+                                    for tc in tool_calls {
+                                        let i = next_idx;
+                                        next_idx += 1;
+                                        pending.push_back(
+                                            Event::default().event("content_block_start").data(
+                                                json!({
+                                                    "type": "content_block_start",
+                                                    "index": i,
+                                                    "content_block": {
+                                                        "type": "tool_use",
+                                                        "id": tc.id,
+                                                        "name": tc.name,
+                                                        "input": {},
+                                                    }
+                                                })
+                                                .to_string(),
+                                            ),
+                                        );
+                                        pending.push_back(
+                                            Event::default().event("content_block_delta").data(
+                                                json!({
+                                                    "type": "content_block_delta",
+                                                    "index": i,
+                                                    "delta": {
+                                                        "type": "input_json_delta",
+                                                        "partial_json": tc.arguments,
+                                                    }
+                                                })
+                                                .to_string(),
+                                            ),
+                                        );
+                                        pending.push_back(
+                                            Event::default().event("content_block_stop").data(
+                                                json!({
+                                                    "type": "content_block_stop",
+                                                    "index": i,
+                                                })
+                                                .to_string(),
+                                            ),
+                                        );
+                                    }
+                                }
                                 if let Some(ev) = pending.pop_front() {
                                     return Some((
                                         Ok(ev),
-                                        (rx, started, saw_thinking, done, pending),
+                                        (
+                                            rx, started, open_block, next_idx, had_tools, done,
+                                            pending, guard,
+                                        ),
                                     ));
                                 }
                             }
@@ -1958,24 +2905,59 @@ async fn messages_handler(
                                 finish_reason,
                                 ..
                             }) => {
+                                guard.disarm();
                                 done = true;
-                                let ev = Event::default().event("message_stop").data(
-                                    json!({
-                                        "type": "message_stop",
-                                        "stop_reason": anthropic_stop_reason(finish_reason),
-                                        "usage": {
-                                            "output_tokens": completion_tokens,
-                                            "cache_read_input_tokens": cached_prompt_tokens,
-                                        },
-                                    })
-                                    .to_string(),
+                                match open_block {
+                                    AnthropicOpenBlock::Thinking(prev)
+                                    | AnthropicOpenBlock::Text(prev) => {
+                                        pending.push_back(
+                                            Event::default().event("content_block_stop").data(
+                                                json!({
+                                                    "type": "content_block_stop",
+                                                    "index": prev,
+                                                })
+                                                .to_string(),
+                                            ),
+                                        );
+                                        open_block = AnthropicOpenBlock::None;
+                                    }
+                                    AnthropicOpenBlock::None => {}
+                                }
+                                pending.push_back(
+                                    Event::default().event("message_delta").data(
+                                        json!({
+                                            "type": "message_delta",
+                                            "delta": {
+                                                "stop_reason": anthropic_stop_reason(finish_reason, had_tools),
+                                                "stop_sequence": Value::Null,
+                                            },
+                                            "usage": {
+                                                "output_tokens": completion_tokens,
+                                                "cache_read_input_tokens": cached_prompt_tokens,
+                                            },
+                                        })
+                                        .to_string(),
+                                    ),
                                 );
+                                pending.push_back(
+                                    Event::default().event("message_stop").data(
+                                        json!({
+                                            "type": "message_stop",
+                                        })
+                                        .to_string(),
+                                    ),
+                                );
+                                let ev = pending.pop_front().expect("message_delta/stop queued");
                                 return Some((
                                     Ok(ev),
-                                    (rx, started, saw_thinking, done, pending),
+                                    (
+                                        rx, started, open_block, next_idx, had_tools, done,
+                                        pending, guard,
+                                    ),
                                 ));
                             }
                             Some(StreamEvent::Error { message, .. }) => {
+                                guard.disarm();
                                 done = true;
                                 let ev = Event::default().event("error").data(
                                     json!({"type": "error", "error": {"message": message}})
@@ -1983,7 +2965,10 @@ async fn messages_handler(
                                 );
                                 return Some((
                                     Ok(ev),
-                                    (rx, started, saw_thinking, done, pending),
+                                    (
+                                        rx, started, open_block, next_idx, had_tools, done,
+                                        pending, guard,
+                                    ),
                                 ));
                             }
                             None => return None,
@@ -1997,8 +2982,10 @@ async fn messages_handler(
             .into_response();
     }
 
+    let mut guard = CancelGuard::new(req_id, engine.clone());
     let mut content = String::new();
     let mut thinking = String::new();
+    let mut full_tools: Vec<ParsedToolCall> = Vec::new();
     let mut pt = 0;
     let mut cached_pt = 0;
     let mut ct = 0;
@@ -2008,10 +2995,12 @@ async fn messages_handler(
             StreamEvent::Delta {
                 content: c,
                 reasoning: r,
+                tool_calls,
                 ..
             } => {
                 content.push_str(&c);
                 thinking.push_str(&r);
+                full_tools.extend(tool_calls);
             }
             StreamEvent::Done {
                 finish_reason,
@@ -2019,6 +3008,7 @@ async fn messages_handler(
                 cached_prompt_tokens,
                 completion_tokens,
             } => {
+                guard.disarm();
                 fr = finish_reason;
                 pt = prompt_tokens;
                 cached_pt = cached_prompt_tokens;
@@ -2026,6 +3016,7 @@ async fn messages_handler(
                 break;
             }
             StreamEvent::Error { message, poisoned } => {
+                guard.disarm();
                 return error_response(if poisoned {
                     ForgeError::Poisoned(message)
                 } else {
@@ -2035,11 +3026,25 @@ async fn messages_handler(
         }
     }
 
+    enforce_tool_choice_compliance(&parsed_tc, &mut content, &mut full_tools);
+
     let mut content_blocks = Vec::new();
     if !thinking.is_empty() {
         content_blocks.push(json!({"type": "thinking", "thinking": thinking}));
     }
-    content_blocks.push(json!({"type": "text", "text": content}));
+    if !content.is_empty() || full_tools.is_empty() {
+        content_blocks.push(json!({"type": "text", "text": content}));
+    }
+    for tc in &full_tools {
+        let input_val: Value =
+            serde_json::from_str(&tc.arguments).unwrap_or_else(|_| json!({"raw": tc.arguments}));
+        content_blocks.push(json!({
+            "type": "tool_use",
+            "id": tc.id,
+            "name": tc.name,
+            "input": input_val,
+        }));
+    }
 
     Json(json!({
         "id": msg_id,
@@ -2047,7 +3052,7 @@ async fn messages_handler(
         "role": "assistant",
         "model": model_name,
         "content": content_blocks,
-        "stop_reason": anthropic_stop_reason(fr),
+        "stop_reason": anthropic_stop_reason(fr, !full_tools.is_empty()),
         "usage": {
             "input_tokens": pt,
             "output_tokens": ct,
@@ -2102,7 +3107,10 @@ fn finish_reason_str(fr: FinishReason, has_tool_calls: bool) -> &'static str {
     }
 }
 
-fn anthropic_stop_reason(fr: FinishReason) -> &'static str {
+fn anthropic_stop_reason(fr: FinishReason, has_tool_calls: bool) -> &'static str {
+    if has_tool_calls && fr == FinishReason::Stop {
+        return "tool_use";
+    }
     match fr {
         FinishReason::Stop | FinishReason::Cancelled => "end_turn",
         FinishReason::Length => "max_tokens",
@@ -2114,4 +3122,213 @@ fn unix_timestamp_s() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn c4_strict_tools_do_not_compile_raw_json_root_grammar_and_tool_choice_parses() {
+        let tools = json!([{
+            "type": "function",
+            "function": {
+                "name": "get_weather",
+                "strict": true,
+                "parameters": {
+                    "type": "object",
+                    "properties": {"city": {"type": "string"}},
+                    "required": ["city"]
+                }
+            }
+        }]);
+        // C4: strict tool without response_format MUST NOT compile a root JSON grammar.
+        assert!(extract_grammar(None).unwrap().is_none());
+        // Explicit response_format compiles grammar.
+        let rf = json!({"type": "json_object"});
+        assert!(extract_grammar(Some(&rf)).unwrap().is_some());
+
+        // tool_choice parsing: none, auto, required, named, and invalid rejections.
+        assert_eq!(
+            parse_and_resolve_tool_choice(Some(&json!("none")), Some(&tools)).unwrap(),
+            (ParsedToolChoice::None, None)
+        );
+        assert_eq!(
+            parse_and_resolve_tool_choice(Some(&json!("required")), Some(&tools))
+                .unwrap()
+                .0,
+            ParsedToolChoice::Required
+        );
+        assert!(parse_and_resolve_tool_choice(Some(&json!("required")), None).is_err());
+        let (tc_named, filtered) = parse_and_resolve_tool_choice(
+            Some(&json!({"type": "function", "function": {"name": "get_weather"}})),
+            Some(&tools),
+        )
+        .unwrap();
+        assert_eq!(tc_named, ParsedToolChoice::Named("get_weather".to_string()));
+        assert_eq!(filtered.unwrap().as_array().unwrap().len(), 1);
+        assert!(parse_and_resolve_tool_choice(
+            Some(&json!({"type": "function", "function": {"name": "unknown"}})),
+            Some(&tools)
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn h8_cache_control_anthropic_system_responses_input_text_and_constant_time_auth() {
+        // RFC 9111 Cache-Control: no-store
+        let mut h = HeaderMap::new();
+        assert!(!has_cache_control_no_store(&h));
+        h.insert(
+            header::CACHE_CONTROL,
+            "private, No-Store, max-age=0".parse().unwrap(),
+        );
+        assert!(has_cache_control_no_store(&h));
+
+        // Anthropic system string and array-of-blocks
+        assert_eq!(
+            extract_anthropic_system(Some(&json!("Be concise."))).unwrap(),
+            Some("Be concise.".to_string())
+        );
+        assert_eq!(
+            extract_anthropic_system(Some(&json!([
+                {"type": "text", "text": "Part 1. "},
+                {"type": "text", "text": "Part 2."}
+            ])))
+            .unwrap(),
+            Some("Part 1. Part 2.".to_string())
+        );
+
+        // Responses structured input_text array parts
+        let msgs = input_value_to_messages(&json!([{
+            "role": "user",
+            "content": [
+                {"type": "input_text", "text": "Hello "},
+                {"type": "input_text", "text": "world!"}
+            ]
+        }]));
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0].content, "Hello world!");
+
+        // Constant-time comparison + distinct entropy default seeds
+        assert!(constant_time_eq(b"secret-123", b"secret-123"));
+        assert!(!constant_time_eq(b"secret-123", b"secret-124"));
+        assert!(!constant_time_eq(b"secret", b"secret-123"));
+        let s1 = default_request_seed();
+        let s2 = default_request_seed();
+        assert_ne!(s1, s2);
+    }
+
+    #[test]
+    fn reasoning_effort_vocabulary_and_template_kwargs_forwarding() {
+        for effort in REASONING_EFFORT_VALUES {
+            assert_eq!(
+                validate_reasoning_effort(Some(effort.to_string())).unwrap(),
+                Some(effort.to_string())
+            );
+            assert_eq!(
+                validate_reasoning_effort(Some(format!(" {} ", effort.to_uppercase()))).unwrap(),
+                Some(effort.to_string())
+            );
+        }
+        assert_eq!(validate_reasoning_effort(None).unwrap(), None);
+        assert!(validate_reasoning_effort(Some("turbo".to_string())).is_err());
+
+        let rf = json!({
+            "type": "json_schema",
+            "json_schema": { "schema": { "type": "object" } }
+        });
+        let kw = build_template_kwargs(
+            Some("xhigh".to_string()),
+            Some(false),
+            None,
+            None,
+            None,
+            Some(&rf),
+            None,
+        )
+        .unwrap();
+        assert_eq!(kw.get("reasoning_effort"), Some(&json!("xhigh")));
+        assert_eq!(kw.get("enable_thinking"), Some(&json!(false)));
+        assert_eq!(kw.get("response_format"), Some(&rf));
+        assert_eq!(kw.get("json_schema"), Some(&json!({ "type": "object" })));
+    }
+
+    #[test]
+    fn responses_json_schema_normalization_and_multimodal_parts_preservation() {
+        // `/v1/responses` `text.format` with top-level `schema` normalizes into
+        // `{"type": "json_schema", "json_schema": {"schema": ...}}` and forwards `json_schema`.
+        let responses_text = json!({
+            "format": {
+                "type": "json_schema",
+                "name": "answer_schema",
+                "strict": true,
+                "schema": {
+                    "type": "object",
+                    "properties": {"answer": {"type": "string"}},
+                    "required": ["answer"]
+                }
+            }
+        });
+        let normalized_rf = normalize_responses_text_format(Some(&responses_text)).unwrap();
+        assert_eq!(normalized_rf["type"], json!("json_schema"));
+        assert_eq!(normalized_rf["json_schema"]["name"], json!("answer_schema"));
+        assert_eq!(
+            normalized_rf["json_schema"]["schema"]["required"],
+            json!(["answer"])
+        );
+
+        let kw = build_template_kwargs(
+            Some("low".to_string()),
+            Some(false),
+            None,
+            None,
+            None,
+            Some(&normalized_rf),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            kw.get("response_format").and_then(|v| v.get("json_schema")).and_then(|v| v.get("schema")),
+            Some(&responses_text["format"]["schema"])
+        );
+        assert_eq!(kw.get("json_schema"), Some(&responses_text["format"]["schema"]));
+
+        // Multimodal `normalize_chat_messages` preserves structured `content_parts` with `image_index`
+        // while keeping plain-text messages `content_parts: None`.
+        let inputs = vec![
+            ChatMessageInput {
+                role: "user".to_string(),
+                content: json!("plain text"),
+                reasoning_content: None,
+                name: None,
+                tool_call_id: None,
+                tool_calls: None,
+            },
+            ChatMessageInput {
+                role: "user".to_string(),
+                content: json!([
+                    {"type": "text", "text": "Inspect"},
+                    {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}},
+                    {"type": "image_url", "image_url": {"url": "data:image/png;base64,BB=="}}
+                ]),
+                reasoning_content: None,
+                name: None,
+                tool_call_id: None,
+                tool_calls: None,
+            },
+        ];
+        let (msgs, urls) = normalize_chat_messages(&inputs).unwrap();
+        assert_eq!(urls.len(), 2);
+        assert!(msgs[0].content_parts.is_none());
+        let parts = msgs[1].content_parts.as_ref().expect("structured parts preserved");
+        assert_eq!(
+            parts,
+            &vec![
+                json!({"type": "text", "text": "Inspect"}),
+                json!({"type": "image", "image_index": 0}),
+                json!({"type": "image", "image_index": 1}),
+            ]
+        );
+    }
 }

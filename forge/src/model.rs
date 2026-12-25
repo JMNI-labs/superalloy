@@ -318,7 +318,7 @@ impl NativeModel {
 
         // 5. Compute dynamic STATE_ROWS & KV_PAGES sizing respecting `--memory-limit`,
         //    `--kv-cache-limit`, `--max-concurrency`, and Apple Silicon UMA headroom.
-        let sizing = plan_dynamic_sizing(
+        let mut sizing = plan_dynamic_sizing(
             &serving,
             &dynamic_specs,
             &device_info,
@@ -524,6 +524,29 @@ impl NativeModel {
                 _ => 0,
             }
         };
+
+        // H6: include per-row `state.draft_kv_ring_{k,v}` bytes in `sizing.state_row_bytes` so
+        // `CacheGeometry.row_bytes`, `read_state_row_bytes`, and `write_state_row_bytes` agree.
+        let mut draft_ring_row_bytes: u64 = 0;
+        if !draft_kv_ring_alloc_ids.is_empty()
+            && draft_kv_ring_layers > 0
+            && draft_kv_ring_state_rows > 0
+        {
+            let divisor = draft_kv_ring_layers.saturating_mul(draft_kv_ring_state_rows as usize);
+            if divisor > 0 {
+                for &id in &draft_kv_ring_alloc_ids {
+                    if let Some(alloc) = allocations.get(&id) {
+                        let logical = alloc.logical_bytes as usize;
+                        if logical > 0 && logical % divisor == 0 && logical <= alloc.buffer.len() {
+                            let row_stride = logical / divisor;
+                            draft_ring_row_bytes = draft_ring_row_bytes
+                                .saturating_add((draft_kv_ring_layers * row_stride) as u64);
+                        }
+                    }
+                }
+            }
+        }
+        sizing.state_row_bytes = sizing.state_row_bytes.saturating_add(draft_ring_row_bytes);
 
         let post_load_residency_bytes = residency_set.allocated_bytes();
         let post_load_device_allocated_bytes = device.info()?.current_allocated_bytes;
@@ -746,13 +769,34 @@ impl NativeModel {
         }
     }
 
+    /// Effective per-row serialized byte count for `ContinuationPool` + `state.draft_kv_ring_{k,v}`
+    /// (matches `read_state_row_bytes` / `write_state_row_bytes` and `CacheGeometry.row_bytes`, H6).
+    pub fn effective_cache_row_bytes(&self) -> u64 {
+        self.sizing.state_row_bytes
+    }
+
+    fn draft_kv_ring_row_layout(&self, alloc: &LiveAllocation) -> Option<(usize, usize, usize)> {
+        if self.draft_kv_ring_layers == 0 || self.draft_kv_ring_state_rows == 0 {
+            return None;
+        }
+        let layers = self.draft_kv_ring_layers;
+        let total_rows = self.draft_kv_ring_state_rows as usize;
+        let divisor = layers.checked_mul(total_rows)?;
+        let logical = alloc.logical_bytes as usize;
+        if logical == 0 || divisor == 0 || logical % divisor != 0 || logical > alloc.buffer.len() {
+            return None;
+        }
+        let row_stride = logical / divisor;
+        let layer_stride = total_rows * row_stride;
+        Some((layers, row_stride, layer_stride))
+    }
+
     /// Verify `ContinuationPool` row `0` (immutable zeroed null row) has not been mutated by any kernel.
     pub fn verify_null_state_row_zero(&self) -> Result<(), ForgeError> {
-        let row_bytes = self.sizing.state_row_bytes as usize;
         for &id in &self.state_row_alloc_ids {
             if let Some(alloc) = self.allocations.get(&id) {
                 let bytes = alloc.buffer.as_bytes();
-                let check_len = row_bytes.min(bytes.len());
+                let check_len = (alloc.unit_bytes as usize).min(bytes.len());
                 if bytes[..check_len].iter().any(|&b| b != 0) {
                     return Err(ForgeError::Poisoned(format!(
                         "ContinuationPool null row 0 corrupted in allocation `{}` (id={id})",
@@ -784,8 +828,9 @@ impl NativeModel {
         Ok(())
     }
 
-    /// Zero-recapture cache reset (`#935`): clear dynamic `KV_PAGES` and `ContinuationPool`
-    /// state rows while preserving weights, null-row invariant, and all prepared programs.
+    /// Zero-recapture cache reset (`#935`, H6): clear dynamic `KV_PAGES`, `ContinuationPool`
+    /// state rows, and `state.draft_kv_ring_{k,v}` while preserving weights, null-row invariant,
+    /// and all prepared programs.
     pub fn reset_cache(&mut self) {
         for &id in &self.state_row_alloc_ids {
             if let Some(alloc) = self.allocations.get_mut(&id) {
@@ -793,6 +838,11 @@ impl NativeModel {
             }
         }
         for &id in &self.kv_page_alloc_ids {
+            if let Some(alloc) = self.allocations.get_mut(&id) {
+                alloc.buffer.as_bytes_mut().fill(0);
+            }
+        }
+        for &id in &self.draft_kv_ring_alloc_ids {
             if let Some(alloc) = self.allocations.get_mut(&id) {
                 alloc.buffer.as_bytes_mut().fill(0);
             }
@@ -849,7 +899,8 @@ impl NativeModel {
         Ok(())
     }
 
-    /// Read a `ContinuationPool` snapshot row (`row_idx >= 1`).
+    /// Read a `ContinuationPool` snapshot row (`row_idx >= 1`), including `state.draft_kv_ring_{k,v}`
+    /// row slices when present (H6).
     pub fn read_state_row_bytes(&self, row_idx: u32) -> Result<Vec<u8>, ForgeError> {
         if row_idx == 0 {
             return Err(ForgeError::Contract(
@@ -860,7 +911,9 @@ impl NativeModel {
         for &id in &self.state_row_alloc_ids {
             let alloc = &self.allocations[&id];
             let unit = alloc.unit_bytes as usize;
-            let off = (row_idx as usize) * unit;
+            let off = (row_idx as usize)
+                .checked_mul(unit)
+                .ok_or_else(|| ForgeError::Capacity("state row offset overflow".to_string()))?;
             let bytes = alloc.buffer.as_bytes();
             if off + unit > bytes.len() {
                 return Err(ForgeError::Capacity(format!(
@@ -870,10 +923,26 @@ impl NativeModel {
             }
             out.extend_from_slice(&bytes[off..off + unit]);
         }
+        if !self.draft_kv_ring_alloc_ids.is_empty() && row_idx < self.draft_kv_ring_state_rows {
+            for &id in &self.draft_kv_ring_alloc_ids {
+                if let Some(alloc) = self.allocations.get(&id) {
+                    if let Some((layers, row_stride, layer_stride)) =
+                        self.draft_kv_ring_row_layout(alloc)
+                    {
+                        let bytes = alloc.buffer.as_bytes();
+                        for dl in 0..layers {
+                            let off = dl * layer_stride + (row_idx as usize) * row_stride;
+                            out.extend_from_slice(&bytes[off..off + row_stride]);
+                        }
+                    }
+                }
+            }
+        }
         Ok(out)
     }
 
-    /// Write a `ContinuationPool` snapshot row (`row_idx >= 1`; refuses row 0).
+    /// Write a `ContinuationPool` snapshot row (`row_idx >= 1`; refuses row 0), including
+    /// `state.draft_kv_ring_{k,v}` row slices when present (H6).
     pub fn write_state_row_bytes(&mut self, row_idx: u32, row_bytes: &[u8]) -> Result<(), ForgeError> {
         if row_idx == 0 {
             return Err(ForgeError::Contract(
@@ -891,7 +960,9 @@ impl NativeModel {
                     cursor + unit
                 )));
             }
-            let off = (row_idx as usize) * unit;
+            let off = (row_idx as usize)
+                .checked_mul(unit)
+                .ok_or_else(|| ForgeError::Capacity("state row offset overflow".to_string()))?;
             let dst = alloc.buffer.as_bytes_mut();
             if off + unit > dst.len() {
                 return Err(ForgeError::Capacity(format!(
@@ -901,6 +972,36 @@ impl NativeModel {
             }
             dst[off..off + unit].copy_from_slice(&row_bytes[cursor..cursor + unit]);
             cursor += unit;
+        }
+        if !self.draft_kv_ring_alloc_ids.is_empty() && row_idx < self.draft_kv_ring_state_rows {
+            let layouts: Vec<(u32, usize, usize, usize)> = self
+                .draft_kv_ring_alloc_ids
+                .iter()
+                .filter_map(|&id| {
+                    let alloc = self.allocations.get(&id)?;
+                    let (layers, row_stride, layer_stride) =
+                        self.draft_kv_ring_row_layout(alloc)?;
+                    Some((id, layers, row_stride, layer_stride))
+                })
+                .collect();
+            for (id, layers, row_stride, layer_stride) in layouts {
+                let needed = layers * row_stride;
+                if cursor + needed > row_bytes.len() {
+                    return Err(ForgeError::Capacity(format!(
+                        "restored draft KV ring state row too short ({} < {})",
+                        row_bytes.len(),
+                        cursor + needed
+                    )));
+                }
+                let alloc = self.allocations.get_mut(&id).unwrap();
+                let dst = alloc.buffer.as_bytes_mut();
+                for dl in 0..layers {
+                    let off = dl * layer_stride + (row_idx as usize) * row_stride;
+                    dst[off..off + row_stride]
+                        .copy_from_slice(&row_bytes[cursor..cursor + row_stride]);
+                    cursor += row_stride;
+                }
+            }
         }
         Ok(())
     }
@@ -1222,7 +1323,11 @@ pub fn plan_dynamic_sizing(
                         "KV cache limit requires positive context and page_tokens".to_string(),
                     ));
                 }
-                requested_max_context.div_ceil(serving.page_tokens)
+                // H5: +1 output page headroom so prompts up to `requested_max_context` satisfy
+                // `enqueue_request`'s `pages_for_tokens(prompt) + 1 <= total_kv_pages`.
+                requested_max_context
+                    .div_ceil(serving.page_tokens)
+                    .saturating_add(1)
             }
             KvCacheLimit::Concurrency => {
                 if requested_max_context == 0 || serving.page_tokens == 0 {
@@ -1230,7 +1335,9 @@ pub fn plan_dynamic_sizing(
                         "KV cache limit requires positive context and page_tokens".to_string(),
                     ));
                 }
-                let one_ctx = requested_max_context.div_ceil(serving.page_tokens);
+                let one_ctx = requested_max_context
+                    .div_ceil(serving.page_tokens)
+                    .saturating_add(1);
                 effective_max_active.checked_mul(one_ctx).ok_or_else(|| {
                     ForgeError::Capacity("KV cache limit overflows page capacity".to_string())
                 })?
@@ -1272,7 +1379,10 @@ pub fn plan_dynamic_sizing(
     }
 
     let effective_max_context = if page_bytes_total > 0 {
-        requested_max_context.min(u64::from(total_kv_pages).saturating_mul(serving.page_tokens))
+        // H5: align advertised `effective_max_context` with `enqueue_request` admission
+        // (`pages_for_tokens(prompt) + 1 <= total_kv_pages`), keeping at least 1 output page headroom.
+        let admissible_pages = u64::from(total_kv_pages.saturating_sub(1));
+        requested_max_context.min(admissible_pages.saturating_mul(serving.page_tokens))
     } else {
         requested_max_context
     };
@@ -1535,6 +1645,39 @@ fn rebase_symbolic_program(
                         sym.name
                     ))
                 })?;
+                // M2: checked buffer-length bounds validation on BufferCopy.
+                let src_end = u64::from(*src_offset)
+                    .checked_add(u64::from(*size))
+                    .ok_or_else(|| {
+                        ForgeError::Contract(format!(
+                            "program `{}` copy src range overflow",
+                            sym.name
+                        ))
+                    })?;
+                if src_end > src.buffer.len() as u64 {
+                    return Err(ForgeError::Contract(format!(
+                        "program `{}` copy src [{src_offset}..{src_end}) exceeds allocation `{}` len {}",
+                        sym.name,
+                        src.name,
+                        src.buffer.len()
+                    )));
+                }
+                let dst_end = u64::from(*dst_offset)
+                    .checked_add(u64::from(*size))
+                    .ok_or_else(|| {
+                        ForgeError::Contract(format!(
+                            "program `{}` copy dst range overflow",
+                            sym.name
+                        ))
+                    })?;
+                if dst_end > dst.buffer.len() as u64 {
+                    return Err(ForgeError::Contract(format!(
+                        "program `{}` copy dst [{dst_offset}..{dst_end}) exceeds allocation `{}` len {}",
+                        sym.name,
+                        dst.name,
+                        dst.buffer.len()
+                    )));
+                }
                 prog.push_buffer_copy(
                     &src.buffer,
                     *src_offset,
@@ -1557,6 +1700,23 @@ fn rebase_symbolic_program(
                         sym.name
                     ))
                 })?;
+                // M2: checked buffer-length bounds validation on BufferFill.
+                let dst_end = u64::from(*dst_offset)
+                    .checked_add(u64::from(*size))
+                    .ok_or_else(|| {
+                        ForgeError::Contract(format!(
+                            "program `{}` fill dst range overflow",
+                            sym.name
+                        ))
+                    })?;
+                if dst_end > dst.buffer.len() as u64 {
+                    return Err(ForgeError::Contract(format!(
+                        "program `{}` fill dst [{dst_offset}..{dst_end}) exceeds allocation `{}` len {}",
+                        sym.name,
+                        dst.name,
+                        dst.buffer.len()
+                    )));
+                }
                 prog.push_buffer_fill(
                     &dst.buffer,
                     *dst_offset,
@@ -1772,11 +1932,11 @@ mod tests {
         };
         let s_bytes = plan_dynamic_sizing(&serving, &specs, &dev, fixed_bytes, &cfg_bytes)
             .expect("tight bytes sizing");
-        // ~2 GiB - 36 MiB state rows => ~503 pages * 64 tok = ~32,192 tokens < 131,072
+        // ~2 GiB - 36 MiB state rows => ~503 pages; H5 reserves 1 output page => 502 * 64 = 32,128
         assert!(s_bytes.total_kv_pages > 450 && s_bytes.total_kv_pages <= 512);
         assert_eq!(
             s_bytes.effective_max_context,
-            u64::from(s_bytes.total_kv_pages) * 64
+            u64::from(s_bytes.total_kv_pages.saturating_sub(1)) * 64
         );
         assert!(s_bytes.effective_max_context < 131_072);
 
@@ -1809,7 +1969,8 @@ mod tests {
             .expect("fraction sizing");
         assert!(s_frac.total_kv_pages > 1400 && s_frac.total_kv_pages <= 1536);
 
-        // 6. KvCacheLimit::Context caps to 1x context (ceil(16384 / 64) = 256 pages).
+        // 6. KvCacheLimit::Context caps to 1x context + 1 output headroom page (256 + 1 = 257 pages)
+        //    so prompts of exact length `effective_max_context == 16_384` pass admission (H5).
         let cfg_ctx = ModelLoadConfig {
             kv_cache_limit: KvCacheLimit::Context,
             max_context_override: Some(16_384),
@@ -1817,10 +1978,10 @@ mod tests {
         };
         let s_ctx = plan_dynamic_sizing(&serving, &specs, &dev, fixed_bytes, &cfg_ctx)
             .expect("context mode sizing");
-        assert_eq!(s_ctx.total_kv_pages, 256);
+        assert_eq!(s_ctx.total_kv_pages, 257);
         assert_eq!(s_ctx.effective_max_context, 16_384);
 
-        // 7. KvCacheLimit::Concurrency with max_concurrency_override = 2 caps to 2 * 256 = 512 pages.
+        // 7. KvCacheLimit::Concurrency with max_concurrency_override = 2 caps to 2 * (256 + 1) = 514 pages.
         let cfg_conc = ModelLoadConfig {
             kv_cache_limit: KvCacheLimit::Concurrency,
             max_context_override: Some(16_384),
@@ -1830,7 +1991,7 @@ mod tests {
         let s_conc = plan_dynamic_sizing(&serving, &specs, &dev, fixed_bytes, &cfg_conc)
             .expect("concurrency mode sizing");
         assert_eq!(s_conc.effective_max_active, 2);
-        assert_eq!(s_conc.total_kv_pages, 512);
+        assert_eq!(s_conc.total_kv_pages, 514);
         assert_eq!(s_conc.effective_max_context, 16_384);
 
         // 8. Invalid max_concurrency_override (0 or > contract.max_active) fails cleanly.
@@ -1850,5 +2011,85 @@ mod tests {
             plan_dynamic_sizing(&serving, &specs, &dev, fixed_bytes, &cfg_bad5),
             Err(ForgeError::Capacity(_))
         ));
+    }
+
+    #[test]
+    fn h6_draft_kv_ring_counted_in_state_row_bytes_and_m2_bounds_check_buffer_ops() {
+        let dev = synthetic_device(52);
+        let serving = synthetic_serving(4, 4096, 64);
+        let kv_alloc = dyn_alloc(1, DynamicCapacityGroup::KvPages, 4 << 20, 0);
+        let st_alloc = dyn_alloc(2, DynamicCapacityGroup::StateRows, 1 << 20, 0);
+        let mut draft_k = dyn_alloc(3, DynamicCapacityGroup::StateRows, 256 << 10, 0);
+        draft_k.name = "state.draft_kv_ring_k".to_string();
+        let mut draft_v = dyn_alloc(4, DynamicCapacityGroup::StateRows, 256 << 10, 0);
+        draft_v.name = "state.draft_kv_ring_v".to_string();
+
+        let s = plan_dynamic_sizing(
+            &serving,
+            &[&kv_alloc, &st_alloc, &draft_k, &draft_v],
+            &dev,
+            1 << 30,
+            &ModelLoadConfig::default(),
+        )
+        .expect("sizing with draft_kv_ring");
+        // H6: state_row_bytes MUST include main continuation row + both draft_kv_ring_{k,v} slices!
+        assert_eq!(s.state_row_bytes, (1 << 20) + (256 << 10) + (256 << 10));
+
+        // M2: rebase_symbolic_program MUST reject out-of-bounds BufferCopy and BufferFill ops!
+        let mut allocs = HashMap::new();
+        let dev_live = Device::open(0).expect("metal device");
+        let b1 = dev_live.alloc_buffer(64).expect("buf1");
+        let b2 = dev_live.alloc_buffer(64).expect("buf2");
+        let make_rt = |id: u32, buffer: Buffer| LiveAllocation {
+            id,
+            name: format!("b{id}"),
+            storage_class: StorageClass::RetainedStorage,
+            dynamic_group: None,
+            unit_bytes: 64,
+            logical_bytes: 64,
+            zero_copy_mmap: false,
+            buffer,
+        };
+        allocs.insert(1, make_rt(1, b1));
+        allocs.insert(2, make_rt(2, b2));
+        let tensors = HashMap::new();
+
+        let oob_copy = SerializedProgram {
+            name: "oob_copy".to_string(),
+            ops: vec![SymbolicOp::BufferCopy {
+                src_allocation_id: 1,
+                src_offset: 32,
+                dst_allocation_id: 2,
+                dst_offset: 0,
+                size: 48, // 32 + 48 = 80 > 64 -> OOB!
+                barrier_before: 0,
+            }],
+        };
+        assert!(rebase_symbolic_program(&oob_copy, &allocs, &tensors, 0).is_err());
+
+        let oob_fill = SerializedProgram {
+            name: "oob_fill".to_string(),
+            ops: vec![SymbolicOp::BufferFill {
+                dst_allocation_id: 1,
+                dst_offset: 60,
+                size: 8, // 60 + 8 = 68 > 64 -> OOB!
+                byte_value: 0,
+                barrier_before: 0,
+            }],
+        };
+        assert!(rebase_symbolic_program(&oob_fill, &allocs, &tensors, 0).is_err());
+
+        let ok_copy = SerializedProgram {
+            name: "ok_copy".to_string(),
+            ops: vec![SymbolicOp::BufferCopy {
+                src_allocation_id: 1,
+                src_offset: 16,
+                dst_allocation_id: 2,
+                dst_offset: 16,
+                size: 48, // 16 + 48 = 64 <= 64 -> OK!
+                barrier_before: 0,
+            }],
+        };
+        assert!(rebase_symbolic_program(&ok_copy, &allocs, &tensors, 0).is_ok());
     }
 }

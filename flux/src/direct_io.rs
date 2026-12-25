@@ -174,18 +174,33 @@ impl DirectFile {
         let mut current_off = offset;
         let mut cur_idx = 0usize;
         let mut total_read = 0usize;
+        let mut batch: Vec<libc::iovec> = Vec::new();
 
         while cur_idx < iovecs.len() {
-            let remaining_iov = &mut iovecs[cur_idx..];
-            let iovcnt = remaining_iov.len().min(libc::IOV_MAX as usize) as libc::c_int;
+            // Cap each Darwin `preadv(2)` syscall at both `IOV_MAX` entries AND
+            // `MAX_DARWIN_IO_CHUNK` (128 MiB) total bytes so large scatter reads never hit `EINVAL`.
+            batch.clear();
+            let mut batch_bytes = 0usize;
+            for iov in &iovecs[cur_idx..] {
+                if batch.len() >= libc::IOV_MAX as usize || batch_bytes >= MAX_DARWIN_IO_CHUNK {
+                    break;
+                }
+                let take = iov.iov_len.min(MAX_DARWIN_IO_CHUNK - batch_bytes);
+                batch.push(libc::iovec {
+                    iov_base: iov.iov_base,
+                    iov_len: take,
+                });
+                batch_bytes += take;
+            }
+            let iovcnt = batch.len() as libc::c_int;
             let off_t =
                 libc::off_t::try_from(current_off).map_err(|_| FluxError::InvalidArg {
                     op: "preadv_exact",
                     detail: format!("offset {current_off} exceeds off_t"),
                 })?;
 
-            // SAFETY: fd is valid, and every iovec points into caller-owned mutable slices.
-            let n = unsafe { libc::preadv(fd, remaining_iov.as_ptr(), iovcnt, off_t) };
+            // SAFETY: fd is valid, and every iovec in `batch` points into caller-owned mutable slices.
+            let n = unsafe { libc::preadv(fd, batch.as_ptr(), iovcnt, off_t) };
             if n < 0 {
                 let err = io::Error::last_os_error();
                 if err.kind() == io::ErrorKind::Interrupted {

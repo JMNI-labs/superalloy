@@ -99,11 +99,28 @@ impl TemperClient {
         tokens: &[u32],
         resident_consumed: u64,
     ) -> Result<Option<BrokerHit>, BrokerError> {
+        self.lookup_with_options(tokens, resident_consumed, &[], None)
+    }
+
+    /// Look up the deepest committed prefix in the broker for `tokens` beyond `resident_consumed`,
+    /// scoped by optional `core_parameters` (`#505`) and `cache_salt` (`#1141`).
+    pub fn lookup_with_options(
+        &mut self,
+        tokens: &[u32],
+        resident_consumed: u64,
+        core_parameters: &[(&str, f32)],
+        cache_salt: Option<&str>,
+    ) -> Result<Option<BrokerHit>, BrokerError> {
         write_control(
             &mut self.stream,
             &BrokerRequest::Lookup {
                 tokens: tokens.to_vec(),
                 resident_consumed,
+                core_parameters: core_parameters
+                    .iter()
+                    .map(|&(k, v)| (k.to_string(), v))
+                    .collect(),
+                cache_salt: cache_salt.map(ToString::to_string),
             },
         )?;
         match read_control::<BrokerResponse, _>(&mut self.stream)? {

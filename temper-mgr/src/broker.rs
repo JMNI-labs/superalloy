@@ -1,11 +1,11 @@
 //! Multi-client Unix-domain-socket `TemperBroker` managing `flock`-protected `DiskStore`
 //! namespaces with clean shutdown drain.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use superalloy_flux::{FlockGuard, FlockMode};
 use superalloy_temper::{
     CacheGeometry, CheckpointPayload, DiskEvent, DiskLookupHit, DiskStore, DiskStoreConfig,
-    OffloadIdentity, PrefixHistory, DEFAULT_MAX_WAVE_PAGES,
+    OffloadIdentity, PrefixHistory, PrefixKey, DEFAULT_MAX_WAVE_PAGES,
 };
 
 use crate::error::BrokerError;
@@ -34,9 +34,67 @@ pub struct BrokerConfig {
 
 type NamespaceKey = (OffloadIdentity, [u8; 16]);
 
+/// Monotonic unique request ID counter for concurrent broker `Get` reads.
+static NEXT_READ_REQ_ID: AtomicU64 = AtomicU64::new(1);
+
+struct NamespaceState {
+    store: DiskStore,
+    write_waiters: HashSet<PrefixKey>,
+    completed_writes: HashMap<PrefixKey, Result<(bool, u64), String>>,
+    read_waiters: HashSet<u64>,
+    completed_reads: HashMap<u64, Result<CheckpointPayload, String>>,
+}
+
+impl NamespaceState {
+    fn new(store: DiskStore) -> Self {
+        Self {
+            store,
+            write_waiters: HashSet::new(),
+            completed_writes: HashMap::new(),
+            read_waiters: HashSet::new(),
+            completed_reads: HashMap::new(),
+        }
+    }
+
+    /// Drain all pending `DiskEvent`s from `self.store` and route every event to its
+    /// registered waiter without ever dropping unrelated clients' completions.
+    fn pump_events(&mut self) -> Result<(), String> {
+        let mut events = Vec::new();
+        self.store.poll(&mut events).map_err(|e| e.to_string())?;
+        for ev in events {
+            match ev {
+                DiskEvent::Stored { key, file_len, .. } => {
+                    if self.write_waiters.contains(&key) {
+                        self.completed_writes.insert(key, Ok((true, file_len)));
+                    }
+                }
+                DiskEvent::StoreFailed { key, error } => {
+                    if self.write_waiters.contains(&key) {
+                        self.completed_writes.insert(key, Err(error));
+                    }
+                }
+                DiskEvent::Fetched {
+                    req_id, payload, ..
+                } => {
+                    if self.read_waiters.contains(&req_id) {
+                        self.completed_reads.insert(req_id, Ok(payload));
+                    }
+                }
+                DiskEvent::FetchFailed { req_id, error, .. } => {
+                    if self.read_waiters.contains(&req_id) {
+                        self.completed_reads.insert(req_id, Err(error));
+                    }
+                }
+                DiskEvent::Unlinked { .. } => {}
+            }
+        }
+        Ok(())
+    }
+}
+
 struct BrokerState {
     config: BrokerConfig,
-    namespaces: HashMap<NamespaceKey, DiskStore>,
+    namespaces: HashMap<NamespaceKey, NamespaceState>,
 }
 
 impl BrokerState {
@@ -44,7 +102,7 @@ impl BrokerState {
         &mut self,
         identity: OffloadIdentity,
         geometry: &CacheGeometry,
-    ) -> Result<&mut DiskStore, BrokerError> {
+    ) -> Result<&mut NamespaceState, BrokerError> {
         let key = (identity, geometry.layout_fingerprint());
         if !self.namespaces.contains_key(&key) {
             let store = DiskStore::open(
@@ -57,14 +115,14 @@ impl BrokerState {
                 identity,
                 geometry.clone(),
             )?;
-            self.namespaces.insert(key, store);
+            self.namespaces.insert(key, NamespaceState::new(store));
         }
         Ok(self.namespaces.get_mut(&key).unwrap())
     }
 
     fn drain_all(&mut self, timeout: Duration) {
-        for store in self.namespaces.values_mut() {
-            let _ = store.close_with_drain(timeout);
+        for ns in self.namespaces.values_mut() {
+            let _ = ns.store.close_with_drain(timeout);
         }
     }
 }
@@ -260,8 +318,8 @@ fn handle_client(
                 let mut guard = state.lock().unwrap();
                 let pool_name = guard.config.pool_name.clone();
                 match guard.get_or_open_namespace(identity, &geometry) {
-                    Ok(ds) => {
-                        let st = ds.stats();
+                    Ok(ns) => {
+                        let st = ns.store.stats();
                         session_ns = Some((identity, geometry));
                         let _ = write_control(
                             &mut stream,
@@ -287,6 +345,8 @@ fn handle_client(
             BrokerRequest::Lookup {
                 tokens,
                 resident_consumed,
+                core_parameters,
+                cache_salt,
             } => {
                 let Some((identity, ref geometry)) = session_ns else {
                     let _ = write_control(
@@ -297,13 +357,25 @@ fn handle_client(
                     );
                     return;
                 };
-                let hist = PrefixHistory::new(identity, &tokens);
+                let param_refs: Vec<(&str, f32)> = core_parameters
+                    .iter()
+                    .map(|(k, v)| (k.as_str(), *v))
+                    .collect();
+                let hist = PrefixHistory::with_core_parameters_and_salt(
+                    identity,
+                    &tokens,
+                    &param_refs,
+                    cache_salt.as_deref(),
+                );
                 let mut guard = state.lock().unwrap();
                 let key = (identity, geometry.layout_fingerprint());
                 let hit = guard
                     .namespaces
                     .get_mut(&key)
-                    .and_then(|ds| ds.lookup(&hist, resident_consumed))
+                    .and_then(|ns| {
+                        let _ = ns.pump_events();
+                        ns.store.lookup(&hist, resident_consumed)
+                    })
                     .map(|h| BrokerHit {
                         key: h.key,
                         consumed_tokens: h.consumed_tokens,
@@ -365,20 +437,30 @@ fn handle_client(
                 let row = blob[page_count * page_bytes..].to_vec();
 
                 let ns_key = (identity, geometry.layout_fingerprint());
-                let res = {
+                let submitted = {
                     let mut guard = state.lock().unwrap();
-                    let ds = guard.namespaces.get_mut(&ns_key).unwrap();
-                    match ds.submit_write(
+                    let ns = guard.namespaces.get_mut(&ns_key).unwrap();
+                    match ns.store.submit_write(
                         key,
                         &offered_ancestors,
                         bucket_digest,
                         &full_pages,
                         row,
                     ) {
-                        Ok(false) => Ok((false, 0u64)),
-                        Ok(true) => wait_for_write_commit(ds, key, Duration::from_secs(10)),
+                        Ok(false) => Ok(false),
+                        Ok(true) => {
+                            ns.write_waiters.insert(key);
+                            Ok(true)
+                        }
                         Err(e) => Err(e.to_string()),
                     }
+                };
+                let res = match submitted {
+                    Ok(false) => Ok((false, 0u64)),
+                    Ok(true) => {
+                        wait_for_write_commit(&state, ns_key, key, Duration::from_secs(10))
+                    }
+                    Err(e) => Err(e),
                 };
 
                 match res {
@@ -408,9 +490,10 @@ fn handle_client(
                     return;
                 };
                 let ns_key = (identity, geometry.layout_fingerprint());
-                let fetch_res = {
+                let req_id = NEXT_READ_REQ_ID.fetch_add(1, Ordering::Relaxed);
+                let submitted = {
                     let mut guard = state.lock().unwrap();
-                    let ds = guard.namespaces.get_mut(&ns_key).unwrap();
+                    let ns = guard.namespaces.get_mut(&ns_key).unwrap();
                     let hit = DiskLookupHit {
                         key: endpoint_key,
                         consumed_tokens: endpoint_key.consumed_tokens,
@@ -419,15 +502,29 @@ fn handle_client(
                         restore_pages: 0,
                         transfer_bytes: 0,
                     };
-                    let req_id = endpoint_key.consumed_tokens ^ 0x5A5A_1234;
-                    match ds.submit_read(req_id, &hit) {
+                    match ns.store.submit_read(req_id, &hit) {
                         Ok(()) => {
-                            let r = wait_for_read_complete(ds, req_id, Duration::from_secs(10));
-                            ds.release_chain_pins(&chain);
-                            r
+                            ns.read_waiters.insert(req_id);
+                            Ok(())
                         }
                         Err(e) => Err(e.to_string()),
                     }
+                };
+                let fetch_res = match submitted {
+                    Ok(()) => {
+                        let r = wait_for_read_complete(
+                            &state,
+                            ns_key,
+                            req_id,
+                            Duration::from_secs(10),
+                        );
+                        let mut guard = state.lock().unwrap();
+                        if let Some(ns) = guard.namespaces.get_mut(&ns_key) {
+                            ns.store.release_chain_pins(&chain);
+                        }
+                        r
+                    }
+                    Err(e) => Err(e),
                 };
 
                 match fetch_res {
@@ -463,8 +560,8 @@ fn handle_client(
                 let guard = state.lock().unwrap();
                 let mut committed_records = 0usize;
                 let mut used_bytes = 0u64;
-                for ds in guard.namespaces.values() {
-                    let st = ds.stats();
+                for ns in guard.namespaces.values() {
+                    let st = ns.store.stats();
                     committed_records += st.committed_records;
                     used_bytes += st.used_bytes;
                 }
@@ -489,57 +586,61 @@ fn handle_client(
 }
 
 fn wait_for_write_commit(
-    ds: &mut DiskStore,
-    target: superalloy_temper::PrefixKey,
+    state: &Arc<Mutex<BrokerState>>,
+    ns_key: NamespaceKey,
+    target: PrefixKey,
     timeout: Duration,
 ) -> Result<(bool, u64), String> {
     let deadline = Instant::now() + timeout;
-    let mut events = Vec::new();
     while Instant::now() < deadline {
-        ds.poll(&mut events).map_err(|e| e.to_string())?;
-        for ev in events.drain(..) {
-            match ev {
-                DiskEvent::Stored { key, file_len, .. } if key == target => {
-                    return Ok((true, file_len));
-                }
-                DiskEvent::StoreFailed { key, error } if key == target => {
-                    return Err(error);
-                }
-                _ => {}
+        {
+            let mut guard = state.lock().unwrap();
+            let Some(ns) = guard.namespaces.get_mut(&ns_key) else {
+                return Err("namespace closed while waiting for write commit".to_string());
+            };
+            ns.pump_events()?;
+            if let Some(res) = ns.completed_writes.remove(&target) {
+                ns.write_waiters.remove(&target);
+                return res;
             }
         }
+        // Mutex is released before sleeping so concurrent clients never serialize behind disk I/O.
         thread::sleep(Duration::from_millis(2));
+    }
+    let mut guard = state.lock().unwrap();
+    if let Some(ns) = guard.namespaces.get_mut(&ns_key) {
+        ns.write_waiters.remove(&target);
+        ns.completed_writes.remove(&target);
     }
     Err("timed out waiting for disk write commit".to_string())
 }
 
 fn wait_for_read_complete(
-    ds: &mut DiskStore,
+    state: &Arc<Mutex<BrokerState>>,
+    ns_key: NamespaceKey,
     req_id: u64,
     timeout: Duration,
 ) -> Result<CheckpointPayload, String> {
     let deadline = Instant::now() + timeout;
-    let mut events = Vec::new();
     while Instant::now() < deadline {
-        ds.poll(&mut events).map_err(|e| e.to_string())?;
-        for ev in events.drain(..) {
-            match ev {
-                DiskEvent::Fetched {
-                    req_id: id,
-                    payload,
-                    ..
-                } if id == req_id => {
-                    return Ok(payload);
-                }
-                DiskEvent::FetchFailed {
-                    req_id: id, error, ..
-                } if id == req_id => {
-                    return Err(error);
-                }
-                _ => {}
+        {
+            let mut guard = state.lock().unwrap();
+            let Some(ns) = guard.namespaces.get_mut(&ns_key) else {
+                return Err("namespace closed while waiting for read completion".to_string());
+            };
+            ns.pump_events()?;
+            if let Some(res) = ns.completed_reads.remove(&req_id) {
+                ns.read_waiters.remove(&req_id);
+                return res;
             }
         }
+        // Mutex is released before sleeping so concurrent clients never serialize behind disk I/O.
         thread::sleep(Duration::from_millis(2));
+    }
+    let mut guard = state.lock().unwrap();
+    if let Some(ns) = guard.namespaces.get_mut(&ns_key) {
+        ns.read_waiters.remove(&req_id);
+        ns.completed_reads.remove(&req_id);
     }
     Err("timed out waiting for disk read completion".to_string())
 }

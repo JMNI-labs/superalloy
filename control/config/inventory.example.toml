@@ -1,0 +1,59 @@
+# Single source of truth for superalloy-ctl on Apple Silicon (M5 Pro 64 GB / M5 Ultra 96-512 GB).
+# Copy to ~/.config/superalloy/inventory.toml or add models via `superalloy-ctl add`.
+
+[host]
+name = "mac-local"
+bind_host = "127.0.0.1"
+default_port = 8000
+superalloy_binary = "~/.local/bin/superalloy"
+log_dir = "~/.config/superalloy/logs"
+state_dir = "~/.config/superalloy/control"
+default_memory_limit = "-8G"
+boot_timeout_s = 180
+allow_concurrent_models = false
+
+[[models]]
+name = "qwen4-35b"
+display = "Qwen4-35B-A3B NVFP4 QAD + UMA PLE + DFlash2 (1M ctx)"
+port = 8000
+desired = true
+ingot = "~/.cache/superalloy/ingots/qwen4-35b-qad-dflash2"
+memory_limit = "-8G"
+kv_cache_limit = "memory"
+hf_repo = "local-inference-lab/Qwen4-35B-A3B-NVFP4"
+extra_args = ["--min-cached-tokens-per-active", "64"]
+
+[[models]]
+name = "inkling2-mini"
+display = "Inkling-2-Mini Looped-Core + DFlash2 (1M ingot)"
+port = 8000
+desired = false
+ingot = "~/.cache/superalloy/ingots/inkling2-mini-dflash2"
+memory_limit = "-12G"
+kv_cache_limit = "memory"
+hf_repo = "thinkingmachines/Inkling-2-Mini"
+extra_args = ["--min-cached-tokens-per-active", "64"]
+
+[[models]]
+name = "muse-glimmer-30b"
+display = "Muse Glimmer 1.5 30B INT4 (fractional_q4 g256) + DFlash2 + Cobalt DUO v2"
+port = 8000
+desired = false
+ingot = "~/.cache/superalloy/ingots/muse-glimmer-30b-int4-dflash2"
+memory_limit = "-12G"
+kv_cache_limit = "memory"
+steering_scale = 0.0
+hf_repo = "meta-models/Muse-Glimmer-1.5-30B-INT4"
+extra_args = ["--min-cached-tokens-per-active", "64"]
+
+[[models]]
+name = "nemochonk-nano"
+display = "Mistral 5 NemoChonk-Nano-95B-A7B (MXFP4/MXFP8 + BF12 lm_head + MTP-3 + Cobalt DUO v5)"
+port = 8000
+desired = false
+ingot = "~/.cache/superalloy/ingots/nemochonk-nano-95b-mxfp4-bf12-mtp3"
+memory_limit = "-10G"
+kv_cache_limit = "memory"
+steering_scale = 0.0
+hf_repo = "mistralai/NemoChonk-Nano-95B-A7B-Preview"
+extra_args = ["--min-cached-tokens-per-active", "64"]

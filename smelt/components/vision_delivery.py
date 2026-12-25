@@ -10,12 +10,17 @@ class ImagePreprocessorSelector(IntEnum):
     UNSPECIFIED = 0
     STANDARD_RGB_RESIZE = 1
     DYNAMIC_PATCH_GRID = 2
+    ROW_MAJOR_GRID = 3
+    PATCH_MERGE = 4
+    PADDED_GRID = 5
 
 
 class ImageLayoutSelector(IntEnum):
     UNSPECIFIED = 0
     PATCH_FLAT_NHWC = 1
     MERGED_SPATIAL_2X2 = 2
+    BRACKETED_TOKENS = 3
+    CLASS_TOKEN = 4
 
 
 @dataclass(frozen=True, slots=True)

@@ -504,3 +504,89 @@ def test_runtime_core_exporter_wires_speculative_contract_through_crucible(
     assert spec_out["target_layer_ids"] == [1, 3, 5]
     assert spec_out["ple_storage"] == "ssd"
     assert spec_out["valid_vocabulary"] == 900
+
+
+def test_c6_mxfp8_scale_dtype_u8_nan_and_e4m3_plus_fused_csf_prefix(tmp_path: Path) -> None:
+    """C6: Mxfp8LayerSpec records scale_dtype (U8 with 255->NaN vs F8_E4M3) & fused 3D CSF discovery."""
+    from smelt.preparation.loaders.nvfp4_modelopt import _find_csf_scale_prefix, pack_nvfp4
+    from smelt.preparation.loaders.quant_pack import ue8m0_to_fp64
+    from smelt.quant.csf import CSF_ENCODING_32X2_V1, encode_csf_32x2_v1
+
+    rng = np.random.default_rng(606)
+
+    # 1. Verify _find_csf_scale_prefix discovers fused 3D w13_weight_scale.csf32_*
+    prefix = "model.layers.0.mlp.experts.w13_weight"
+    tset = {f"{prefix}_scale.csf32_bases"}
+    enc, csf_pref = _find_csf_scale_prefix(prefix, tset, None)
+    assert enc == CSF_ENCODING_32X2_V1
+    assert csf_pref == f"{prefix}_scale"
+
+    # 2. Build a checkpoint with:
+    #    - Fused 3D NVFP4 expert stack with CSF scales (`w13_weight_scale.csf32_*`)
+    #    - MXFP8 layer with U8 (UE8M0) scales including 255 -> NaN sentinel
+    #    - MXFP8 layer with F8_E4M3 scales
+    w_nv = rng.normal(0.0, 0.2, size=(2, 16, 256)).astype(np.float32)
+    p_nv = pack_nvfp4(w_nv)
+    csf_encoded = encode_csf_32x2_v1(p_nv.scales.reshape(32, 16), offset_bits=4)
+
+    mxfp8_q = quantize_fp8_e4m3(rng.normal(0.0, 1.0, size=(4, 64)))
+    s_u8 = np.array([[127, 255], [126, 128], [127, 127], [125, 129]], dtype=np.uint8)
+    s_e4m3 = quantize_fp8_e4m3(np.array([[0.5, 2.0], [1.0, 0.25], [4.0, 0.125], [1.5, 3.0]]))
+
+    _dt_map = {np.dtype("uint8"): "U8", np.dtype("uint16"): "U16", np.dtype("uint32"): "U32", np.dtype("int32"): "I32"}
+    tensors: dict[str, tuple[str, tuple[int, ...], bytes]] = {
+        f"{prefix}": ("U8", p_nv.packed.shape, p_nv.packed.tobytes()),
+        f"{prefix}_scale_2": ("F32", (), np.array(p_nv.global_scale, dtype=np.float32).tobytes()),
+        f"{prefix}_scale.csf32_bases": (_dt_map[csf_encoded.bases.dtype], csf_encoded.bases.shape, csf_encoded.bases.tobytes()),
+        f"{prefix}_scale.csf32_codes": (_dt_map[csf_encoded.codes.dtype], csf_encoded.codes.shape, csf_encoded.codes.tobytes()),
+        f"{prefix}_scale.csf32_page_bases": (
+            _dt_map[csf_encoded.page_bases.dtype],
+            csf_encoded.page_bases.shape,
+            csf_encoded.page_bases.tobytes(),
+        ),
+        f"{prefix}_scale.csf32_offsets": (
+            _dt_map[csf_encoded.offsets.dtype],
+            csf_encoded.offsets.shape,
+            csf_encoded.offsets.tobytes(),
+        ),
+        f"{prefix}_scale.csf32_exceptions": (
+            _dt_map[csf_encoded.exceptions.dtype],
+            csf_encoded.exceptions.shape,
+            csf_encoded.exceptions.tobytes(),
+        ),
+        "model.layers.0.mxfp8_u8.weight": ("F8_E4M3", (4, 64), mxfp8_q.tobytes()),
+        "model.layers.0.mxfp8_u8.weight_scale": ("U8", (4, 2), s_u8.tobytes()),
+        "model.layers.0.mxfp8_e4m3.weight": ("F8_E4M3", (4, 64), mxfp8_q.tobytes()),
+        "model.layers.0.mxfp8_e4m3.weight_scale": ("F8_E4M3", (4, 2), s_e4m3.tobytes()),
+    }
+    ckpt = tmp_path / "c6_ckpt"
+    ckpt.mkdir()
+    (ckpt / "config.json").write_text(
+        json.dumps({"quantization_config": {"quant_algo": "NVFP4"}}), encoding="utf-8"
+    )
+    _write_safetensors(ckpt / "model.safetensors", tensors)
+
+    with open_nvfp4_modelopt(ckpt) as loader:
+        # Fused 3D CSF round-trip
+        rep = loader.repack_layer(prefix)
+        assert rep.csf_reconstructed is True
+        np.testing.assert_allclose(rep.dequantize_fp64(), p_nv.dequantize_fp64(), rtol=0.0, atol=1e-12)
+
+        # MXFP8 U8 (UE8M0, 255 -> NaN)
+        mxfp8_groups = loader.mxfp8_precision_groups()
+        assert mxfp8_groups["model.layers.0.mxfp8_u8"].scale_dtype == "U8"
+        assert mxfp8_groups["model.layers.0.mxfp8_e4m3"].scale_dtype == "F8_E4M3"
+
+        deq_u8 = loader.dequantize_mxfp8_layer_fp64("model.layers.0.mxfp8_u8")
+        exp_u8 = (
+            e4m3_to_fp64(mxfp8_q).reshape(4, 2, 32) * ue8m0_to_fp64(s_u8)[..., None]
+        ).reshape(4, 64)
+        assert np.all(np.isnan(deq_u8[0, 32:]))
+        np.testing.assert_allclose(deq_u8[1:], exp_u8[1:], rtol=0.0, atol=1e-12)
+
+        # MXFP8 F8_E4M3 scale round-trip
+        deq_e4m3 = loader.dequantize_mxfp8_layer_fp64("model.layers.0.mxfp8_e4m3")
+        exp_e4m3 = (
+            e4m3_to_fp64(mxfp8_q).reshape(4, 2, 32) * e4m3_to_fp64(s_e4m3)[..., None]
+        ).reshape(4, 64)
+        np.testing.assert_allclose(deq_e4m3, exp_e4m3, rtol=0.0, atol=1e-12)

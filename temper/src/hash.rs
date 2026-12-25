@@ -1,11 +1,16 @@
 //! Prefix hashing (`HASH_BLOCK_TOKENS = 64` BLAKE2b-128 chained keys),
 //! domain-separated `offload_identity`, and `CacheGeometry` 16-byte layout fingerprinting.
 
+use blake2::digest::consts::U16;
 use blake2::digest::{Update, VariableOutput};
-use blake2::Blake2bVar;
+use blake2::{Blake2b, Blake2bVar, Digest};
 use serde::{Deserialize, Serialize};
 
 use crate::error::TemperError;
+
+/// Fixed-output BLAKE2b-128 hasher (RFC 7693 bit-exact with `Blake2bVar::new(16)`),
+/// supporting cheap pre-seeded cloning for eager token-block hashing (`#1086`).
+type Blake2b128 = Blake2b<U16>;
 
 /// Token block granularity for chained BLAKE2b-128 prefix keys, decoupled from physical `page_tokens`.
 pub const HASH_BLOCK_TOKENS: u64 = 64;
@@ -15,6 +20,9 @@ pub const OFFLOAD_IDENTITY_DOMAIN: &[u8] = b"superalloy-prefix-state-v1";
 
 /// Fixed domain separator for core-parameter prefix salting (`#505`).
 pub const CORE_PARAMS_PREFIX_DOMAIN: &[u8] = b"superalloy-core-params-v1";
+
+/// Fixed domain separator for caller-provided `cache_salt` isolation (`#1141`).
+pub const PREFIX_SALT_DOMAIN: &[u8] = b"superalloy-prefix-salt-v1\0";
 
 /// Continuation-state mode domain-separating checkpoints so ordinary-decode checkpoints
 /// never load into speculative runs even when physical layouts match.
@@ -100,7 +108,20 @@ pub struct PrefixHistory {
 impl PrefixHistory {
     /// Build a chained BLAKE2b-128 history over `tokens` scoped by `offload_identity`.
     pub fn new(identity: OffloadIdentity, tokens: &[u32]) -> Self {
-        Self::from_seed(root_seed_digest(identity), tokens)
+        Self::new_with_salt(identity, tokens, None)
+    }
+
+    /// Build a chained BLAKE2b-128 history over `tokens` scoped by `offload_identity` and an
+    /// optional `cache_salt` (`#1141`).
+    ///
+    /// When `cache_salt` is `None`, returns the exact same [`PrefixHistory`] as
+    /// [`PrefixHistory::new`].
+    pub fn new_with_salt(
+        identity: OffloadIdentity,
+        tokens: &[u32],
+        cache_salt: Option<&str>,
+    ) -> Self {
+        Self::with_core_parameters_and_salt(identity, tokens, &[], cache_salt)
     }
 
     /// Build a chained BLAKE2b-128 history over `tokens` scoped by `offload_identity` and
@@ -113,12 +134,27 @@ impl PrefixHistory {
         tokens: &[u32],
         core_params: &[(&str, f32)],
     ) -> Self {
-        let base_seed = root_seed_digest(offload_identity);
-        if core_params.is_empty() {
-            return Self::from_seed(base_seed, tokens);
+        Self::with_core_parameters_and_salt(offload_identity, tokens, core_params, None)
+    }
+
+    /// Build a chained BLAKE2b-128 history scoped by `offload_identity`, optional `core_params`,
+    /// and optional `cache_salt` (`#505` + `#1141`).
+    pub fn with_core_parameters_and_salt(
+        offload_identity: OffloadIdentity,
+        tokens: &[u32],
+        core_params: &[(&str, f32)],
+        cache_salt: Option<&str>,
+    ) -> Self {
+        let mut seed = root_seed_digest(offload_identity);
+        if !core_params.is_empty() {
+            seed = fold_core_params_seed(seed, core_params);
         }
-        let salted_seed = fold_core_params_seed(base_seed, core_params);
-        Self::from_seed(salted_seed, tokens)
+        if let Some(salt) = cache_salt {
+            if !salt.is_empty() {
+                seed = fold_cache_salt_seed(seed, salt);
+            }
+        }
+        Self::from_seed(seed, tokens)
     }
 
     fn from_seed(model_seed: [u8; 16], tokens: &[u32]) -> Self {
@@ -126,11 +162,12 @@ impl PrefixHistory {
         let mut block_digests = Vec::with_capacity(num_full_blocks + 1);
         block_digests.push(model_seed);
 
+        let base_hasher = Blake2b128::new();
         let mut prev = model_seed;
         for b in 0..num_full_blocks {
             let start = b * (HASH_BLOCK_TOKENS as usize);
             let end = start + (HASH_BLOCK_TOKENS as usize);
-            prev = chain_block_digest(prev, &tokens[start..end], end as u64);
+            prev = chain_block_digest_with(&base_hasher, prev, &tokens[start..end], end as u64);
             block_digests.push(prev);
         }
 
@@ -202,14 +239,19 @@ impl PrefixHistory {
 }
 
 fn root_seed_digest(identity: OffloadIdentity) -> [u8; 16] {
-    let mut hasher = Blake2bVar::new(16).expect("BLAKE2b-128 valid");
-    hasher.update(b"superalloy-prefix-root-v1");
-    hasher.update(&identity.0);
-    let mut out = [0u8; 16];
-    hasher
-        .finalize_variable(&mut out)
-        .expect("BLAKE2b-128 finalize");
-    out
+    let mut hasher = Blake2b128::new();
+    Digest::update(&mut hasher, b"superalloy-prefix-root-v1");
+    Digest::update(&mut hasher, identity.0);
+    hasher.finalize().into()
+}
+
+fn fold_cache_salt_seed(base_seed: [u8; 16], salt: &str) -> [u8; 16] {
+    let mut hasher = Blake2b128::new();
+    Digest::update(&mut hasher, PREFIX_SALT_DOMAIN);
+    Digest::update(&mut hasher, base_seed);
+    Digest::update(&mut hasher, (salt.len() as u64).to_le_bytes());
+    Digest::update(&mut hasher, salt.as_bytes());
+    hasher.finalize().into()
 }
 
 fn fold_core_params_seed(base_seed: [u8; 16], core_params: &[(&str, f32)]) -> [u8; 16] {
@@ -226,35 +268,50 @@ fn fold_core_params_seed(base_seed: [u8; 16], core_params: &[(&str, f32)]) -> [u
         .collect();
     sorted.sort_unstable_by(|a, b| a.0.cmp(b.0).then_with(|| a.1.cmp(&b.1)));
 
-    let mut hasher = Blake2bVar::new(16).expect("BLAKE2b-128 valid");
-    hasher.update(CORE_PARAMS_PREFIX_DOMAIN);
-    hasher.update(&base_seed);
-    hasher.update(&(sorted.len() as u64).to_le_bytes());
+    let mut hasher = Blake2b128::new();
+    Digest::update(&mut hasher, CORE_PARAMS_PREFIX_DOMAIN);
+    Digest::update(&mut hasher, base_seed);
+    Digest::update(&mut hasher, (sorted.len() as u64).to_le_bytes());
     for (name, bits) in sorted {
-        hasher.update(&(name.len() as u64).to_le_bytes());
-        hasher.update(name.as_bytes());
-        hasher.update(&bits.to_le_bytes());
+        Digest::update(&mut hasher, (name.len() as u64).to_le_bytes());
+        Digest::update(&mut hasher, name.as_bytes());
+        Digest::update(&mut hasher, bits.to_le_bytes());
     }
-    let mut out = [0u8; 16];
-    hasher
-        .finalize_variable(&mut out)
-        .expect("BLAKE2b-128 finalize");
-    out
+    hasher.finalize().into()
+}
+
+/// Stack-batch `u32` token IDs into little-endian bytes before feeding BLAKE2b (`#1086`).
+#[inline]
+fn update_tokens_le(hasher: &mut Blake2b128, tokens: &[u32]) {
+    let mut buf = [0u8; (HASH_BLOCK_TOKENS as usize) * 4];
+    for chunk in tokens.chunks(HASH_BLOCK_TOKENS as usize) {
+        let mut off = 0usize;
+        for &tok in chunk {
+            buf[off..off + 4].copy_from_slice(&tok.to_le_bytes());
+            off += 4;
+        }
+        Digest::update(hasher, &buf[..off]);
+    }
+}
+
+#[inline]
+fn chain_block_digest_with(
+    base_hasher: &Blake2b128,
+    prev: [u8; 16],
+    tokens: &[u32],
+    total_consumed: u64,
+) -> [u8; 16] {
+    let mut hasher = base_hasher.clone();
+    Digest::update(&mut hasher, prev);
+    Digest::update(&mut hasher, total_consumed.to_le_bytes());
+    Digest::update(&mut hasher, (tokens.len() as u64).to_le_bytes());
+    update_tokens_le(&mut hasher, tokens);
+    hasher.finalize().into()
 }
 
 fn chain_block_digest(prev: [u8; 16], tokens: &[u32], total_consumed: u64) -> [u8; 16] {
-    let mut hasher = Blake2bVar::new(16).expect("BLAKE2b-128 valid");
-    hasher.update(&prev);
-    hasher.update(&total_consumed.to_le_bytes());
-    hasher.update(&(tokens.len() as u64).to_le_bytes());
-    for &tok in tokens {
-        hasher.update(&tok.to_le_bytes());
-    }
-    let mut out = [0u8; 16];
-    hasher
-        .finalize_variable(&mut out)
-        .expect("BLAKE2b-128 finalize");
-    out
+    let base = Blake2b128::new();
+    chain_block_digest_with(&base, prev, tokens, total_consumed)
 }
 
 /// Named page plane inside a rank's `KV_PAGES` allocation group.
@@ -339,27 +396,25 @@ impl CacheGeometry {
 
     /// Deterministic 16-byte BLAKE2b-128 layout fingerprint covering rank count, `page_tokens`,
     /// ordered plane names/sizes, and row plane name/size.
+    ///
+    /// Matches `superalloy_ingot::cache_geometry_fingerprint_for_ranks(geo, ranks)` bit-for-bit.
     pub fn layout_fingerprint(&self) -> [u8; 16] {
-        let mut hasher = Blake2bVar::new(16).expect("BLAKE2b-128 valid");
-        hasher.update(b"superalloy-cache-geometry-v1");
-        hasher.update(&self.ranks.to_le_bytes());
-        hasher.update(&self.page_tokens.to_le_bytes());
+        let mut hasher = Blake2b128::new();
+        Digest::update(&mut hasher, b"superalloy-cache-geometry-v1");
+        Digest::update(&mut hasher, self.ranks.to_le_bytes());
+        Digest::update(&mut hasher, self.page_tokens.to_le_bytes());
         let ordered = self.ordered_planes();
-        hasher.update(&(ordered.len() as u64).to_le_bytes());
+        Digest::update(&mut hasher, (ordered.len() as u64).to_le_bytes());
         for p in ordered {
-            hasher.update(&(p.name.len() as u64).to_le_bytes());
-            hasher.update(p.name.as_bytes());
-            hasher.update(&p.unit_bytes.to_le_bytes());
+            Digest::update(&mut hasher, (p.name.len() as u64).to_le_bytes());
+            Digest::update(&mut hasher, p.name.as_bytes());
+            Digest::update(&mut hasher, p.unit_bytes.to_le_bytes());
         }
-        hasher.update(&(self.row_plane_name.len() as u64).to_le_bytes());
-        hasher.update(self.row_plane_name.as_bytes());
-        hasher.update(&self.row_bytes.to_le_bytes());
+        Digest::update(&mut hasher, (self.row_plane_name.len() as u64).to_le_bytes());
+        Digest::update(&mut hasher, self.row_plane_name.as_bytes());
+        Digest::update(&mut hasher, self.row_bytes.to_le_bytes());
 
-        let mut out = [0u8; 16];
-        hasher
-            .finalize_variable(&mut out)
-            .expect("BLAKE2b-128 finalize");
-        out
+        hasher.finalize().into()
     }
 
     /// Canonical namespace directory name `<identity_prefix>-<fingerprint_hex>`.

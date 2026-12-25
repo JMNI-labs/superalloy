@@ -1,7 +1,7 @@
 //! Ed25519 `ProtectedCore` signing, offline `publisher.json` trust verification,
 //! claim inspection, and namespace authorization.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 
@@ -424,9 +424,24 @@ impl VerifiedCore {
         let mut payload_lengths: HashMap<[u8; 32], u64> = HashMap::new();
         register_payload_descriptors(&mut payload_lengths, &unverified_core.payloads)?;
 
-        // 2. Verify every SignedDeployment commitment & signature.
+        // 2. Verify every SignedDeployment commitment & signature (exact count + unique indices).
+        if protected.deployments.len() != unverified_core.deployments.len() {
+            return Err(IngotError::Signature(format!(
+                "SignedDeployment count {} does not match CoreBody commitment count {}",
+                protected.deployments.len(),
+                unverified_core.deployments.len()
+            )));
+        }
+        let mut seen_deployments: HashSet<u32> = HashSet::with_capacity(protected.deployments.len());
+        let mut total_committed_ranks: usize = 0;
         let mut verified_deployments = Vec::with_capacity(protected.deployments.len());
-        for (dep_pos, signed_dep) in protected.deployments.iter().enumerate() {
+        for signed_dep in &protected.deployments {
+            if !seen_deployments.insert(signed_dep.index) {
+                return Err(IngotError::Signature(format!(
+                    "duplicate SignedDeployment index {}",
+                    signed_dep.index
+                )));
+            }
             let commitment = unverified_core
                 .deployments
                 .get(signed_dep.index as usize)
@@ -453,13 +468,21 @@ impl VerifiedCore {
             }
             register_payload_descriptors(&mut payload_lengths, &dep_body.payloads)?;
 
-            // 3. Verify every SignedRank belonging to this deployment.
+            // 3. Verify every SignedRank belonging to this deployment (matched by signed_dep.index,
+            //    rejecting duplicate rank replay).
             let mut dep_ranks = Vec::new();
+            let mut seen_ranks: HashSet<u32> = HashSet::with_capacity(dep_body.ranks.len());
             for signed_rank in protected
                 .ranks
                 .iter()
-                .filter(|r| r.deployment == dep_pos as u32)
+                .filter(|r| r.deployment == signed_dep.index)
             {
+                if !seen_ranks.insert(signed_rank.rank) {
+                    return Err(IngotError::Signature(format!(
+                        "duplicate SignedRank {} in deployment `{}`",
+                        signed_rank.rank, dep_body.deployment_id
+                    )));
+                }
                 let rank_commit = dep_body
                     .ranks
                     .iter()
@@ -515,10 +538,19 @@ impl VerifiedCore {
                 )));
             }
 
+            total_committed_ranks += dep_body.ranks.len();
             verified_deployments.push(VerifiedDeployment {
                 deployment: dep_body,
                 ranks: dep_ranks,
             });
+        }
+
+        if protected.ranks.len() != total_committed_ranks {
+            return Err(IngotError::Signature(format!(
+                "SignedRank count {} does not match total committed ranks {}",
+                protected.ranks.len(),
+                total_committed_ranks
+            )));
         }
 
         // Verify all declared payload physical lengths exist in container.

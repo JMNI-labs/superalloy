@@ -693,7 +693,9 @@ impl Buffer {
 
     /// Read typed POD slice from byte offset 0.
     pub fn read_vec<T: Copy + Default>(&self, count: usize) -> Result<Vec<T>, QuenchError> {
-        let byte_len = count * std::mem::size_of::<T>();
+        let byte_len = count
+            .checked_mul(std::mem::size_of::<T>())
+            .ok_or_else(|| QuenchError::InvalidArg("read_vec size overflow".to_string()))?;
         if byte_len > self.len() {
             return Err(QuenchError::InvalidArg(format!(
                 "read_vec overflow: {byte_len} > {}",
@@ -1276,7 +1278,10 @@ mod tests {
         );
         prog.push_buffer_copy(&c, 0, &d, 0, (n * 4) as u32, BarrierMode::DeviceFlush);
 
-        let had_err = AtomicBool::new(false);
+        let had_err = std::sync::Arc::new(AtomicBool::new(false));
+        // Keep an owned Arc refcount alive for the async MTL4CommitFeedback callback so
+        // late driver callback execution after `ev.wait` can never dereference freed stack memory.
+        let err_ctx = std::sync::Arc::into_raw(std::sync::Arc::clone(&had_err)) as *mut c_void;
         extern "C" fn err_cb(_st: QuenchStatus, _msg: *const c_char, ctx: *mut c_void) {
             let flag = unsafe { &*(ctx as *const AtomicBool) };
             flag.store(true, Ordering::SeqCst);
@@ -1291,7 +1296,7 @@ mod tests {
                 &prog,
                 Some((&ts_heap, 0, ts_buf.gpu_address())),
                 Some((&ev, 1)),
-                Some((err_cb, (&had_err as *const AtomicBool) as *mut c_void)),
+                Some((err_cb, err_ctx)),
             )
             .expect("submit_program");
 
@@ -1480,5 +1485,306 @@ mod tests {
 
         let out: Vec<u32> = buf.read_vec(256).unwrap();
         assert!(out.iter().all(|&v| v == 10), "expected 10 increments, got {:?}", &out[..4]);
+    }
+
+    #[test]
+    fn math_mode_safe_preserves_neg_infinity_and_nan() {
+        let dev = Device::open(0).expect("device");
+        let queue = dev.create_queue("safe_math.queue").expect("queue");
+        let alloc = dev.create_allocator("safe_math.alloc").expect("alloc");
+        let cb = dev.create_command_buffer("safe_math.cb").expect("cb");
+        let ev = dev.create_shared_event(0).expect("ev");
+
+        let msl = r#"
+            #include <metal_stdlib>
+            using namespace metal;
+            kernel void classify_specials(
+                device const float* inp [[buffer(0)]],
+                device uint* out_flags [[buffer(1)]],
+                uint tid [[thread_position_in_grid]])
+            {
+                float v = inp[tid];
+                uint flags = 0u;
+                if (isfinite(v)) flags |= 1u;
+                if (isnan(v))    flags |= 2u;
+                if (isinf(v) && v < 0.0f) flags |= 4u;
+                out_flags[tid] = flags;
+            }
+        "#;
+        let comp = dev.create_compiler(false).expect("compiler");
+        let lib = comp.compile_library(msl, None).expect("compile");
+        let pso = comp
+            .build_pipeline(&lib, "classify_specials", "classify_specials", 32, false)
+            .expect("pso");
+
+        let mut inp = dev.alloc_buffer(32 * 4).expect("inp");
+        let out = dev.alloc_buffer(32 * 4).expect("out");
+        let mut host_in = vec![1.5f32; 32];
+        host_in[0] = f32::NEG_INFINITY;
+        host_in[1] = f32::NAN;
+        host_in[2] = 0.0f32;
+        host_in[3] = f32::INFINITY;
+        inp.write_slice(&host_in).unwrap();
+
+        let res = dev.create_residency_set(4, "safe_math.res").unwrap();
+        res.add_buffers(&[&inp, &out]).unwrap();
+        res.commit().unwrap();
+        queue.add_residency_set(&res).unwrap();
+
+        let mut prog = Program::new();
+        prog.push_dispatch(
+            0,
+            [1, 1, 1],
+            [32, 1, 1],
+            0,
+            BarrierMode::None,
+            &[
+                ArgBinding::buffer(0, &inp, 0),
+                ArgBinding::buffer(1, &out, 0),
+            ],
+        );
+        queue
+            .submit_program(&alloc, &[&cb], 0, &[&pso], &prog, None, Some((&ev, 1)), None)
+            .expect("submit");
+        ev.wait(1, 5_000).expect("wait");
+
+        let flags: Vec<u32> = out.read_vec(4).unwrap();
+        assert_eq!(flags[0], 4, "-INFINITY must fail isfinite() and pass isinf && < 0");
+        assert_eq!(flags[1], 2, "NaN must fail isfinite() and pass isnan()");
+        assert_eq!(flags[2], 1, "0.0 must pass isfinite()");
+        assert_eq!(flags[3], 0, "+INFINITY must fail isfinite(), isnan(), and < 0");
+    }
+
+    #[test]
+    fn cross_submission_queue_barrier_two_frames_write_read() {
+        let dev = Device::open(0).expect("device");
+        let queue = dev.create_queue("xframe.queue").expect("queue");
+        let alloc0 = dev.create_allocator("xframe.alloc0").expect("alloc0");
+        let alloc1 = dev.create_allocator("xframe.alloc1").expect("alloc1");
+        let cb0 = dev.create_command_buffer("xframe.cb0").expect("cb0");
+        let cb1 = dev.create_command_buffer("xframe.cb1").expect("cb1");
+        let ev = dev.create_shared_event(0).expect("ev");
+
+        let msl = r#"
+            #include <metal_stdlib>
+            using namespace metal;
+            kernel void write_pattern(
+                device uint* dst [[buffer(0)]],
+                device const uint* seed [[buffer(1)]],
+                uint tid [[thread_position_in_grid]])
+            {
+                dst[tid] = seed[0] ^ (tid * 2654435761u);
+            }
+            kernel void read_and_double(
+                device const uint* src [[buffer(0)]],
+                device uint* dst [[buffer(1)]],
+                uint tid [[thread_position_in_grid]])
+            {
+                dst[tid] = src[tid] + 17u;
+            }
+        "#;
+        let comp = dev.create_compiler(false).unwrap();
+        let lib = comp.compile_library(msl, None).unwrap();
+        let pso_w = comp
+            .build_pipeline(&lib, "write_pattern", "write_pattern", 64, false)
+            .unwrap();
+        let pso_r = comp
+            .build_pipeline(&lib, "read_and_double", "read_and_double", 64, false)
+            .unwrap();
+
+        let n = 65_536usize;
+        let mid = dev.alloc_buffer(n * 4).unwrap();
+        let out = dev.alloc_buffer(n * 4).unwrap();
+        let mut seed_buf = dev.alloc_buffer(16).unwrap();
+
+        let res = dev.create_residency_set(8, "xframe.res").unwrap();
+        res.add_buffers(&[&mid, &out, &seed_buf]).unwrap();
+        res.commit().unwrap();
+        queue.add_residency_set(&res).unwrap();
+
+        let mut fence_val = 0u64;
+        for iter in 1..=8u32 {
+            let seed = iter * 0x0101_0101u32;
+            seed_buf.write_slice(&[seed]).unwrap();
+            alloc0.reset().unwrap();
+            alloc1.reset().unwrap();
+
+            let mut prog_w = Program::new();
+            prog_w.push_dispatch(
+                0,
+                [(n / 64) as u32, 1, 1],
+                [64, 1, 1],
+                0,
+                BarrierMode::DeviceFlush,
+                &[
+                    ArgBinding::buffer(0, &mid, 0),
+                    ArgBinding::buffer(1, &seed_buf, 0),
+                ],
+            );
+            let mut prog_r = Program::new();
+            prog_r.push_dispatch(
+                1,
+                [(n / 64) as u32, 1, 1],
+                [64, 1, 1],
+                0,
+                // op_i == 0 on cb_idx == 0 with DeviceFlush MUST emit queue-level barrier!
+                BarrierMode::DeviceFlush,
+                &[
+                    ArgBinding::buffer(0, &mid, 0),
+                    ArgBinding::buffer(1, &out, 0),
+                ],
+            );
+
+            // Submit frame 1 (write) and frame 2 (read) back-to-back with NO CPU wait in between.
+            fence_val += 1;
+            queue
+                .submit_program(&alloc0, &[&cb0], 0, &[&pso_w, &pso_r], &prog_w, None, Some((&ev, fence_val)), None)
+                .unwrap();
+            fence_val += 1;
+            queue
+                .submit_program(&alloc1, &[&cb1], 0, &[&pso_w, &pso_r], &prog_r, None, Some((&ev, fence_val)), None)
+                .unwrap();
+
+            ev.wait(fence_val, 5_000).unwrap();
+            let got: Vec<u32> = out.read_vec(n).unwrap();
+            for (tid, &val) in got.iter().enumerate() {
+                let expected = (seed ^ (tid as u32).wrapping_mul(2654435761u32)).wrapping_add(17u32);
+                assert_eq!(val, expected, "RAW race at iter={iter} tid={tid}");
+            }
+        }
+    }
+
+    #[test]
+    fn dynamic_threadgroup_memory_resets_to_zero_and_bounds_checks() {
+        let dev = Device::open(0).expect("device");
+        let queue = dev.create_queue("tgmem.queue").expect("queue");
+        let alloc = dev.create_allocator("tgmem.alloc").expect("alloc");
+        let cb = dev.create_command_buffer("tgmem.cb").expect("cb");
+        let ev = dev.create_shared_event(0).expect("ev");
+
+        let msl = r#"
+            #include <metal_stdlib>
+            using namespace metal;
+            kernel void with_dyn_tgmem(
+                device const uint* inp [[buffer(0)]],
+                device uint* out [[buffer(1)]],
+                threadgroup uint* smem [[threadgroup(0)]],
+                uint tid [[thread_position_in_grid]],
+                uint lid [[thread_position_in_threadgroup]])
+            {
+                smem[lid] = inp[tid] + 1u;
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                out[tid] = smem[lid ^ 1u];
+            }
+            kernel void without_dyn_tgmem(
+                device const uint* inp [[buffer(0)]],
+                device uint* out [[buffer(1)]],
+                uint tid [[thread_position_in_grid]])
+            {
+                out[tid] = inp[tid] * 3u;
+            }
+        "#;
+        let comp = dev.create_compiler(false).unwrap();
+        let lib = comp.compile_library(msl, None).unwrap();
+        let pso_dyn = comp
+            .build_pipeline(&lib, "with_dyn_tgmem", "with_dyn_tgmem", 64, false)
+            .unwrap();
+        let pso_none = comp
+            .build_pipeline(&lib, "without_dyn_tgmem", "without_dyn_tgmem", 64, false)
+            .unwrap();
+
+        let n = 256usize;
+        let mut inp = dev.alloc_buffer(n * 4).unwrap();
+        let mid = dev.alloc_buffer(n * 4).unwrap();
+        let out = dev.alloc_buffer(n * 4).unwrap();
+        let host_in: Vec<u32> = (0..n as u32).collect();
+        inp.write_slice(&host_in).unwrap();
+
+        let res = dev.create_residency_set(8, "tgmem.res").unwrap();
+        res.add_buffers(&[&inp, &mid, &out]).unwrap();
+        res.commit().unwrap();
+        queue.add_residency_set(&res).unwrap();
+
+        // Chain 16 KiB dynamic TG mem dispatch followed immediately by 0 dynamic TG mem dispatch.
+        let mut prog = Program::new();
+        prog.push_dispatch(
+            0,
+            [(n / 64) as u32, 1, 1],
+            [64, 1, 1],
+            16 * 1024,
+            BarrierMode::None,
+            &[
+                ArgBinding::buffer(0, &inp, 0),
+                ArgBinding::buffer(1, &mid, 0),
+            ],
+        );
+        prog.push_dispatch(
+            1,
+            [(n / 64) as u32, 1, 1],
+            [64, 1, 1],
+            0,
+            BarrierMode::DeviceFlush,
+            &[
+                ArgBinding::buffer(0, &mid, 0),
+                ArgBinding::buffer(1, &out, 0),
+            ],
+        );
+
+        queue
+            .submit_program(&alloc, &[&cb], 0, &[&pso_dyn, &pso_none], &prog, None, Some((&ev, 1)), None)
+            .unwrap();
+        ev.wait(1, 5_000).unwrap();
+
+        let got: Vec<u32> = out.read_vec(n).unwrap();
+        for tid in 0..n {
+            let expected = (((tid ^ 1) as u32) + 1u32) * 3u32;
+            assert_eq!(got[tid], expected, "mismatch at tid={tid}");
+        }
+
+        // Verify Buffer::read_vec checked_mul overflow returns InvalidArg instead of panicking.
+        assert!(out.read_vec::<u64>(usize::MAX / 2).is_err());
+
+        // Verify CounterHeap bounds checking rejects out-of-range resolve_cpu.
+        let ts_heap = dev.create_counter_heap(4, "bounds.ts").unwrap();
+        assert!(ts_heap.resolve_cpu(2, 3).is_err());
+        assert!(ts_heap.resolve_cpu(u32::MAX, 1).is_err());
+
+        // Verify INT8/UINT8 128B row stride enforcement and buffer-length bounds checks in create_tensor.
+        let small_buf = dev.alloc_buffer(256).unwrap();
+        // INT8 with K=64, stride=64 (64B, not multiple of 128B) must be rejected.
+        assert!(dev
+            .create_tensor(&TensorDesc {
+                data_type: TensorDataType::Int8,
+                dimensions: &[64, 4],
+                strides: &[1, 64],
+                data_buffer: &small_buf,
+                data_offset: 0,
+                scales_plane: None,
+            })
+            .is_err());
+        // INT8 with K=64, stride=128 (128B) but buffer too small (256B < 4*128B - 64B = 448B) must be rejected.
+        assert!(dev
+            .create_tensor(&TensorDesc {
+                data_type: TensorDataType::Int8,
+                dimensions: &[64, 4],
+                strides: &[1, 128],
+                data_buffer: &small_buf,
+                data_offset: 0,
+                scales_plane: None,
+            })
+            .is_err());
+        // Valid INT8 tensor with sufficient buffer succeeds.
+        let ok_buf = dev.alloc_buffer(512).unwrap();
+        let t_ok = dev
+            .create_tensor(&TensorDesc {
+                data_type: TensorDataType::Int8,
+                dimensions: &[64, 4],
+                strides: &[1, 128],
+                data_buffer: &ok_buf,
+                data_offset: 0,
+                scales_plane: None,
+            })
+            .expect("valid INT8 128B-strided tensor must succeed");
+        assert_ne!(t_ok.resource_id(), 0);
     }
 }

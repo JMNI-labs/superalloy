@@ -335,12 +335,24 @@ def test_programs_recorder_catalog_validation_and_banned_kinds() -> None:
     catalog.validate(storage)
 
 
-def _make_minimal_artifacts() -> PreparedBuildArtifacts:
+def _make_minimal_artifacts(
+    *,
+    bind_core_param_index: int | None = None,
+    include_resume: bool = False,
+    bind_core_param_on_resume: bool = True,
+) -> PreparedBuildArtifacts:
+    from smelt.preparation.contract import TEXT_FORWARD_PROGRAM_KINDS
+
     storage = CoreStorage(rank=0)
     w = storage.allocate_persistent("w.embed", 16_384, dtype="bf16")
     frame_a = storage.allocate_retained("abi.frame_index", 256, dtype="i32")
     seq_a = storage.allocate_retained("abi.submission_sequence", 256, dtype="i64")
     prefill_row = storage.allocate_retained("abi.prefill_row", 256, dtype="i32")
+    cp_alloc = (
+        storage.allocate_retained("abi.core_param_steering", 256, dtype="fp32")
+        if bind_core_param_index is not None
+        else None
+    )
     cont_alloc = storage.allocate_dynamic(
         "state.continuation_pool",
         Sizing(DynamicCapacityGroup.STATE_ROWS, unit_bytes=512, maximum=16),
@@ -401,12 +413,30 @@ def _make_minimal_artifacts() -> PreparedBuildArtifacts:
             binds_prefill_row=True,
         ),
     ]
+    if include_resume:
+        specs.append(
+            ProgramSignature(
+                "resume_b1",
+                ProgramKind.RESUME,
+                batch_capacity=1,
+                token_capacity=1,
+            )
+        )
     for sig in specs:
         rec = ProgramRecorder(sig)
         rec.bind_input(frame_a.id, ValueSourceKind.FRAME_INDEX)
         rec.bind_input(seq_a.id, ValueSourceKind.SUBMISSION_SEQUENCE)
         if sig.binds_prefill_row:
             rec.bind_input(prefill_row.id, ValueSourceKind.PREFILL_ROW)
+        if cp_alloc is not None and sig.kind in TEXT_FORWARD_PROGRAM_KINDS:
+            if sig.kind is not ProgramKind.RESUME or bind_core_param_on_resume:
+                rec.bind_input(
+                    cp_alloc.id,
+                    ValueSourceKind.CORE_PARAMETER,
+                    byte_offset=0,
+                    indexing=InputIndexingKind.SCALAR,
+                    core_parameter_index=bind_core_param_index,
+                )
         rec.dispatch(
             "gemm_bf16",
             "gemm_bf16_32x32",
@@ -701,3 +731,177 @@ def test_smelt_cli_plan_export_debug_serve_with_explicit_recipe(
     dbg_data = json.loads(capsys.readouterr().out)
     assert dbg_data["all_null_rows_intact"] is True
     assert len(dbg_data["requests"]["diag-0"]) == 3
+
+
+def test_h4_core_parameter_and_deduplicated_arg_bindings_pb() -> None:
+    """H4 & M5: CoreParameterSpec tag 22, ValueSourceKind.CORE_PARAMETER=43, all-op arg_bindings, vision enums."""
+    from smelt.components.vision_delivery import (
+        ImageLayoutSelector,
+        ImagePreprocessorSelector,
+        VisionDeliveryContract,
+    )
+    from smelt.preparation.contract import CoreParameterSpec
+
+    # M5: all 5 preprocessors and 4 layouts synced with runtime_core.proto
+    assert [int(x) for x in ImagePreprocessorSelector] == [0, 1, 2, 3, 4, 5]
+    assert [int(x) for x in ImageLayoutSelector] == [0, 1, 2, 3, 4]
+    VisionDeliveryContract(
+        preprocessor=ImagePreprocessorSelector.PADDED_GRID,
+        layout=ImageLayoutSelector.CLASS_TOKEN,
+        max_image_pixels=512 * 512,
+    ).validate()
+
+    # H4: CoreParameterSpec + CORE_PARAMETER=43 + core_parameter_index + multi-op arg_bindings
+    art = _make_minimal_artifacts(bind_core_param_index=0)
+    extra_alloc = art.storage.allocate_retained("abi.core_param_steering_extra", 256, dtype="fp32")
+    second_w = art.storage.allocate_persistent("w.second", 16_384, dtype="bf16")
+    rec = ProgramRecorder(
+        ProgramSignature(name="decode_b1_steered", kind=ProgramKind.DECODE, batch_capacity=1, token_capacity=1)
+    )
+    rec.bind_input(
+        extra_alloc.id,
+        ValueSourceKind.CORE_PARAMETER,
+        byte_offset=0,
+        indexing=InputIndexingKind.SCALAR,
+        core_parameter_index=0,
+    )
+    rec.dispatch(
+        "op_a",
+        "op_a_entry",
+        grid=(1, 1, 1),
+        tg=(32, 1, 1),
+        bindings=(SymbolicArgBinding.buffer(0, extra_alloc.id, 0),),
+    )
+    rec.dispatch(
+        "op_b",
+        "op_b_entry",
+        grid=(1, 1, 1),
+        tg=(32, 1, 1),
+        bindings=(
+            SymbolicArgBinding.buffer(0, extra_alloc.id, 0),  # duplicate of op 0
+            SymbolicArgBinding.buffer(1, second_w.id, 256),  # unique to op 1!
+        ),
+    )
+    art.catalog.add_program(rec.finalize())
+    art.contract.core_parameters = (
+        CoreParameterSpec(
+            name="steering_scale",
+            default_value=0.0,
+            min_value=0.0,
+            max_value=1.0,
+            affects_prefix_cache=True,
+            parameter_index=0,
+        ),
+    )
+    pb = art.contract.to_protobuf_bytes()
+    assert b"steering_scale" in pb
+    assert art.contract.to_dict()["core_parameters"][0]["name"] == "steering_scale"
+
+    # Decode tag 15 (arg_bindings) inside the decode_b1_steered graph message to verify op 1's binding is emitted
+    from smelt.preparation.contract import _encode_graph_pb
+
+    g_pb = _encode_graph_pb(art.catalog.get("decode_b1_steered"))
+    # Parse top-level fields of GraphContract protobuf
+    idx = 0
+    arg_binding_payloads: list[bytes] = []
+    value_binding_payloads: list[bytes] = []
+    while idx < len(g_pb):
+        tag = 0
+        shift = 0
+        while True:
+            b = g_pb[idx]
+            idx += 1
+            tag |= (b & 0x7F) << shift
+            if not (b & 0x80):
+                break
+            shift += 7
+        field_no, wire = tag >> 3, tag & 0x7
+        if wire == 0:
+            while g_pb[idx] & 0x80:
+                idx += 1
+            idx += 1
+        elif wire == 2:
+            ln = 0
+            shift = 0
+            while True:
+                b = g_pb[idx]
+                idx += 1
+                ln |= (b & 0x7F) << shift
+                if not (b & 0x80):
+                    break
+                shift += 7
+            chunk = g_pb[idx : idx + ln]
+            idx += ln
+            if field_no == 15:
+                arg_binding_payloads.append(chunk)
+            elif field_no == 10:
+                value_binding_payloads.append(chunk)
+    # Exactly 2 deduplicated arg_bindings across both ops (slot 0 extra_alloc + slot 1 second_w)!
+    assert len(arg_binding_payloads) == 2
+    assert len(value_binding_payloads) == 1
+    # Tag 3 = source 43 (0x18 0x2b), Tag 7 = core_parameter_index 0 (0x38 0x00)
+    assert b"\x18\x2b" in value_binding_payloads[0]
+    assert b"\x38\x00" in value_binding_payloads[0]
+
+    # CRITICAL #2: ToolParserKind includes DELIMITED_ARGS_JSON=9 & TAGGED_CALL_BRACE=10
+    assert int(ToolParserKind.DELIMITED_ARGS_JSON) == 9
+    assert int(ToolParserKind.TAGGED_CALL_BRACE) == 10
+    FrontendContract(tools=ToolParserContract(kind=ToolParserKind.DELIMITED_ARGS_JSON)).validate()
+    FrontendContract(tools=ToolParserContract(kind=ToolParserKind.TAGGED_CALL_BRACE)).validate()
+
+    # MEDIUM #8: Undeclared CORE_PARAMETER index MUST fail ServingContractSpec.validate()
+    bad_art = _make_minimal_artifacts()
+    bad_alloc = bad_art.storage.allocate_retained("abi.bad_cp", 256, dtype="fp32")
+    bad_rec = ProgramRecorder(
+        ProgramSignature(name="decode_b1_bad_cp", kind=ProgramKind.DECODE, batch_capacity=1, token_capacity=1)
+    )
+    bad_rec.bind_input(
+        bad_alloc.id,
+        ValueSourceKind.CORE_PARAMETER,
+        byte_offset=0,
+        indexing=InputIndexingKind.SCALAR,
+        core_parameter_index=7,
+    )
+    bad_rec.dispatch(
+        "op_x",
+        "op_x_entry",
+        grid=(1, 1, 1),
+        tg=(32, 1, 1),
+        bindings=(SymbolicArgBinding.buffer(0, bad_alloc.id, 0),),
+    )
+    bad_art.catalog.add_program(bad_rec.finalize())
+    with pytest.raises(ValueError, match="CORE_PARAMETER index 7"):
+        bad_art.contract.validate(bad_art.storage)
+
+
+def test_resume_program_missing_core_parameter_binding_fails_validation() -> None:
+    """Muse-Glimmer v4 §1.3 #8 guard: EVERY text forward program INCLUDING RESUME must bind all CoreParameters."""
+    from smelt.preparation.contract import CoreParameterSpec
+
+    cp = CoreParameterSpec(
+        name="steering_scale",
+        default_value=0.0,
+        min_value=0.0,
+        max_value=2.0,
+        affects_prefix_cache=True,
+        parameter_index=0,
+    )
+
+    # RESUME missing declared CoreParameter index 0 MUST fail ServingContractSpec.validate()!
+    bad_art = _make_minimal_artifacts(
+        bind_core_param_index=0,
+        include_resume=True,
+        bind_core_param_on_resume=False,
+    )
+    bad_art.contract.core_parameters = (cp,)
+    with pytest.raises(ValueError, match=r"resume_b1.*resume.*CORE_PARAMETER.*\[0\]"):
+        bad_art.contract.validate(bad_art.storage)
+
+    # Once RESUME binds CORE_PARAMETER index 0 (while INIT/SNAPSHOT/RESTORE omit it), validate() passes!
+    good_art = _make_minimal_artifacts(
+        bind_core_param_index=0,
+        include_resume=True,
+        bind_core_param_on_resume=True,
+    )
+    good_art.contract.core_parameters = (cp,)
+    good_art.contract.validate(good_art.storage)

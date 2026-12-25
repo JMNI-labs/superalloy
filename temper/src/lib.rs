@@ -17,13 +17,13 @@ pub use checkpoint::{
     CONTIGUOUS_RUN_PAGES, FREE_SORT_BATCH,
 };
 pub use disk::{
-    DiskEvent, DiskLookupHit, DiskNode, DiskStore, DiskStoreConfig, DiskStoreStats,
-    DEFAULT_MAX_WAVE_PAGES,
+    warm_retirement_pin_budget, DiskEvent, DiskLookupHit, DiskNode, DiskStore, DiskStoreConfig,
+    DiskStoreStats, DEFAULT_MAX_WAVE_PAGES, MOVES_MAX,
 };
 pub use error::TemperError;
 pub use hash::{
     CacheGeometry, OffloadIdentity, PagePlaneSpec, PrefixHistory, PrefixKey, StateMode,
-    CORE_PARAMS_PREFIX_DOMAIN, HASH_BLOCK_TOKENS, OFFLOAD_IDENTITY_DOMAIN,
+    CORE_PARAMS_PREFIX_DOMAIN, HASH_BLOCK_TOKENS, OFFLOAD_IDENTITY_DOMAIN, PREFIX_SALT_DOMAIN,
 };
 pub use record::{
     blake2b_128, read_compact_catalog, read_record_header, read_record_verified,
@@ -697,5 +697,142 @@ mod tests {
         tree.advance_completed(Fence(fence_seq + 1));
         assert_eq!(tree.pages.free_count(), total_pages as usize);
         assert_eq!(tree.snapshots.free_count(), total_snaps as usize);
+    }
+
+    #[test]
+    fn disk_store_lookup_hits_64_token_prefix_for_192_token_prompt() {
+        let dir = temp_dir("c1_prefix_64_of_192");
+        let _cleanup = TempCleanup(dir.clone());
+
+        let id = OffloadIdentity::derive("org/c1-model", StateMode::Ordinary);
+        let geo = sample_geometry(64);
+        let prompt_192: Vec<u32> = (0..192).map(|i| i * 7 + 3).collect();
+        let hist_192 = PrefixHistory::new(id, &prompt_192);
+        let key_64 = hist_192.key_at(64).unwrap();
+        let bucket_64 = hist_192.bucket_digest_at(64).unwrap();
+
+        let mut store = DiskStore::open(
+            DiskStoreConfig {
+                base_dir: dir.clone(),
+                disk_limit_bytes: 32 * 1024 * 1024,
+                max_wave_pages: 64,
+                max_inflight_writes: 4,
+            },
+            id,
+            geo.clone(),
+        )
+        .unwrap();
+
+        let page0 = vec![0x42u8; geo.total_page_bytes() as usize];
+        let row0 = vec![0x99u8; geo.total_row_bytes() as usize];
+        assert!(store
+            .submit_write(key_64, &[], bucket_64, &[page0], row0)
+            .unwrap());
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut events = Vec::new();
+        let mut committed = false;
+        while !committed && Instant::now() < deadline {
+            store.poll(&mut events).unwrap();
+            for ev in events.drain(..) {
+                if matches!(ev, DiskEvent::Stored { key, .. } if key == key_64) {
+                    committed = true;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(committed, "64-token record must commit");
+
+        // Lookup a 192-token prompt whose 192 and 128 buckets are absent -> MUST NOT abort on
+        // first bucket miss, and MUST hit the 64-token prefix!
+        let hit = store
+            .lookup(&hist_192, 0)
+            .expect("192-token prompt must hit 64-token stored prefix");
+        assert_eq!(hit.consumed_tokens, 64);
+        assert_eq!(hit.key, key_64);
+        assert_eq!(hit.restore_pages, 1);
+        store.close_with_drain(Duration::from_secs(2)).unwrap();
+    }
+
+    #[test]
+    fn prefix_history_cache_salt_and_blake2b_u16_parity() {
+        let id = OffloadIdentity::derive("org/salt-model", StateMode::Ordinary);
+        let tokens: Vec<u32> = (0..192).map(|i| i * 11 + 5).collect();
+
+        let h_base = PrefixHistory::new(id, &tokens);
+        let h_none = PrefixHistory::new_with_salt(id, &tokens, None);
+        let h_a = PrefixHistory::new_with_salt(id, &tokens, Some("tenant-a"));
+        let h_b = PrefixHistory::new_with_salt(id, &tokens, Some("tenant-b"));
+
+        assert_eq!(h_base.root_bucket_digest(), h_none.root_bucket_digest());
+        for c in [0u64, 64, 128, 192] {
+            assert_eq!(h_base.key_at(c), h_none.key_at(c));
+            assert_ne!(h_base.key_at(c), h_a.key_at(c));
+            assert_ne!(h_a.key_at(c), h_b.key_at(c));
+        }
+
+        // Verify empty-index short-circuit returns None cleanly.
+        let empty_tree = PrefixCheckpointTree::new(64, 16_384, 1024, 16, 1, 4).unwrap();
+        assert!(empty_tree.lookup(&h_base).is_none());
+    }
+
+    #[test]
+    fn disk_store_prune_expired_and_warm_retirement_pin_budget() {
+        assert_eq!(warm_retirement_pin_budget(0), 0);
+        assert_eq!(warm_retirement_pin_budget(1), 1);
+        assert_eq!(warm_retirement_pin_budget(10), 8);
+        assert_eq!(warm_retirement_pin_budget(100), MOVES_MAX);
+
+        let dir = temp_dir("prune_expired");
+        let _cleanup = TempCleanup(dir.clone());
+        let id = OffloadIdentity::derive("org/ttl-model", StateMode::Ordinary);
+        let geo = sample_geometry(64);
+        let tokens: Vec<u32> = (0..128).map(|i| i + 10).collect();
+        let hist = PrefixHistory::new(id, &tokens);
+        let k1 = hist.key_at(64).unwrap();
+        let b1 = hist.bucket_digest_at(64).unwrap();
+
+        let mut store = DiskStore::open(
+            DiskStoreConfig {
+                base_dir: dir.clone(),
+                disk_limit_bytes: 32 * 1024 * 1024,
+                max_wave_pages: 64,
+                max_inflight_writes: 100,
+            },
+            id,
+            geo.clone(),
+        )
+        .unwrap()
+        .with_retention_slot_budget(10);
+        assert_eq!(store.max_inflight_writes(), 8);
+
+        let page0 = vec![0x55u8; geo.total_page_bytes() as usize];
+        let row0 = vec![0x33u8; geo.total_row_bytes() as usize];
+        assert!(store.submit_write(k1, &[], b1, &[page0], row0).unwrap());
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut events = Vec::new();
+        let mut committed = false;
+        while !committed && Instant::now() < deadline {
+            store.poll(&mut events).unwrap();
+            for ev in events.drain(..) {
+                if matches!(ev, DiskEvent::Stored { key, .. } if key == k1) {
+                    committed = true;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(committed);
+        assert_eq!(store.stats().committed_records, 1);
+
+        // With generous TTL (3600s), record survives prune_expired and remains hittable.
+        assert_eq!(store.prune_expired(3600).unwrap(), 0);
+        assert!(store.lookup(&hist, 0).is_some());
+
+        // With max_age_secs = Some(0), lookup auto-prunes the expired record and returns None.
+        store.set_max_age(Some(0));
+        assert!(store.lookup(&hist, 0).is_none());
+        assert_eq!(store.stats().committed_records, 0);
+        store.close_with_drain(Duration::from_secs(2)).unwrap();
     }
 }

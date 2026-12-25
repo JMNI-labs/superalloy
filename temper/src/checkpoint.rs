@@ -534,6 +534,9 @@ impl PrefixCheckpointTree {
         history: &PrefixHistory,
         max_consumed: usize,
     ) -> Option<CheckpointMatch> {
+        if self.buckets.is_empty() {
+            return None;
+        }
         let max_len = history.len().min(max_consumed as u64);
         if max_len == 0 {
             return None;

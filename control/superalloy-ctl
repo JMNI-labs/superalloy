@@ -1,0 +1,415 @@
+#!/usr/bin/env python3
+"""superalloy-ctl: single-host Apple Silicon superalloy model controller (modeled after alloy-ctl / sparkctl).
+
+Commands:
+  superalloy-ctl                         interactive TUI dashboard
+  superalloy-ctl status [--json]         Apple Silicon UMA/swap/GPU + serving status
+  superalloy-ctl models                  list configured models & ingot availability
+  superalloy-ctl auto                    show desired model intent
+  superalloy-ctl up [NAME]               start desired (or named) model
+  superalloy-ctl down [NAME]             stop active superalloy server cleanly
+  superalloy-ctl switch NAME [--yes]     set intent, stop current, start new, verify /v1/models
+  superalloy-ctl heal [NAME] [--yes]     restart desired (or named) model and verify health
+  superalloy-ctl use NAME [--off]        update desired intent without changing live processes
+  superalloy-ctl logs [NAME] [-n 60] [-f] view or tail server logs
+  superalloy-ctl add NAME ...            append a new [[models]] block to inventory.toml
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+from pathlib import Path
+import subprocess
+import sys
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+sys.path.insert(0, str(SCRIPT_DIR))
+
+from inventory import (  # noqa: E402
+    DEFAULT_INVENTORY,
+    append_model,
+    fmt_kv_short,
+    load_inventory,
+    parse_kv_limit,
+)
+from runtime import (  # noqa: E402
+    apple_gpu_stats,
+    find_live_superalloy_procs,
+    fmt_uptime,
+    log_path_for,
+    probe_endpoint,
+    start_model,
+    stop_superalloy,
+)
+from tui import run_tui  # noqa: E402
+
+
+def _parse_core_params(raw_list: list[str] | None, steering_scale: float | None) -> dict[str, float]:
+    out: dict[str, float] = {}
+    for item in raw_list or []:
+        if "=" not in item:
+            raise ValueError(f"invalid --core-parameter {item!r}; expected KEY=VALUE")
+        k, v = item.split("=", 1)
+        out[k.strip()] = float(v.strip())
+    if steering_scale is not None:
+        out["steering_scale"] = float(steering_scale)
+    return out
+
+
+def cmd_status(inv, as_json: bool) -> int:
+    dm = inv.desired_map()
+    live = find_live_superalloy_procs(inv)
+    gpu = apple_gpu_stats()
+    live_by_name = {p.matched_model: p for p in live if p.matched_model}
+    rows = []
+    desired_ok = True
+    for m in inv.models:
+        want, src = dm[m.name]
+        p = live_by_name.get(m.name)
+        ep = probe_endpoint(inv.host.bind_host, p.port or m.port) if p else None
+        serving = bool(p and ep and ep.health_code == 200 and ep.model_id)
+        if want and not serving:
+            desired_ok = False
+        rows.append(
+            {
+                "name": m.name,
+                "display": m.display,
+                "port": m.port,
+                "desired": want,
+                "desired_source": src,
+                "availability": m.availability(),
+                "serving": serving,
+                "pid": p.pid if p else None,
+                "mode": p.mode if p else None,
+                "uptime_s": round(p.uptime_s, 1) if p else None,
+                "api_model_id": ep.model_id if ep else None,
+                "max_model_len": ep.max_model_len if ep else None,
+                "modalities": list(ep.modalities) if ep else [],
+                "inflight": ep.inflight if ep else None,
+                "core_parameters": p.core_parameters if p else inv.effective_core_parameters(m),
+                "draft_tokens": p.draft_tokens if p else m.mtp_draft_tokens,
+            }
+        )
+
+    unmatched = [p for p in live if p.matched_model is None]
+    if as_json:
+        print(
+            json.dumps(
+                {
+                    "host": inv.host.name,
+                    "bind_host": inv.host.bind_host,
+                    "gpu": gpu.__dict__,
+                    "healthy": desired_ok,
+                    "models": rows,
+                    "external_procs": [
+                        {"pid": p.pid, "port": p.port, "ingot": p.ingot_arg} for p in unmatched
+                    ],
+                },
+                indent=2,
+            )
+        )
+        return 0 if desired_ok else 1
+
+    cores_s = f"{gpu.gpu_cores}c" if gpu.gpu_cores else "?c"
+    uma_s = (
+        f"UMA {gpu.uma_in_use_gib:.1f}/{gpu.ram_total_gib:.0f} GiB"
+        if gpu.uma_in_use_gib is not None
+        else f"{gpu.ram_total_gib:.0f} GiB UMA"
+    )
+    util_s = f"util {gpu.gpu_util_pct}%" if gpu.gpu_util_pct is not None else "util ?"
+    print(
+        f"{inv.host.name} — {gpu.chip} ({cores_s}) · {uma_s} · {util_s} · "
+        f"swap {gpu.swap_used_mib:.0f}/{gpu.swap_total_mib:.0f} MiB"
+    )
+    for r in rows:
+        flag = "auto" if r["desired"] else "—   "
+        if r["serving"]:
+            kv = f"{r['max_model_len']:,} tok" if r["max_model_len"] else "?"
+            mods = "+".join(r["modalities"]) if r["modalities"] else "text"
+            cp = r["core_parameters"]
+            cp_str = (
+                " " + " ".join(f"{k}={v:g}" for k, v in sorted(cp.items())) if cp else ""
+            )
+            state = (
+                f"SERVING ({r['mode']}) pid={r['pid']} up={fmt_uptime(r['uptime_s'])} "
+                f":{r['port']} id={r['api_model_id']} kv={kv} [{mods}]{cp_str}"
+            )
+        elif r["pid"]:
+            state = f"STARTING pid={r['pid']} :{r['port']}"
+        else:
+            state = f"stopped ({r['availability']})"
+        print(f"  {r['name']:<20} {flag}  {state}")
+    for p in unmatched:
+        print(f"  [external]           —     pid={p.pid} :{p.port} ingot={p.ingot_arg}")
+    return 0 if desired_ok else 1
+
+
+def cmd_models(inv) -> int:
+    dm = inv.desired_map()
+    print(f"Inventory: {inv.path}")
+    print(f"  {'NAME':<20} {'AUTO':<5} {'PORT':<6} {'MEM':<7} {'KV':<8} {'PKG':<12} {'INGOT'}")
+    for m in inv.models:
+        want, _ = dm[m.name]
+        ingot_path, _ = m.resolve_ingot()
+        mem = m.memory_limit or inv.host.default_memory_limit
+        kv = fmt_kv_short(inv.get_kv_override(m.name) or m.kv_cache_limit)
+        print(
+            f"  {m.name:<20} {'yes' if want else '—':<5} :{m.port:<5} {mem:<7} {kv:<8} "
+            f"{m.availability():<12} {ingot_path}"
+        )
+        print(f"    {m.display}")
+    return 0
+
+
+def cmd_auto(inv) -> int:
+    dm = inv.desired_map()
+    for m in inv.models:
+        want, src = dm[m.name]
+        if want:
+            print(f"desired: {m.name} (source={src}, port={m.port}, availability={m.availability()})")
+    if not inv.desired_models():
+        print("desired: none")
+    return 0
+
+
+def _resolve_target(inv, name: str | None):
+    if name:
+        return inv.by_name(name)
+    desired = inv.desired_models()
+    if not desired:
+        raise RuntimeError("no model specified and no desired model set in inventory")
+    return desired[0]
+
+
+def cmd_up(inv, args) -> int:
+    m = _resolve_target(inv, args.name)
+    kv = parse_kv_limit(args.kv) if args.kv else None
+    if kv is not None:
+        inv.set_kv_override(m.name, kv)
+    cp = _parse_core_params(args.core_parameter, args.steering_scale)
+    for k, v in cp.items():
+        inv.set_core_param_override(m.name, k, v)
+    inv.set_desired(m.name, True)
+    pid, mode, dt, ep = start_model(
+        inv,
+        m,
+        kv_override=kv,
+        core_param_overrides=cp or None,
+        draft_tokens_override=args.draft_tokens,
+        wait_ready=not args.no_wait,
+    )
+    print(
+        f"started {m.name} ({mode}, pid={pid}) on {inv.host.bind_host}:{m.port} "
+        f"in {dt:.1f}s (model_id={ep.model_id or 'booting'})"
+    )
+    return 0
+
+
+def cmd_down(inv, args) -> int:
+    pids = stop_superalloy(inv, target_model=args.name)
+    if pids:
+        print(f"stopped superalloy pids={pids}")
+    else:
+        print("no matching superalloy server running")
+    if args.name and args.clear_intent:
+        inv.set_desired(args.name, False)
+    return 0
+
+
+def cmd_switch(inv, args) -> int:
+    m = inv.by_name(args.name)
+    if not args.yes and sys.stdin.isatty():
+        reply = input(f"Switch active superalloy model to {m.name}? [y/N] ").strip().lower()
+        if reply not in ("y", "yes"):
+            print("aborted")
+            return 1
+    kv = parse_kv_limit(args.kv) if args.kv else None
+    if kv is not None:
+        inv.set_kv_override(m.name, kv)
+    cp = _parse_core_params(args.core_parameter, args.steering_scale)
+    for k, v in cp.items():
+        inv.set_core_param_override(m.name, k, v)
+    inv.set_desired(m.name, True)
+    stopped = stop_superalloy(inv)
+    if stopped:
+        print(f"stopped prior pids={stopped}")
+    pid, mode, dt, ep = start_model(
+        inv,
+        m,
+        kv_override=kv,
+        core_param_overrides=cp or None,
+        draft_tokens_override=args.draft_tokens,
+        wait_ready=not args.no_wait,
+    )
+    print(
+        f"switched to {m.name} ({mode}, pid={pid}) on {inv.host.bind_host}:{m.port} "
+        f"in {dt:.1f}s (model_id={ep.model_id or 'booting'})"
+    )
+    return 0
+
+
+def cmd_heal(inv, args) -> int:
+    m = _resolve_target(inv, args.name)
+    if not args.yes and sys.stdin.isatty():
+        reply = input(f"Restart (heal) {m.name}? [y/N] ").strip().lower()
+        if reply not in ("y", "yes"):
+            print("aborted")
+            return 1
+    stopped = stop_superalloy(inv)
+    if stopped:
+        print(f"stopped pids={stopped}")
+    pid, mode, dt, ep = start_model(inv, m)
+    print(
+        f"healed {m.name} ({mode}, pid={pid}) on {inv.host.bind_host}:{m.port} "
+        f"in {dt:.1f}s (model_id={ep.model_id})"
+    )
+    return 0
+
+
+def cmd_use(inv, args) -> int:
+    m = inv.by_name(args.name)
+    inv.set_desired(m.name, not args.off)
+    print(f"desired {m.name} -> {'off' if args.off else 'yes'}")
+    return 0
+
+
+def cmd_logs(inv, args) -> int:
+    m = _resolve_target(inv, args.name)
+    lf = log_path_for(inv, m.name)
+    if not lf.is_file():
+        print(f"no log file at {lf}", file=sys.stderr)
+        return 1
+    cmd = ["tail", "-n", str(args.lines)]
+    if args.follow:
+        cmd.append("-f")
+    cmd.append(str(lf))
+    return subprocess.call(cmd)
+
+
+def cmd_add(inv_path: Path, args) -> int:
+    kv = parse_kv_limit(args.kv) if args.kv else "memory"
+    append_model(
+        inv_path,
+        name=args.name,
+        display=args.display or args.name,
+        ingot=args.ingot,
+        signed_ingot=args.signed_ingot,
+        port=args.port,
+        memory_limit=args.memory_limit,
+        kv_cache_limit=kv,
+        mtp_draft_tokens=args.draft_tokens,
+        steering_scale=args.steering_scale,
+        hf_repo=args.hf_repo or "",
+        extra_args=args.extra_arg or [],
+    )
+    print(f"added {args.name} to {inv_path}")
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="superalloy-ctl",
+        description="Single-host Apple Silicon superalloy model controller (modeled after alloy-ctl / sparkctl).",
+    )
+    p.add_argument(
+        "--inventory",
+        type=Path,
+        default=DEFAULT_INVENTORY,
+        help=f"Path to inventory.toml (default: {DEFAULT_INVENTORY})",
+    )
+    sub = p.add_subparsers(dest="cmd")
+
+    sub.add_parser("tui", help="Open interactive curses dashboard")
+
+    p_st = sub.add_parser("status", help="Show UMA/GPU telemetry and live serving status")
+    p_st.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
+
+    sub.add_parser("models", help="List configured models and ingot availability")
+    sub.add_parser("auto", help="Show desired model intent")
+
+    def _add_runtime_override_flags(sp: argparse.ArgumentParser) -> None:
+        sp.add_argument("--kv", default=None, help="Override --kv-cache-limit (memory|context|concurrency|256k|1m)")
+        sp.add_argument("--steering-scale", type=float, default=None, help="Set --core-parameter steering_scale=VAL")
+        sp.add_argument("--core-parameter", action="append", default=None, help="Repeatable KEY=VALUE core parameter")
+        sp.add_argument("--draft-tokens", type=int, default=None, help="Override --mtp-draft-tokens N (0 disables spec)")
+        sp.add_argument("--no-wait", action="store_true", help="Return immediately without waiting for /health")
+
+    p_up = sub.add_parser("up", help="Start desired (or named) model")
+    p_up.add_argument("name", nargs="?", default=None)
+    _add_runtime_override_flags(p_up)
+
+    p_dn = sub.add_parser("down", help="Stop active superalloy server cleanly")
+    p_dn.add_argument("name", nargs="?", default=None)
+    p_dn.add_argument("--clear-intent", action="store_true", help="Also clear desired intent for NAME")
+
+    p_sw = sub.add_parser("switch", help="Set intent, stop current, start new, verify /v1/models")
+    p_sw.add_argument("name")
+    p_sw.add_argument("--yes", "-y", action="store_true", help="Skip confirmation prompt")
+    _add_runtime_override_flags(p_sw)
+
+    p_hl = sub.add_parser("heal", help="Restart desired (or named) model and verify health")
+    p_hl.add_argument("name", nargs="?", default=None)
+    p_hl.add_argument("--yes", "-y", action="store_true")
+
+    p_us = sub.add_parser("use", help="Record desired model intent without changing live processes")
+    p_us.add_argument("name")
+    p_us.add_argument("--off", action="store_true")
+
+    p_lg = sub.add_parser("logs", help="View or tail server logs")
+    p_lg.add_argument("name", nargs="?", default=None)
+    p_lg.add_argument("-n", "--lines", type=int, default=60)
+    p_lg.add_argument("-f", "--follow", action="store_true")
+
+    p_ad = sub.add_parser("add", help="Append a new [[models]] block to inventory.toml")
+    p_ad.add_argument("name")
+    p_ad.add_argument("--display", default=None)
+    p_ad.add_argument("--ingot", required=True)
+    p_ad.add_argument("--signed-ingot", default=None)
+    p_ad.add_argument("--port", type=int, default=8000)
+    p_ad.add_argument("--memory-limit", default=None)
+    p_ad.add_argument("--kv", default=None)
+    p_ad.add_argument("--draft-tokens", type=int, default=None)
+    p_ad.add_argument("--steering-scale", type=float, default=None)
+    p_ad.add_argument("--hf-repo", default="")
+    p_ad.add_argument("--extra-arg", action="append", default=None)
+
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    cmd = args.cmd or "tui"
+    try:
+        if cmd == "add":
+            return cmd_add(args.inventory, args)
+        if cmd == "tui":
+            load_inventory(args.inventory)
+            return run_tui(args.inventory)
+        inv = load_inventory(args.inventory)
+        if cmd == "status":
+            return cmd_status(inv, args.json)
+        if cmd == "models":
+            return cmd_models(inv)
+        if cmd == "auto":
+            return cmd_auto(inv)
+        if cmd == "up":
+            return cmd_up(inv, args)
+        if cmd == "down":
+            return cmd_down(inv, args)
+        if cmd == "switch":
+            return cmd_switch(inv, args)
+        if cmd == "heal":
+            return cmd_heal(inv, args)
+        if cmd == "use":
+            return cmd_use(inv, args)
+        if cmd == "logs":
+            return cmd_logs(inv, args)
+        return 2
+    except Exception as exc:
+        print(f"superalloy-ctl: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

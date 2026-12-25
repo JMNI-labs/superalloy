@@ -8,6 +8,7 @@
 #include <fstream>
 #include <sstream>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 namespace {
@@ -65,9 +66,9 @@ static bool map_tensor_dtype(uint32_t raw, MTLTensorDataType* out, uint32_t* out
         case QUENCH_TENSOR_BFLOAT16:
             *out = MTLTensorDataTypeBFloat16; *out_bits = 16; *out_sub_or_byte = false; return true;
         case QUENCH_TENSOR_INT8:
-            *out = MTLTensorDataTypeInt8; *out_bits = 8; *out_sub_or_byte = false; return true;
+            *out = MTLTensorDataTypeInt8; *out_bits = 8; *out_sub_or_byte = true; return true;
         case QUENCH_TENSOR_UINT8:
-            *out = MTLTensorDataTypeUInt8; *out_bits = 8; *out_sub_or_byte = false; return true;
+            *out = MTLTensorDataTypeUInt8; *out_bits = 8; *out_sub_or_byte = true; return true;
         case QUENCH_TENSOR_INT16:
             *out = MTLTensorDataTypeInt16; *out_bits = 16; *out_sub_or_byte = false; return true;
         case QUENCH_TENSOR_UINT16:
@@ -97,11 +98,13 @@ static bool map_tensor_dtype(uint32_t raw, MTLTensorDataType* out, uint32_t* out
     }
 }
 
-// Expand local quoted `#include "foo.h"` directives relative to `base_dir`.
+// Expand local quoted `#include "foo.h"` directives relative to `base_dir`,
+// skipping commented-out directives (`//` and `/* ... */`) and deduplicating visited headers.
 static bool expand_local_includes(
     const std::string& src,
     const std::filesystem::path& base_dir,
     int depth,
+    std::unordered_set<std::string>& visited,
     std::string& out,
     std::string& err_msg) {
     if (depth > 16) {
@@ -110,14 +113,82 @@ static bool expand_local_includes(
     }
     std::istringstream iss(src);
     std::string line;
+    bool in_block_comment = false;
+
+    auto update_comment_state = [&](const std::string& s, size_t start_idx) {
+        bool in_str = false;
+        for (size_t i = start_idx; i < s.size(); ++i) {
+            if (in_block_comment) {
+                if (s[i] == '*' && i + 1 < s.size() && s[i + 1] == '/') {
+                    in_block_comment = false;
+                    ++i;
+                }
+            } else if (in_str) {
+                if (s[i] == '\\' && i + 1 < s.size()) {
+                    ++i;
+                } else if (s[i] == '"') {
+                    in_str = false;
+                }
+            } else {
+                if (s[i] == '/' && i + 1 < s.size() && s[i + 1] == '/') {
+                    return;
+                }
+                if (s[i] == '/' && i + 1 < s.size() && s[i + 1] == '*') {
+                    in_block_comment = true;
+                    ++i;
+                } else if (s[i] == '"') {
+                    in_str = true;
+                }
+            }
+        }
+    };
+
     while (std::getline(iss, line)) {
-        size_t pos = line.find_first_not_of(" \t");
-        if (pos != std::string::npos && line.compare(pos, 8, "#include") == 0) {
+        size_t pos = 0;
+        // Skip leading whitespace and inline block comments to locate any directive token.
+        while (pos < line.size()) {
+            if (in_block_comment) {
+                size_t close = line.find("*/", pos);
+                if (close == std::string::npos) {
+                    pos = line.size();
+                    break;
+                }
+                in_block_comment = false;
+                pos = close + 2;
+                continue;
+            }
+            if (line[pos] == ' ' || line[pos] == '\t' || line[pos] == '\r') {
+                ++pos;
+                continue;
+            }
+            if (line[pos] == '/' && pos + 1 < line.size() && line[pos + 1] == '*') {
+                in_block_comment = true;
+                pos += 2;
+                continue;
+            }
+            break;
+        }
+
+        if (!in_block_comment && pos < line.size() &&
+            !(line[pos] == '/' && pos + 1 < line.size() && line[pos + 1] == '/') &&
+            line.compare(pos, 8, "#include") == 0 &&
+            (pos + 8 == line.size() || line[pos + 8] == ' ' || line[pos + 8] == '\t' || line[pos + 8] == '"')) {
+            size_t search_end = line.find("//", pos + 8);
             size_t q1 = line.find('"', pos + 8);
             size_t q2 = (q1 != std::string::npos) ? line.find('"', q1 + 1) : std::string::npos;
-            if (q1 != std::string::npos && q2 != std::string::npos && q2 > q1 + 1) {
+            if (q1 != std::string::npos && q2 != std::string::npos && q2 > q1 + 1 &&
+                (search_end == std::string::npos || q2 < search_end)) {
                 std::string rel = line.substr(q1 + 1, q2 - q1 - 1);
                 std::filesystem::path inc_path = base_dir / rel;
+                std::error_code ec;
+                std::filesystem::path canon = std::filesystem::weakly_canonical(inc_path, ec);
+                std::string key = ec ? inc_path.lexically_normal().string() : canon.string();
+                update_comment_state(line, q2 + 1);
+                if (!visited.insert(key).second) {
+                    // Already included in this translation unit.
+                    out.push_back('\n');
+                    continue;
+                }
                 std::ifstream ifs(inc_path);
                 if (!ifs.is_open()) {
                     err_msg = "failed to open #include \"" + rel + "\" under " + base_dir.string();
@@ -125,13 +196,14 @@ static bool expand_local_includes(
                 }
                 std::ostringstream buf;
                 buf << ifs.rdbuf();
-                if (!expand_local_includes(buf.str(), inc_path.parent_path(), depth + 1, out, err_msg)) {
+                if (!expand_local_includes(buf.str(), inc_path.parent_path(), depth + 1, visited, out, err_msg)) {
                     return false;
                 }
                 out.push_back('\n');
                 continue;
             }
         }
+        update_comment_state(line, pos);
         out.append(line);
         out.push_back('\n');
     }
@@ -210,6 +282,7 @@ struct QuenchSharedEvent {
 
 struct QuenchCounterHeap {
     id<MTL4CounterHeap> heap;
+    uint32_t count;
 };
 
 struct QuenchIndirectCommandBuffer {
@@ -638,7 +711,7 @@ extern "C" QuenchStatus quench_tensor_create(
             return QUENCH_ERR_INVALID_ARG;
         }
 
-        // Enforce macOS 27 Metal 4 alignment laws for sub-byte, FP8, and multi-plane UE8M0 tensors.
+        // Enforce macOS 27 Metal 4 alignment laws for sub-byte, 1-byte, FP8, and multi-plane UE8M0 tensors.
         if (sub_or_byte || desc->has_scales_plane) {
             if ((desc->dimensions[0] % 32) != 0) {
                 set_last_error("quench_tensor_create: dimensions[0] (K) must be a multiple of 32");
@@ -649,12 +722,45 @@ extern "C" QuenchStatus quench_tensor_create(
                 return QUENCH_ERR_INVALID_ARG;
             }
             for (uint32_t i = 1; i < desc->rank; ++i) {
-                const uint64_t stride_bits = static_cast<uint64_t>(desc->strides[i]) * static_cast<uint64_t>(elem_bits);
+                uint64_t stride_bits = 0;
+                if (__builtin_mul_overflow(static_cast<uint64_t>(desc->strides[i]),
+                                           static_cast<uint64_t>(elem_bits),
+                                           &stride_bits)) {
+                    set_last_error("quench_tensor_create: stride_bits overflow");
+                    return QUENCH_ERR_INVALID_ARG;
+                }
                 if ((stride_bits % (128ULL * 8ULL)) != 0) {
                     set_last_error("quench_tensor_create: outer strides[i] must be a multiple of 128 bytes");
                     return QUENCH_ERR_INVALID_ARG;
                 }
             }
+        }
+
+        // Overflow-checked data plane buffer bounds validation.
+        uint64_t max_elem_idx = 0;
+        for (uint32_t i = 0; i < desc->rank; ++i) {
+            uint64_t dim_m1 = static_cast<uint64_t>(desc->dimensions[i] - 1);
+            uint64_t stride = static_cast<uint64_t>(desc->strides[i]);
+            uint64_t term = 0;
+            if (__builtin_mul_overflow(dim_m1, stride, &term) ||
+                __builtin_add_overflow(max_elem_idx, term, &max_elem_idx)) {
+                set_last_error("quench_tensor_create: data plane element span overflow");
+                return QUENCH_ERR_INVALID_ARG;
+            }
+        }
+        uint64_t span_elems = 0;
+        uint64_t span_bits = 0;
+        if (__builtin_add_overflow(max_elem_idx, 1ULL, &span_elems) ||
+            __builtin_mul_overflow(span_elems, static_cast<uint64_t>(elem_bits), &span_bits)) {
+            set_last_error("quench_tensor_create: data plane byte span overflow");
+            return QUENCH_ERR_INVALID_ARG;
+        }
+        uint64_t required_data_bytes = (span_bits / 8ULL) + ((span_bits % 8ULL) != 0ULL ? 1ULL : 0ULL);
+        uint64_t data_end = 0;
+        if (__builtin_add_overflow(desc->data_offset, required_data_bytes, &data_end) ||
+            data_end > static_cast<uint64_t>(desc->data_buffer->buffer.length)) {
+            set_last_error("quench_tensor_create: data plane range exceeds data_buffer length");
+            return QUENCH_ERR_INVALID_ARG;
         }
 
         MTLTensorDescriptor* td = [[MTLTensorDescriptor alloc] init];
@@ -679,6 +785,27 @@ extern "C" QuenchStatus quench_tensor_create(
             }
             if (elem_bits > 8) {
                 set_last_error("quench_tensor_create: multi-plane scales require <= 8-bit data type");
+                return QUENCH_ERR_INVALID_ARG;
+            }
+
+            // Overflow-checked UE8M0 block-32 scales plane buffer bounds validation.
+            uint64_t scale_max_idx = static_cast<uint64_t>(desc->dimensions[0] / 32) - 1ULL;
+            for (uint32_t i = 1; i < desc->rank; ++i) {
+                uint64_t dim_m1 = static_cast<uint64_t>(desc->dimensions[i] - 1);
+                uint64_t scale_stride = static_cast<uint64_t>(desc->strides[i]) / 32ULL;
+                uint64_t term = 0;
+                if (__builtin_mul_overflow(dim_m1, scale_stride, &term) ||
+                    __builtin_add_overflow(scale_max_idx, term, &scale_max_idx)) {
+                    set_last_error("quench_tensor_create: scales plane span overflow");
+                    return QUENCH_ERR_INVALID_ARG;
+                }
+            }
+            uint64_t required_scales_bytes = 0;
+            uint64_t scales_end = 0;
+            if (__builtin_add_overflow(scale_max_idx, 1ULL, &required_scales_bytes) ||
+                __builtin_add_overflow(desc->scales_offset, required_scales_bytes, &scales_end) ||
+                scales_end > static_cast<uint64_t>(desc->scales_buffer->buffer.length)) {
+                set_last_error("quench_tensor_create: scales plane range exceeds scales_buffer length");
                 return QUENCH_ERR_INVALID_ARG;
             }
 
@@ -898,6 +1025,9 @@ extern "C" uint64_t quench_residency_allocated_bytes(const QuenchResidencySet* s
 
 extern "C" void quench_residency_destroy(QuenchResidencySet* set) {
     @autoreleasepool {
+        if (set && set->set != nil) {
+            [set->set endResidency];
+        }
         delete set;
     }
 }
@@ -989,6 +1119,7 @@ extern "C" QuenchStatus quench_counter_heap_create(
         }
         auto* handle = new QuenchCounterHeap();
         handle->heap = heap;
+        handle->count = count;
         *out = handle;
         return QUENCH_OK;
     }
@@ -1008,6 +1139,10 @@ extern "C" QuenchStatus quench_counter_heap_resolve_cpu(
         clear_last_error();
         if (!heap || !out_timestamps || count == 0) {
             set_last_error("quench_counter_heap_resolve_cpu: invalid argument");
+            return QUENCH_ERR_INVALID_ARG;
+        }
+        if (static_cast<uint64_t>(start_idx) + static_cast<uint64_t>(count) > static_cast<uint64_t>(heap->count)) {
+            set_last_error("quench_counter_heap_resolve_cpu: range exceeds counter heap count");
             return QUENCH_ERR_INVALID_ARG;
         }
         NSData* data = [heap->heap resolveCounterRange:NSMakeRange(start_idx, count)];
@@ -1101,7 +1236,8 @@ extern "C" QuenchStatus quench_compiler_compile_library(
         if (include_dir && include_dir[0] != '\0') {
             std::string expanded;
             std::string inc_err;
-            if (!expand_local_includes(source_str, std::filesystem::path(include_dir), 0, expanded, inc_err)) {
+            std::unordered_set<std::string> visited;
+            if (!expand_local_includes(source_str, std::filesystem::path(include_dir), 0, visited, expanded, inc_err)) {
                 set_last_error("quench_compiler_compile_library: " + inc_err);
                 return QUENCH_ERR_COMPILE;
             }
@@ -1118,6 +1254,7 @@ extern "C" QuenchStatus quench_compiler_compile_library(
 
         MTLCompileOptions* opts = [[MTLCompileOptions alloc] init];
         opts.languageVersion = MTLLanguageVersion4_1;
+        opts.mathMode = MTLMathModeSafe;
 
         MTL4LibraryDescriptor* ldesc = [[MTL4LibraryDescriptor alloc] init];
         ldesc.source = ns_src;
@@ -1170,6 +1307,7 @@ extern "C" QuenchStatus quench_compiler_build_pipeline(
         }
         if (req_threads_x > 0) {
             pdesc.requiredThreadsPerThreadgroup = MTLSizeMake(req_threads_x, 1, 1);
+            pdesc.threadGroupSizeIsMultipleOfThreadExecutionWidth = ((req_threads_x % 32u) == 0u);
         }
         pdesc.supportIndirectCommandBuffers = support_icb
             ? MTL4IndirectCommandBufferSupportStateEnabled
@@ -1286,6 +1424,7 @@ extern "C" QuenchStatus quench_archive_load_pipeline(
         }
         if (req_threads_x > 0) {
             pdesc.requiredThreadsPerThreadgroup = MTLSizeMake(req_threads_x, 1, 1);
+            pdesc.threadGroupSizeIsMultipleOfThreadExecutionWidth = ((req_threads_x % 32u) == 0u);
         }
         pdesc.supportIndirectCommandBuffers = support_icb
             ? MTL4IndirectCommandBufferSupportStateEnabled
@@ -1409,16 +1548,20 @@ extern "C" QuenchStatus quench_submit_program(
             const size_t op_begin = cb_idx * chunk_size;
             const size_t op_end = (op_begin + chunk_size < n_ops) ? (op_begin + chunk_size) : n_ops;
             uint32_t current_pso_idx = UINT32_MAX;
+            uint32_t current_tg_mem = 0;
 
             for (size_t op_i = op_begin; op_i < op_end; ++op_i) {
                 const QuenchOpDesc& op = ops[op_i];
 
-                if (op_i == op_begin && cb_idx > 0) {
-                    // Any continuation CB in a split step can depend on writes from earlier ops in
-                    // the preceding CB even when ops[op_begin].barrier_before == NONE.
+                if (op_i == op_begin && (cb_idx > 0 || op.barrier_before != QUENCH_BARRIER_NONE)) {
+                    // Cross-CB / pipelined submission barrier: ensure writes from prior CBs or prior
+                    // committed frames are visible before the first op in this encoder executes.
+                    const MTL4VisibilityOptions vis = (cb_idx > 0)
+                        ? MTL4VisibilityOptionDevice
+                        : map_barrier_visibility(op.barrier_before);
                     [enc barrierAfterQueueStages:all_compute_stages
                                     beforeStages:all_compute_stages
-                               visibilityOptions:MTL4VisibilityOptionDevice];
+                               visibilityOptions:vis];
                 } else if (op.barrier_before != QUENCH_BARRIER_NONE) {
                     const MTL4VisibilityOptions vis = map_barrier_visibility(op.barrier_before);
                     [enc barrierAfterEncoderStages:all_compute_stages
@@ -1469,9 +1612,10 @@ extern "C" QuenchStatus quench_submit_program(
                             return QUENCH_ERR_INVALID_ARG;
                         }
                     }
-                    if (op.tg_mem_bytes > 0) {
+                    if (op.tg_mem_bytes != current_tg_mem) {
                         [enc setThreadgroupMemoryLength:static_cast<NSUInteger>(op.tg_mem_bytes)
                                                 atIndex:0];
+                        current_tg_mem = op.tg_mem_bytes;
                     }
                     [enc dispatchThreadgroups:MTLSizeMake(op.grid[0], op.grid[1], op.grid[2])
                         threadsPerThreadgroup:MTLSizeMake(op.tg[0], op.tg[1], op.tg[2])];
@@ -1541,21 +1685,19 @@ extern "C" QuenchStatus quench_submit_program(
         if (on_error_cb != nullptr) {
             MTL4CommitOptions* opts = [[MTL4CommitOptions alloc] init];
             [opts addFeedbackHandler:^(id<MTL4CommitFeedback> feedback) {
-                if (feedback.error != nil) {
-                    QuenchStatus st = map_queue_error(feedback.error);
-                    const char* msg = feedback.error.localizedDescription
-                        ? feedback.error.localizedDescription.UTF8String
-                        : "MTL4CommitFeedback error";
-                    on_error_cb(st, msg, cb_ctx);
+                @autoreleasepool {
+                    if (feedback.error != nil) {
+                        QuenchStatus st = map_queue_error(feedback.error);
+                        const char* msg = feedback.error.localizedDescription
+                            ? feedback.error.localizedDescription.UTF8String
+                            : "MTL4CommitFeedback error";
+                        on_error_cb(st, msg, cb_ctx);
+                    }
                 }
             }];
-            for (size_t i = 0; i < used_cbs; ++i) {
-                [q->queue commit:&commit_cbs[i] count:1 options:opts];
-            }
+            [q->queue commit:commit_cbs count:static_cast<NSUInteger>(used_cbs) options:opts];
         } else {
-            for (size_t i = 0; i < used_cbs; ++i) {
-                [q->queue commit:&commit_cbs[i] count:1];
-            }
+            [q->queue commit:commit_cbs count:static_cast<NSUInteger>(used_cbs)];
         }
 
         if (fence_event != nullptr) {
@@ -1747,12 +1889,14 @@ extern "C" QuenchStatus quench_icb_execute(
         if (on_error_cb != nullptr) {
             MTL4CommitOptions* opts = [[MTL4CommitOptions alloc] init];
             [opts addFeedbackHandler:^(id<MTL4CommitFeedback> feedback) {
-                if (feedback.error != nil) {
-                    QuenchStatus st = map_queue_error(feedback.error);
-                    const char* msg = feedback.error.localizedDescription
-                        ? feedback.error.localizedDescription.UTF8String
-                        : "MTL4CommitFeedback error";
-                    on_error_cb(st, msg, cb_ctx);
+                @autoreleasepool {
+                    if (feedback.error != nil) {
+                        QuenchStatus st = map_queue_error(feedback.error);
+                        const char* msg = feedback.error.localizedDescription
+                            ? feedback.error.localizedDescription.UTF8String
+                            : "MTL4CommitFeedback error";
+                        on_error_cb(st, msg, cb_ctx);
+                    }
                 }
             }];
             [q->queue commit:&raw_cb count:1 options:opts];

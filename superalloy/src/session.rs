@@ -1,5 +1,6 @@
 //! Serving session lifecycle, ingot inspection, and offline re-signing helpers.
 
+use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -66,6 +67,7 @@ pub struct SessionConfig {
     pub controller_key: Option<PathBuf>,
     pub stage_only: bool,
     pub api_key: Option<String>,
+    pub core_parameters: BTreeMap<String, f32>,
     pub queue_capacity: usize,
     pub drain_timeout: Duration,
 }
@@ -110,6 +112,7 @@ impl SessionConfig {
             controller_key: None,
             stage_only: false,
             api_key: None,
+            core_parameters: BTreeMap::new(),
             queue_capacity: 64,
             drain_timeout: Duration::from_secs(5),
         }
@@ -290,7 +293,7 @@ impl ServingSession {
                     })
                     .collect(),
                 row_plane_name: cache_geo.row_plane_name.clone(),
-                row_bytes: cache_geo.row_bytes,
+                row_bytes: cache_geo.row_bytes.max(model.effective_cache_row_bytes()),
             };
             let has_spec = cfg.mtp_draft_tokens != Some(0)
                 && serving.graphs.iter().any(|g| {
@@ -346,6 +349,8 @@ impl ServingSession {
                 prefix_cache_max_age: cfg.prefix_cache_max_age,
                 prefix_cache_drain_on_shutdown: cfg.prefix_cache_drain_on_shutdown,
                 prefix_cache_pool: cfg.prefix_cache_pool,
+                default_core_parameters: cfg.core_parameters,
+                gpu_timeout: EngineConfig::default().gpu_timeout,
             },
         )?;
 

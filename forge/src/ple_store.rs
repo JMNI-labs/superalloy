@@ -381,10 +381,182 @@ fn verify_file_sha256(
     Ok(())
 }
 
+/// Number of ways per cache-line-aligned set in [`RowCache`] (upstream `#1201`).
+pub const ROW_CACHE_SET_WAYS: usize = 4;
+
+/// Divide-free Lemire fast-range index mapping `hash` into `0..sets` (`#1201`).
+#[inline]
+pub fn fast_range_index(hash: u64, sets: usize) -> usize {
+    debug_assert!(sets > 0);
+    ((u128::from(hash) * (sets as u128)) >> 64) as usize
+}
+
+#[inline]
+fn row_cache_hash(table_id: u32, row_id: u64) -> u64 {
+    let mut x = row_id ^ (u64::from(table_id).wrapping_mul(0x9e37_79b9_7f4a_7c15));
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
+}
+
+/// Apple-Silicon 128-byte cache-line-aligned 4-way set metadata (`#1201`).
+#[repr(C, align(128))]
+#[derive(Debug, Clone, Copy)]
+struct RowCacheSet {
+    keys: [u64; ROW_CACHE_SET_WAYS],
+    table_ids: [u32; ROW_CACHE_SET_WAYS],
+    lrus: [u32; ROW_CACHE_SET_WAYS],
+    valid_mask: u8,
+    _pad: [u8; 63],
+}
+
+impl Default for RowCacheSet {
+    fn default() -> Self {
+        Self {
+            keys: [0; ROW_CACHE_SET_WAYS],
+            table_ids: [0; ROW_CACHE_SET_WAYS],
+            lrus: [0; ROW_CACHE_SET_WAYS],
+            valid_mask: 0,
+            _pad: [0; 63],
+        }
+    }
+}
+
+/// Set-associative RAM row cache for SSD-backed embedding tables (`#1201`),
+/// using 128-byte Apple-Silicon-cache-line-aligned sets and divide-free fast-range indexing.
+pub struct RowCache {
+    sets: Vec<RowCacheSet>,
+    data: Vec<u8>,
+    row_bytes: usize,
+    clock: u32,
+    hits: u64,
+    misses: u64,
+}
+
+impl RowCache {
+    /// Create a pre-allocated [`RowCache`] bounded to `budget_bytes` for fixed-width `row_bytes`.
+    pub fn new(budget_bytes: usize, row_bytes: usize) -> Option<Self> {
+        if budget_bytes == 0 || row_bytes == 0 {
+            return None;
+        }
+        let max_rows = budget_bytes / row_bytes;
+        let num_sets = max_rows / ROW_CACHE_SET_WAYS;
+        if num_sets == 0 {
+            return None;
+        }
+        let total_slots = num_sets.checked_mul(ROW_CACHE_SET_WAYS)?;
+        let data_bytes = total_slots.checked_mul(row_bytes)?;
+        Some(Self {
+            sets: vec![RowCacheSet::default(); num_sets],
+            data: vec![0u8; data_bytes],
+            row_bytes,
+            clock: 1,
+            hits: 0,
+            misses: 0,
+        })
+    }
+
+    #[inline]
+    pub fn set_count(&self) -> usize {
+        self.sets.len()
+    }
+
+    #[inline]
+    pub fn capacity_rows(&self) -> usize {
+        self.sets.len() * ROW_CACHE_SET_WAYS
+    }
+
+    #[inline]
+    pub fn hits(&self) -> u64 {
+        self.hits
+    }
+
+    #[inline]
+    pub fn misses(&self) -> u64 {
+        self.misses
+    }
+
+    /// Look up `(table_id, row_id)` and copy into `dst` on hit.
+    pub fn get(&mut self, table_id: u32, row_id: u64, dst: &mut [u8]) -> bool {
+        debug_assert_eq!(dst.len(), self.row_bytes);
+        let hash = row_cache_hash(table_id, row_id);
+        let set_idx = fast_range_index(hash, self.sets.len());
+        let set = &mut self.sets[set_idx];
+        for way in 0..ROW_CACHE_SET_WAYS {
+            if (set.valid_mask & (1u8 << way)) != 0
+                && set.table_ids[way] == table_id
+                && set.keys[way] == row_id
+            {
+                self.clock = self.clock.wrapping_add(1);
+                set.lrus[way] = self.clock;
+                let slot = set_idx * ROW_CACHE_SET_WAYS + way;
+                let off = slot * self.row_bytes;
+                dst.copy_from_slice(&self.data[off..off + self.row_bytes]);
+                self.hits += 1;
+                return true;
+            }
+        }
+        self.misses += 1;
+        false
+    }
+
+    /// Insert or update `(table_id, row_id)` into its cache-line-aligned set using LRU replacement.
+    pub fn insert(&mut self, table_id: u32, row_id: u64, src: &[u8]) {
+        debug_assert_eq!(src.len(), self.row_bytes);
+        let hash = row_cache_hash(table_id, row_id);
+        let set_idx = fast_range_index(hash, self.sets.len());
+        let set = &mut self.sets[set_idx];
+        let mut target_way = None;
+        for way in 0..ROW_CACHE_SET_WAYS {
+            if (set.valid_mask & (1u8 << way)) != 0
+                && set.table_ids[way] == table_id
+                && set.keys[way] == row_id
+            {
+                target_way = Some(way);
+                break;
+            }
+        }
+        let way = match target_way {
+            Some(w) => w,
+            None => {
+                // Prefer first empty way, else evict oldest LRU way in the set.
+                let mut empty = None;
+                for w in 0..ROW_CACHE_SET_WAYS {
+                    if (set.valid_mask & (1u8 << w)) == 0 {
+                        empty = Some(w);
+                        break;
+                    }
+                }
+                empty.unwrap_or_else(|| {
+                    let mut victim = 0usize;
+                    let mut oldest = u32::MAX;
+                    for w in 0..ROW_CACHE_SET_WAYS {
+                        let age = self.clock.wrapping_sub(set.lrus[w]);
+                        if age >= oldest || w == 0 {
+                            oldest = age;
+                            victim = w;
+                        }
+                    }
+                    victim
+                })
+            }
+        };
+        self.clock = self.clock.wrapping_add(1);
+        set.keys[way] = row_id;
+        set.table_ids[way] = table_id;
+        set.lrus[way] = self.clock;
+        set.valid_mask |= 1u8 << way;
+        let slot = set_idx * ROW_CACHE_SET_WAYS + way;
+        let off = slot * self.row_bytes;
+        self.data[off..off + self.row_bytes].copy_from_slice(src);
+    }
+}
+
 /// Zero-UMA-growth `F_NOCACHE` NVMe embedding table store with bounded pre-allocated staging
-/// (`<= 8 MiB`) and parallel multi-row direct gathers.
+/// (`<= 8 MiB`), optional cache-line-aligned [`RowCache`], and parallel multi-row direct gathers.
 pub struct EmbeddingTableStore {
     shards: HashMap<u32, EmbeddingTableShard>,
+    row_caches: HashMap<u32, RowCache>,
     staging: Vec<u8>,
     worker_threads: usize,
     runtime_config: EmbeddingTableRuntimeConfig,
@@ -449,6 +621,7 @@ impl EmbeddingTableStore {
         }
         Ok(Self {
             shards,
+            row_caches: HashMap::new(),
             staging: vec![0u8; staging_bytes],
             worker_threads: DEFAULT_PLE_WORKERS,
             runtime_config: EmbeddingTableRuntimeConfig {
@@ -474,7 +647,22 @@ impl EmbeddingTableStore {
         cfg.validate()?;
         self.worker_threads = cfg.worker_threads;
         self.runtime_config = cfg;
+        self.row_caches.clear();
+        if cfg.cache_size_bytes > 0 && !self.shards.is_empty() {
+            let per_table_budget = (cfg.cache_size_bytes as usize) / self.shards.len();
+            for (&id, shard) in &self.shards {
+                let table_bytes = (shard.desc.rows as usize).saturating_mul(shard.row_bytes);
+                let budget = per_table_budget.min(table_bytes);
+                if let Some(rc) = RowCache::new(budget, shard.row_bytes) {
+                    self.row_caches.insert(id, rc);
+                }
+            }
+        }
         Ok(self)
+    }
+
+    pub fn row_cache(&self, table_id: u32) -> Option<&RowCache> {
+        self.row_caches.get(&table_id)
     }
 
     #[inline]
@@ -525,6 +713,19 @@ impl EmbeddingTableStore {
         let mut offsets = Vec::with_capacity(row_ids.len());
         for &rid in row_ids {
             offsets.push(shard.row_offset(rid)?);
+        }
+
+        // If a RAM RowCache is enabled for this table, satisfy hits first and read only misses.
+        if let Some(rc) = self.row_caches.get_mut(&table_id) {
+            let dst = &mut self.staging[..total_bytes];
+            for (idx, (&rid, &off)) in row_ids.iter().zip(offsets.iter()).enumerate() {
+                let slot = &mut dst[idx * row_bytes..(idx + 1) * row_bytes];
+                if !rc.get(table_id, rid, slot) {
+                    shard.file.pread_exact(off, slot)?;
+                    rc.insert(table_id, rid, slot);
+                }
+            }
+            return Ok(&self.staging[..total_bytes]);
         }
 
         // Fast path: check if all requested rows are strictly contiguous on NVMe -> single preadv/pread!
@@ -779,6 +980,81 @@ mod tests {
         fs::write(&ple_path, &raw).unwrap();
         assert!(
             EmbeddingTableStore::open_explicit(vec![(desc, ple_path)], 4096, true).is_err()
+        );
+    }
+
+    #[test]
+    fn row_cache_128b_aligned_sets_and_fast_range_indexing_parity() {
+        assert_eq!(std::mem::align_of::<RowCacheSet>(), 128);
+        assert_eq!(std::mem::size_of::<RowCacheSet>(), 128);
+
+        for sets in [1usize, 3, 7, 16, 100, 1023] {
+            for h in [0u64, 1, 0x1234_5678_9ABC_DEF0, u64::MAX] {
+                let idx = fast_range_index(h, sets);
+                assert!(idx < sets, "fast_range_index({h}, {sets}) = {idx} >= {sets}");
+            }
+        }
+
+        let dir = temp_dir("row_cache");
+        let _c = Cleanup(dir.clone());
+        let rows = 128usize;
+        let row_bytes = 256usize;
+        let ref_data = make_reference_table(rows, row_bytes);
+        let ple_path = dir.join("ple.cached.ple");
+        write_ple_shard(&ple_path, rows as u64, row_bytes, &ref_data).unwrap();
+        let desc = EmbeddingTableDesc {
+            id: 0,
+            name: "ple.cached".to_string(),
+            rows: rows as u64,
+            embedding_width: 128,
+            scale_block: 0,
+        };
+        let cfg = EmbeddingTableRuntimeConfig {
+            cache_size_bytes: 16 * 1024, // 64 rows = 16 sets of 4 ways
+            worker_threads: 1,
+            ..EmbeddingTableRuntimeConfig::default()
+        };
+        let mut store =
+            EmbeddingTableStore::open_explicit(vec![(desc, ple_path)], 8192, true)
+                .unwrap()
+                .with_runtime_config(cfg)
+                .unwrap();
+        let ids = [0u64, 5, 17, 63, 127];
+        let pass1 = store.gather_rows(0, &ids).unwrap().to_vec();
+        assert_eq!(store.row_cache(0).unwrap().misses(), 5);
+        assert_eq!(store.row_cache(0).unwrap().hits(), 0);
+
+        let pass2 = store.gather_rows(0, &ids).unwrap().to_vec();
+        assert_eq!(pass1, pass2);
+        assert_eq!(store.row_cache(0).unwrap().hits(), 5);
+        for (i, &rid) in ids.iter().enumerate() {
+            assert_eq!(
+                &pass2[i * row_bytes..(i + 1) * row_bytes],
+                &ref_data[rid as usize * row_bytes..(rid as usize + 1) * row_bytes]
+            );
+        }
+    }
+
+    #[test]
+    fn row_cache_disambiguates_same_row_id_across_distinct_table_ids() {
+        // Single-set cache forces every (table_id, row_id) into set 0, guaranteeing a direct
+        // cross-table collision on identical `row_id`.
+        let mut rc = RowCache::new(ROW_CACHE_SET_WAYS * 16, 16).expect("single-set row cache");
+        assert_eq!(rc.set_count(), 1);
+
+        let data_t0 = [0xAAu8; 16];
+        let data_t1 = [0x55u8; 16];
+        rc.insert(0, 42, &data_t0);
+        rc.insert(1, 42, &data_t1);
+
+        let mut out = [0u8; 16];
+        assert!(rc.get(0, 42, &mut out));
+        assert_eq!(out, data_t0, "table 0 row 42 must not collide with table 1 row 42");
+        assert!(rc.get(1, 42, &mut out));
+        assert_eq!(out, data_t1, "table 1 row 42 must return its own payload");
+        assert!(
+            !rc.get(2, 42, &mut out),
+            "uninserted table 2 row 42 must miss instead of returning table 0/1 data"
         );
     }
 }
