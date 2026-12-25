@@ -706,11 +706,20 @@ impl ProgramExecutor {
         // C5: fail explicitly if frame_index or submission_sequence cannot be staged!
         let (frame_alloc, seq_alloc, poison_scratch, ops_split) = {
             let m = self.model();
+            let raw_split = m.config.ops_per_cb_split;
+            // Single-CB submission for Decode & Speculative avoids cross-CB queue drains and
+            // extra encoder teardowns on every token round (< 20 ms, far below GPU watchdog).
+            let effective_split = if matches!(kind, ProgramKind::Decode | ProgramKind::Speculative)
+            {
+                0
+            } else {
+                raw_split
+            };
             (
                 m.transport.frame_index_alloc,
                 m.transport.submission_seq_alloc,
                 m.config.poison_scratch,
-                m.config.ops_per_cb_split,
+                effective_split,
             )
         };
         if let Some((alloc_id, off)) = frame_alloc {
