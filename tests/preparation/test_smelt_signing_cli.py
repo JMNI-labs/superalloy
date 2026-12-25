@@ -327,6 +327,52 @@ def test_export_signing_rejects_invalid_combinations(tmp_path: Path, capsys: pyt
     assert existing_packed.exists()
     assert "sign failed" in capsys.readouterr().err
 
+    # 5c. Failed deferred `superalloy sign` into an existing directory removes ONLY newly written files.
+    existing_dir = tmp_path / "existing_dir"
+    existing_dir.mkdir()
+    keep_file = existing_dir / "keep.txt"
+    keep_file.write_text("do not delete", encoding="utf-8")
+
+    def _populate_existing_dir(**kwargs: object) -> SimpleNamespace:
+        (existing_dir / "unsigned.safetensors").write_bytes(b"new unsigned")
+        return SimpleNamespace(
+            output_path=existing_dir,
+            output_format=SimpleNamespace(value="directory"),
+            program_count=1,
+            scratch_peak_bytes=0,
+            contract_sha256="1" * 64,
+            to_dict=lambda: {"ok": True},
+        )
+
+    with (
+        patch.object(smelt_cli.RuntimeCoreExporter, "export", side_effect=_populate_existing_dir),
+        patch("smelt.cli.main.shutil.which", return_value="/usr/local/bin/superalloy"),
+        patch(
+            "smelt.cli.main.subprocess.run",
+            return_value=MagicMock(returncode=1, stderr="dir sign failed", stdout=""),
+        ),
+    ):
+        rc = smelt_cli.main(
+            [
+                "export",
+                "--recipe",
+                "dummy_recipe",
+                "--format",
+                "directory",
+                "--output",
+                str(existing_dir),
+                "--signing-key",
+                str(enc_key),
+                "--passphrase-file",
+                str(pass_file),
+            ],
+            recipes=(_fake_recipe(),),
+        )
+    assert rc == 2
+    assert keep_file.exists()
+    assert not (existing_dir / "unsigned.safetensors").exists()
+    assert "dir sign failed" in capsys.readouterr().err
+
     # 6. Malformed hex seed reports invalid seed (not FileNotFoundError).
     rc = smelt_cli.main(
         [

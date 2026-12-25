@@ -445,6 +445,9 @@ def main(
         if out_format == IngotOutputFormat.PACKED and raw_out.suffix != ".safetensors":
             candidate_paths.add(raw_out.with_suffix(".safetensors"))
         pre_existing_outputs = {p.resolve() for p in candidate_paths if p.exists()}
+        pre_existing_dir_entries: set[Path] = (
+            {p.resolve() for p in raw_out.rglob("*")} if raw_out.is_dir() else set()
+        )
 
         exporter = RuntimeCoreExporter(
             device=device,
@@ -488,6 +491,18 @@ def main(
                         shutil.rmtree(out_p, ignore_errors=True)
                     elif out_p.exists():
                         out_p.unlink(missing_ok=True)
+                elif out_p.is_dir():
+                    # Existing directory: remove only files/subdirs newly created by this export.
+                    for created in sorted(out_p.rglob("*"), key=lambda p: len(p.parts), reverse=True):
+                        if created.resolve() in pre_existing_dir_entries:
+                            continue
+                        if created.is_dir():
+                            try:
+                                created.rmdir()
+                            except OSError:
+                                pass
+                        else:
+                            created.unlink(missing_ok=True)
                 print(f"smelt export: {exc}", file=sys.stderr)
                 return 2
         if parsed.json:
