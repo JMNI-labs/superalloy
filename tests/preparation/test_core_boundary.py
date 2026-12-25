@@ -1,4 +1,4 @@
-"""Core boundary enforcement tests for superalloy (1:1 mirror of Hyperflare's test_core_boundary.py).
+"""Core boundary enforcement tests for superalloy.
 
 Enforces the 3-repo acyclic dependency DAG (`grain` <- `superalloy` <- `alloys`):
 1. `smelt/components/` contains strictly `__init__.py` and the 13 `forge`-ABI modules.

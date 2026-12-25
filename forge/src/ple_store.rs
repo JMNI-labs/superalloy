@@ -20,7 +20,7 @@ use crate::limits::EmbeddingTableStorage;
 
 /// Runtime configuration for auxiliary embedding tables (PLE / Engram).
 ///
-/// Matches Hyperflare's Tier 2 `--embedding-table-*` options.
+/// Configured via the Tier 2 `--embedding-table-*` options.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EmbeddingTableRuntimeConfig {
     pub storage: EmbeddingTableStorage,

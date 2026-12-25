@@ -1,4 +1,4 @@
-"""Declarative ``CheckpointOverlay`` carrier+overlay loader (Hyperflare ``#475`` / ``#802``).
+"""Declarative ``CheckpointOverlay`` carrier+overlay loader.
 
 .. important::
    ``CheckpointOverlay`` is the **export-time** declarative carrier + sidecar-overlay
@@ -47,9 +47,7 @@ from smelt.quant.csf import (
 )
 
 OVERLAY_SCHEMA_V1: str = "superalloy-checkpoint-overlay-v1"
-SUPPORTED_OVERLAY_SCHEMAS: frozenset[str] = frozenset(
-    {OVERLAY_SCHEMA_V1, "hyperflare-checkpoint-overlay-v1"}
-)
+SUPPORTED_OVERLAY_SCHEMAS: frozenset[str] = frozenset({OVERLAY_SCHEMA_V1})
 _SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 _SHA256_CHUNK_BYTES: int = 1024 * 1024  # 1 MiB streaming digest chunks
 
@@ -205,7 +203,7 @@ class OverlayEntry:
 
 @dataclass(frozen=True, slots=True)
 class CheckpointOverlaySpec:
-    """Declarative export-time carrier + overlay checkpoint manifest (Hyperflare ``#475/#802``)."""
+    """Declarative export-time carrier + overlay checkpoint manifest."""
 
     carrier_path: str = "."
     overlays: tuple[OverlayEntry, ...] = ()
@@ -496,7 +494,7 @@ class CheckpointOverlayLoader:
             else self.carrier_root
         )
 
-        # Verify required_files inventory fail-closed (Hyperflare #475/#802).
+        # Verify required_files inventory fail-closed.
         for req in spec.required_files:
             req_path = _resolve_within_root(self.assets_root, req, label="required_file")
             if not req_path.is_file():

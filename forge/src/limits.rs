@@ -1,5 +1,4 @@
-//! User-specified serving limits and CLI/config parsers (1:1 mirror of Hyperflare's
-//! `helios/src/runtime_core/limits.rs` and `selene` option parsers).
+//! User-specified serving limits and CLI/config parsers.
 
 use std::fmt;
 use std::net::Ipv6Addr;
@@ -73,7 +72,7 @@ impl fmt::Display for EmbeddingTableStorage {
 
 /// A per-device serving budget, or the memory to leave available at startup.
 ///
-/// Matches Hyperflare's `MemoryLimit`:
+/// Per-device memory limit semantics:
 /// - `Bytes(b)` (`30G`, `1.5GiB`): cap total occupied Metal memory at `b` bytes.
 /// - `Reserve(r)` (`-12G`, `-0KiB`): leave `r` bytes (plus runtime headroom) free below working set.
 /// - `Fraction(f)` (`0.8`, `1.0`): cap total occupied Metal memory at `floor(total * f)`.

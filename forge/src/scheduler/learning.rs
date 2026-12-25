@@ -1,4 +1,4 @@
-//! Funded acceptance-learning UCB probes (`helios/src/scheduler/learning.rs`, upstream `#1241`).
+//! Funded acceptance-learning UCB probes.
 //!
 //! Uses bounded optimistic prefix-survival estimates:
 //! `raw_ucb(d) = min(1.0, mean + sqrt(ln(20.0) / (2.0 * aged_weight)))`,
@@ -72,7 +72,7 @@ pub struct AcceptanceProbeScore {
 }
 
 impl AcceptanceProbeScore {
-    /// Strict comparison implementing Hyperflare `#1241` probe ranking:
+    /// Strict probe ranking comparison:
     /// - Width-1 wakeup probes rank primarily by higher `optimistic_value_rate`,
     /// - Incremental depth probes rank primarily by higher `improvement_per_ms`,
     /// followed by lower `min_added_weight`, shorter `duration_ms`, smaller `packed_tokens`.

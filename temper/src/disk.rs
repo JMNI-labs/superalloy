@@ -22,7 +22,7 @@ use crate::record::{
 /// Default maximum pages copied per coalesced I/O wave.
 pub const DEFAULT_MAX_WAVE_PAGES: usize = 64;
 
-/// Hard upper bound on concurrent warm retirement offload moves/pins (Hyperflare `#1226`),
+/// Hard upper bound on concurrent warm retirement offload moves/pins,
 /// preventing background offload pins from starving eviction or wedging full NVMe budgets.
 pub const MOVES_MAX: usize = 32;
 

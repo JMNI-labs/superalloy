@@ -206,8 +206,7 @@ impl ForgeClient {
         Ok(resp.status().is_success())
     }
 
-    /// Scrapes `forge` `GET /metrics` (Prometheus exposition 0.0.4, accepting both `superalloy_*`
-    /// and fallback `helios_*` names, or JSON fallback).
+    /// Scrapes `forge` `GET /metrics` (Prometheus exposition 0.0.4 or JSON fallback).
     pub async fn fetch_metrics(&self) -> Result<ForgeMetrics> {
         let url = format!("{}/metrics", self.base_url);
         let resp = self
@@ -244,12 +243,7 @@ impl ForgeClient {
         let raw: Value = resp.json().await?;
         let mut models = Vec::new();
         for card in raw["data"].as_array().into_iter().flatten() {
-            // Support both `superalloy` and legacy `flare` model-card extension blocks.
-            let meta = if card.get("superalloy").is_some_and(|v| v.is_object()) {
-                &card["superalloy"]
-            } else {
-                &card["flare"]
-            };
+            let meta = &card["superalloy"];
             let allow_logprobs = card["permission"]
                 .as_array()
                 .and_then(|arr| arr.first())
@@ -756,8 +750,7 @@ impl ForgeClient {
     }
 }
 
-/// Parses Prometheus exposition format 0.0.4 from `forge` `GET /metrics`, accepting both
-/// `superalloy_*` and legacy `helios_*` metric names.
+/// Parses Prometheus exposition format 0.0.4 from `forge` `GET /metrics`.
 pub fn parse_prometheus_metrics(text: &str) -> ForgeMetrics {
     let mut m = ForgeMetrics::default();
     let mut saw_free_pages = false;
@@ -789,104 +782,87 @@ pub fn parse_prometheus_metrics(text: &str) -> ForgeMetrics {
         let metric_name = head.split('{').next().unwrap_or(head).trim();
 
         match metric_name {
-            "superalloy_prefill_tokens_total"
-            | "superalloy_tokens_prompt_total"
-            | "helios_prefill_tokens_total"
-            | "helios_prefill_tokens" => {
+            "superalloy_prefill_tokens_total" | "superalloy_tokens_prompt_total" => {
                 m.prefill_tokens = m.prefill_tokens.max(val_u);
             }
-            "superalloy_decode_tokens_total"
-            | "superalloy_tokens_generated_total"
-            | "helios_decode_tokens_total"
-            | "helios_generated_tokens" => {
+            "superalloy_decode_tokens_total" | "superalloy_tokens_generated_total" => {
                 m.generated_tokens = m.generated_tokens.max(val_u);
             }
             "superalloy_speculative_drafted_tokens"
-            | "superalloy_speculative_drafted_tokens_total"
-            | "helios_verification_drafts"
-            | "helios_speculative_drafted_tokens" => {
+            | "superalloy_speculative_drafted_tokens_total" => {
                 m.speculative_drafted_tokens = m.speculative_drafted_tokens.max(val_u);
             }
             "superalloy_speculative_accepted_tokens"
-            | "superalloy_speculative_accepted_tokens_total"
-            | "helios_accepted_drafts"
-            | "helios_speculative_accepted_tokens" => {
+            | "superalloy_speculative_accepted_tokens_total" => {
                 m.speculative_accepted_tokens = m.speculative_accepted_tokens.max(val_u);
             }
-            "superalloy_speculative_steps"
-            | "superalloy_speculative_steps_total"
-            | "helios_speculative_steps" => {
+            "superalloy_speculative_steps" | "superalloy_speculative_steps_total" => {
                 m.speculative_steps = m.speculative_steps.max(val_u);
             }
-            "superalloy_verify_steps_total" | "helios_verify_steps" | "helios_verify_steps_total" => {
+            "superalloy_verify_steps_total" => {
                 m.verify_steps = m.verify_steps.max(val_u);
             }
-            "superalloy_draft_steps_total" | "helios_draft_steps" => {
+            "superalloy_draft_steps_total" => {
                 m.draft_steps = m.draft_steps.max(val_u);
             }
             "superalloy_prefix_cache_reused_tokens"
-            | "superalloy_prefix_cache_reused_tokens_total"
-            | "helios_reused_tokens"
-            | "helios_prefix_cache_reused_tokens" => {
+            | "superalloy_prefix_cache_reused_tokens_total" => {
                 m.reused_tokens = m.reused_tokens.max(val_u);
             }
-            "superalloy_prefix_hits_total" | "helios_prefix_hits_total" => {
+            "superalloy_prefix_hits_total" => {
                 m.prefix_hits = val_u;
             }
-            "superalloy_prefix_misses_total" | "helios_prefix_misses_total" => {
+            "superalloy_prefix_misses_total" => {
                 m.prefix_misses = val_u;
             }
-            "superalloy_temper_restores_total" | "helios_host_hits" => {
+            "superalloy_temper_restores_total" => {
                 m.temper_restores = val_u;
                 m.host_hits = val_u;
             }
             "superalloy_temper_spills_total" => {
                 m.temper_spills = val_u;
             }
-            "superalloy_active_requests"
-            | "superalloy_requests_active"
-            | "helios_active_requests"
-            | "helios_active" => {
+            "superalloy_active_requests" | "superalloy_requests_active" => {
                 m.active = val_u;
             }
-            "superalloy_requests_queued" | "helios_pending_requests" | "helios_pending" => {
+            "superalloy_requests_queued" => {
                 m.pending = val_u;
             }
-            "superalloy_requests_completed_total" | "helios_completed" => {
+            "superalloy_requests_completed_total" => {
                 m.completed = val_u;
             }
-            "superalloy_requests_failed_total" | "helios_failed" => {
+            "superalloy_requests_failed_total" => {
                 m.failed = val_u;
             }
-            "superalloy_kv_used_bytes" | "helios_kv_used_bytes" => {
+            "superalloy_kv_used_bytes" => {
                 m.kv_used_bytes = val_u;
             }
             "superalloy_residency_allocated_bytes" => {
                 m.residency_allocated_bytes = val_u;
             }
-            "superalloy_kv_pages_used" | "helios_kv_pages_used" => {
+            "superalloy_kv_pages_used" => {
                 m.kv_pages_used = val_u;
             }
-            "superalloy_kv_pages_total" | "helios_total_pages" => {
+            "superalloy_kv_pages_total" => {
                 m.total_pages = val_u;
             }
-            "superalloy_kv_pages_free" | "helios_free_pages" => {
+            "superalloy_kv_pages_free" => {
                 m.free_pages = val_u;
                 saw_free_pages = true;
             }
-            "superalloy_kv_pages_cached" | "helios_cached_pages" => {
+            "superalloy_kv_pages_cached" => {
                 m.cached_pages = val_u;
             }
-            "superalloy_kv_page_tokens" | "helios_page_tokens" => {
+            "superalloy_kv_page_tokens" => {
                 m.page_tokens = val_u;
             }
-            "superalloy_constrained_max_inflight" | "helios_constrained_max_inflight" => {
+            "superalloy_constrained_max_inflight" => {
                 m.constrained_max_inflight = val_u;
             }
             "superalloy_executor_poisoned" => {
                 m.executor_poisoned = val_u > 0;
             }
-            "superalloy_decode_weight_bytes" | "helios_decode_weight_bytes" => {
+            "superalloy_decode_weight_bytes" => {
                 m.decode_weight_bytes = val_u;
             }
             "superalloy_scheduler_executions_total" => {
@@ -1390,7 +1366,7 @@ mod tests {
     use crate::models::ForgeMetricsDelta;
 
     #[test]
-    fn parses_superalloy_and_helios_prometheus_metrics_and_computes_alpha() {
+    fn parses_superalloy_prometheus_metrics_and_computes_alpha() {
         let prom_before = "\
 # HELP superalloy_prefill_tokens_total Total prefill tokens
 # TYPE superalloy_prefill_tokens_total counter
@@ -1437,20 +1413,20 @@ superalloy_kv_pages_total 64
         assert!((d.speculative_alpha.unwrap() - 2.5).abs() < 1e-6);
         assert!((d.verify_steps_per_sec.unwrap() - 50.0).abs() < 1e-6);
 
-        // Also test fallback helios_* metric names and labeled scheduler metrics
-        let legacy = "\
-helios_prefill_tokens_total 2048
-helios_decode_tokens_total 512
-helios_speculative_accepted_tokens 400
-helios_speculative_steps 100
-helios_prefix_cache_reused_tokens 64
-helios_active_requests 1
-helios_kv_used_bytes 4096
-helios_constrained_max_inflight 1
+        // Also verify superalloy_* aliases and labeled scheduler metrics
+        let labeled = "\
+superalloy_tokens_prompt_total 2048
+superalloy_tokens_generated_total 512
+superalloy_speculative_accepted_tokens_total 400
+superalloy_speculative_steps_total 100
+superalloy_prefix_cache_reused_tokens_total 64
+superalloy_requests_active 1
+superalloy_kv_used_bytes 4096
+superalloy_constrained_max_inflight 1
 superalloy_scheduler_executions_total{reason=\"ordinary\"} 42
 superalloy_scheduler_executions_total{reason=\"discovery\"} 3
 ";
-        let m = parse_prometheus_metrics(legacy);
+        let m = parse_prometheus_metrics(labeled);
         assert_eq!(m.prefill_tokens, 2048);
         assert_eq!(m.generated_tokens, 512);
         assert_eq!(m.speculative_accepted_tokens, 400);

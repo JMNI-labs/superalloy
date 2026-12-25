@@ -72,7 +72,7 @@ Dependencies flow strictly one way:
 ## Documentation and playbooks
 
 - [QUICKSTART.md](QUICKSTART.md) — end-to-end setup: clone, build, `doctor`, trust store, download an ingot, run, and install `superalloy-ctl`.
-- [PLAN.md](PLAN.md) — architecture, Hyperflare parity contract, quantization hierarchy, and milestones.
+- [PLAN.md](PLAN.md) — architecture, invariants, quantization hierarchy, and milestones.
 - [AGENTS.md](AGENTS.md) — contributor and coding-agent rules, invariants, build commands, and PR format.
 - [CONTRIBUTING.md](CONTRIBUTING.md) — pull request workflow, DCO/licensing, and verification checks.
 - [control/README.md](control/README.md) — single-host serving and model switching with `superalloy-ctl`.

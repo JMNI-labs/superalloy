@@ -28,7 +28,7 @@ clink compare baseline.json mtp.json dflash2.json
 
 ## Architecture & Taxonomy
 
-- **`forge`** — Serving runtime (`GET /metrics` Prometheus exposition 0.0.4, accepting `superalloy_*` and fallback `helios_*` metrics).
+- **`forge`** — Serving runtime (`GET /metrics` Prometheus exposition 0.0.4, `superalloy_*` metrics).
 - **`temper`** — Unified-memory-native + NVMe prefix cache (verified cold prefill via `Δreused_tokens == 0`, warm prefix speedup & branching).
 - **`lattice`** — Multi-Mac cluster control plane (`~/.config/superalloy/lattice.toml` or `--lattice-config`).
 - **Native Apple Silicon Telemetry** — Live `sysctl`, `ioreg -r -d 1 -w 0 -c IOAccelerator`, `vm_stat`, `pmset -g therm`, and optional `superalloy doctor --json` probing (locally and over remote SSH macOS).

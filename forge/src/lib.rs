@@ -1,4 +1,4 @@
-//! `superalloy-forge`: Zero-Python Metal 4 serving runtime (1:1 mirror of Hyperflare's `helios`).
+//! `superalloy-forge`: Zero-Python Metal 4 serving runtime.
 //!
 //! Strictly ZERO Python, ZERO `MTL4Compiler`, ZERO shader source strings in serving paths,
 //! ZERO environment-variable behavior toggles, and ZERO model/recipe policy branches.
