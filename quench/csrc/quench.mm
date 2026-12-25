@@ -1549,6 +1549,7 @@ extern "C" QuenchStatus quench_submit_program(
             const size_t op_end = (op_begin + chunk_size < n_ops) ? (op_begin + chunk_size) : n_ops;
             uint32_t current_pso_idx = UINT32_MAX;
             uint32_t current_tg_mem = 0;
+            bool saw_blit_since_barrier = false;
 
             for (size_t op_i = op_begin; op_i < op_end; ++op_i) {
                 const QuenchOpDesc& op = ops[op_i];
@@ -1562,11 +1563,19 @@ extern "C" QuenchStatus quench_submit_program(
                     [enc barrierAfterQueueStages:all_compute_stages
                                     beforeStages:all_compute_stages
                                visibilityOptions:vis];
+                    saw_blit_since_barrier = false;
                 } else if (op.barrier_before != QUENCH_BARRIER_NONE) {
                     const MTL4VisibilityOptions vis = map_barrier_visibility(op.barrier_before);
-                    [enc barrierAfterEncoderStages:all_compute_stages
-                               beforeEncoderStages:all_compute_stages
+                    const MTLStages after_stages = saw_blit_since_barrier
+                        ? all_compute_stages
+                        : MTLStageDispatch;
+                    const MTLStages before_stages = (op.op_type == QUENCH_OP_BUFFER_COPY || op.op_type == QUENCH_OP_BUFFER_FILL)
+                        ? MTLStageBlit
+                        : MTLStageDispatch;
+                    [enc barrierAfterEncoderStages:after_stages
+                               beforeEncoderStages:before_stages
                                  visibilityOptions:vis];
+                    saw_blit_since_barrier = false;
                 }
 
                 const size_t bind_start = static_cast<size_t>(op.arg_offset);
@@ -1640,6 +1649,7 @@ extern "C" QuenchStatus quench_submit_program(
                                toBuffer:dst_buf->buffer
                       destinationOffset:static_cast<NSUInteger>(op.grid[2])
                                    size:static_cast<NSUInteger>(op.grid[0])];
+                    saw_blit_since_barrier = true;
                 } else if (op.op_type == QUENCH_OP_BUFFER_FILL) {
                     const QuenchBuffer* dst_buf = nullptr;
                     for (size_t b = bind_start; b < bind_end; ++b) {
@@ -1657,6 +1667,7 @@ extern "C" QuenchStatus quench_submit_program(
                     [enc fillBuffer:dst_buf->buffer
                               range:NSMakeRange(op.grid[1], op.grid[0])
                               value:static_cast<uint8_t>(op.grid[2] & 0xFFu)];
+                    saw_blit_since_barrier = true;
                 } else {
                     [enc endEncoding];
                     [cb endCommandBuffer];
