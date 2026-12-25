@@ -1323,6 +1323,11 @@ pub fn select_plan(
         } else {
             None
         };
+        let blocks_undersized = |served: usize, emp_toks: f64, est_ms: f64| -> bool {
+            full_decode_gate.is_some_and(|(full_lanes, decode_tps)| {
+                served < full_lanes && (emp_toks / est_ms) <= decode_tps
+            })
+        };
 
         let mut best_probe: Option<(ScheduledPlan, AcceptanceProbeScore)> = None;
 
@@ -1375,10 +1380,8 @@ pub fn select_plan(
             if !offers_deeper {
                 continue;
             }
-            if let Some((full_lanes, decode_tps)) = full_decode_gate {
-                if cand.plan.lanes.len() < full_lanes && (emp_total_toks / est_ms) <= decode_tps {
-                    continue;
-                }
+            if blocks_undersized(cand.plan.lanes.len(), emp_total_toks, est_ms) {
+                continue;
             }
             let opt_rate =
                 useful_value_rate(optimistic_val, 0.0, est_ms, total_active_age_coeff);
@@ -1553,10 +1556,8 @@ pub fn select_plan(
                     if !offers_deeper {
                         continue;
                     }
-                    if let Some((full_lanes, decode_tps)) = full_decode_gate {
-                        if served < full_lanes && (emp_total_toks / est_ms) <= decode_tps {
-                            continue;
-                        }
+                    if blocks_undersized(served, emp_total_toks, est_ms) {
+                        continue;
                     }
                     let opt_rate =
                         useful_value_rate(optimistic_val, 0.0, est_ms, total_active_age_coeff);
@@ -2903,7 +2904,7 @@ mod tests {
         //    have strong acceptance (alpha=3.20, 4*3.20/30.1 = 0.425 > 8/20.7 = 0.386),
         //    and all 8 have steady decode_b8 service history so decode_b8 wins Ordinary on
         //    delivery fairness (8*P_del vs 4*P_del), triggering 5b wakeup probe!
-        let mut c8_mixed: Vec<RunnableRequestView> = (0..8)
+        let c8_mixed: Vec<RunnableRequestView> = (0..8)
             .map(|i| {
                 let alpha = if i < 4 { 1.05 } else { 3.20 };
                 let mut prof = profile_with_expected_alpha(alpha);
@@ -2952,9 +2953,6 @@ mod tests {
             vec![5, 6, 7, 8],
             "wakeup probe must select highest-acceptance slots [5,6,7,8], not arbitrary BTreeMap order [1,2,3,4]"
         );
-
-        // Prevent unused_mut warning while keeping the fixture explicit.
-        c8_mixed.clear();
     }
 
     #[test]

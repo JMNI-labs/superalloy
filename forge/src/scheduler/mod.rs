@@ -32,7 +32,7 @@ use crate::scheduler::policy::{
     select_plan, CatalogProgram, PlannedPhase, PolicyConfig, RunnableRequestView, ScheduledPlan,
     SelectionReason,
 };
-use crate::scheduler::refresh::RefreshLedgers;
+use crate::scheduler::refresh::{ACCEPTANCE_PROBE_MIN_CHARGE_NS, RefreshLedgers};
 use crate::scheduler::service::RequestServiceState;
 use crate::scheduler::speculation::{AcceptanceProfile, PopulationPrior};
 
@@ -1666,7 +1666,8 @@ impl UsefulWorkScheduler {
         }
 
         // 2a. Update exploration ledgers (using measured counterfactual decode excess for
-        //     AcceptanceLearning probes so profitable probes incur zero debt).
+        //     AcceptanceLearning probes, floored at `ACCEPTANCE_PROBE_MIN_CHARGE_NS` capped by
+        //     `spec_ns` so profitable probes stay gently rate-limited while re-arming in ~3-4 steps).
         match committed.plan.reason {
             SelectionReason::Ordinary => {
                 self.ledgers.record_ordinary(credited_ns, raw_gpu_ns.max(1));
@@ -1685,15 +1686,17 @@ impl UsefulWorkScheduler {
                     Some((dec_lanes, dec_ns)) if dec_lanes > 0 && dec_ns > 0 => {
                         let spec_ns = raw_gpu_ns as u128;
                         let emitted = probe_emitted_tokens as u128;
-                        if emitted.saturating_mul(dec_ns as u128)
+                        let excess_ns = if emitted.saturating_mul(dec_ns as u128)
                             >= (dec_lanes as u128).saturating_mul(spec_ns)
                         {
-                            0
+                            0u64
                         } else {
                             let equiv_decode_ns =
                                 (dec_ns as u128).saturating_mul(emitted) / (dec_lanes as u128);
                             spec_ns.saturating_sub(equiv_decode_ns) as u64
-                        }
+                        };
+                        let floor_ns = ACCEPTANCE_PROBE_MIN_CHARGE_NS.min(raw_gpu_ns.max(1));
+                        excess_ns.max(floor_ns)
                     }
                     _ => raw_gpu_ns.max(1),
                 };
@@ -3205,7 +3208,7 @@ mod tests {
     }
 
     #[test]
-    fn acceptance_probe_charges_zero_when_profitable_and_net_excess_when_unprofitable_and_clears_on_idle(
+    fn acceptance_probe_charges_floor_when_profitable_and_net_excess_when_unprofitable_and_clears_on_idle(
     ) {
         let graphs = vec![
             GraphContract {
@@ -3332,7 +3335,9 @@ mod tests {
         let p_prof = probe_plan.expect("wakeup probe must fire after decode fallback");
         let credit_before_profitable = sched.ledgers.acceptance.credit_ns();
 
-        // 1. Profitable probe: emits 3 tokens in 15.4 ms (3/15.4 = 0.195 > 1/8.5 = 0.118) -> ZERO debt!
+        // 1. Profitable probe: emits 3 tokens in 15.4 ms (3/15.4 = 0.195 > 1/8.5 = 0.118) ->
+        //    charges only the 1 ms floor (capped by spec_ns) so probes stay gently rate-limited
+        //    while re-arming in ~3-4 ordinary steps (~30 ms, zero lockout!).
         sched.commit(&p_prof, fence).unwrap();
         let mut rec_good = dummy_rec(0, p_prof.lanes[0].generation, fence, 20);
         rec_good.tokens = vec![20, 21, 22];
@@ -3345,10 +3350,43 @@ mod tests {
         for b in &bursts {
             sched.published_output(b.handle, fence, now_ns);
         }
+        let charged_prof = credit_before_profitable - sched.ledgers.acceptance.credit_ns();
         assert!(
-            (sched.ledgers.acceptance.credit_ns() - credit_before_profitable).abs() < 1e-6,
-            "profitable probe must incur ZERO debt (before={credit_before_profitable}, after={})",
-            sched.ledgers.acceptance.credit_ns()
+            (charged_prof - (ACCEPTANCE_PROBE_MIN_CHARGE_NS as f64)).abs() < 1e-6,
+            "profitable probe must charge 1 ms floor (got {:.3} ms)",
+            charged_prof / 1_000_000.0
+        );
+        assert!(
+            !sched.ledgers.can_probe_acceptance(),
+            "profitable probe must drop slightly below cap so probing stays gently rate-limited"
+        );
+        // Fast re-arming check: ~3-4 ordinary steps (~30 ms) fully re-arm the ledger (zero lockout).
+        let mut rearm_steps = 0usize;
+        while !sched.ledgers.can_probe_acceptance() {
+            fence += 1;
+            let p = sched.plan().unwrap();
+            assert_eq!(p.reason, SelectionReason::Ordinary);
+            let step_timing = if p.kind == ProgramKind::Speculative {
+                spec_timing
+            } else {
+                dec_timing
+            };
+            now_ns += step_timing.gpu_duration_ns;
+            sched.commit(&p, fence).unwrap();
+            let rec = dummy_rec(0, p.lanes[0].generation, fence, 25);
+            let bursts = sched.complete(fence, &[rec], step_timing, now_ns).unwrap();
+            for b in &bursts {
+                sched.published_output(b.handle, fence, now_ns);
+            }
+            rearm_steps += 1;
+            assert!(
+                rearm_steps <= 4,
+                "profitable probe floor must re-arm within 4 ordinary steps (zero lockout)"
+            );
+        }
+        assert!(
+            (3..=4).contains(&rearm_steps),
+            "expected 3-4 ordinary steps (~30 ms) to re-arm after 1 ms floor, got {rearm_steps}"
         );
         assert!(sched.ledgers.can_probe_acceptance());
 

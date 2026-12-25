@@ -4,15 +4,19 @@
 //!   capped at `5 ms`. Full credit (`>= 5 ms`) permits one stale alternative to displace the
 //!   ordinary measured winner. Idle clears positive credit and preserves debt.
 //! - Acceptance-learning ledger: ordinary completions earn `0.03 / 0.97` of raw execution time,
-//!   capped at `10 ms`. Completed probes pay only their net excess GPU cost over counterfactual
-//!   ordinary decode (`0` when the probe matched or beat ordinary decode throughput), and idle
-//!   resets both positive credit and negative debt so Request A never penalizes Request B.
+//!   capped at `10 ms`. Completed probes pay their net excess GPU cost over counterfactual
+//!   ordinary decode, floored at `ACCEPTANCE_PROBE_MIN_CHARGE_NS` (`1 ms`, capped by `spec_ns`)
+//!   so even profitable probes remain gently rate-limited while re-arming in ~3-4 decode steps.
+//!   Idle resets both positive credit and negative debt so Request A never penalizes Request B.
 //!   Timing refresh takes precedence; only one probe episode can be active.
 
 /// Credit cap in nanoseconds for timing refresh (`5 ms`).
 pub const EXPLORATION_CREDIT_CAP_NS: f64 = 5_000_000.0;
 /// Credit cap in nanoseconds for acceptance learning (`10 ms`).
 pub const ACCEPTANCE_LEARNING_CREDIT_CAP_NS: f64 = 10_000_000.0;
+/// Minimum charge in nanoseconds for a completed acceptance probe (`1 ms`, capped by `spec_ns`).
+/// Prevents profitable probes from staying pinned at `cap_ns` while still re-arming in ~3-4 steps.
+pub const ACCEPTANCE_PROBE_MIN_CHARGE_NS: u64 = 1_000_000;
 /// Timing-refresh earning ratio: `0.002 / 0.998`.
 pub const TIMING_REFRESH_RATIO: f64 = 0.002 / 0.998;
 /// Acceptance-learning earning ratio: `0.03 / 0.97` (~3% budget).
@@ -201,11 +205,24 @@ mod tests {
         ledgers.record_ordinary(400_000_000, 400_000_000);
         assert!(ledgers.can_probe_acceptance());
 
-        // Profitable probe charges 0 -> credit stays full (immediately ready!).
+        // Profitable probe charges the 1 ms floor -> gently rate-limited (below cap),
+        // then re-arms in 4 ordinary 8.5 ms decode steps (~34 ms, zero lockout!).
         ledgers.acceptance.start_episode();
-        ledgers.acceptance.finish_episode(0);
-        assert!(ledgers.can_probe_acceptance());
-        assert!((ledgers.acceptance.credit_ns() - ACCEPTANCE_LEARNING_CREDIT_CAP_NS).abs() < 1e-6);
+        ledgers.acceptance.finish_episode(ACCEPTANCE_PROBE_MIN_CHARGE_NS);
+        assert!(!ledgers.can_probe_acceptance());
+        assert!(
+            (ledgers.acceptance.credit_ns()
+                - (ACCEPTANCE_LEARNING_CREDIT_CAP_NS - ACCEPTANCE_PROBE_MIN_CHARGE_NS as f64))
+                .abs()
+                < 1e-6
+        );
+        let mut floor_steps = 0usize;
+        while !ledgers.can_probe_acceptance() {
+            ledgers.record_ordinary(8_500_000, 8_500_000);
+            floor_steps += 1;
+            assert!(floor_steps < 10, "profitable probe floor must re-arm quickly");
+        }
+        assert_eq!(floor_steps, 4);
 
         // Unprofitable probe charges only net excess over counterfactual decode:
         // spec_b1 (15.4 ms) - decode_b1 (8.5 ms) = 6.9 ms -> credit = +3.1 ms (never negative!).
