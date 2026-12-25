@@ -234,34 +234,51 @@ where
     deserializer.deserialize_any(PublicKeyVisitor)
 }
 
-/// Minimal RFC 4648 base64 decoder accepting standard (`+`/`/`) and URL-safe (`-`/`_`)
-/// alphabets, with or without trailing `=` padding.
+/// Minimal RFC 4648 base64 decoder accepting standard (`+`/`/`) OR URL-safe (`-`/`_`)
+/// alphabets (never mixed), with valid trailing `=` padding (0–2 bytes) or unpadded.
 fn decode_base64_key(input: &str) -> Result<Vec<u8>, String> {
     if input.is_empty() {
         return Err("empty base64 string".to_string());
     }
     let clean: Vec<u8> = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
-    let mut padded = clean;
-    if padded.len() % 4 == 1 {
-        return Err(format!("invalid base64 length {}", padded.len()));
+    if clean.is_empty() {
+        return Err("empty base64 string".to_string());
     }
-    // Strip trailing '=' only after validating padding count and position.
-    let mut saw_pad = false;
-    let mut vals: Vec<u8> = Vec::with_capacity(padded.len());
-    for b in padded.drain(..) {
+    if clean.len() % 4 == 1 {
+        return Err(format!("invalid base64 length {}", clean.len()));
+    }
+    let mut pad_count: usize = 0;
+    let mut saw_std = false;
+    let mut saw_url = false;
+    let mut vals: Vec<u8> = Vec::with_capacity(clean.len());
+    for b in clean {
         if b == b'=' {
-            saw_pad = true;
+            pad_count += 1;
             continue;
         }
-        if saw_pad {
+        if pad_count > 0 {
             return Err("unexpected character after base64 padding".to_string());
         }
         let v = match b {
             b'A'..=b'Z' => b - b'A',
             b'a'..=b'z' => b - b'a' + 26,
             b'0'..=b'9' => b - b'0' + 52,
-            b'+' | b'-' => 62,
-            b'/' | b'_' => 63,
+            b'+' => {
+                saw_std = true;
+                62
+            }
+            b'/' => {
+                saw_std = true;
+                63
+            }
+            b'-' => {
+                saw_url = true;
+                62
+            }
+            b'_' => {
+                saw_url = true;
+                63
+            }
             other => {
                 return Err(format!(
                     "invalid base64 byte 0x{other:02x}"
@@ -269,6 +286,18 @@ fn decode_base64_key(input: &str) -> Result<Vec<u8>, String> {
             }
         };
         vals.push(v);
+    }
+    if saw_std && saw_url {
+        return Err("mixed standard and URL-safe base64 alphabets".to_string());
+    }
+    if pad_count > 2 {
+        return Err(format!("invalid base64 padding count {pad_count}"));
+    }
+    if pad_count > 0 && (vals.len() + pad_count) % 4 != 0 {
+        return Err(format!(
+            "base64 padding count {pad_count} inconsistent with {} data chars",
+            vals.len()
+        ));
     }
     if vals.len() % 4 == 1 {
         return Err("invalid base64 quantum".to_string());

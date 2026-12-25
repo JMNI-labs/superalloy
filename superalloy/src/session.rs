@@ -274,6 +274,9 @@ impl ServingSession {
             poison_scratch: cfg.poison_scratch,
         };
         let model = NativeModel::load(&authorized, load_cfg)?;
+        if let Some(warn) = &model.fallback_cache_warning {
+            eprintln!("superalloy: warning: {warn}");
+        }
 
         let serving = model.serving_contract();
         let vocab_size = serving

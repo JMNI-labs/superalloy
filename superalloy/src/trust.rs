@@ -135,6 +135,10 @@ fn atomic_write_private_file(path: &Path, data: &[u8]) -> Result<(), SuperalloyE
         drop(f);
         set_private_file_perms(&tmp)?;
         fs::rename(&tmp, path)?;
+        #[cfg(unix)]
+        {
+            fs::File::open(parent_dir)?.sync_all()?;
+        }
         Ok(())
     })();
     if write_res.is_err() {
@@ -366,6 +370,11 @@ pub fn parse_encrypted_signing_key_pem(
     let envelope = base64::engine::general_purpose::STANDARD
         .decode(&b64)
         .map_err(|e| SuperalloyError::SigningKey(format!("invalid encrypted PEM base64: {e}")))?;
+    if envelope.first() == Some(&0x30) {
+        return Err(SuperalloyError::SigningKey(
+            "OpenSSL PBES2 ASN.1 encrypted PKCS#8 keys are not supported directly; generate or re-encode with `superalloy keygen` or `superalloy key-password`".to_string(),
+        ));
+    }
     if envelope.len() < ENC_HEADER_LEN + 48 + 16 {
         return Err(SuperalloyError::SigningKey(format!(
             "encrypted private key envelope too short ({} bytes)",

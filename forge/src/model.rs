@@ -182,6 +182,8 @@ pub struct NativeModel {
     /// captured immediately after load completes (proves 0 B steady-state drift).
     pub post_load_residency_bytes: u64,
     pub post_load_device_allocated_bytes: u64,
+    /// Non-fatal warning recorded if persisting the local `air64` fallback cache failed.
+    pub fallback_cache_warning: Option<String>,
     sleeping: bool,
 }
 
@@ -264,6 +266,7 @@ impl NativeModel {
 
         let mut archive_opt: Option<Archive> = None;
         let mut pipelines: Vec<Pipeline> = Vec::new();
+        let mut fallback_cache_warning: Option<String> = None;
         if let Some(bundle) = &program_bundle {
             if !bundle.pipelines.is_empty() {
                 let archive_path =
@@ -278,7 +281,11 @@ impl NativeModel {
                     )?;
                     pipelines.push(pso);
                 }
-                archive.flush_fallback_cache()?;
+                if let Err(err) = archive.flush_fallback_cache() {
+                    fallback_cache_warning = Some(format!(
+                        "failed to persist air64 fallback cache (continuing with in-memory pipelines): {err}"
+                    ));
+                }
                 archive_opt = Some(archive);
             }
         }
@@ -588,6 +595,7 @@ impl NativeModel {
             fallback_completion_buf,
             post_load_residency_bytes,
             post_load_device_allocated_bytes,
+            fallback_cache_warning,
             sleeping: false,
         })
     }
