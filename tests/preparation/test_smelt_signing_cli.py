@@ -219,22 +219,14 @@ def test_export_signing_rejects_invalid_combinations(tmp_path: Path, capsys: pyt
     assert rc == 2
     assert "not found" in capsys.readouterr().err
 
-    # 4. Encrypted PEM fails closed when `superalloy` binary is missing.
+    # 4. Encrypted PEM fails closed BEFORE export when `superalloy` binary is missing.
     enc_key = tmp_path / "enc.pem"
     enc_key.write_text(
         "-----BEGIN ENCRYPTED PRIVATE KEY-----\nAAAA\n-----END ENCRYPTED PRIVATE KEY-----\n",
         encoding="utf-8",
     )
-    fake_result = SimpleNamespace(
-        output_path=tmp_path / "out",
-        output_format=SimpleNamespace(value="directory"),
-        program_count=1,
-        scratch_peak_bytes=0,
-        contract_sha256="d" * 64,
-        to_dict=lambda: {"ok": True},
-    )
     with (
-        patch.object(smelt_cli.RuntimeCoreExporter, "export", return_value=fake_result),
+        patch.object(smelt_cli.RuntimeCoreExporter, "export") as mock_exp_missing,
         patch("smelt.cli.main.shutil.which", return_value=None),
     ):
         rc = smelt_cli.main(
@@ -252,4 +244,85 @@ def test_export_signing_rejects_invalid_combinations(tmp_path: Path, capsys: pyt
             recipes=(_fake_recipe(),),
         )
     assert rc == 2
+    mock_exp_missing.assert_not_called()
     assert "superalloy" in capsys.readouterr().err
+
+    # 5. Failed deferred `superalloy sign` cleans up newly created unsigned output.
+    new_out = tmp_path / "unsigned_out"
+
+    def _create_out(**kwargs: object) -> SimpleNamespace:
+        new_out.mkdir(parents=True, exist_ok=True)
+        (new_out / "core.safetensors").write_bytes(b"unsigned")
+        return SimpleNamespace(
+            output_path=new_out,
+            output_format=SimpleNamespace(value="directory"),
+            program_count=1,
+            scratch_peak_bytes=0,
+            contract_sha256="e" * 64,
+            to_dict=lambda: {"ok": True},
+        )
+
+    with (
+        patch.object(smelt_cli.RuntimeCoreExporter, "export", side_effect=_create_out),
+        patch("smelt.cli.main.shutil.which", return_value="/usr/local/bin/superalloy"),
+        patch(
+            "smelt.cli.main.subprocess.run",
+            return_value=MagicMock(returncode=1, stderr="wrong passphrase", stdout=""),
+        ),
+    ):
+        rc = smelt_cli.main(
+            [
+                "export",
+                "--recipe",
+                "dummy_recipe",
+                "--output",
+                str(new_out),
+                "--signing-key",
+                str(enc_key),
+                "--passphrase-file",
+                str(pass_file),
+            ],
+            recipes=(_fake_recipe(),),
+        )
+    assert rc == 2
+    assert not new_out.exists()
+    assert "wrong passphrase" in capsys.readouterr().err
+
+    # 6. Malformed hex seed reports invalid seed (not FileNotFoundError).
+    rc = smelt_cli.main(
+        [
+            "export",
+            "--recipe",
+            "dummy_recipe",
+            "--output",
+            str(tmp_path / "out"),
+            "--signing-key",
+            "abcd" * 15,  # 60 hex chars (too short)
+        ],
+        recipes=(_fake_recipe(),),
+    )
+    assert rc == 2
+    err_hex = capsys.readouterr().err
+    assert "32 bytes" in err_hex
+    assert "not found" not in err_hex.lower()
+
+    # 7. Bare 32-byte blob inside BEGIN PRIVATE KEY (non-PKCS#8) is rejected.
+    raw_blob_pem = tmp_path / "raw32.pem"
+    raw_blob_pem.write_text(
+        f"-----BEGIN PRIVATE KEY-----\n{base64.b64encode(bytes([0x55] * 32)).decode('ascii')}\n-----END PRIVATE KEY-----\n",
+        encoding="utf-8",
+    )
+    rc = smelt_cli.main(
+        [
+            "export",
+            "--recipe",
+            "dummy_recipe",
+            "--output",
+            str(tmp_path / "out"),
+            "--signing-key",
+            str(raw_blob_pem),
+        ],
+        recipes=(_fake_recipe(),),
+    )
+    assert rc == 2
+    assert "PKCS#8" in capsys.readouterr().err

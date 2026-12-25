@@ -278,7 +278,11 @@ impl NativeModel {
                     )?;
                     pipelines.push(pso);
                 }
-                archive.flush_fallback_cache()?;
+                if let Err(err) = archive.flush_fallback_cache() {
+                    eprintln!(
+                        "superalloy forge: warning: failed to persist air64 fallback cache (continuing with in-memory pipelines): {err}"
+                    );
+                }
                 archive_opt = Some(archive);
             }
         }

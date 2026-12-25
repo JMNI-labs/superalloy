@@ -185,9 +185,10 @@ def _looks_like_key_path(value: str) -> bool:
         "/" in value
         or "\\" in value
         or value.endswith((".pem", ".key", ".hex"))
-        or len(value) != 64
-        or not all(ch in "0123456789abcdefABCDEF" for ch in value)
     )
+
+
+_PKCS8_ED25519_OID = bytes([0x06, 0x03, 0x2B, 0x65, 0x70])
 
 
 def _extract_ed25519_seed_from_pkcs8_pem(pem_text: str) -> str:
@@ -197,13 +198,15 @@ def _extract_ed25519_seed_from_pkcs8_pem(pem_text: str) -> str:
         if not line.strip().startswith("-----")
     )
     der = base64.b64decode(b64, validate=True)
-    if len(der) >= 48 and der[-34] == 0x04 and der[-33] == 0x20:
-        seed = der[-32:]
-    elif len(der) == 32:
-        seed = der
-    else:
-        raise ValueError("unrecognized Ed25519 PKCS#8 PEM structure")
-    return seed.hex()
+    if (
+        len(der) >= 48
+        and der[0] == 0x30
+        and _PKCS8_ED25519_OID in der[:-34]
+        and der[-34] == 0x04
+        and der[-33] == 0x20
+    ):
+        return der[-32:].hex()
+    raise ValueError("unrecognized Ed25519 PKCS#8 PEM structure")
 
 
 def _resolve_signing_args(
@@ -249,25 +252,36 @@ def _resolve_signing_args(
         raise ValueError(
             "--passphrase-file is only valid with an encrypted PEM --signing-key file"
         )
-    seed_bytes = bytes.fromhex(stripped)
+    try:
+        seed_bytes = bytes.fromhex(stripped)
+    except ValueError as exc:
+        raise ValueError(
+            "invalid --signing-key (expected 64-char hex seed or path to a signing key file)"
+        ) from exc
     if len(seed_bytes) != 32:
         raise ValueError(f"hex signing key must decode to 32 bytes (got {len(seed_bytes)})")
     return seed_bytes.hex(), None
+
+
+def _require_superalloy_cli() -> str:
+    cli_bin = shutil.which("superalloy")
+    if cli_bin is None:
+        raise RuntimeError(
+            "encrypted --signing-key requires the `superalloy` CLI on PATH to re-sign the exported ingot"
+        )
+    return cli_bin
 
 
 def _sign_with_superalloy_cli(
     ingot_path: Path,
     key_path: Path,
     *,
+    cli_bin: str | None = None,
     publisher_id: str | None = None,
     passphrase_file: str | None = None,
 ) -> None:
-    cli_bin = shutil.which("superalloy")
-    if cli_bin is None:
-        raise RuntimeError(
-            "encrypted --signing-key requires the `superalloy` CLI on PATH to re-sign the exported ingot"
-        )
-    cmd = [cli_bin, "sign", str(ingot_path), "--key", str(key_path)]
+    resolved_bin = cli_bin or _require_superalloy_cli()
+    cmd = [resolved_bin, "sign", str(ingot_path), "--key", str(key_path)]
     if passphrase_file is not None:
         cmd.extend(["--passphrase-file", str(passphrase_file)])
     if publisher_id is not None:
@@ -418,10 +432,14 @@ def main(
                 parsed.signing_key,
                 parsed.passphrase_file,
             )
-        except (ValueError, FileNotFoundError) as exc:
+            deferred_cli_bin = (
+                _require_superalloy_cli() if deferred_encrypted_key is not None else None
+            )
+        except (ValueError, FileNotFoundError, RuntimeError) as exc:
             print(f"smelt export: {exc}", file=sys.stderr)
             return 2
 
+        output_existed = Path(parsed.output).exists()
         exporter = RuntimeCoreExporter(
             device=device,
             poison_guard_bytes=parsed.poison_guard_bytes,
@@ -453,10 +471,17 @@ def main(
                 _sign_with_superalloy_cli(
                     result.output_path,
                     deferred_encrypted_key,
+                    cli_bin=deferred_cli_bin,
                     publisher_id=parsed.publisher_id,
                     passphrase_file=parsed.passphrase_file,
                 )
             except RuntimeError as exc:
+                if not output_existed:
+                    out_p = Path(result.output_path)
+                    if out_p.is_dir():
+                        shutil.rmtree(out_p, ignore_errors=True)
+                    elif out_p.exists():
+                        out_p.unlink(missing_ok=True)
                 print(f"smelt export: {exc}", file=sys.stderr)
                 return 2
         if parsed.json:

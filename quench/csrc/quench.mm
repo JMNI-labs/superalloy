@@ -274,6 +274,13 @@ struct QuenchLibrary {
     id<MTLLibrary> library;
 };
 
+struct FallbackCachedSpec {
+    std::string fn_name;
+    std::string archive_label;
+    uint32_t req_threads_x;
+    bool support_icb;
+};
+
 struct QuenchArchive {
     id<MTLDevice> device;
     id<MTLLibrary> library;
@@ -285,6 +292,7 @@ struct QuenchArchive {
     id<MTL4Archive> cache_archive;
     id<MTL4Compiler> fallback_compiler;
     id<MTL4PipelineDataSetSerializer> fallback_serializer;
+    std::vector<FallbackCachedSpec> cache_hit_specs;
     bool fallback_dirty;
     bool used_fallback_cache;
     uint32_t fallback_compiled_count;
@@ -1631,6 +1639,22 @@ extern "C" QuenchStatus quench_archive_load_pipeline(
             pso = [arch->cache_archive newComputePipelineStateWithDescriptor:pdesc error:&cache_pso_err];
             if (pso != nil) {
                 arch->used_fallback_cache = true;
+                FallbackCachedSpec hit_spec{
+                    std::string(fn_name),
+                    archive_label ? std::string(archive_label) : std::string(),
+                    req_threads_x,
+                    support_icb,
+                };
+                if (arch->fallback_compiler != nil) {
+                    // Fallback serializer is already active on this archive; also capture this
+                    // PSO so flushing the updated cache does not drop previously cached entries.
+                    NSError* rec_err = nil;
+                    (void)[arch->fallback_compiler newComputePipelineStateWithDescriptor:pdesc
+                                                                     compilerTaskOptions:nil
+                                                                                   error:&rec_err];
+                } else {
+                    arch->cache_hit_specs.push_back(std::move(hit_spec));
+                }
                 auto* handle = new QuenchPipeline();
                 handle->pipeline = pso;
                 *out = handle;
@@ -1661,6 +1685,31 @@ extern "C" QuenchStatus quench_archive_load_pipeline(
             }
             arch->fallback_serializer = serializer;
             arch->fallback_compiler = compiler;
+
+            // Partial cache hit: preserve any PSOs already served from `cache_archive` inside
+            // the new serializer so atomic rename on flush never wipes earlier cached entries.
+            for (const FallbackCachedSpec& prior : arch->cache_hit_specs) {
+                MTL4LibraryFunctionDescriptor* pf = [[MTL4LibraryFunctionDescriptor alloc] init];
+                pf.library = arch->library;
+                pf.name = [NSString stringWithUTF8String:prior.fn_name.c_str()];
+                MTL4ComputePipelineDescriptor* pp = [[MTL4ComputePipelineDescriptor alloc] init];
+                pp.computeFunctionDescriptor = pf;
+                if (!prior.archive_label.empty()) {
+                    pp.label = [NSString stringWithUTF8String:prior.archive_label.c_str()];
+                }
+                if (prior.req_threads_x > 0) {
+                    pp.requiredThreadsPerThreadgroup = MTLSizeMake(prior.req_threads_x, 1, 1);
+                    pp.threadGroupSizeIsMultipleOfThreadExecutionWidth = ((prior.req_threads_x % 32u) == 0u);
+                }
+                pp.supportIndirectCommandBuffers = prior.support_icb
+                    ? MTL4IndirectCommandBufferSupportStateEnabled
+                    : MTL4IndirectCommandBufferSupportStateDisabled;
+                NSError* prior_err = nil;
+                (void)[arch->fallback_compiler newComputePipelineStateWithDescriptor:pp
+                                                                 compilerTaskOptions:nil
+                                                                               error:&prior_err];
+            }
+            arch->cache_hit_specs.clear();
         }
 
         NSError* comp_err = nil;

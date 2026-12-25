@@ -1692,6 +1692,11 @@ mod tests {
             br#"[{"name": "OutOfRange", "namespace": "ns", "public_key": [256,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]}]"#,
             br#"[{"name": "NegByte", "namespace": "ns", "public_key": [-1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]}]"#,
             br#"[{"name": "BadStr", "namespace": "ns", "public_key": "not-hex-or-valid-32b-b64!"}]"#,
+            // Over-padded and inconsistent-padding base64 keys must be rejected.
+            br#"[{"name": "OverPad", "namespace": "ns", "public_key": "JJ1zyZrJ0MEo4UQC69VJ/nqOsrMrJc2XaOqB7muV8Cc====="}]"#,
+            br#"[{"name": "BadPadCount", "namespace": "ns", "public_key": "JJ1zyZrJ0MEo4UQC69VJ/nqOsrMrJc2XaOqB7muV8Cc=="}]"#,
+            // Mixing standard ('+'/'/') and URL-safe ('-'/'_') alphabets must be rejected.
+            br#"[{"name": "MixedB64", "namespace": "ns", "public_key": "JJ1zyZrJ0MEo4UQC69VJ/nqOsrMrJc2XaOqB7muV8C-="}]"#,
             br#"[{"name": "EmptyNs", "namespace": "", "public_key": "0000000000000000000000000000000000000000000000000000000000000000"}]"#,
             br#"{"publishers": [], "revoked_fingerprints": ["abcd"]}"#,
             br#"{"publishers": [], "revoked_fingerprints": ["zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"]}"#,
