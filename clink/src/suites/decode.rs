@@ -209,11 +209,10 @@ async fn run_decode_cell(
     let step_samples: Arc<Mutex<Vec<(f64, u64)>>> = Arc::new(Mutex::new(Vec::new()));
     let gen_samples: Arc<Mutex<Vec<(f64, u64)>>> = Arc::new(Mutex::new(Vec::new()));
     if let Some(ref b) = before {
-        let steps_0 = b
-            .verify_steps
-            .max(b.speculative_steps)
-            .max(b.scheduler_executions_total);
-        step_samples.lock().unwrap().push((0.0, steps_0));
+        step_samples
+            .lock()
+            .unwrap()
+            .push((0.0, b.effective_steps_counter()));
         gen_samples.lock().unwrap().push((0.0, b.generated_tokens));
     }
     let poll_cancel = CancellationToken::new();
@@ -231,10 +230,7 @@ async fn run_decode_cell(
                     _ = iv.tick() => {
                         if let Ok(m) = c.fetch_metrics().await {
                             let t = wall_start.elapsed().as_secs_f64();
-                            let steps_n = m
-                                .verify_steps
-                                .max(m.speculative_steps)
-                                .max(m.scheduler_executions_total);
+                            let steps_n = m.effective_steps_counter();
                             if let Ok(mut guard) = ss.lock() {
                                 guard.push((t, steps_n));
                             }
@@ -308,11 +304,10 @@ async fn run_decode_cell(
     let _ = poll_handle.await;
     let after = client.fetch_metrics().await.ok();
     if let Some(ref a) = after {
-        let steps_n = a
-            .verify_steps
-            .max(a.speculative_steps)
-            .max(a.scheduler_executions_total);
-        step_samples.lock().unwrap().push((wall_s, steps_n));
+        step_samples
+            .lock()
+            .unwrap()
+            .push((wall_s, a.effective_steps_counter()));
         gen_samples.lock().unwrap().push((wall_s, a.generated_tokens));
     }
 
@@ -323,14 +318,14 @@ async fn run_decode_cell(
     let mut req_peak_1s = Vec::new();
     let mut merged_token_ts_s = Vec::new();
     let mut merged_answer_ts_s = Vec::new();
+    let mut stream_spans: Vec<StreamDecodeSpan> = Vec::new();
+    let mut first_token_times_s: Vec<f64> = Vec::new();
     let mut total_chunks = 0usize;
     let mut total_reasoning_chunks = 0usize;
     let mut total_answer_chunks = 0usize;
     let mut total_completion_tokens = 0u64;
     let mut streams_with_tokens = 0usize;
-    let mut ok_streams_with_tokens = 0usize;
     let mut first_token_s: Option<f64> = None;
-    let mut max_ttft_s: Option<f64> = None;
     let mut last_token_s: Option<f64> = None;
     let mut earliest_finish_s: Option<f64> = None;
     let mut ok_streams_with_answers = 0usize;
@@ -340,6 +335,7 @@ async fn run_decode_cell(
     let mut requests_failed = join_errors.len();
     let mut early_stops = 0usize;
     let mut hygiene_issues = 0usize;
+    let mut any_silently_suppressed = false;
     let mut error_samples: Vec<String> = join_errors.into_iter().take(5).collect();
 
     for obs in &observations {
@@ -371,18 +367,47 @@ async fn run_decode_cell(
         if let Some(pk) = obs.peak_1s_tok_s {
             req_peak_1s.push(pk);
         }
-        if let (Some(&first_inst), Some(&last_inst)) =
-            (obs.token_instants.first(), obs.token_instants.last())
-        {
+
+        let ct = obs.completion_tokens.unwrap_or(obs.token_instants.len() as u64);
+        total_completion_tokens += ct;
+        if obs.ok && (ct as usize) < (target_decode_tokens * 8) / 10 {
+            early_stops += 1;
+        }
+
+        let stream_first = obs
+            .first_token_instant
+            .or_else(|| obs.token_instants.first().copied());
+        let stream_last = match (obs.token_instants.last().copied(), obs.finish_instant) {
+            (Some(lt), Some(fin)) => Some(lt.max(fin)),
+            (Some(lt), None) => Some(lt),
+            (None, Some(fin)) if stream_first.is_some() => Some(fin),
+            _ => None,
+        };
+        let chunk_ts_s: Vec<f64> = obs
+            .token_instants
+            .iter()
+            .map(|&inst| inst.saturating_duration_since(wall_start).as_secs_f64())
+            .collect();
+
+        if let (Some(first_inst), Some(last_inst)) = (stream_first, stream_last) {
             streams_with_tokens += 1;
             let f_s = first_inst.saturating_duration_since(wall_start).as_secs_f64();
             let l_s = last_inst.saturating_duration_since(wall_start).as_secs_f64();
+            first_token_times_s.push(f_s);
             first_token_s = Some(first_token_s.map_or(f_s, |cur| cur.min(f_s)));
             last_token_s = Some(last_token_s.map_or(l_s, |cur| cur.max(l_s)));
             if obs.ok {
-                ok_streams_with_tokens += 1;
-                max_ttft_s = Some(max_ttft_s.map_or(f_s, |cur| cur.max(f_s)));
                 earliest_finish_s = Some(earliest_finish_s.map_or(l_s, |cur| cur.min(l_s)));
+                let span = StreamDecodeSpan {
+                    first_s: f_s,
+                    finish_s: l_s,
+                    completion_tokens: ct,
+                    chunk_ts_s: chunk_ts_s.clone(),
+                };
+                if !span.chunks_cover_stream() {
+                    any_silently_suppressed = true;
+                }
+                stream_spans.push(span);
             }
         }
         if obs.ok
@@ -395,21 +420,13 @@ async fn run_decode_cell(
             max_first_ans_s = Some(max_first_ans_s.map_or(fa_s, |cur| cur.max(fa_s)));
             earliest_ans_finish_s = Some(earliest_ans_finish_s.map_or(la_s, |cur| cur.min(la_s)));
         }
-        for &inst in &obs.token_instants {
-            merged_token_ts_s.push(inst.saturating_duration_since(wall_start).as_secs_f64());
-        }
+        merged_token_ts_s.extend_from_slice(&chunk_ts_s);
         for &inst in &obs.answer_instants {
             merged_answer_ts_s.push(inst.saturating_duration_since(wall_start).as_secs_f64());
         }
         total_chunks += obs.token_instants.len();
         total_reasoning_chunks += obs.reasoning_instants.len();
         total_answer_chunks += obs.answer_instants.len();
-
-        let ct = obs.completion_tokens.unwrap_or(obs.token_instants.len() as u64);
-        total_completion_tokens += ct;
-        if obs.ok && (ct as usize) < (target_decode_tokens * 8) / 10 {
-            early_stops += 1;
-        }
     }
 
     let ttft_stats = stats::summarize(&ttfts);
@@ -418,15 +435,19 @@ async fn run_decode_cell(
     let req_decode_stats = stats::summarize(&req_tok_s);
     let peak_1s_req_stats = stats::summarize(&req_peak_1s);
 
-    let weight = if total_chunks > 0 && total_completion_tokens > 0 {
+    let weight = if !any_silently_suppressed && total_chunks > 0 && total_completion_tokens > 0 {
         (total_completion_tokens as f64 / total_chunks as f64).clamp(0.5, 16.0)
     } else {
         1.0
     };
-    let client_peak_1s = stats::peak_window_rate(&merged_token_ts_s, weight, 1.0);
+    let client_peak_1s = (!any_silently_suppressed)
+        .then(|| stats::peak_window_rate(&merged_token_ts_s, weight, 1.0))
+        .flatten();
     let server_peak_1s_tok = stats::peak_counter_window_rate(&gen_samples.lock().unwrap(), 1.0);
     let peak_1s_agg_tok_s = client_peak_1s.or(server_peak_1s_tok);
-    let peak_3s_agg_tok_s = stats::peak_window_rate(&merged_token_ts_s, weight, 3.0);
+    let peak_3s_agg_tok_s = (!any_silently_suppressed)
+        .then(|| stats::peak_window_rate(&merged_token_ts_s, weight, 3.0))
+        .flatten();
 
     let answer_peak_1s_agg_tok_s = stats::peak_window_rate(&merged_answer_ts_s, weight, 1.0);
     let answer_agg_tok_s = if merged_answer_ts_s.len() >= 2 {
@@ -455,7 +476,11 @@ async fn run_decode_cell(
     let peak_1s_verify_steps_per_sec =
         stats::peak_counter_window_rate(&step_samples.lock().unwrap(), 1.0);
 
-    let median_ttft_s = (ttft_stats.count > 0).then_some(ttft_stats.p50 / 1000.0);
+    let median_first_token_s = if !first_token_times_s.is_empty() {
+        Some(stats::summarize(&first_token_times_s).p50)
+    } else {
+        (ttft_stats.count > 0).then_some(ttft_stats.p50 / 1000.0)
+    };
     let (decode_window_s, sustained_agg_tok_s) = compute_decode_phase_metrics(
         wall_s,
         total_completion_tokens,
@@ -463,17 +488,9 @@ async fn run_decode_cell(
         first_token_s,
         last_token_s,
         earliest_finish_s,
-        median_ttft_s,
+        median_first_token_s,
     );
-    let overlap_result = compute_overlap_rate(
-        &merged_token_ts_s,
-        weight,
-        ok_streams_with_tokens,
-        max_ttft_s,
-        earliest_finish_s,
-        (ok_streams_with_tokens == 1 && total_completion_tokens > 1)
-            .then_some((total_completion_tokens - 1) as f64),
-    );
+    let overlap_result = compute_streams_overlap_rate(&stream_spans);
     let overlap_window_s = overlap_result.map(|(w, _)| w);
     let overlap_agg_tok_s = overlap_result.map(|(_, r)| r);
     let aggregate_tok_s = match opts.agg_mode {
@@ -561,6 +578,87 @@ pub(crate) fn compute_decode_phase_metrics(
     (decode_window_s, decode_tokens as f64 / decode_window_s)
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct StreamDecodeSpan {
+    pub first_s: f64,
+    pub finish_s: f64,
+    pub completion_tokens: u64,
+    pub chunk_ts_s: Vec<f64>,
+}
+
+impl StreamDecodeSpan {
+    /// Returns true if recorded SSE chunk timestamps actually cover the stream's full decode span
+    /// (as opposed to a server that silently stopped emitting SSE events mid-stream while
+    /// continuing to decode internally).
+    pub(crate) fn chunks_cover_stream(&self) -> bool {
+        let decode_chunks = self.chunk_ts_s.len().saturating_sub(1);
+        if decode_chunks == 0 {
+            return false;
+        }
+        let span = (self.finish_s - self.first_s).max(0.0);
+        if span <= 0.005 {
+            return true;
+        }
+        let last_chunk_s = self.chunk_ts_s.last().copied().unwrap_or(self.first_s);
+        let trailing_gap = (self.finish_s - last_chunk_s).max(0.0);
+        trailing_gap <= 0.25_f64.max(0.20 * span)
+    }
+}
+
+/// Computes the exact full-C overlap aggregate tok/s across `[max_i first_s, min_i finish_s]`
+/// using per-stream decode burst weights (handling heterogeneous speculative acceptance lengths
+/// and multi-token bursts accurately, plus linear proration if a server silently suppressed SSE
+/// chunks mid-stream).
+pub(crate) fn compute_streams_overlap_rate(streams: &[StreamDecodeSpan]) -> Option<(f64, f64)> {
+    if streams.is_empty() {
+        return None;
+    }
+    let start_s = streams
+        .iter()
+        .map(|s| s.first_s)
+        .reduce(f64::max)?;
+    let end_s = streams
+        .iter()
+        .map(|s| s.finish_s)
+        .reduce(f64::min)?;
+    let overlap_s = end_s - start_s;
+    if overlap_s < 0.05 {
+        return None;
+    }
+    if streams.len() == 1 {
+        let ct = streams[0].completion_tokens;
+        let decode_toks = if ct > 1 { (ct - 1) as f64 } else { ct as f64 };
+        if decode_toks <= 0.0 {
+            return None;
+        }
+        return Some((overlap_s, decode_toks / overlap_s));
+    }
+
+    let mut total_overlap_tokens = 0.0_f64;
+    for s in streams {
+        let decode_toks = s.completion_tokens.saturating_sub(1) as f64;
+        if decode_toks <= 0.0 {
+            continue;
+        }
+        if s.chunks_cover_stream() {
+            let total_decode_chunks = s.chunk_ts_s.len().saturating_sub(1);
+            let per_burst_weight = decode_toks / total_decode_chunks as f64;
+            let in_win = s.chunk_ts_s[1..]
+                .iter()
+                .filter(|&&t| t > start_s && t <= end_s)
+                .count();
+            total_overlap_tokens += in_win as f64 * per_burst_weight;
+        } else {
+            let stream_span = (s.finish_s - s.first_s).max(1e-6);
+            total_overlap_tokens += decode_toks * (overlap_s / stream_span);
+        }
+    }
+    if total_overlap_tokens <= 0.0 {
+        return None;
+    }
+    Some((overlap_s, total_overlap_tokens / overlap_s))
+}
+
 pub(crate) fn compute_overlap_rate(
     timestamps_s: &[f64],
     weight: f64,
@@ -596,20 +694,230 @@ pub(crate) fn compute_overlap_rate(
 mod tests {
     use super::*;
 
+    fn make_stream(
+        first_s: f64,
+        itl_s: f64,
+        decode_bursts: usize,
+        completion_tokens: u64,
+    ) -> StreamDecodeSpan {
+        let mut ts = Vec::with_capacity(decode_bursts + 1);
+        ts.push(first_s);
+        for i in 1..=decode_bursts {
+            ts.push(first_s + i as f64 * itl_s);
+        }
+        let finish_s = *ts.last().unwrap();
+        StreamDecodeSpan {
+            first_s,
+            finish_s,
+            completion_tokens,
+            chunk_ts_s: ts,
+        }
+    }
+
     #[test]
     fn overlap_window_excludes_ramp_up_and_straggler_tail() {
         let starts = [0.2_f64, 0.4, 0.6, 0.8];
         let counts = [100usize, 100, 100, 200];
         let mut ts = Vec::new();
+        let mut streams = Vec::new();
         for (&s, &n) in starts.iter().zip(counts.iter()) {
             ts.push(s);
             for i in 1..=n {
                 ts.push(s + i as f64 * 0.04);
             }
+            streams.push(make_stream(s, 0.04, n, (n + 1) as u64));
         }
         let (ovl_w, ovl_r) =
             compute_overlap_rate(&ts, 1.0, 4, Some(0.8), Some(4.2), None).unwrap();
         assert!((ovl_w - 3.4).abs() < 1e-6);
         assert!((98.5..=101.5).contains(&ovl_r));
+
+        let (s_ovl_w, s_ovl_r) = compute_streams_overlap_rate(&streams).unwrap();
+        assert!((s_ovl_w - 3.4).abs() < 1e-6);
+        assert!((98.5..=101.5).contains(&s_ovl_r));
+    }
+
+    #[test]
+    fn c1_single_token_agg_matches_per_req_in_overlap_and_sustained() {
+        // 512 tokens at 16ms ITL => 511 / (511 * 0.016) = 62.5 tok/s
+        let stream = make_stream(0.30, 0.016, 511, 512);
+        let req_tok_s = 511.0 / (stream.finish_s - stream.first_s);
+        let (ovl_w, ovl_r) = compute_streams_overlap_rate(&[stream.clone()]).unwrap();
+        let (sus_w, sus_r) = compute_decode_phase_metrics(
+            stream.finish_s,
+            512,
+            1,
+            Some(stream.first_s),
+            Some(stream.finish_s),
+            Some(stream.finish_s),
+            Some(stream.first_s),
+        );
+        assert!((ovl_w - sus_w).abs() < 1e-9);
+        assert!((ovl_r - req_tok_s).abs() < 1e-6);
+        assert!((sus_r - req_tok_s).abs() < 1e-6);
+        assert!((req_tok_s - 62.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn c1_multi_token_speculative_burst_agg_matches_per_req() {
+        // Coding C1 with MTP alpha = 2.52: 1024 tokens across 406 decode bursts at 15.2ms ITL.
+        // True rate = 1023 / (406 * 0.0152) = 165.77 tok/s.
+        let stream = make_stream(0.25, 0.0152, 406, 1024);
+        let req_tok_s = 1023.0 / (stream.finish_s - stream.first_s);
+        let (_, ovl_r) = compute_streams_overlap_rate(&[stream.clone()]).unwrap();
+        let (_, sus_r) = compute_decode_phase_metrics(
+            stream.finish_s,
+            1024,
+            1,
+            Some(stream.first_s),
+            Some(stream.finish_s),
+            Some(stream.finish_s),
+            Some(stream.first_s),
+        );
+        assert!((ovl_r - req_tok_s).abs() < 1e-6);
+        assert!((sus_r - req_tok_s).abs() < 1e-6);
+        assert!((164.0..=167.0).contains(&ovl_r));
+    }
+
+    #[test]
+    fn c1_and_c16_silently_suppressed_streams_never_inflate_agg() {
+        // Reproduces thinking_token_budget=64 where only the first 20 chunks (~0.304s) had visible
+        // timestamps while the stream actually finished at t=6.42s with 1024 completion tokens.
+        let mut first_20_ts = Vec::with_capacity(21);
+        for i in 0..=20 {
+            first_20_ts.push(0.25 + i as f64 * 0.0152);
+        }
+        let c1_suppressed = StreamDecodeSpan {
+            first_s: 0.25,
+            finish_s: 6.4212,
+            completion_tokens: 1024,
+            chunk_ts_s: first_20_ts,
+        };
+        assert!(!c1_suppressed.chunks_cover_stream());
+        let expected_c1 = 1023.0 / (6.4212 - 0.25);
+        let (_, ovl_c1) = compute_streams_overlap_rate(&[c1_suppressed.clone()]).unwrap();
+        let (_, sus_c1) = compute_decode_phase_metrics(
+            6.4212,
+            1024,
+            1,
+            Some(0.25),
+            Some(6.4212),
+            Some(6.4212),
+            Some(0.25),
+        );
+        assert!((ovl_c1 - expected_c1).abs() < 1e-6);
+        assert!((sus_c1 - expected_c1).abs() < 1e-6);
+
+        // C=16 suppressed streams at ~34.7 tok/s per request (512 tokens over 14.726s each).
+        // True aggregate = 16 * 34.7 = 555.2 tok/s (NEVER 4626.5 tok/s!).
+        let mut c16_streams = Vec::with_capacity(16);
+        for i in 0..16 {
+            let f_s = 0.20 + i as f64 * 0.02;
+            let finish_s = f_s + 511.0 / 34.7;
+            let mut ts = Vec::with_capacity(64);
+            for k in 0..64 {
+                ts.push(f_s + k as f64 * 0.028);
+            }
+            c16_streams.push(StreamDecodeSpan {
+                first_s: f_s,
+                finish_s,
+                completion_tokens: 512,
+                chunk_ts_s: ts,
+            });
+        }
+        let (_, ovl_c16) = compute_streams_overlap_rate(&c16_streams).unwrap();
+        let first_s = c16_streams.iter().map(|s| s.first_s).reduce(f64::min).unwrap();
+        let last_s = c16_streams.iter().map(|s| s.finish_s).reduce(f64::max).unwrap();
+        let ef_s = c16_streams.iter().map(|s| s.finish_s).reduce(f64::min).unwrap();
+        let med_s = 0.20 + 7.5 * 0.02;
+        let (_, sus_c16) = compute_decode_phase_metrics(
+            last_s,
+            16 * 512,
+            16,
+            Some(first_s),
+            Some(last_s),
+            Some(ef_s),
+            Some(med_s),
+        );
+        assert!(
+            (550.0..=560.0).contains(&ovl_c16),
+            "expected C16 overlap ~555 tok/s, got {ovl_c16}"
+        );
+        assert!(
+            (540.0..=560.0).contains(&sus_c16),
+            "expected C16 sustained ~550 tok/s, got {sus_c16}"
+        );
+    }
+
+    #[test]
+    fn c4_heterogeneous_speculative_bursts_compute_exact_overlap_and_sustained() {
+        // Stream 0: alpha=3.0 (170 bursts * 18ms = 3.06s, 511 decode tok => 167.0 tok/s)
+        // Streams 1..4: alpha=2.0 (255 bursts * 18ms = 4.59s, 511 decode tok => 111.3 tok/s)
+        // True full-C4 overlap rate = 167.0 + 3 * 111.3 = 500.9 tok/s.
+        let streams = vec![
+            make_stream(0.20, 0.018, 170, 512),
+            make_stream(0.22, 0.018, 255, 512),
+            make_stream(0.24, 0.018, 255, 512),
+            make_stream(0.26, 0.018, 255, 512),
+        ];
+        let (ovl_w, ovl_r) = compute_streams_overlap_rate(&streams).unwrap();
+        assert!((ovl_w - 3.0).abs() < 0.01);
+        assert!(
+            (495.0..=507.0).contains(&ovl_r),
+            "expected C4 heterogeneous overlap ~501 tok/s, got {ovl_r}"
+        );
+
+        let first_s = 0.20;
+        let med_s = 0.23;
+        let ef_s = streams[0].finish_s;
+        let last_s = streams[3].finish_s;
+        let (_, sus_r) = compute_decode_phase_metrics(
+            last_s,
+            4 * 512,
+            4,
+            Some(first_s),
+            Some(last_s),
+            Some(ef_s),
+            Some(med_s),
+        );
+        // Sustained includes straggler tail after stream 0 finishes at 3.26s until 4.85s:
+        // 2044 / (4.85 - 0.23) = 442.4 tok/s
+        assert!(
+            (438.0..=447.0).contains(&sus_r),
+            "expected C4 sustained ~442 tok/s, got {sus_r}"
+        );
+    }
+
+    #[test]
+    fn c16_matched_concurrent_streams_equal_16x_per_req() {
+        // 16 matched streams, 512 tokens each, 28ms ITL (35.71 tok/s each => 571.4 tok/s aggregate)
+        let mut streams = Vec::with_capacity(16);
+        for i in 0..16 {
+            streams.push(make_stream(0.15 + i as f64 * 0.01, 0.028, 511, 512));
+        }
+        let per_req = 511.0 / (511.0 * 0.028);
+        let expected_agg = 16.0 * per_req;
+        let (_, ovl_r) = compute_streams_overlap_rate(&streams).unwrap();
+        let first_s = streams[0].first_s;
+        let med_s = 0.15 + 7.5 * 0.01;
+        let ef_s = streams[0].finish_s;
+        let last_s = streams[15].finish_s;
+        let (_, sus_r) = compute_decode_phase_metrics(
+            last_s,
+            16 * 512,
+            16,
+            Some(first_s),
+            Some(last_s),
+            Some(ef_s),
+            Some(med_s),
+        );
+        assert!(
+            (ovl_r - expected_agg).abs() / expected_agg < 0.01,
+            "overlap {ovl_r} should be within 1% of {expected_agg}"
+        );
+        assert!(
+            (sus_r - expected_agg).abs() / expected_agg < 0.02,
+            "sustained {sus_r} should be within 2% of {expected_agg}"
+        );
     }
 }
