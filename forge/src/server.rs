@@ -502,6 +502,15 @@ fn normalize_chat_messages(
     Ok((messages, image_urls))
 }
 
+#[derive(Debug, Default, Deserialize)]
+struct StreamOptions {
+    #[serde(default)]
+    #[allow(dead_code)]
+    include_usage: bool,
+    #[serde(default)]
+    continuous_usage_stats: bool,
+}
+
 #[derive(Debug, Deserialize)]
 struct ChatCompletionsRequest {
     #[serde(default)]
@@ -509,6 +518,8 @@ struct ChatCompletionsRequest {
     messages: Vec<ChatMessageInput>,
     #[serde(default)]
     stream: bool,
+    #[serde(default)]
+    stream_options: Option<StreamOptions>,
     #[serde(default)]
     max_tokens: Option<usize>,
     #[serde(default)]
@@ -1096,6 +1107,12 @@ async fn chat_completions_handler(
         detect_recipient_start_name(engine.info.frontend_contract.as_ref(), &rendered.text)
     };
     let registered_tool_names = extract_registered_tool_names(effective_tools.as_ref());
+    let prompt_token_count = rendered.tokens.len();
+    let continuous_usage_stats = req
+        .stream_options
+        .as_ref()
+        .map(|s| s.continuous_usage_stats)
+        .unwrap_or(false);
     let infer = InferenceRequest {
         prompt_tokens: rendered.tokens,
         message_cuts: rendered.message_cuts,
@@ -1133,6 +1150,8 @@ async fn chat_completions_handler(
             model_name,
             return_ids,
             return_ts,
+            continuous_usage_stats,
+            prompt_token_count,
             req_id,
             rx,
             cancel_engine,
@@ -1247,6 +1266,8 @@ fn build_chat_sse_stream(
     model_name: String,
     return_ids: bool,
     return_ts: bool,
+    continuous_usage_stats: bool,
+    prompt_tokens: usize,
     req_id: u64,
     rx: tokio::sync::mpsc::UnboundedReceiver<StreamEvent>,
     cancel_engine: EngineHandle,
@@ -1254,8 +1275,15 @@ fn build_chat_sse_stream(
     let guard = CancelGuard::new(req_id, cancel_engine);
 
     futures_util::stream::unfold(
-        (rx, false, false, 0u8, guard),
-        move |(mut rx, mut role_sent, mut had_tool_calls, mut done_stage, mut guard)| {
+        (rx, false, false, 0usize, 0u8, guard),
+        move |(
+            mut rx,
+            mut role_sent,
+            mut had_tool_calls,
+            mut cum_completion_tokens,
+            mut done_stage,
+            mut guard,
+        )| {
             let id = id.clone();
             let model_name = model_name.clone();
             async move {
@@ -1266,7 +1294,14 @@ fn build_chat_sse_stream(
                     done_stage = 2;
                     return Some((
                         Ok(Event::default().data("[DONE]")),
-                        (rx, role_sent, had_tool_calls, done_stage, guard),
+                        (
+                            rx,
+                            role_sent,
+                            had_tool_calls,
+                            cum_completion_tokens,
+                            done_stage,
+                            guard,
+                        ),
                     ));
                 }
                 match rx.recv().await {
@@ -1277,6 +1312,7 @@ fn build_chat_sse_stream(
                         token_ids,
                         token_timestamps_ms,
                     }) => {
+                        cum_completion_tokens += token_ids.len();
                         // Delayed role delta: attach `"role": "assistant"` only on the FIRST
                         // resolved visible token chunk!
                         let mut delta = serde_json::Map::new();
@@ -1308,15 +1344,32 @@ fn build_chat_sse_stream(
                         if return_ts {
                             choice["token_timestamps"] = json!(token_timestamps_ms);
                         }
-                        let chunk = json!({
+                        let mut chunk = json!({
                             "id": id,
                             "object": "chat.completion.chunk",
                             "created": created,
                             "model": model_name,
                             "choices": [choice],
                         });
+                        if continuous_usage_stats {
+                            chunk["usage"] = json!({
+                                "prompt_tokens": prompt_tokens,
+                                "completion_tokens": cum_completion_tokens,
+                                "total_tokens": prompt_tokens + cum_completion_tokens,
+                            });
+                        }
                         let ev = Event::default().data(chunk.to_string());
-                        Some((Ok(ev), (rx, role_sent, had_tool_calls, done_stage, guard)))
+                        Some((
+                            Ok(ev),
+                            (
+                                rx,
+                                role_sent,
+                                had_tool_calls,
+                                cum_completion_tokens,
+                                done_stage,
+                                guard,
+                            ),
+                        ))
                     }
                     Some(StreamEvent::Done {
                         finish_reason,
@@ -1347,7 +1400,14 @@ fn build_chat_sse_stream(
                         });
                         Some((
                             Ok(Event::default().data(chunk.to_string())),
-                            (rx, role_sent, had_tool_calls, done_stage, guard),
+                            (
+                                rx,
+                                role_sent,
+                                had_tool_calls,
+                                cum_completion_tokens,
+                                done_stage,
+                                guard,
+                            ),
                         ))
                     }
                     Some(StreamEvent::Error { message, poisoned }) => {
@@ -1361,7 +1421,17 @@ fn build_chat_sse_stream(
                             }
                         });
                         let ev = Event::default().event("error").data(payload.to_string());
-                        Some((Ok(ev), (rx, role_sent, had_tool_calls, done_stage, guard)))
+                        Some((
+                            Ok(ev),
+                            (
+                                rx,
+                                role_sent,
+                                had_tool_calls,
+                                cum_completion_tokens,
+                                done_stage,
+                                guard,
+                            ),
+                        ))
                     }
                     None => None,
                 }
