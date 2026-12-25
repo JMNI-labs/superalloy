@@ -291,8 +291,33 @@ pub fn select_plan(
 
     let speculation_enabled = policy.mtp_draft_tokens != Some(0)
         && catalog.iter().any(|c| c.kind == ProgramKind::Speculative);
+    let max_spec_batch_cap = catalog
+        .iter()
+        .filter(|c| c.kind == ProgramKind::Speculative)
+        .map(|c| (c.contract.batch_capacity as usize).max(1))
+        .max()
+        .unwrap_or(0);
+    let exact_forced_draft = if !policy.mtp_adaptive_verification {
+        policy.mtp_draft_tokens.filter(|&cap| {
+            cap > 0
+                && catalog.iter().any(|c| {
+                    if c.kind != ProgramKind::Speculative {
+                        return false;
+                    }
+                    let cd = c
+                        .contract
+                        .draft_tokens
+                        .unwrap_or_else(|| c.contract.verify_tokens.unwrap_or(1).saturating_sub(1))
+                        as usize;
+                    cd == cap
+                })
+        })
+    } else {
+        None
+    };
     let force_speculative_decode = speculation_enabled
         && !policy.mtp_adaptive_verification
+        && decoders.len() <= max_spec_batch_cap
         && decoders
             .iter()
             .any(|r| !r.constrained && !r.has_host_stops && r.remaining_output_budget > 1);
@@ -767,6 +792,11 @@ pub fn select_plan(
                             .unwrap_or(1)
                             .saturating_sub(1)
                     }) as usize;
+                if let Some(exact_d) = exact_forced_draft {
+                    if contract_d != exact_d {
+                        continue;
+                    }
+                }
                 let d = match policy.mtp_draft_tokens {
                     Some(cap) => contract_d.min(cap),
                     None => contract_d,
@@ -821,10 +851,11 @@ pub fn select_plan(
                             output_token_price: r.service.output_token_price(
                                 policy.output_token_value,
                                 policy.token_fairness,
-                            ) + r.service.delivery_price(policy.delivery_fairness),
-                            delivery_and_age_value: policy.decode_age_price
-                                * sigma_decode
-                                * (age_ms + est_ms),
+                            ),
+                            delivery_and_age_value: r
+                                .service
+                                .delivery_price(policy.delivery_fairness)
+                                + policy.decode_age_price * sigma_decode * (age_ms + est_ms),
                             profile: r.acceptance.clone(),
                         }
                     })
@@ -1173,9 +1204,9 @@ pub fn select_plan(
                 let age_ms =
                     (now_ns.saturating_sub(r.service.last_published_ns) as f64) / 1_000_000.0;
                 optimistic_val += opt_toks
-                    * (r.service
+                    * r.service
                         .output_token_price(policy.output_token_value, policy.token_fairness)
-                        + r.service.delivery_price(policy.delivery_fairness))
+                    + r.service.delivery_price(policy.delivery_fairness)
                     + policy.decode_age_price * sigma_decode * (age_ms + est_ms);
             }
 
@@ -1291,10 +1322,11 @@ pub fn select_plan(
                         let age_ms = (now_ns.saturating_sub(r.service.last_published_ns) as f64)
                             / 1_000_000.0;
                         optimistic_val += opt_toks
-                            * (r.service.output_token_price(
+                            * r.service.output_token_price(
                                 policy.output_token_value,
                                 policy.token_fairness,
-                            ) + r.service.delivery_price(policy.delivery_fairness))
+                            )
+                            + r.service.delivery_price(policy.delivery_fairness)
                             + policy.decode_age_price * sigma_decode * (age_ms + est_ms);
                         lanes.push(PlannedLane {
                             request_id: r.request_id,
@@ -1430,7 +1462,6 @@ fn prune_dominated_candidates(candidates: &mut Vec<Candidate>) {
             let b = &candidates[j].plan;
             if a.kind != b.kind
                 || a.prefill_row != b.prefill_row
-                || a.cost_key.draft_tokens != b.cost_key.draft_tokens
                 || a.lanes != b.lanes
             {
                 continue;
@@ -1440,11 +1471,13 @@ fn prune_dominated_candidates(candidates: &mut Vec<Candidate>) {
             let all_ge = ka.batch_capacity >= kb.batch_capacity
                 && ka.token_capacity >= kb.token_capacity
                 && ka.prefill_capacity >= kb.prefill_capacity
-                && ka.packed_token_capacity >= kb.packed_token_capacity;
+                && ka.packed_token_capacity >= kb.packed_token_capacity
+                && ka.draft_tokens >= kb.draft_tokens;
             let any_gt = ka.batch_capacity > kb.batch_capacity
                 || ka.token_capacity > kb.token_capacity
                 || ka.prefill_capacity > kb.prefill_capacity
-                || ka.packed_token_capacity > kb.packed_token_capacity;
+                || ka.packed_token_capacity > kb.packed_token_capacity
+                || ka.draft_tokens > kb.draft_tokens;
             if all_ge && any_gt {
                 keep[i] = false;
                 break;

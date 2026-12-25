@@ -1359,15 +1359,16 @@ fn kv_consumed_before_step(view: &ActiveRequestStageView) -> usize {
     view.consumed_tokens + view.generated_tokens.len().saturating_sub(1)
 }
 
-/// Encode the host-to-GPU staging payload for a single `ValueSource` binding.
+/// Encode the host-to-GPU staging payload for a single `ValueSource` binding using
+/// pre-fetched per-lane stage views (avoids re-cloning prompt/generated tokens 7-8x per step).
 #[allow(clippy::too_many_arguments)]
-fn encode_value_source_bytes(
+fn encode_value_source_bytes_with_views(
     src: ValueSource,
     core_parameter_index: u32,
     avail_bytes: usize,
     lane_cap: usize,
     plan: &ScheduledPlan,
-    scheduler: &UsefulWorkScheduler,
+    lane_views: &[Option<ActiveRequestStageView>],
     streams: &HashMap<u64, ActiveStreamState>,
     tokenizer: &NativeTokenizer,
 ) -> Option<Vec<u8>> {
@@ -1394,9 +1395,7 @@ fn encode_value_source_bytes(
             if max_elems == 0 {
                 return None;
             }
-            // H4: handle both dedicated Prefill programs AND `ProgramKind::Mixed` with `prefill_row >= 0`
-            // so mixed prefill lanes receive their full `take`-token slice!
-            let prefill_lane = if src == ValueSource::PromptToken {
+            let prefill_idx = if src == ValueSource::PromptToken {
                 if matches!(
                     plan.kind,
                     ProgramKind::Prefill
@@ -1404,20 +1403,25 @@ fn encode_value_source_bytes(
                         | ProgramKind::ScoredPrefill
                 ) && plan.lanes.len() == 1
                 {
-                    plan.lanes.first()
+                    Some(0usize)
                 } else if plan.kind == ProgramKind::Mixed && plan.prefill_row >= 0 {
+                    let idx = plan.prefill_row as usize;
                     plan.lanes
-                        .get(plan.prefill_row as usize)
+                        .get(idx)
                         .filter(|l| matches!(l.phase, PlannedPhase::Prefill { .. }))
+                        .map(|_| idx)
                 } else {
                     None
                 }
             } else {
                 None
             };
-            if let Some(lane) = prefill_lane {
-                if let Some(view) = scheduler.active_request_stage_view(lane.request_id) {
-                    let query_len = lane_query_len(lane, &view);
+            if let Some(idx) = prefill_idx {
+                if let (Some(lane), Some(view)) = (
+                    plan.lanes.get(idx),
+                    lane_views.get(idx).and_then(|v| v.as_ref()),
+                ) {
+                    let query_len = lane_query_len(lane, view);
                     if max_elems >= query_len {
                         let mut tokens = vec![0i32; max_elems];
                         let slice = &view.prompt_tokens
@@ -1431,8 +1435,8 @@ fn encode_value_source_bytes(
             }
             let n = lane_cap.min(max_elems);
             let mut tokens = vec![0i32; n];
-            for (i, lane) in plan.lanes.iter().enumerate().take(n) {
-                if let Some(view) = scheduler.active_request_stage_view(lane.request_id) {
+            for i in 0..plan.lanes.len().min(n) {
+                if let Some(view) = lane_views.get(i).and_then(|v| v.as_ref()) {
                     let next_tok = view
                         .generated_tokens
                         .last()
@@ -1449,23 +1453,27 @@ fn encode_value_source_bytes(
             if max_elems == 0 {
                 return None;
             }
-            // H4: handle both dedicated Prefill programs AND `ProgramKind::Mixed` with `prefill_row >= 0`.
-            let prefill_lane = if matches!(
+            let prefill_idx = if matches!(
                 plan.kind,
                 ProgramKind::Prefill | ProgramKind::TerminalPrefill | ProgramKind::ScoredPrefill
             ) && plan.lanes.len() == 1
             {
-                plan.lanes.first()
+                Some(0usize)
             } else if plan.kind == ProgramKind::Mixed && plan.prefill_row >= 0 {
+                let idx = plan.prefill_row as usize;
                 plan.lanes
-                    .get(plan.prefill_row as usize)
+                    .get(idx)
                     .filter(|l| matches!(l.phase, PlannedPhase::Prefill { .. }))
+                    .map(|_| idx)
             } else {
                 None
             };
-            if let Some(lane) = prefill_lane {
-                if let Some(view) = scheduler.active_request_stage_view(lane.request_id) {
-                    let query_len = lane_query_len(lane, &view);
+            if let Some(idx) = prefill_idx {
+                if let (Some(lane), Some(view)) = (
+                    plan.lanes.get(idx),
+                    lane_views.get(idx).and_then(|v| v.as_ref()),
+                ) {
+                    let query_len = lane_query_len(lane, view);
                     if max_elems >= query_len {
                         let mut positions = vec![-1i32; max_elems];
                         for (i, dst) in positions.iter_mut().take(query_len).enumerate() {
@@ -1477,9 +1485,9 @@ fn encode_value_source_bytes(
             }
             let n = lane_cap.min(max_elems);
             let mut positions = vec![-1i32; n];
-            for (i, lane) in plan.lanes.iter().enumerate().take(n) {
-                if let Some(view) = scheduler.active_request_stage_view(lane.request_id) {
-                    positions[i] = kv_consumed_before_step(&view) as i32;
+            for i in 0..plan.lanes.len().min(n) {
+                if let Some(view) = lane_views.get(i).and_then(|v| v.as_ref()) {
+                    positions[i] = kv_consumed_before_step(view) as i32;
                 }
             }
             Some(positions.iter().flat_map(|v| v.to_le_bytes()).collect())
@@ -1491,8 +1499,8 @@ fn encode_value_source_bytes(
             }
             let mut qlen = vec![0i32; n];
             for (i, lane) in plan.lanes.iter().enumerate().take(n) {
-                qlen[i] = if let Some(view) = scheduler.active_request_stage_view(lane.request_id) {
-                    lane_query_len(lane, &view) as i32
+                qlen[i] = if let Some(view) = lane_views.get(i).and_then(|v| v.as_ref()) {
+                    lane_query_len(lane, view) as i32
                 } else {
                     lane.expected_tokens as i32
                 };
@@ -1505,9 +1513,9 @@ fn encode_value_source_bytes(
                 return None;
             }
             let mut consumed = vec![0i64; n];
-            for (i, lane) in plan.lanes.iter().enumerate().take(n) {
-                if let Some(view) = scheduler.active_request_stage_view(lane.request_id) {
-                    consumed[i] = kv_consumed_before_step(&view) as i64;
+            for i in 0..plan.lanes.len().min(n) {
+                if let Some(view) = lane_views.get(i).and_then(|v| v.as_ref()) {
+                    consumed[i] = kv_consumed_before_step(view) as i64;
                 }
             }
             Some(consumed.iter().flat_map(|v| v.to_le_bytes()).collect())
@@ -1521,8 +1529,8 @@ fn encode_value_source_bytes(
                 return None;
             }
             let mut table = vec![0i32; lane_cap * max_pages_per_seq];
-            for (i, lane) in plan.lanes.iter().enumerate().take(lane_cap) {
-                if let Some(view) = scheduler.active_request_stage_view(lane.request_id) {
+            for i in 0..plan.lanes.len().min(lane_cap) {
+                if let Some(view) = lane_views.get(i).and_then(|v| v.as_ref()) {
                     let row_base = i * max_pages_per_seq;
                     let count = view.physical_pages.len().min(max_pages_per_seq);
                     for p in 0..count {
@@ -1538,8 +1546,8 @@ fn encode_value_source_bytes(
                 return None;
             }
             let mut seeds = vec![0u64; n];
-            for (i, lane) in plan.lanes.iter().enumerate().take(n) {
-                if let Some(view) = scheduler.active_request_stage_view(lane.request_id) {
+            for i in 0..plan.lanes.len().min(n) {
+                if let Some(view) = lane_views.get(i).and_then(|v| v.as_ref()) {
                     seeds[i] = view.seed;
                 }
             }
@@ -1551,7 +1559,7 @@ fn encode_value_source_bytes(
             }
             let mut buf = vec![0u8; 32 * lane_cap];
             for (i, lane) in plan.lanes.iter().enumerate().take(lane_cap) {
-                if let Some(view) = scheduler.active_request_stage_view(lane.request_id) {
+                if let Some(view) = lane_views.get(i).and_then(|v| v.as_ref()) {
                     let stream_sampling = streams.get(&lane.request_id).map(|st| st.sampling);
                     let temperature = stream_sampling
                         .map(|s| s.temperature)
@@ -1620,8 +1628,7 @@ fn encode_value_source_bytes(
                     PlannedPhase::Decode { width } => width.max(1),
                     _ => 0,
                 };
-                let capped = if let Some(view) = scheduler.active_request_stage_view(lane.request_id)
-                {
+                let capped = if let Some(view) = lane_views.get(i).and_then(|v| v.as_ref()) {
                     let rem = view
                         .max_output_tokens
                         .saturating_sub(view.generated_tokens.len());
@@ -1658,8 +1665,8 @@ fn encode_value_source_bytes(
             }
             let param_idx = core_parameter_index as usize;
             let mut values = vec![0.0f32; n];
-            for (i, lane) in plan.lanes.iter().enumerate().take(n) {
-                if let Some(view) = scheduler.active_request_stage_view(lane.request_id) {
+            for i in 0..plan.lanes.len().min(n) {
+                if let Some(view) = lane_views.get(i).and_then(|v| v.as_ref()) {
                     if let Some(&v) = view.core_parameters.get(param_idx) {
                         values[i] = v;
                     }
@@ -1669,6 +1676,36 @@ fn encode_value_source_bytes(
         }
         _ => None,
     }
+}
+
+/// Encode the host-to-GPU staging payload for a single `ValueSource` binding.
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+fn encode_value_source_bytes(
+    src: ValueSource,
+    core_parameter_index: u32,
+    avail_bytes: usize,
+    lane_cap: usize,
+    plan: &ScheduledPlan,
+    scheduler: &UsefulWorkScheduler,
+    streams: &HashMap<u64, ActiveStreamState>,
+    tokenizer: &NativeTokenizer,
+) -> Option<Vec<u8>> {
+    let lane_views: Vec<Option<ActiveRequestStageView>> = plan
+        .lanes
+        .iter()
+        .map(|l| scheduler.active_request_stage_view(l.request_id))
+        .collect();
+    encode_value_source_bytes_with_views(
+        src,
+        core_parameter_index,
+        avail_bytes,
+        lane_cap,
+        plan,
+        &lane_views,
+        streams,
+        tokenizer,
+    )
 }
 
 /// Stage per-lane host input bindings (`RequestSlot`, `RequestGeneration`, `QueryLength`,
@@ -1687,6 +1724,11 @@ fn upload_plan_inputs(
         .inputs
         .clone();
     let lane_cap = executor.model().transport.lane_capacity;
+    let lane_views: Vec<Option<ActiveRequestStageView>> = plan
+        .lanes
+        .iter()
+        .map(|l| scheduler.active_request_stage_view(l.request_id))
+        .collect();
 
     for binding in inputs {
         let src = ValueSource::try_from(binding.source).unwrap_or(ValueSource::Unspecified);
@@ -1706,13 +1748,13 @@ fn upload_plan_inputs(
             } else {
                 let mut positions = vec![-1i32; max_elems];
                 let mut cursor = 0usize;
-                for lane in &plan.lanes {
+                for (i, lane) in plan.lanes.iter().enumerate() {
                     let width = match lane.phase {
                         PlannedPhase::Decode { width } => width.max(1),
                         _ => 1,
                     };
-                    if let Some(view) = scheduler.active_request_stage_view(lane.request_id) {
-                        let base_pos = kv_consumed_before_step(&view);
+                    if let Some(view) = lane_views.get(i).and_then(|v| v.as_ref()) {
+                        let base_pos = kv_consumed_before_step(view);
                         for k in 0..width {
                             if cursor >= max_elems {
                                 break;
@@ -1725,13 +1767,13 @@ fn upload_plan_inputs(
                 Some(positions.iter().flat_map(|v| v.to_le_bytes()).collect())
             }
         } else {
-            encode_value_source_bytes(
+            encode_value_source_bytes_with_views(
                 src,
                 binding.core_parameter_index,
                 avail_bytes,
                 lane_cap,
                 plan,
-                scheduler,
+                &lane_views,
                 streams,
                 tokenizer,
             )
