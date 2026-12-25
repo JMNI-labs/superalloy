@@ -520,7 +520,7 @@ pub fn read_passphrase_interactive(prompt: &str) -> Result<Zeroizing<String>, Su
     Ok(line)
 }
 
-/// Build a ready-to-paste Hyperflare-compatible `publisher.json` array entry.
+/// Build a ready-to-paste `publisher.json` array entry.
 pub fn publisher_json_entry(
     name: &str,
     namespace: &str,

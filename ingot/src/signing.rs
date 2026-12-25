@@ -325,7 +325,7 @@ pub struct PublisherTrustFile {
 }
 
 /// Parse `publisher.json` supporting BOTH:
-/// - Top-level JSON array `[PublisherProfile, ...]` (Hyperflare / HuggingFace format), and
+/// - Top-level JSON array `[PublisherProfile, ...]` (standard HuggingFace `publisher.json` format), and
 /// - Object format `{"publishers": [...], "revoked_fingerprints": [...]}` (local trust store).
 pub fn parse_trust_file(bytes: &[u8]) -> Result<PublisherTrustFile, IngotError> {
     let value: serde_json::Value = serde_json::from_slice(bytes)?;
