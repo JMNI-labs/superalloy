@@ -553,16 +553,493 @@ mod tests {
         assert!(err.to_string().contains("not yet wired"));
     }
 
+    // Deterministic throwaway test-only Ed25519 key fixtures (seed = [0x42; 32],
+    // passphrase = "test-openssl-pbes2-passphrase-42") generated with `openssl pkcs8 -topk8`.
+    const TEST_OPENSSL_SEED: [u8; 32] = [0x42u8; 32];
+    const TEST_OPENSSL_PASSPHRASE: &str = "test-openssl-pbes2-passphrase-42";
+
+    const TEST_OPENSSL_PBES2_PBKDF2_SHA256_AES256CBC: &str = "\
+-----BEGIN ENCRYPTED PRIVATE KEY-----
+MIGjMF8GCSqGSIb3DQEFDTBSMDEGCSqGSIb3DQEFDDAkBBAoGzi9uH+MdkGnYIbr
+2AWmAgIIADAMBggqhkiG9w0CCQUAMB0GCWCGSAFlAwQBKgQQnG7TzbQWTRr9Q9eU
+Qjw0PwRAYLW6XOnNTW9hPdhC623twIRQaTgNjTz4IkLJnqCsw4Zh3AgK6HcpWxyc
+mKWh3zQg9EjZZ4j+WC61fNr/h7UEeA==
+-----END ENCRYPTED PRIVATE KEY-----
+";
+
+    const TEST_OPENSSL_PBES2_PBKDF2_SHA256_AES128CBC: &str = "\
+-----BEGIN ENCRYPTED PRIVATE KEY-----
+MIGjMF8GCSqGSIb3DQEFDTBSMDEGCSqGSIb3DQEFDDAkBBCCvqmmd5rCTBFNOfQ4
+HC/ZAgIIADAMBggqhkiG9w0CCQUAMB0GCWCGSAFlAwQBAgQQuvd1kDaC30lXbwdt
+wzcKjQRAiyGu6zPsAljEY1aaogeb2sUQcarUA3B9IxncK7SNw+DYF9BzbdsGAg4H
+fCsM8p0m7OeJP0/Yw5L8eoFbfff/Zg==
+-----END ENCRYPTED PRIVATE KEY-----
+";
+
+    const TEST_OPENSSL_PBES2_PBKDF2_SHA512_AES256CBC: &str = "\
+-----BEGIN ENCRYPTED PRIVATE KEY-----
+MIGjMF8GCSqGSIb3DQEFDTBSMDEGCSqGSIb3DQEFDDAkBBAnIGYN03u1CxmL/tB9
+mqdaAgIIADAMBggqhkiG9w0CCwUAMB0GCWCGSAFlAwQBKgQQncCL9Nko2cEA3cET
+tvfKfwRAptncq5Dme8F/NbUgCUu3OkhOYqo0t2aroyO1k8J7bwkdVO5FHiqfkbmp
+gW6xDuTHLU4J1g4r77EiZc2dr0d7KA==
+-----END ENCRYPTED PRIVATE KEY-----
+";
+
+    const TEST_OPENSSL_PBES2_SCRYPT_AES256CBC: &str = "\
+-----BEGIN ENCRYPTED PRIVATE KEY-----
+MIGbMFcGCSqGSIb3DQEFDTBKMCkGCSsGAQQB2kcECzAcBBDuo3bvyCFi6n0aP9pK
+x2bRAgIEAAIBCAIBATAdBglghkgBZQMEASoEEHhdAqYd1u/AI/LFsdXVHbUEQBVy
+NOeC68w8GeSzuOiKvyxqzpii6UvYOA67bfl344VttE727Mw3bU8YyE9YHg43i9tD
+s/vT4VTL0yrb2E5n4Ig=
+-----END ENCRYPTED PRIVATE KEY-----
+";
+
+    const TEST_OPENSSL_PBES2_SCRYPT_AES128CBC: &str = "\
+-----BEGIN ENCRYPTED PRIVATE KEY-----
+MIGbMFcGCSqGSIb3DQEFDTBKMCkGCSsGAQQB2kcECzAcBBBRDbzEsVzvs0JomJ6V
+PNLfAgIEAAIBCAIBATAdBglghkgBZQMEAQIEELdwof0oVYxcLebgpP75FS0EQO+c
+ZDKI+537iwMqkkhAO7ihomeTnV6pqy+NZLAnLtr7cPEFESYHf+/4TAJxaPnrvYeR
+cG1vQWlcRdybOoLJRFs=
+-----END ENCRYPTED PRIVATE KEY-----
+";
+
+    const TEST_OPENSSL_PBES2_PBKDF2_SHA1_AES256CBC: &str = "\
+-----BEGIN ENCRYPTED PRIVATE KEY-----
+MIGVMFEGCSqGSIb3DQEFDTBEMCMGCSqGSIb3DQEFDDAWBBDSLCoIkQFdEHhjKoLo
+LXeUAgIIADAdBglghkgBZQMEASoEEHc2dudRgigiwe+m6pXV6hgEQPZ68VTRLxL3
+HrEbjVbVUy6RLLwSkH8QbeqR9TqPRxjX8VjqEpMQP0HxWic6Ofozv0Ry0geBBkea
+p5iqFVvOrSc=
+-----END ENCRYPTED PRIVATE KEY-----
+";
+
+    const TEST_OPENSSL_PBES2_X25519_AES256CBC: &str = "\
+-----BEGIN ENCRYPTED PRIVATE KEY-----
+MIGjMF8GCSqGSIb3DQEFDTBSMDEGCSqGSIb3DQEFDDAkBBDk/IVDopIouGwFQRCp
+pDjTAgIIADAMBggqhkiG9w0CCQUAMB0GCWCGSAFlAwQBKgQQw7N3Cj9Pml6ejXkn
+9ctppgRABPjMicNZYhOurlajdyi+DEVlrZ7qqJtRaZl2WDy4yDSBYdAfNcAbbOO0
+CIJ/5KPoZeU+Emf1MWhfnX13kXy8dw==
+-----END ENCRYPTED PRIVATE KEY-----
+";
+
+    const TEST_OPENSSL_PBES1_SHA1_3DES: &str = "\
+-----BEGIN ENCRYPTED PRIVATE KEY-----
+MFgwHAYKKoZIhvcNAQwBAzAOBAhw1MR2uDXjJwICCAAEOG7f06SAxC0kknVPAxzJ
+8NQi9nW+FUAO+PfIkXEJEqGxL3R69HmWm5K93fY8wMiBtwV3RcrIzrtP
+-----END ENCRYPTED PRIVATE KEY-----
+";
+
+    fn wrap_der_as_encrypted_pem(der: &[u8]) -> String {
+        use base64::Engine;
+        let b64 = base64::engine::general_purpose::STANDARD.encode(der);
+        let mut pem = String::from("-----BEGIN ENCRYPTED PRIVATE KEY-----\n");
+        for chunk in b64.as_bytes().chunks(64) {
+            pem.push_str(std::str::from_utf8(chunk).unwrap());
+            pem.push('\n');
+        }
+        pem.push_str("-----END ENCRYPTED PRIVATE KEY-----\n");
+        pem
+    }
+
     #[test]
-    fn openssl_pbes2_pem_returns_clear_diagnostic() {
-        // Minimal ASN.1 DER SEQUENCE header (0x30 ...) inside standard ENCRYPTED PRIVATE KEY markers.
-        let fake_pbes2 = "-----BEGIN ENCRYPTED PRIVATE KEY-----\nMIICojBABgkqhkiG9w0BBQ0wMzAbBgkqhkiG9w0BBQwwDgQIAAAAAAAAAAAA\n-----END ENCRYPTED PRIVATE KEY-----\n";
-        let err = parse_encrypted_signing_key_pem(fake_pbes2, "correct-horse-battery-staple-42")
+    fn openssl_pbes2_ed25519_decrypt_pbkdf2_scrypt_and_pkcs8_v2() {
+        let dir = temp_dir("pbes2_ok");
+        let _c = Cleanup(dir.clone());
+        let expected = SigningKey::from_bytes(&TEST_OPENSSL_SEED);
+
+        let fixtures = [
+            ("pbkdf2-sha256-aes256cbc", TEST_OPENSSL_PBES2_PBKDF2_SHA256_AES256CBC),
+            ("pbkdf2-sha256-aes128cbc", TEST_OPENSSL_PBES2_PBKDF2_SHA256_AES128CBC),
+            ("pbkdf2-sha512-aes256cbc", TEST_OPENSSL_PBES2_PBKDF2_SHA512_AES256CBC),
+            ("scrypt-aes256cbc", TEST_OPENSSL_PBES2_SCRYPT_AES256CBC),
+            ("scrypt-aes128cbc", TEST_OPENSSL_PBES2_SCRYPT_AES128CBC),
+        ];
+
+        for (label, pem) in fixtures {
+            assert!(
+                is_encrypted_signing_key_pem(pem),
+                "{label}: is_encrypted_signing_key_pem must be true"
+            );
+            assert!(
+                parse_signing_key_str(pem).is_err(),
+                "{label}: plaintext parser must reject encrypted PBES2 PEM"
+            );
+
+            let key_path = dir.join(format!("{label}.pem"));
+            fs::write(&key_path, pem).unwrap();
+            assert!(
+                is_encrypted_signing_key_file(&key_path).unwrap(),
+                "{label}: is_encrypted_signing_key_file must be true"
+            );
+
+            // Missing passphrase must fail closed with actionable prompt message.
+            let missing_err = load_signing_key_with_passphrase(&key_path, None)
+                .err()
+                .expect("missing passphrase must fail");
+            assert!(
+                missing_err.to_string().contains("passphrase"),
+                "{label}: unexpected missing passphrase error: {missing_err}"
+            );
+
+            // Valid passphrase decrypts cleanly and marks is_legacy_key = false.
+            let (loaded, is_legacy) =
+                load_signing_key_with_passphrase(&key_path, Some(TEST_OPENSSL_PASSPHRASE))
+                    .unwrap_or_else(|e| panic!("{label}: decrypt failed: {e}"));
+            assert!(!is_legacy, "{label}: PBES2 key must not be marked legacy");
+            assert_eq!(loaded.as_bytes(), expected.as_bytes(), "{label}: seed mismatch");
+            assert_eq!(
+                loaded.verifying_key().as_bytes(),
+                expected.verifying_key().as_bytes(),
+                "{label}: verifying key mismatch"
+            );
+        }
+
+        // RFC 5958 PKCS#8 v2 (with embedded publicKey BIT STRING) decrypts when public key matches,
+        // and fails closed when embedded public key mismatches the private seed.
+        let mut curve_priv = [0u8; 34];
+        curve_priv[0] = 0x04;
+        curve_priv[1] = 0x20;
+        curve_priv[2..].copy_from_slice(&TEST_OPENSSL_SEED);
+        let pub_bytes = expected.verifying_key().to_bytes();
+        let salt = [0x11u8; 16];
+        let iv = [0x22u8; 16];
+        let pbes2_params =
+            pkcs8::pkcs5::pbes2::Parameters::pbkdf2_sha256_aes256cbc(2048, &salt, &iv).unwrap();
+
+        let v2_ok_pki = pkcs8::PrivateKeyInfo {
+            algorithm: pkcs8::AlgorithmIdentifierRef {
+                oid: pkcs8::ObjectIdentifier::new_unwrap("1.3.101.112"),
+                parameters: None,
+            },
+            private_key: &curve_priv,
+            public_key: Some(&pub_bytes),
+        };
+        let v2_ok_doc = v2_ok_pki
+            .encrypt_with_params(pbes2_params.clone(), TEST_OPENSSL_PASSPHRASE)
+            .unwrap();
+        let v2_ok_pem = wrap_der_as_encrypted_pem(v2_ok_doc.as_bytes());
+        let parsed_v2 = parse_encrypted_signing_key_pem(&v2_ok_pem, TEST_OPENSSL_PASSPHRASE)
+            .expect("PKCS#8 v2 PBES2 decrypt");
+        assert_eq!(parsed_v2.as_bytes(), &TEST_OPENSSL_SEED);
+
+        let mut bad_pub = pub_bytes;
+        bad_pub[0] ^= 0xFF;
+        let v2_bad_pki = pkcs8::PrivateKeyInfo {
+            algorithm: pkcs8::AlgorithmIdentifierRef {
+                oid: pkcs8::ObjectIdentifier::new_unwrap("1.3.101.112"),
+                parameters: None,
+            },
+            private_key: &curve_priv,
+            public_key: Some(&bad_pub),
+        };
+        let v2_bad_doc = v2_bad_pki
+            .encrypt_with_params(pbes2_params, TEST_OPENSSL_PASSPHRASE)
+            .unwrap();
+        let v2_bad_pem = wrap_der_as_encrypted_pem(v2_bad_doc.as_bytes());
+        let mismatch_err = parse_encrypted_signing_key_pem(&v2_bad_pem, TEST_OPENSSL_PASSPHRASE)
             .err()
-            .expect("OpenSSL PBES2 PEM must fail closed");
+            .expect("mismatched v2 public key must fail");
         assert!(
-            err.to_string().contains("OpenSSL PBES2"),
-            "unexpected error: {err}"
+            mismatch_err.to_string().contains("public key does not match"),
+            "unexpected v2 mismatch error: {mismatch_err}"
         );
+    }
+
+    #[test]
+    fn openssl_pbes2_rejects_wrong_passphrase_tamper_non_ed25519_legacy_and_bad_kdf_bounds() {
+        use base64::Engine;
+        use pkcs8::der::Encode;
+
+        let wrong_pass = "definitely-not-the-right-passphrase-99";
+        let seed_hex = hex::encode(TEST_OPENSSL_SEED);
+
+        // 1. Wrong passphrase on PBKDF2 and scrypt fixtures -> clean error, zero secret leaks.
+        for pem in [
+            TEST_OPENSSL_PBES2_PBKDF2_SHA256_AES256CBC,
+            TEST_OPENSSL_PBES2_SCRYPT_AES256CBC,
+        ] {
+            let err = parse_encrypted_signing_key_pem(pem, wrong_pass)
+                .err()
+                .expect("wrong passphrase must fail");
+            let msg = err.to_string();
+            assert!(
+                msg.contains("wrong passphrase") || msg.contains("failed to decrypt"),
+                "unexpected wrong-passphrase error: {msg}"
+            );
+            assert!(!msg.contains(wrong_pass), "error must never leak passphrase");
+            assert!(!msg.contains(&seed_hex), "error must never leak key bytes");
+        }
+
+        // 2. Empty passphrase -> clean error.
+        let empty_err =
+            parse_encrypted_signing_key_pem(TEST_OPENSSL_PBES2_PBKDF2_SHA256_AES256CBC, "")
+                .err()
+                .expect("empty passphrase must fail");
+        assert!(empty_err.to_string().contains("passphrase is required"));
+
+        // 3. Corrupted / tampered ciphertext bit flip -> clean error (no panic).
+        let b64: String = TEST_OPENSSL_PBES2_PBKDF2_SHA256_AES256CBC
+            .lines()
+            .filter(|l| !l.trim().starts_with("-----"))
+            .map(str::trim)
+            .collect();
+        let mut tampered_der = base64::engine::general_purpose::STANDARD
+            .decode(&b64)
+            .unwrap();
+        let last_idx = tampered_der.len() - 1;
+        tampered_der[last_idx] ^= 0xFF;
+        let tampered_pem = wrap_der_as_encrypted_pem(&tampered_der);
+        let tamper_err =
+            parse_encrypted_signing_key_pem(&tampered_pem, TEST_OPENSSL_PASSPHRASE)
+                .err()
+                .expect("tampered ciphertext must fail");
+        let tamper_msg = tamper_err.to_string();
+        assert!(!tamper_msg.contains(TEST_OPENSSL_PASSPHRASE));
+        assert!(!tamper_msg.contains(&seed_hex));
+
+        // 4. Truncated ASN.1 DER envelope -> clean error (no panic).
+        let truncated_pem = "-----BEGIN ENCRYPTED PRIVATE KEY-----\nMIICojBABgkqhkiG9w0BBQ0wMzAbBgkqhkiG9w0BBQwwDgQIAAAAAAAAAAAA\n-----END ENCRYPTED PRIVATE KEY-----\n";
+        let trunc_err = parse_encrypted_signing_key_pem(truncated_pem, TEST_OPENSSL_PASSPHRASE)
+            .err()
+            .expect("truncated DER must fail");
+        assert!(
+            trunc_err.to_string().contains("PKCS#8"),
+            "unexpected truncated error: {trunc_err}"
+        );
+
+        // 5. Non-Ed25519 key (X25519, OID 1.3.101.110) -> clean error.
+        let non_ed_err = parse_encrypted_signing_key_pem(
+            TEST_OPENSSL_PBES2_X25519_AES256CBC,
+            TEST_OPENSSL_PASSPHRASE,
+        )
+        .err()
+        .expect("X25519 key must be rejected");
+        assert!(
+            non_ed_err.to_string().contains("not an Ed25519 key")
+                && non_ed_err.to_string().contains("1.3.101.110"),
+            "unexpected non-Ed25519 error: {non_ed_err}"
+        );
+
+        // 6. Legacy PBKDF2-HMAC-SHA1 PRF -> rejected with clear actionable error.
+        let sha1_err = parse_encrypted_signing_key_pem(
+            TEST_OPENSSL_PBES2_PBKDF2_SHA1_AES256CBC,
+            TEST_OPENSSL_PASSPHRASE,
+        )
+        .err()
+        .expect("PBKDF2-HMAC-SHA1 must fail closed");
+        assert!(
+            sha1_err.to_string().contains("SHA1"),
+            "unexpected SHA1 error: {sha1_err}"
+        );
+
+        // 7. Legacy OpenSSL PBES1 / PKCS#12 PBE -> rejected with clear error.
+        let pbes1_3des_err =
+            parse_encrypted_signing_key_pem(TEST_OPENSSL_PBES1_SHA1_3DES, TEST_OPENSSL_PASSPHRASE)
+                .err()
+                .expect("PBES1 3DES must fail closed");
+        assert!(
+            pbes1_3des_err.to_string().contains("PKCS#8")
+                || pbes1_3des_err.to_string().contains("PBES1"),
+            "unexpected PBES1 3DES error: {pbes1_3des_err}"
+        );
+
+        // 8. Pure PKCS#5 PBES1 (pbeWithSHA1AndDES-CBC) -> rejected explicitly as legacy PBES1.
+        let pbes1_info = pkcs8::EncryptedPrivateKeyInfo {
+            encryption_algorithm: pkcs8::pkcs5::EncryptionScheme::Pbes1(
+                pkcs8::pkcs5::pbes1::Algorithm {
+                    encryption: pkcs8::pkcs5::pbes1::EncryptionScheme::PbeWithSha1AndDesCbc,
+                    parameters: pkcs8::pkcs5::pbes1::Parameters {
+                        salt: [0x55; 8],
+                        iteration_count: 2048,
+                    },
+                },
+            ),
+            encrypted_data: &[0xAA; 16],
+        };
+        let pbes1_der = pbes1_info.to_der().unwrap();
+        let pbes1_pem = wrap_der_as_encrypted_pem(&pbes1_der);
+        let pbes1_err = parse_encrypted_signing_key_pem(&pbes1_pem, TEST_OPENSSL_PASSPHRASE)
+            .err()
+            .expect("PKCS#5 PBES1 must fail closed");
+        assert!(
+            pbes1_err.to_string().contains("PBES1"),
+            "unexpected PKCS#5 PBES1 error: {pbes1_err}"
+        );
+
+        // 9. Out-of-bounds KDF params (scrypt N=0 must NOT underflow/panic; PBKDF2 iter=0/huge).
+        let salt = [0x33u8; 16];
+        let iv = [0x44u8; 16];
+        let zero_scrypt = pkcs8::EncryptedPrivateKeyInfo {
+            encryption_algorithm: pkcs8::pkcs5::EncryptionScheme::Pbes2(
+                pkcs8::pkcs5::pbes2::Parameters {
+                    kdf: pkcs8::pkcs5::pbes2::Kdf::Scrypt(pkcs8::pkcs5::pbes2::ScryptParams {
+                        salt: &salt,
+                        cost_parameter: 0,
+                        block_size: 8,
+                        parallelization: 1,
+                        key_length: None,
+                    }),
+                    encryption: pkcs8::pkcs5::pbes2::EncryptionScheme::Aes256Cbc { iv: &iv },
+                },
+            ),
+            encrypted_data: &[0xBB; 16],
+        };
+        let zero_scrypt_pem = wrap_der_as_encrypted_pem(&zero_scrypt.to_der().unwrap());
+        assert!(
+            parse_encrypted_signing_key_pem(&zero_scrypt_pem, TEST_OPENSSL_PASSPHRASE).is_err()
+        );
+
+        let huge_pbkdf2 = pkcs8::EncryptedPrivateKeyInfo {
+            encryption_algorithm: pkcs8::pkcs5::EncryptionScheme::Pbes2(
+                pkcs8::pkcs5::pbes2::Parameters {
+                    kdf: pkcs8::pkcs5::pbes2::Kdf::Pbkdf2(pkcs8::pkcs5::pbes2::Pbkdf2Params {
+                        salt: &salt,
+                        iteration_count: 50_000_000,
+                        key_length: None,
+                        prf: pkcs8::pkcs5::pbes2::Pbkdf2Prf::HmacWithSha256,
+                    }),
+                    encryption: pkcs8::pkcs5::pbes2::EncryptionScheme::Aes256Cbc { iv: &iv },
+                },
+            ),
+            encrypted_data: &[0xCC; 16],
+        };
+        let huge_pbkdf2_pem = wrap_der_as_encrypted_pem(&huge_pbkdf2.to_der().unwrap());
+        let huge_err = parse_encrypted_signing_key_pem(&huge_pbkdf2_pem, TEST_OPENSSL_PASSPHRASE)
+            .err()
+            .expect("excessive PBKDF2 iterations must fail closed");
+        assert!(huge_err.to_string().contains("out of safe bounds"));
+    }
+
+    #[test]
+    fn scrypt_memory_cap_rejects_excessive_pbes2_and_native_params_before_derivation() {
+        use pkcs8::der::Encode;
+
+        // 1. OpenSSL PBES2 scrypt with log_n=20 (N=2^20), r=32 -> 128 * N * r = 4 GiB > 256 MiB.
+        let salt = [0x33u8; 16];
+        let iv = [0x44u8; 16];
+        let oom_pbes2 = pkcs8::EncryptedPrivateKeyInfo {
+            encryption_algorithm: pkcs8::pkcs5::EncryptionScheme::Pbes2(
+                pkcs8::pkcs5::pbes2::Parameters {
+                    kdf: pkcs8::pkcs5::pbes2::Kdf::Scrypt(pkcs8::pkcs5::pbes2::ScryptParams {
+                        salt: &salt,
+                        cost_parameter: 1u64 << 20,
+                        block_size: 32,
+                        parallelization: 1,
+                        key_length: None,
+                    }),
+                    encryption: pkcs8::pkcs5::pbes2::EncryptionScheme::Aes256Cbc { iv: &iv },
+                },
+            ),
+            encrypted_data: &[0xDD; 16],
+        };
+        let oom_pbes2_pem = wrap_der_as_encrypted_pem(&oom_pbes2.to_der().unwrap());
+        let pbes2_err = parse_encrypted_signing_key_pem(&oom_pbes2_pem, TEST_OPENSSL_PASSPHRASE)
+            .err()
+            .expect("4 GiB PBES2 scrypt params must be rejected before derivation");
+        assert!(
+            pbes2_err.to_string().contains("memory cost exceeds"),
+            "unexpected PBES2 scrypt memory error: {pbes2_err}"
+        );
+
+        // 2. Native SA-ENCKEY-V1 encode and decode must enforce the same 256 MiB scrypt cap.
+        let key = SigningKey::from_bytes(&TEST_OPENSSL_SEED);
+        let encode_err =
+            encode_encrypted_signing_key_pem_with_params(&key, TEST_OPENSSL_PASSPHRASE, 20, 32, 1)
+                .err()
+                .expect("4 GiB native scrypt encode must be rejected before derivation");
+        assert!(
+            encode_err.to_string().contains("memory cost exceeds"),
+            "unexpected native encode scrypt memory error: {encode_err}"
+        );
+
+        let mut native_env = vec![0u8; 65 + 48 + 16];
+        native_env[0..12].copy_from_slice(b"SA-ENCKEY-V1");
+        native_env[12] = 20;
+        native_env[13..17].copy_from_slice(&32u32.to_le_bytes());
+        native_env[17..21].copy_from_slice(&1u32.to_le_bytes());
+        let native_oom_pem = wrap_der_as_encrypted_pem(&native_env);
+        let native_err =
+            parse_encrypted_signing_key_pem(&native_oom_pem, TEST_OPENSSL_PASSPHRASE)
+                .err()
+                .expect("4 GiB native SA-ENCKEY-V1 envelope must be rejected before derivation");
+        assert!(
+            native_err.to_string().contains("memory cost exceeds"),
+            "unexpected native decode scrypt memory error: {native_err}"
+        );
+    }
+
+    #[test]
+    fn openssl_pbes2_end_to_end_sign_ingot_and_verify_publisher_json() {
+        use superalloy_ingot::{write_packed_ingot, NamedPayload, VerifiedCore};
+
+        let dir = temp_dir("pbes2_sign");
+        let _c = Cleanup(dir.clone());
+
+        let old_key = SigningKey::from_bytes(&[0x11; 32]);
+        let pbes2_expected_key = SigningKey::from_bytes(&TEST_OPENSSL_SEED);
+        let pbes2_key_path = dir.join("openssl_pbes2.pem");
+        fs::write(&pbes2_key_path, TEST_OPENSSL_PBES2_PBKDF2_SHA256_AES256CBC).unwrap();
+
+        let weights: Vec<u8> = (0..65_536).map(|i| ((i * 17 + 3) & 0xFF) as u8).collect();
+        let old_core_id = [0x99; 32];
+        let (protected, weight_id) =
+            build_test_ingot_core(&old_key, old_core_id, "old-ns", true, &weights);
+        let named = [NamedPayload {
+            payload_id: weight_id,
+            directory_rel_path: "weights/layer-000.safetensors".to_string(),
+            packed_tensor_name: "weights.layer-000".to_string(),
+            bytes: &weights,
+        }];
+
+        let packed_in = dir.join("in.safetensors");
+        let packed_out = dir.join("out.safetensors");
+        write_packed_ingot(&packed_in, &protected, vec!["dep0".to_string()], &named).unwrap();
+
+        // Missing passphrase fails closed without writing output.
+        assert!(sign_ingot_file_with_passphrase(
+            &packed_in,
+            &pbes2_key_path,
+            None,
+            &packed_out,
+            Some("pbes2-org"),
+            Some(false),
+        )
+        .is_err());
+        assert!(!packed_out.exists());
+
+        // Signing with the OpenSSL PBES2 key succeeds with is_legacy_key == false.
+        let (fp, is_legacy) = sign_ingot_file_with_passphrase(
+            &packed_in,
+            &pbes2_key_path,
+            Some(TEST_OPENSSL_PASSPHRASE),
+            &packed_out,
+            Some("pbes2-org"),
+            Some(false),
+        )
+        .expect("sign ingot with OpenSSL PBES2 key");
+        assert!(!is_legacy, "OpenSSL PBES2 key must report is_legacy_key == false");
+        assert_eq!(
+            fp,
+            hex::encode(superalloy_ingot::key_fingerprint(
+                &pbes2_expected_key.verifying_key()
+            ))
+        );
+
+        // Verify signature against publisher.json saved via TrustManager.
+        let trust_path = dir.join("publisher.json");
+        let trust_mgr = TrustManager::new(&trust_path);
+        let added_fp = trust_mgr
+            .add_publisher(PublisherProfile {
+                name: "PBES2 Publisher".to_string(),
+                namespace: "pbes2-org".to_string(),
+                public_key: pbes2_expected_key.verifying_key().to_bytes(),
+                development: false,
+            })
+            .expect("add publisher");
+        assert_eq!(added_fp, fp);
+
+        let store = trust_mgr.load_store().expect("load publisher.json");
+        let verified = VerifiedCore::open(&packed_out, &store).expect("verify PBES2-signed ingot");
+        assert!(!verified.publisher_profile.development);
+        assert!(verified.authorize("pbes2-org", true).is_ok());
     }
 }

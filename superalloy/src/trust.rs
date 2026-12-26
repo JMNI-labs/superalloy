@@ -1,5 +1,6 @@
 //! Offline `publisher.json` trust store management, passphrase-encrypted Ed25519
-//! private key PEM storage (`scrypt` + `AES-256-GCM`), and key parsing.
+//! private key PEM storage (`scrypt` + `AES-256-GCM`, plus OpenSSL PBES2 PKCS#8 decryption),
+//! and key parsing.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, Write};
@@ -28,6 +29,36 @@ const MIN_SCRYPT_LOG_N: u8 = 10;
 const MAX_SCRYPT_LOG_N: u8 = 20;
 const MAX_SCRYPT_R: u32 = 32;
 const MAX_SCRYPT_P: u32 = 16;
+const MAX_SCRYPT_MEM_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_PBKDF2_ITERATIONS: u32 = 10_000_000;
+
+fn validate_scrypt_params(
+    log_n: u8,
+    r: u32,
+    p: u32,
+    min_log_n: u8,
+    label: &str,
+) -> Result<(), SuperalloyError> {
+    if !(min_log_n..=MAX_SCRYPT_LOG_N).contains(&log_n)
+        || !(1..=MAX_SCRYPT_R).contains(&r)
+        || !(1..=MAX_SCRYPT_P).contains(&p)
+    {
+        return Err(SuperalloyError::SigningKey(format!(
+            "{label} scrypt parameters out of safe bounds (log_n={log_n}, r={r}, p={p})"
+        )));
+    }
+    let mem_bytes = 128u64
+        .checked_mul(u64::from(r))
+        .and_then(|v| 1u64.checked_shl(u32::from(log_n)).and_then(|n| v.checked_mul(n)));
+    if !matches!(mem_bytes, Some(bytes) if bytes <= MAX_SCRYPT_MEM_BYTES) {
+        return Err(SuperalloyError::SigningKey(format!(
+            "{label} scrypt memory cost exceeds {MAX_SCRYPT_MEM_BYTES} bytes (log_n={log_n}, r={r}, p={p})"
+        )));
+    }
+    Ok(())
+}
+
+const ED25519_OID: pkcs8::ObjectIdentifier = pkcs8::ObjectIdentifier::new_unwrap("1.3.101.112");
 
 const PKCS8_ED25519_PREFIX: [u8; 16] = [
     0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04, 0x20,
@@ -284,14 +315,7 @@ pub fn encode_encrypted_signing_key_pem_with_params(
     p: u32,
 ) -> Result<String, SuperalloyError> {
     validate_passphrase(passphrase)?;
-    if !(MIN_SCRYPT_LOG_N..=MAX_SCRYPT_LOG_N).contains(&log_n)
-        || !(1..=MAX_SCRYPT_R).contains(&r)
-        || !(1..=MAX_SCRYPT_P).contains(&p)
-    {
-        return Err(SuperalloyError::SigningKey(format!(
-            "invalid scrypt parameters (log_n={log_n}, r={r}, p={p})"
-        )));
-    }
+    validate_scrypt_params(log_n, r, p, MIN_SCRYPT_LOG_N, "encrypted key")?;
     let params = scrypt::Params::new(log_n, r, p, 32)
         .map_err(|e| SuperalloyError::SigningKey(format!("invalid scrypt params: {e}")))?;
 
@@ -344,7 +368,9 @@ pub fn encode_encrypted_signing_key_pem_with_params(
     Ok(pem)
 }
 
-/// Parse and decrypt a passphrase-encrypted Ed25519 PEM envelope.
+/// Parse and decrypt a passphrase-encrypted Ed25519 PEM envelope — supporting both
+/// superalloy's native `scrypt` + `AES-256-GCM` envelope and standard RFC 5958 OpenSSL PBES2
+/// ASN.1 encrypted PKCS#8 (`PBKDF2-HMAC-SHA256/SHA512` or `scrypt` + `AES-128/192/256-CBC`).
 pub fn parse_encrypted_signing_key_pem(
     input: &str,
     passphrase: &str,
@@ -371,9 +397,7 @@ pub fn parse_encrypted_signing_key_pem(
         .decode(&b64)
         .map_err(|e| SuperalloyError::SigningKey(format!("invalid encrypted PEM base64: {e}")))?;
     if envelope.first() == Some(&0x30) {
-        return Err(SuperalloyError::SigningKey(
-            "OpenSSL PBES2 ASN.1 encrypted PKCS#8 keys are not supported directly; generate or re-encode with `superalloy keygen` or `superalloy key-password`".to_string(),
-        ));
+        return parse_pkcs8_pbes2_signing_key_der(&envelope, passphrase);
     }
     if envelope.len() < ENC_HEADER_LEN + 48 + 16 {
         return Err(SuperalloyError::SigningKey(format!(
@@ -390,14 +414,7 @@ pub fn parse_encrypted_signing_key_pem(
     let log_n = header[12];
     let r = u32::from_le_bytes(header[13..17].try_into().unwrap());
     let p = u32::from_le_bytes(header[17..21].try_into().unwrap());
-    if !(MIN_SCRYPT_LOG_N..=MAX_SCRYPT_LOG_N).contains(&log_n)
-        || !(1..=MAX_SCRYPT_R).contains(&r)
-        || !(1..=MAX_SCRYPT_P).contains(&p)
-    {
-        return Err(SuperalloyError::SigningKey(format!(
-            "encrypted key scrypt parameters out of safe bounds (log_n={log_n}, r={r}, p={p})"
-        )));
-    }
+    validate_scrypt_params(log_n, r, p, MIN_SCRYPT_LOG_N, "encrypted key")?;
     let salt = &header[21..53];
     let nonce_bytes = &header[53..65];
     let ciphertext = &envelope[ENC_HEADER_LEN..];
@@ -434,6 +451,147 @@ pub fn parse_encrypted_signing_key_pem(
     let mut seed = Zeroizing::new([0u8; 32]);
     seed.copy_from_slice(&plaintext[16..48]);
     Ok(SigningKey::from_bytes(&seed))
+}
+
+fn parse_pkcs8_pbes2_signing_key_der(
+    der: &[u8],
+    passphrase: &str,
+) -> Result<SigningKey, SuperalloyError> {
+    use pkcs8::pkcs5::{
+        pbes2::{Kdf, Pbkdf2Prf},
+        EncryptionScheme,
+    };
+
+    let encrypted = pkcs8::EncryptedPrivateKeyInfo::try_from(der).map_err(|e| match e {
+        pkcs8::Error::Asn1(der_err) => match der_err.kind() {
+            pkcs8::der::ErrorKind::OidUnknown { oid } => SuperalloyError::SigningKey(format!(
+                "unsupported OpenSSL PKCS#8 encryption algorithm OID {oid}; use PBES2 (PBKDF2-HMAC-SHA256/SHA512 or scrypt + AES-128/192/256-CBC) or re-encode with `superalloy key-password`"
+            )),
+            _ => SuperalloyError::SigningKey(
+                "invalid or unsupported OpenSSL encrypted PKCS#8 DER key (expected PBES2 with PBKDF2-SHA256/SHA512 or scrypt and AES-128/192/256-CBC)"
+                    .to_string(),
+            ),
+        },
+        _ => SuperalloyError::SigningKey(
+            "invalid or unsupported OpenSSL encrypted PKCS#8 DER key".to_string(),
+        ),
+    })?;
+
+    match &encrypted.encryption_algorithm {
+        EncryptionScheme::Pbes1(alg) => {
+            return Err(SuperalloyError::SigningKey(format!(
+                "legacy PKCS#5 PBES1 encryption (OID {}) is unsupported; re-encode the key with PBES2 or `superalloy key-password`",
+                alg.oid()
+            )));
+        }
+        EncryptionScheme::Pbes2(params) => match &params.kdf {
+            Kdf::Pbkdf2(pp) => {
+                if pp.iteration_count == 0 || pp.iteration_count > MAX_PBKDF2_ITERATIONS {
+                    return Err(SuperalloyError::SigningKey(format!(
+                        "OpenSSL PBES2 PBKDF2 iteration count {} out of safe bounds (1..={MAX_PBKDF2_ITERATIONS})",
+                        pp.iteration_count
+                    )));
+                }
+                if pp.prf == Pbkdf2Prf::HmacWithSha1 {
+                    return Err(SuperalloyError::SigningKey(
+                        "legacy OpenSSL PBES2 PBKDF2-HMAC-SHA1 PRF is unsupported; re-encrypt the key with PBKDF2-HMAC-SHA256/SHA512 or scrypt"
+                            .to_string(),
+                    ));
+                }
+            }
+            Kdf::Scrypt(sp) => {
+                if sp.cost_parameter == 0 || !sp.cost_parameter.is_power_of_two() {
+                    return Err(SuperalloyError::SigningKey(format!(
+                        "invalid OpenSSL PBES2 scrypt cost parameter N={} (must be a power of two)",
+                        sp.cost_parameter
+                    )));
+                }
+                let log_n = sp.cost_parameter.trailing_zeros() as u8;
+                let r = u32::from(sp.block_size);
+                let p = u32::from(sp.parallelization);
+                validate_scrypt_params(log_n, r, p, 1, "OpenSSL PBES2")?;
+            }
+            _ => {
+                return Err(SuperalloyError::SigningKey(
+                    "unsupported OpenSSL PBES2 key derivation function".to_string(),
+                ));
+            }
+        },
+        _ => {
+            return Err(SuperalloyError::SigningKey(
+                "unsupported OpenSSL PKCS#8 encryption scheme".to_string(),
+            ));
+        }
+    }
+
+    if encrypted.encrypted_data.is_empty() {
+        return Err(SuperalloyError::SigningKey(
+            "encrypted OpenSSL PKCS#8 key payload is empty".to_string(),
+        ));
+    }
+
+    let mut plaintext_buf = Zeroizing::new(encrypted.encrypted_data.to_vec());
+    let plaintext_len = encrypted
+        .encryption_algorithm
+        .decrypt_in_place(passphrase.as_bytes(), plaintext_buf.as_mut_slice())
+        .map_err(|e| match e {
+            pkcs8::pkcs5::Error::DecryptFailed | pkcs8::pkcs5::Error::EncryptFailed => {
+                SuperalloyError::SigningKey(
+                    "failed to decrypt OpenSSL PBES2 signing key (wrong passphrase or corrupted key file)"
+                        .to_string(),
+                )
+            }
+            pkcs8::pkcs5::Error::UnsupportedAlgorithm { oid } => SuperalloyError::SigningKey(
+                format!(
+                    "unsupported OpenSSL PBES2 algorithm OID {oid}; use PBKDF2-HMAC-SHA256/SHA512 or scrypt with AES-128/192/256-CBC"
+                ),
+            ),
+            pkcs8::pkcs5::Error::AlgorithmParametersInvalid { oid } => {
+                SuperalloyError::SigningKey(format!(
+                    "invalid OpenSSL PBES2 parameters for algorithm OID {oid}"
+                ))
+            }
+            _ => SuperalloyError::SigningKey(
+                "failed to decrypt OpenSSL PBES2 signing key".to_string(),
+            ),
+        })?
+        .len();
+    let plaintext = &plaintext_buf[..plaintext_len];
+
+    let pki = pkcs8::PrivateKeyInfo::try_from(plaintext).map_err(|_| {
+        SuperalloyError::SigningKey(
+            "failed to decrypt OpenSSL PBES2 signing key (wrong passphrase or corrupted key file)"
+                .to_string(),
+        )
+    })?;
+    if pki.algorithm.oid != ED25519_OID {
+        return Err(SuperalloyError::SigningKey(format!(
+            "decrypted PKCS#8 key is not an Ed25519 key (algorithm OID {}, expected {ED25519_OID})",
+            pki.algorithm.oid
+        )));
+    }
+    if pki.algorithm.parameters.is_some() {
+        return Err(SuperalloyError::SigningKey(
+            "decrypted Ed25519 PKCS#8 key must not include algorithm parameters".to_string(),
+        ));
+    }
+    if pki.private_key.len() != 34 || pki.private_key[0] != 0x04 || pki.private_key[1] != 0x20 {
+        return Err(SuperalloyError::SigningKey(
+            "decrypted Ed25519 PKCS#8 private key payload is malformed".to_string(),
+        ));
+    }
+    let mut seed = Zeroizing::new([0u8; 32]);
+    seed.copy_from_slice(&pki.private_key[2..34]);
+    let signing_key = SigningKey::from_bytes(&seed);
+    if let Some(embedded_pub) = pki.public_key {
+        if embedded_pub != signing_key.verifying_key().as_bytes() {
+            return Err(SuperalloyError::SigningKey(
+                "decrypted PKCS#8 v2 Ed25519 embedded public key does not match private seed"
+                    .to_string(),
+            ));
+        }
+    }
+    Ok(signing_key)
 }
 
 /// Atomically save an Ed25519 signing key as a passphrase-encrypted PEM file with
@@ -546,8 +704,9 @@ pub fn publisher_json_entry(
     ])
 }
 
-/// Load an Ed25519 private signing key from disk, handling both encrypted PEM files
-/// (`-----BEGIN ENCRYPTED PRIVATE KEY-----`) and legacy plaintext dev keys.
+/// Load an Ed25519 private signing key from disk, handling superalloy's native encrypted PEM,
+/// standard OpenSSL PBES2 encrypted PKCS#8 PEM (`-----BEGIN ENCRYPTED PRIVATE KEY-----`),
+/// and legacy plaintext dev keys.
 ///
 /// Returns `(signing_key, is_legacy_plaintext)`.
 pub fn load_signing_key_with_passphrase(
