@@ -1915,12 +1915,25 @@ extern "C" QuenchStatus quench_submit_program(
                     return QUENCH_ERR_INVALID_ARG;
                 }
 
-                if (op.op_type == QUENCH_OP_COMPUTE_DISPATCH) {
+                if (op.op_type == QUENCH_OP_COMPUTE_DISPATCH ||
+                    op.op_type == QUENCH_OP_COMPUTE_DISPATCH_INDIRECT) {
                     if (!pipelines || op.pipeline_idx >= n_pipelines || !pipelines[op.pipeline_idx]) {
                         [enc endEncoding];
                         [cb endCommandBuffer];
                         set_last_error("quench_submit_program: invalid pipeline_idx");
                         return QUENCH_ERR_INVALID_ARG;
+                    }
+                    uint64_t indirect_gpu_addr = 0;
+                    if (op.op_type == QUENCH_OP_COMPUTE_DISPATCH_INDIRECT) {
+                        indirect_gpu_addr = static_cast<uint64_t>(op.grid[0]) |
+                                            (static_cast<uint64_t>(op.grid[1]) << 32);
+                        if (indirect_gpu_addr == 0 || (indirect_gpu_addr & 3ULL) != 0) {
+                            [enc endEncoding];
+                            [cb endCommandBuffer];
+                            set_last_error(
+                                "quench_submit_program: ComputeDispatchIndirect requires non-zero 4-byte-aligned indirect_gpu_addr");
+                            return QUENCH_ERR_INVALID_ARG;
+                        }
                     }
                     if (op.pipeline_idx != current_pso_idx) {
                         [enc setComputePipelineState:pipelines[op.pipeline_idx]->pipeline];
@@ -1954,8 +1967,13 @@ extern "C" QuenchStatus quench_submit_program(
                                                 atIndex:0];
                         current_tg_mem = op.tg_mem_bytes;
                     }
-                    [enc dispatchThreadgroups:MTLSizeMake(op.grid[0], op.grid[1], op.grid[2])
-                        threadsPerThreadgroup:MTLSizeMake(op.tg[0], op.tg[1], op.tg[2])];
+                    if (op.op_type == QUENCH_OP_COMPUTE_DISPATCH) {
+                        [enc dispatchThreadgroups:MTLSizeMake(op.grid[0], op.grid[1], op.grid[2])
+                            threadsPerThreadgroup:MTLSizeMake(op.tg[0], op.tg[1], op.tg[2])];
+                    } else {
+                        [enc dispatchThreadgroupsWithIndirectBuffer:static_cast<MTLGPUAddress>(indirect_gpu_addr)
+                                              threadsPerThreadgroup:MTLSizeMake(op.tg[0], op.tg[1], op.tg[2])];
+                    }
                 } else if (op.op_type == QUENCH_OP_BUFFER_COPY) {
                     const QuenchBuffer* src_buf = nullptr;
                     const QuenchBuffer* dst_buf = nullptr;

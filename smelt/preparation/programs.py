@@ -37,6 +37,7 @@ class OpType(IntEnum):
     COMPUTE_DISPATCH = 0
     BUFFER_COPY = 1
     BUFFER_FILL = 2
+    COMPUTE_DISPATCH_INDIRECT = 3
 
 
 class BarrierKind(IntEnum):
@@ -356,6 +357,8 @@ class OpRecord:
     params_bytes: bytes = b""
     copy_nbytes: int = 0
     fill_value: int = 0
+    indirect_allocation_id: int | None = None
+    indirect_offset: int = 0
     label: str = ""
 
     def __post_init__(self) -> None:
@@ -377,6 +380,23 @@ class OpRecord:
                 raise ValueError(
                     f"ComputeDispatch {self.entry_point!r} requires positive grid={self.grid} and tg={self.tg}"
                 )
+        elif self.op_type is OpType.COMPUTE_DISPATCH_INDIRECT:
+            if not self.kernel_name or not self.entry_point:
+                raise ValueError(
+                    "ComputeDispatchIndirect requires non-empty kernel_name and entry_point"
+                )
+            if any(d <= 0 for d in self.tg):
+                raise ValueError(
+                    f"ComputeDispatchIndirect {self.entry_point!r} requires positive tg={self.tg}"
+                )
+            if self.indirect_allocation_id is None or self.indirect_allocation_id <= 0:
+                raise ValueError(
+                    "ComputeDispatchIndirect requires positive indirect_allocation_id"
+                )
+            if self.indirect_offset < 0 or (self.indirect_offset % 4) != 0:
+                raise ValueError(
+                    f"ComputeDispatchIndirect indirect_offset ({self.indirect_offset}) must be >= 0 and 4-byte aligned"
+                )
         elif self.op_type is OpType.BUFFER_COPY:
             if self.copy_nbytes <= 0:
                 raise ValueError("BufferCopy requires copy_nbytes > 0")
@@ -391,7 +411,7 @@ class OpRecord:
                 raise ValueError(f"BufferFill fill_value must be uint8, got {self.fill_value}")
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "op_index": self.op_index,
             "op_type": int(self.op_type),
             "kernel_name": self.kernel_name,
@@ -406,6 +426,66 @@ class OpRecord:
             "fill_value": self.fill_value,
             "label": self.label,
         }
+        if self.op_type is OpType.COMPUTE_DISPATCH_INDIRECT:
+            out["indirect_allocation_id"] = self.indirect_allocation_id
+            out["indirect_offset"] = self.indirect_offset
+        return out
+
+    def to_bundle_op(self, pipeline_idx: int | None = None) -> dict[str, Any]:
+        """Serialize directly to ``forge/src/program_format.rs::SymbolicOp`` JSON schema."""
+        if self.op_type is OpType.COMPUTE_DISPATCH:
+            if pipeline_idx is None:
+                raise ValueError("pipeline_idx is required for COMPUTE_DISPATCH")
+            return {
+                "op": "compute_dispatch",
+                "pipeline_idx": pipeline_idx,
+                "grid": list(self.grid),
+                "tg": list(self.tg),
+                "tg_mem_bytes": self.tg_mem_bytes,
+                "barrier_before": int(self.barrier_before),
+                "bindings": [
+                    {k: v for k, v in b.to_dict().items() if k != "label"}
+                    for b in self.bindings
+                ],
+            }
+        if self.op_type is OpType.COMPUTE_DISPATCH_INDIRECT:
+            if pipeline_idx is None:
+                raise ValueError("pipeline_idx is required for COMPUTE_DISPATCH_INDIRECT")
+            return {
+                "op": "compute_dispatch_indirect",
+                "pipeline_idx": pipeline_idx,
+                "indirect_allocation_id": self.indirect_allocation_id,
+                "indirect_offset": self.indirect_offset,
+                "tg": list(self.tg),
+                "tg_mem_bytes": self.tg_mem_bytes,
+                "barrier_before": int(self.barrier_before),
+                "bindings": [
+                    {k: v for k, v in b.to_dict().items() if k != "label"}
+                    for b in self.bindings
+                ],
+            }
+        if self.op_type is OpType.BUFFER_COPY:
+            dst, src = self.bindings
+            return {
+                "op": "buffer_copy",
+                "src_allocation_id": src.allocation_id,
+                "src_offset": src.byte_offset,
+                "dst_allocation_id": dst.allocation_id,
+                "dst_offset": dst.byte_offset,
+                "size": self.copy_nbytes,
+                "barrier_before": int(self.barrier_before),
+            }
+        if self.op_type is OpType.BUFFER_FILL:
+            (dst,) = self.bindings
+            return {
+                "op": "buffer_fill",
+                "dst_allocation_id": dst.allocation_id,
+                "dst_offset": dst.byte_offset,
+                "size": self.copy_nbytes,
+                "byte_value": self.fill_value,
+                "barrier_before": int(self.barrier_before),
+            }
+        raise ValueError(f"Unsupported op_type {self.op_type!r}")
 
 
 @dataclass(frozen=True, slots=True)
@@ -506,7 +586,10 @@ class RecordedProgram:
         seen: list[str] = []
         seen_set: set[str] = set()
         for op in self.ops:
-            if op.op_type is OpType.COMPUTE_DISPATCH and op.entry_point not in seen_set:
+            if (
+                op.op_type in (OpType.COMPUTE_DISPATCH, OpType.COMPUTE_DISPATCH_INDIRECT)
+                and op.entry_point not in seen_set
+            ):
                 seen.append(op.entry_point)
                 seen_set.add(op.entry_point)
         return tuple(seen)
@@ -514,7 +597,11 @@ class RecordedProgram:
     def dispatch_counts(self) -> dict[str, int]:
         counts: dict[str, int] = {}
         for op in self.ops:
-            key = op.entry_point if op.op_type is OpType.COMPUTE_DISPATCH else op.op_type.name.lower()
+            key = (
+                op.entry_point
+                if op.op_type in (OpType.COMPUTE_DISPATCH, OpType.COMPUTE_DISPATCH_INDIRECT)
+                else op.op_type.name.lower()
+            )
             counts[key] = counts.get(key, 0) + 1
         return counts
 
@@ -582,6 +669,49 @@ class ProgramRecorder:
                 barrier_before=barrier_before,
                 bindings=tuple(bindings),
                 params_bytes=params_bytes,
+                label=label,
+            )
+        )
+        return idx
+
+    def dispatch_indirect(
+        self,
+        kernel_name: str,
+        entry_point: str,
+        indirect_buf: SymbolicArgBinding | int,
+        indirect_offset: int,
+        tg: tuple[int, int, int],
+        bindings: Sequence[SymbolicArgBinding],
+        *,
+        tg_mem_bytes: int = 0,
+        barrier_before: BarrierKind = BarrierKind.NONE,
+        params_bytes: bytes = b"",
+        label: str = "",
+    ) -> int:
+        """Record an indirect compute dispatch reading ``MTLDispatchThreadgroupsIndirectArguments`` (12 B) on GPU."""
+        if isinstance(indirect_buf, SymbolicArgBinding):
+            if indirect_buf.kind is not ArgBindingKind.BUFFER_OFFSET or indirect_buf.allocation_id is None:
+                raise ValueError("dispatch_indirect indirect_buf must be a BUFFER_OFFSET binding or allocation_id int")
+            alloc_id = indirect_buf.allocation_id
+            total_offset = indirect_buf.byte_offset + indirect_offset
+        else:
+            alloc_id = int(indirect_buf)
+            total_offset = int(indirect_offset)
+        idx = len(self._ops)
+        self._ops.append(
+            OpRecord(
+                op_index=idx,
+                op_type=OpType.COMPUTE_DISPATCH_INDIRECT,
+                kernel_name=kernel_name,
+                entry_point=entry_point,
+                grid=(0, 0, 0),
+                tg=tg,
+                tg_mem_bytes=tg_mem_bytes,
+                barrier_before=barrier_before,
+                bindings=tuple(bindings),
+                params_bytes=params_bytes,
+                indirect_allocation_id=alloc_id,
+                indirect_offset=total_offset,
                 label=label,
             )
         )
@@ -818,7 +948,7 @@ class ProgramCatalog:
         out: list[tuple[str, str]] = []
         for prog in self.programs:
             for op in prog.ops:
-                if op.op_type is OpType.COMPUTE_DISPATCH:
+                if op.op_type in (OpType.COMPUTE_DISPATCH, OpType.COMPUTE_DISPATCH_INDIRECT):
                     pair = (op.kernel_name, op.entry_point)
                     if pair not in seen:
                         seen.add(pair)
@@ -898,6 +1028,20 @@ class ProgramCatalog:
                     raise ValueError(f"MIXED program {prog.name!r} must bind PREFILL_ROW")
 
             for op in prog.ops:
+                if op.op_type is OpType.COMPUTE_DISPATCH_INDIRECT:
+                    assert op.indirect_allocation_id is not None
+                    irec = storage.get(op.indirect_allocation_id)
+                    if irec.storage_class is StorageClass.TRANSIENT or irec.retired:
+                        raise ValueError(
+                            f"Program {prog.name!r} op {op.op_index} indirect buffer references "
+                            f"transient/retired allocation {irec.name!r}"
+                        )
+                    if irec.sizing is None and irec.nbytes > 0 and (op.indirect_offset + 12) > irec.nbytes:
+                        raise ValueError(
+                            f"Program {prog.name!r} op {op.op_index} indirect buffer range "
+                            f"[{op.indirect_offset}..{op.indirect_offset + 12}) exceeds allocation "
+                            f"{irec.name!r} size {irec.nbytes}"
+                        )
                 for b in op.bindings:
                     if b.kind is ArgBindingKind.BUFFER_OFFSET:
                         assert b.allocation_id is not None
@@ -924,6 +1068,9 @@ class ProgramCatalog:
         return len(self.programs)
 
 
+ProgramBuilder = ProgramRecorder
+
+
 __all__ = [
     "ArgBindingKind",
     "BANNED_PROGRAM_KINDS",
@@ -932,6 +1079,7 @@ __all__ = [
     "MTL4_MAX_BUFFER_BIND_COUNT",
     "OpRecord",
     "OpType",
+    "ProgramBuilder",
     "ProgramCatalog",
     "ProgramKind",
     "ProgramRecorder",

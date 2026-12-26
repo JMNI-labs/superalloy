@@ -1352,9 +1352,17 @@ impl ChatTemplate {
         let mut anchor_text_and_tok_len: Option<(String, usize)> = None;
 
         for prefix_len in probe_indices {
-            let prefix_text =
-                self.render_with_kwargs(&messages[..prefix_len], tools, false, extra_kwargs)?;
-            if !prefix_text.is_empty() && full_text.starts_with(&prefix_text) {
+            // Avoid re-rendering the entire prompt when `add_generation_prompt == false` and
+            // `prefix_len == messages.len()`, since `full_text` already equals the exact prefix.
+            let prefix_text_owned;
+            let prefix_text: &str = if prefix_len == messages.len() && !add_generation_prompt {
+                full_text.as_str()
+            } else {
+                prefix_text_owned =
+                    self.render_with_kwargs(&messages[..prefix_len], tools, false, extra_kwargs)?;
+                prefix_text_owned.as_str()
+            };
+            if !prefix_text.is_empty() && full_text.starts_with(prefix_text) {
                 let tok_count = tok_byte_ends.partition_point(|&b| b < prefix_text.len());
                 if tok_byte_ends.get(tok_count) == Some(&prefix_text.len())
                     && tok_count > last_cut
@@ -1370,7 +1378,7 @@ impl ChatTemplate {
                     });
                     last_cut = tok_count;
                     if prefix_len == messages.len() {
-                        anchor_text_and_tok_len = Some((prefix_text, tok_count));
+                        anchor_text_and_tok_len = Some((prefix_text.to_string(), tok_count));
                     }
                 }
             }

@@ -2,6 +2,7 @@
 //! fallback table) with zero Python or C++ dependencies.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::OnceLock;
 
 use serde::Deserialize;
 use superalloy_ingot::{sha256_bytes, AuthorizedCore};
@@ -23,6 +24,33 @@ struct MetaspaceConfig {
     prepend_always: bool,
 }
 
+/// Compact integer-indexed BPE merge table built once at tokenizer load time so `encode_bpe`
+/// runs with zero per-pair `String` allocations and O(1) byte-level symbol lookup.
+#[derive(Debug, Clone)]
+struct BpeFastTable {
+    sym_to_token: Vec<Option<u32>>,
+    sym_is_added: Vec<bool>,
+    /// Populated only for symbols that cannot be emitted directly (missing token ID or added token).
+    sym_fallback_bytes: Vec<Vec<u8>>,
+    char_to_sym: HashMap<char, u32>,
+    byte_level_sym: [Option<u32>; 256],
+    /// Packed `((sym_a as u64) << 32) | (sym_b as u64)` -> `(rank, merged_sym)`.
+    merges: HashMap<u64, (u32, u32)>,
+}
+
+impl Default for BpeFastTable {
+    fn default() -> Self {
+        Self {
+            sym_to_token: Vec::new(),
+            sym_is_added: Vec::new(),
+            sym_fallback_bytes: Vec::new(),
+            char_to_sym: HashMap::new(),
+            byte_level_sym: [None; 256],
+            merges: HashMap::new(),
+        }
+    }
+}
+
 /// Verified native tokenizer used by `forge`'s frontend and grammar engine.
 #[derive(Debug, Clone)]
 pub struct NativeTokenizer {
@@ -31,6 +59,8 @@ pub struct NativeTokenizer {
     id_to_bytes: Vec<Vec<u8>>,
     /// Ordered BPE merge pairs `(a, b) -> rank` when loaded from a BPE `tokenizer.json`.
     bpe_ranks: HashMap<(String, String), usize>,
+    /// Pre-indexed integer BPE table matching `bpe_ranks` 1:1.
+    bpe_fast: BpeFastTable,
     /// Non-empty `added_tokens` sorted by descending byte length for longest-match-first splitting.
     added_tokens_sorted: Vec<(String, u32)>,
     /// Set of token IDs declared in `added_tokens` (excluded during ordinary non-special encoding).
@@ -124,6 +154,7 @@ impl NativeTokenizer {
             token_to_id,
             id_to_bytes,
             bpe_ranks: HashMap::new(),
+            bpe_fast: BpeFastTable::default(),
             added_tokens_sorted: Vec::new(),
             added_token_ids: HashSet::new(),
             added_first_byte: [false; 256],
@@ -220,6 +251,7 @@ impl NativeTokenizer {
         let mut id_to_bytes = vec![Vec::new(); max_id];
         let mut token_to_id = HashMap::new();
         let mut byte_fallback_ids = [None; 256];
+        let byte_encode = byte_level_encode_map();
         let byte_decode = byte_level_decode_map();
         let added_token_ids: HashSet<u32> = parsed.added_tokens.iter().map(|at| at.id).collect();
 
@@ -283,11 +315,25 @@ impl NativeTokenizer {
             }
         }
 
+        let bpe_fast = if !bpe_ranks.is_empty() {
+            build_bpe_fast_table(
+                &token_to_id,
+                &added_token_ids,
+                &bpe_ranks,
+                byte_level,
+                byte_encode,
+                byte_decode,
+            )
+        } else {
+            BpeFastTable::default()
+        };
+
         Ok(Self {
             vocab_size: max_id,
             token_to_id,
             id_to_bytes,
             bpe_ranks,
+            bpe_fast,
             added_tokens_sorted,
             added_token_ids,
             added_first_byte,
@@ -656,26 +702,136 @@ impl NativeTokenizer {
             )
         };
 
+        out.reserve(chunks.len());
+        let use_fast = !self.bpe_fast.merges.is_empty();
+        // Per-call chunk memoization: repeated words/punctuation in 8K-128K prompts copy
+        // directly from `out` in O(1) without re-running BPE or allocating.
+        let mut chunk_cache: HashMap<&str, (usize, usize)> = if chunks.len() >= 16 {
+            HashMap::with_capacity((chunks.len() / 2).min(4096))
+        } else {
+            HashMap::new()
+        };
+        let mut mapped_buf = String::with_capacity(64);
+        let mut syms: Vec<u32> = Vec::with_capacity(64);
+
         for chunk in chunks {
+            if !chunk_cache.is_empty() || chunks_cacheable(chunk) {
+                if let Some(&(start, len)) = chunk_cache.get(chunk) {
+                    out.extend_from_within(start..start + len);
+                    continue;
+                }
+            }
+            let out_start = out.len();
+
             if self.ignore_merges {
                 let direct_id = if self.byte_level {
-                    let mapped: String = chunk
-                        .as_bytes()
-                        .iter()
-                        .map(|&b| byte_encode[b as usize])
-                        .collect();
-                    self.token_to_id.get(&mapped).copied()
+                    mapped_buf.clear();
+                    for &b in chunk.as_bytes() {
+                        mapped_buf.push(byte_encode[b as usize]);
+                    }
+                    self.token_to_id.get(mapped_buf.as_str()).copied()
                 } else {
                     self.token_to_id.get(chunk).copied()
                 };
                 if let Some(id) = direct_id {
                     if allow_added || !self.added_token_ids.contains(&id) {
                         out.push(id);
+                        if chunks_cacheable(chunk) {
+                            chunk_cache.insert(chunk, (out_start, 1));
+                        }
                         continue;
                     }
                 }
             }
 
+            if use_fast {
+                syms.clear();
+                let mut all_mapped = true;
+                if self.byte_level {
+                    for &b in chunk.as_bytes() {
+                        if let Some(sym) = self.bpe_fast.byte_level_sym[b as usize] {
+                            syms.push(sym);
+                        } else {
+                            all_mapped = false;
+                            break;
+                        }
+                    }
+                } else {
+                    for ch in chunk.chars() {
+                        if let Some(&sym) = self.bpe_fast.char_to_sym.get(&ch) {
+                            syms.push(sym);
+                        } else {
+                            all_mapped = false;
+                            break;
+                        }
+                    }
+                }
+                if all_mapped {
+                    let merges = &self.bpe_fast.merges;
+                    loop {
+                        let n = syms.len();
+                        if n < 2 {
+                            break;
+                        }
+                        let mut best_rank = u32::MAX;
+                        let mut best_a = 0u32;
+                        let mut best_b = 0u32;
+                        let mut best_merged = 0u32;
+                        for i in 0..(n - 1) {
+                            let a = syms[i];
+                            let b = syms[i + 1];
+                            let key = (u64::from(a) << 32) | u64::from(b);
+                            if let Some(&(rank, merged)) = merges.get(&key) {
+                                if rank < best_rank {
+                                    best_rank = rank;
+                                    best_a = a;
+                                    best_b = b;
+                                    best_merged = merged;
+                                }
+                            }
+                        }
+                        if best_rank == u32::MAX {
+                            break;
+                        }
+                        // Merge all non-overlapping occurrences of `(best_a, best_b)` in-place.
+                        let mut read = 0usize;
+                        let mut write = 0usize;
+                        while read < n {
+                            if read + 1 < n && syms[read] == best_a && syms[read + 1] == best_b {
+                                syms[write] = best_merged;
+                                read += 2;
+                            } else {
+                                syms[write] = syms[read];
+                                read += 1;
+                            }
+                            write += 1;
+                        }
+                        syms.truncate(write);
+                    }
+
+                    for &sym in &syms {
+                        let s = sym as usize;
+                        if let Some(id) = self.bpe_fast.sym_to_token[s] {
+                            if allow_added || !self.bpe_fast.sym_is_added[s] {
+                                out.push(id);
+                                continue;
+                            }
+                        }
+                        for &b in &self.bpe_fast.sym_fallback_bytes[s] {
+                            if let Some(id) = self.fallback_byte_id(b) {
+                                out.push(id);
+                            }
+                        }
+                    }
+                    if chunks_cacheable(chunk) {
+                        chunk_cache.insert(chunk, (out_start, out.len() - out_start));
+                    }
+                    continue;
+                }
+            }
+
+            // Fallback path for chunks containing characters absent from the BPE symbol table
+            // or tokenizers with `ignore_merges && bpe_ranks.is_empty()`.
             let mut pieces: Vec<String> = if self.byte_level {
                 chunk
                     .as_bytes()
@@ -730,7 +886,7 @@ impl NativeTokenizer {
                         continue;
                     }
                 }
-                if let Some(rev) = byte_decode.as_ref() {
+                if let Some(rev) = byte_decode {
                     for b in decode_byte_level(&p, rev) {
                         if let Some(id) = self.fallback_byte_id(b) {
                             out.push(id);
@@ -743,6 +899,9 @@ impl NativeTokenizer {
                         }
                     }
                 }
+            }
+            if chunks_cacheable(chunk) {
+                chunk_cache.insert(chunk, (out_start, out.len() - out_start));
             }
         }
     }
@@ -1208,40 +1367,137 @@ fn pretokenize_byte_level_with_options(
     chunks
 }
 
-fn byte_level_encode_map() -> [char; 256] {
-    let mut bs: Vec<u8> = Vec::new();
-    for b in b'!'..=b'~' {
-        bs.push(b);
-    }
-    for b in 0xA1u8..=0xACu8 {
-        bs.push(b);
-    }
-    for b in 0xAEu8..=0xFFu8 {
-        bs.push(b);
-    }
-    let mut map = ['\0'; 256];
-    let mut cs: Vec<u32> = bs.iter().map(|&b| u32::from(b)).collect();
-    let mut n = 0u32;
-    for b in 0..=255u8 {
-        if !bs.contains(&b) {
-            bs.push(b);
-            cs.push(256 + n);
-            n += 1;
-        }
-    }
-    for (b, c) in bs.into_iter().zip(cs.into_iter()) {
-        map[b as usize] = char::from_u32(c).unwrap_or('?');
-    }
-    map
+#[inline]
+fn chunks_cacheable(chunk: &str) -> bool {
+    !chunk.is_empty() && chunk.len() <= 64
 }
 
-fn byte_level_decode_map() -> HashMap<char, u8> {
-    let fwd = byte_level_encode_map();
-    let mut rev = HashMap::with_capacity(256);
-    for (b, &ch) in fwd.iter().enumerate() {
-        rev.insert(ch, b as u8);
+fn build_bpe_fast_table(
+    token_to_id: &HashMap<String, u32>,
+    added_token_ids: &HashSet<u32>,
+    bpe_ranks: &HashMap<(String, String), usize>,
+    byte_level: bool,
+    byte_encode: &[char; 256],
+    byte_decode: &HashMap<char, u8>,
+) -> BpeFastTable {
+    let mut str_to_sym: HashMap<String, u32> =
+        HashMap::with_capacity(token_to_id.len() + bpe_ranks.len() / 2);
+    let mut sym_to_token: Vec<Option<u32>> = Vec::with_capacity(token_to_id.len());
+    let mut sym_is_added: Vec<bool> = Vec::with_capacity(token_to_id.len());
+    let mut sym_fallback_bytes: Vec<Vec<u8>> = Vec::with_capacity(token_to_id.len());
+    let mut char_to_sym: HashMap<char, u32> = HashMap::new();
+
+    let mut intern = |s: &str| -> u32 {
+        if let Some(&sym) = str_to_sym.get(s) {
+            return sym;
+        }
+        let sym = sym_to_token.len() as u32;
+        let tid = token_to_id.get(s).copied();
+        let is_added = tid.is_some_and(|id| added_token_ids.contains(&id));
+        let fb = if tid.is_none() || is_added {
+            if byte_level {
+                decode_byte_level(s, byte_decode)
+            } else {
+                s.as_bytes().to_vec()
+            }
+        } else {
+            Vec::new()
+        };
+        sym_to_token.push(tid);
+        sym_is_added.push(is_added);
+        sym_fallback_bytes.push(fb);
+        let mut chars = s.chars();
+        if let (Some(ch), None) = (chars.next(), chars.next()) {
+            char_to_sym.insert(ch, sym);
+        }
+        str_to_sym.insert(s.to_string(), sym);
+        sym
+    };
+
+    // Pre-intern all 256 byte-level single-char symbols so O(1) array lookup always hits.
+    let mut byte_level_sym = [None; 256];
+    if byte_level {
+        let mut ch_buf = [0u8; 4];
+        for b in 0..=255u8 {
+            let s = byte_encode[b as usize].encode_utf8(&mut ch_buf);
+            byte_level_sym[b as usize] = Some(intern(s));
+        }
     }
-    rev
+
+    // Intern all single-char vocab tokens for non-byte-level BPE.
+    if !byte_level {
+        for tok in token_to_id.keys() {
+            let mut chars = tok.chars();
+            if chars.next().is_some() && chars.next().is_none() {
+                intern(tok);
+            }
+        }
+    }
+
+    // Intern all merge operands and merged results.
+    let mut merges: HashMap<u64, (u32, u32)> = HashMap::with_capacity(bpe_ranks.len());
+    let mut combined = String::with_capacity(64);
+    for ((a, b), &rank) in bpe_ranks {
+        let sa = intern(a);
+        let sb = intern(b);
+        combined.clear();
+        combined.push_str(a);
+        combined.push_str(b);
+        let sab = intern(&combined);
+        let key = (u64::from(sa) << 32) | u64::from(sb);
+        merges.insert(key, (rank.min(u32::MAX as usize - 1) as u32, sab));
+    }
+
+    BpeFastTable {
+        sym_to_token,
+        sym_is_added,
+        sym_fallback_bytes,
+        char_to_sym,
+        byte_level_sym,
+        merges,
+    }
+}
+
+fn byte_level_encode_map() -> &'static [char; 256] {
+    static ENCODE: OnceLock<[char; 256]> = OnceLock::new();
+    ENCODE.get_or_init(|| {
+        let mut bs: Vec<u8> = Vec::new();
+        for b in b'!'..=b'~' {
+            bs.push(b);
+        }
+        for b in 0xA1u8..=0xACu8 {
+            bs.push(b);
+        }
+        for b in 0xAEu8..=0xFFu8 {
+            bs.push(b);
+        }
+        let mut map = ['\0'; 256];
+        let mut cs: Vec<u32> = bs.iter().map(|&b| u32::from(b)).collect();
+        let mut n = 0u32;
+        for b in 0..=255u8 {
+            if !bs.contains(&b) {
+                bs.push(b);
+                cs.push(256 + n);
+                n += 1;
+            }
+        }
+        for (b, c) in bs.into_iter().zip(cs.into_iter()) {
+            map[b as usize] = char::from_u32(c).unwrap_or('?');
+        }
+        map
+    })
+}
+
+fn byte_level_decode_map() -> &'static HashMap<char, u8> {
+    static DECODE: OnceLock<HashMap<char, u8>> = OnceLock::new();
+    DECODE.get_or_init(|| {
+        let fwd = byte_level_encode_map();
+        let mut rev = HashMap::with_capacity(256);
+        for (b, &ch) in fwd.iter().enumerate() {
+            rev.insert(ch, b as u8);
+        }
+        rev
+    })
 }
 
 fn decode_byte_level(token: &str, rev: &HashMap<char, u8>) -> Vec<u8> {
@@ -1656,5 +1912,28 @@ mod tests {
         assert_eq!(tok.encode(" HelloWorld"), vec![502, 503]);
         assert_eq!(tok.encode("parseHTML"), vec![504, 505]);
         assert_eq!(tok.decode_tokens(&tok.encode("CamelCase parseHTML HelloWorld")), "CamelCase parseHTML HelloWorld");
+    }
+
+    #[test]
+    fn fast_integer_bpe_matches_string_reference_and_scales_on_8k_prompt() {
+        let tok = build_byte_level_bpe_tokenizer();
+        // Construct a ~32 KB prompt (~8K+ tokens) with repeated prose, code, UTF-8, and special tokens.
+        let unit = "<|im_start|>user\nHello, world! hello world It's 2026: fn main() { hello_world(42); } café 🚀<|im_end|>\n";
+        let mut big = String::with_capacity(unit.len() * 350);
+        for _ in 0..350 {
+            big.push_str(unit);
+        }
+        let ids_fast = tok.encode(&big);
+        assert!(ids_fast.len() > 8_000, "expected >8K tokens, got {}", ids_fast.len());
+        assert_eq!(tok.decode_tokens(&ids_fast), big);
+
+        // Compare bit-for-bit against the string fallback path by clearing `bpe_fast` on a clone.
+        let mut tok_slow = tok.clone();
+        tok_slow.bpe_fast = BpeFastTable::default();
+        let ids_slow = tok_slow.encode(&big);
+        assert_eq!(
+            ids_fast, ids_slow,
+            "fast integer BPE + chunk memoization must be 100% bit-identical to string reference"
+        );
     }
 }
