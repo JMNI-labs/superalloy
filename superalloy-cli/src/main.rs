@@ -1635,4 +1635,88 @@ mod tests {
             );
         }
     }
+
+    #[tokio::test]
+    async fn cli_key_password_reencodes_openssl_pbes2_to_native_format_preserving_identity() {
+        // Deterministic throwaway test-only OpenSSL PBES2 (PBKDF2-HMAC-SHA256 + AES-256-CBC)
+        // Ed25519 key (seed = [0x42; 32], passphrase = "test-openssl-pbes2-passphrase-42").
+        const PBES2_PEM: &str = "\
+-----BEGIN ENCRYPTED PRIVATE KEY-----
+MIGjMF8GCSqGSIb3DQEFDTBSMDEGCSqGSIb3DQEFDDAkBBAoGzi9uH+MdkGnYIbr
+2AWmAgIIADAMBggqhkiG9w0CCQUAMB0GCWCGSAFlAwQBKgQQnG7TzbQWTRr9Q9eU
+Qjw0PwRAYLW6XOnNTW9hPdhC623twIRQaTgNjTz4IkLJnqCsw4Zh3AgK6HcpWxyc
+mKWh3zQg9EjZZ4j+WC61fNr/h7UEeA==
+-----END ENCRYPTED PRIVATE KEY-----
+";
+        let old_pass = "test-openssl-pbes2-passphrase-42";
+        let new_pass = "rotated-native-superalloy-passphrase-99";
+        let expected_key = ed25519_dalek::SigningKey::from_bytes(&[0x42u8; 32]);
+        let expected_pub = expected_key.verifying_key().to_bytes();
+        let expected_fp = superalloy_ingot::key_fingerprint(&expected_key.verifying_key());
+
+        let dir = std::env::temp_dir().join(format!(
+            "superalloy_cli_pbes2_key_password_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let key_path = dir.join("publisher.pem");
+        let old_pass_path = dir.join("old_pass.txt");
+        let new_pass_path = dir.join("new_pass.txt");
+        fs::write(&key_path, PBES2_PEM).unwrap();
+        fs::write(&old_pass_path, format!("{old_pass}\n")).unwrap();
+        fs::write(&new_pass_path, format!("{new_pass}\n")).unwrap();
+
+        assert!(is_encrypted_signing_key_file(&key_path).unwrap());
+
+        let cli = Cli::try_parse_from([
+            "superalloy",
+            "key-password",
+            "--key",
+            key_path.to_str().unwrap(),
+            "--old-passphrase-file",
+            old_pass_path.to_str().unwrap(),
+            "--passphrase-file",
+            new_pass_path.to_str().unwrap(),
+        ])
+        .expect("parse key-password");
+        dispatch(cli)
+            .await
+            .expect("key-password must re-encrypt OpenSSL PBES2 key");
+
+        // Re-encoded file must be encrypted, native SA-ENCKEY-V1 format, and 0600 on Unix.
+        assert!(is_encrypted_signing_key_file(&key_path).unwrap());
+        let reencoded = fs::read_to_string(&key_path).unwrap();
+        assert_ne!(reencoded, PBES2_PEM);
+        assert!(reencoded.contains("BEGIN ENCRYPTED PRIVATE KEY"));
+        // Native SA-ENCKEY-V1 base64 starts with "U0EtRU5DS0VZL", whereas DER starts with "MI".
+        let first_body_line = reencoded.lines().nth(1).unwrap();
+        assert!(
+            first_body_line.starts_with("U0EtRU5DS0VZL"),
+            "expected native SA-ENCKEY-V1 envelope, got: {first_body_line}"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(&key_path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+
+        // Old passphrase no longer decrypts; new passphrase recovers identical key & fingerprint.
+        assert!(load_signing_key_with_passphrase(&key_path, Some(old_pass)).is_err());
+        let (reloaded, is_legacy) =
+            load_signing_key_with_passphrase(&key_path, Some(new_pass)).expect("reload native key");
+        assert!(!is_legacy);
+        assert_eq!(reloaded.as_bytes(), expected_key.as_bytes());
+        assert_eq!(reloaded.verifying_key().to_bytes(), expected_pub);
+        assert_eq!(
+            superalloy_ingot::key_fingerprint(&reloaded.verifying_key()),
+            expected_fp
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
