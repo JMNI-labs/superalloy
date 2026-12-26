@@ -236,8 +236,6 @@ struct QuenchDevice {
 
 struct QuenchQueue {
     id<MTL4CommandQueue> queue;
-    id<MTLSharedEvent> split_event;
-    uint64_t split_seq;
     size_t timestamp_entry_size;
 };
 
@@ -414,8 +412,6 @@ extern "C" QuenchStatus quench_queue_create(QuenchDevice* dev, const char* label
         }
         auto* handle = new QuenchQueue();
         handle->queue = q;
-        handle->split_event = [dev->device newSharedEvent];
-        handle->split_seq = 0;
         handle->timestamp_entry_size = dev->timestamp_entry_size;
         *out = handle;
         return QUENCH_OK;
@@ -2043,11 +2039,8 @@ extern "C" QuenchStatus quench_submit_program(
             [cb endCommandBuffer];
         }
 
-        // When a heavy prefill program is split into multiple CBs (`used_cbs > 1`), pace each
-        // split CB with a lightweight per-queue shared-event wait before committing the next CB.
-        // This gives every split CB a fresh macOS Metal 4 hardware watchdog window (~5s each)
-        // so 30B dense `prefill_8192` runs cleanly through 16K..128K..1M context with ~0.01% overhead.
-        // Single-CB programs (all Decode / Speculative steps, `used_cbs == 1`) take the zero-wait path.
+        // Commit each split CB individually in FIFO order on the same MTL4CommandQueue so each
+        // split CB gets its own Metal submission boundary without blocking the host thread.
         for (size_t i = 0; i < used_cbs; ++i) {
             if (on_error_cb != nullptr) {
                 MTL4CommitOptions* opts = [[MTL4CommitOptions alloc] init];
@@ -2065,15 +2058,6 @@ extern "C" QuenchStatus quench_submit_program(
                 [q->queue commit:&commit_cbs[i] count:1 options:opts];
             } else {
                 [q->queue commit:&commit_cbs[i] count:1];
-            }
-            if (i + 1 < used_cbs && q->split_event != nil) {
-                const uint64_t next_val = ++q->split_seq;
-                [q->queue signalEvent:q->split_event value:next_val];
-                const BOOL ok = [q->split_event waitUntilSignaledValue:next_val timeoutMS:30000];
-                if (!ok) {
-                    set_last_error("quench_submit_program: timed out waiting between split CBs");
-                    return QUENCH_ERR_TIMEOUT;
-                }
             }
         }
 

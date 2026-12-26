@@ -2601,11 +2601,8 @@ fn starts_with_atem_wrapper_open(s: &str) -> bool {
     s.starts_with(ATEM_CALL_OPEN) || s.starts_with(ATEM_FUNC_CALLS_OPEN)
 }
 
-fn find_atem_wrapper_open(s: &str) -> Option<(usize, usize)> {
-    match (
-        find_xml_tag_open(s, ATEM_CALL_OPEN).map(|p| (p, ATEM_CALL_OPEN.len())),
-        find_xml_tag_open(s, ATEM_FUNC_CALLS_OPEN).map(|p| (p, ATEM_FUNC_CALLS_OPEN.len())),
-    ) {
+fn min_pair(a: Option<(usize, usize)>, b: Option<(usize, usize)>) -> Option<(usize, usize)> {
+    match (a, b) {
         (Some(a), Some(b)) => Some(if a.0 <= b.0 { a } else { b }),
         (Some(a), None) => Some(a),
         (None, Some(b)) => Some(b),
@@ -2613,16 +2610,18 @@ fn find_atem_wrapper_open(s: &str) -> Option<(usize, usize)> {
     }
 }
 
+fn find_atem_wrapper_open(s: &str) -> Option<(usize, usize)> {
+    min_pair(
+        find_xml_tag_open(s, ATEM_CALL_OPEN).map(|p| (p, ATEM_CALL_OPEN.len())),
+        find_xml_tag_open(s, ATEM_FUNC_CALLS_OPEN).map(|p| (p, ATEM_FUNC_CALLS_OPEN.len())),
+    )
+}
+
 fn find_atem_wrapper_close(s: &str) -> Option<(usize, usize)> {
-    match (
+    min_pair(
         s.find(ATEM_CALL_CLOSE).map(|p| (p, ATEM_CALL_CLOSE.len())),
         s.find(ATEM_FUNC_CALLS_CLOSE).map(|p| (p, ATEM_FUNC_CALLS_CLOSE.len())),
-    ) {
-        (Some(a), Some(b)) => Some(if a.0 <= b.0 { a } else { b }),
-        (Some(a), None) => Some(a),
-        (None, Some(b)) => Some(b),
-        (None, None) => None,
-    }
+    )
 }
 
 fn find_atem_open_in_str(s: &str) -> Option<usize> {
@@ -2659,17 +2658,7 @@ fn strip_atem_call_wrappers(s: &str) -> String {
         let open_pos = find_atem_wrapper_open(cursor);
         let close_pos = find_atem_wrapper_close(cursor);
         match (open_pos, close_pos) {
-            (Some((op, olen)), Some((cp, _))) if op <= cp => {
-                out.push_str(&cursor[..op]);
-                let after = &cursor[op + olen..];
-                if let Some(gt) = find_xml_tag_end(after) {
-                    cursor = &after[gt + 1..];
-                } else {
-                    out.push_str(&cursor[op..]);
-                    break;
-                }
-            }
-            (Some((op, olen)), None) => {
+            (Some((op, olen)), close) if close.is_none_or(|(cp, _)| op <= cp) => {
                 out.push_str(&cursor[..op]);
                 let after = &cursor[op + olen..];
                 if let Some(gt) = find_xml_tag_end(after) {
@@ -2683,7 +2672,7 @@ fn strip_atem_call_wrappers(s: &str) -> String {
                 out.push_str(&cursor[..cp]);
                 cursor = &cursor[cp + clen..];
             }
-            (None, None) => {
+            _ => {
                 out.push_str(cursor);
                 break;
             }
@@ -4101,8 +4090,8 @@ mod tests {
         assert_eq!(st[0].name, "search");
         assert_eq!(st[0].arguments, r#"{"q":"hi"}"#);
 
-        // 4. `<atem:function_calls>...</atem:function_calls>` wrapper (Muse Glimmer 1.5 real wire format)
-        //    must NEVER leak `</atem:function_calls>` into content (both RecipientHeaders and standalone).
+        // 4. `<atem:function_calls>...</atem:function_calls>` wrapper must NEVER leak
+        //    `</atem:function_calls>` into content (both RecipientHeaders frames and inline).
         let fc_rh = recipient_headers_atem_contract();
         let mut p_fc = StreamingOutputParser::from_contract(
             Some(&fc_rh),
@@ -4112,20 +4101,20 @@ mod tests {
             None,
         )
         .with_registered_tool_names(vec!["get_weather".to_string()]);
-        let glimmer_stream = concat!(
+        let fc_stream = concat!(
             "<|start|>assistant to=self<|message|>Check weather.<|eom|>",
             "<|start|>assistant to=commentary<|message|>I'll check Tokyo.<|eom|>",
             "<|start|>assistant to=get_weather<|message|>",
             "<atem:function_calls><atem:invoke name=\"get_weather\"><atem:parameter name=\"city\">Tokyo</atem:parameter></atem:invoke></atem:function_calls>",
             "<|eom|><|eot|>"
         );
-        let (gr, gc, gt, gstop) = push_chunked_1_to_3(&mut p_fc, glimmer_stream);
-        assert!(gstop);
-        assert_eq!(gr, "Check weather.");
-        assert_eq!(gc, "I'll check Tokyo.");
-        assert_eq!(gt.len(), 1);
-        assert_eq!(gt[0].name, "get_weather");
-        assert_eq!(gt[0].arguments, r#"{"city":"Tokyo"}"#);
+        let (fcr, fcc, fct, fc_stop) = push_chunked_1_to_3(&mut p_fc, fc_stream);
+        assert!(fc_stop);
+        assert_eq!(fcr, "Check weather.");
+        assert_eq!(fcc, "I'll check Tokyo.");
+        assert_eq!(fct.len(), 1);
+        assert_eq!(fct[0].name, "get_weather");
+        assert_eq!(fct[0].arguments, r#"{"city":"Tokyo"}"#);
 
         // Also test inline `<atem:function_calls>` inside `to=user` content body.
         let mut p_fc_inline = StreamingOutputParser::from_contract(
@@ -4136,17 +4125,60 @@ mod tests {
             None,
         )
         .with_registered_tool_names(vec!["get_weather".to_string()]);
-        let glimmer_inline = concat!(
+        let fc_inline = concat!(
             "<|start|>assistant<|message|>Checking Tokyo.",
             "<atem:function_calls><atem:invoke name=\"get_weather\"><atem:parameter name=\"city\">Tokyo</atem:parameter></atem:invoke></atem:function_calls>",
             "<|eot|>"
         );
-        let (_, gic, git, gistop) = push_chunked_1_to_3(&mut p_fc_inline, glimmer_inline);
-        assert!(gistop);
-        assert_eq!(gic, "Checking Tokyo.");
-        assert_eq!(git.len(), 1);
-        assert_eq!(git[0].name, "get_weather");
-        assert_eq!(git[0].arguments, r#"{"city":"Tokyo"}"#);
+        let (_, fic, fit, fi_stop) = push_chunked_1_to_3(&mut p_fc_inline, fc_inline);
+        assert!(fi_stop);
+        assert_eq!(fic, "Checking Tokyo.");
+        assert_eq!(fit.len(), 1);
+        assert_eq!(fit[0].name, "get_weather");
+        assert_eq!(fit[0].arguments, r#"{"city":"Tokyo"}"#);
+    }
+
+    #[test]
+    fn standalone_atem_function_calls_wrapper_parses_cleanly() {
+        // Non-RecipientHeaders `ToolParserKind::Atem` path with `<atem:function_calls>` wrapper.
+        let standalone_fc = FrontendContract {
+            tools: Some(ToolParser {
+                kind: ToolParserKind::Atem as i32,
+                wrapping_newlines: 0,
+                tag_separator: String::new(),
+            }),
+            reasoning: None,
+            image_preprocessor: None,
+            image_layout: None,
+            position_dimensions: 1,
+            assistant_marker: String::new(),
+            message_end_markers: vec![],
+        };
+        let mut parser = StreamingOutputParser::from_contract(
+            Some(&standalone_fc),
+            false,
+            StopConfig::default(),
+            OutputStart::Content,
+            None,
+        )
+        .with_registered_tool_names(vec!["get_weather".to_string(), "search".to_string()]);
+        let stream = concat!(
+            "Checking: ",
+            "<atem:function_calls>",
+            "<atem:invoke name=\"get_weather\"><atem:parameter name=\"city\">Tokyo</atem:parameter></atem:invoke>",
+            "<atem:invoke name=\"search.search\"><atem:parameter name=\"q\">forecast</atem:parameter></atem:invoke>",
+            "</atem:function_calls>",
+            " done."
+        );
+        let (reasoning, content, tools, stopped) = push_chunked_1_to_3(&mut parser, stream);
+        assert!(!stopped);
+        assert!(reasoning.is_empty());
+        assert_eq!(content, "Checking:  done.");
+        assert_eq!(tools.len(), 2);
+        assert_eq!(tools[0].name, "get_weather");
+        assert_eq!(tools[0].arguments, r#"{"city":"Tokyo"}"#);
+        assert_eq!(tools[1].name, "search");
+        assert_eq!(tools[1].arguments, r#"{"q":"forecast"}"#);
     }
 
     #[test]
