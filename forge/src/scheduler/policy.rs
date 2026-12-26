@@ -37,7 +37,9 @@ pub fn program_binds_host_decode_sync(contract: &GraphContract) -> bool {
 }
 
 use crate::scheduler::cost::{CostCatalog, EstimateFreshness, GraphCostKey, DEFAULT_ESTIMATE_TTL_NS};
-use crate::scheduler::learning::{optimistic_expected_output, AcceptanceProbeScore};
+use crate::scheduler::learning::{
+    incremental_optimistic_expected_output, optimistic_expected_output, AcceptanceProbeScore,
+};
 use crate::scheduler::refresh::RefreshLedgers;
 use crate::scheduler::rounds::{
     select_fixed_speculative_cohort, select_speculative_cohort, SpeculativeLaneInput,
@@ -204,6 +206,10 @@ pub struct ScheduledPlan {
     selection_value_rate: f64,
     selection_log_scale: f64,
     pub total_padding: u64,
+    /// Expected tokens/ns of the ordinary winner displaced by an `AcceptanceLearning` probe
+    /// (`0.0` for non-probe plans), so counterfactual probe charging accounts for faster
+    /// speculative baselines (e.g. `spec_b8_d3` probing over `spec_b8_d2`).
+    pub displaced_tokens_per_ns: f64,
 }
 
 impl ScheduledPlan {
@@ -1362,8 +1368,9 @@ pub fn select_plan(
                     policy.adaptive_verification_alpha,
                     r.remaining_output_budget.max(1),
                 );
-                let opt_toks = optimistic_expected_output(
+                let opt_toks = incremental_optimistic_expected_output(
                     &r.acceptance,
+                    ord_w,
                     width,
                     policy.adaptive_verification_alpha,
                     r.remaining_output_budget.max(1),
@@ -1605,6 +1612,31 @@ pub fn select_plan(
         }
 
         if let Some((mut probe, _)) = best_probe {
+            let ord_est_ns = ordinary_winner.plan.estimated_duration_ns;
+            let ord_emp_toks: f64 = ordinary_winner
+                .plan
+                .lanes
+                .iter()
+                .map(|l| match l.phase {
+                    PlannedPhase::Decode { width } => requests
+                        .iter()
+                        .find(|r| r.request_id == l.request_id)
+                        .map(|r| {
+                            r.acceptance.expected_output(
+                                width,
+                                policy.adaptive_verification_alpha,
+                                r.remaining_output_budget.max(1),
+                            )
+                        })
+                        .unwrap_or(1.0),
+                    _ => 0.0,
+                })
+                .sum();
+            probe.displaced_tokens_per_ns = if ord_est_ns > 0 && ord_emp_toks > 0.0 {
+                ord_emp_toks / (ord_est_ns as f64)
+            } else {
+                0.0
+            };
             probe.reason = SelectionReason::AcceptanceLearning;
             probe.requires_empty_window = true;
             return gate_on_inflight(probe, inflight_count);
@@ -1661,6 +1693,7 @@ fn make_candidate(
             selection_value_rate: scaled,
             selection_log_scale: log_scale,
             total_padding,
+            displaced_tokens_per_ns: 0.0,
         },
         freshness,
         raw_value,
@@ -3092,5 +3125,227 @@ mod tests {
         .unwrap();
         assert_eq!(plan_slow.kind, ProgramKind::Prefill);
         assert_eq!(plan_slow.program_name, "prefill_512");
+    }
+
+    /// Build an `AcceptanceProfile` with explicit per-depth survivals `[s0, s1, s2]` and
+    /// controlled observation count (`obs_per_depth`) so weight/UCB behavior is exact.
+    fn profile_with_depth_survivals(survivals: [f64; 3], obs_per_depth: usize) -> AcceptanceProfile {
+        let mut pop = PopulationPrior::new();
+        for _ in 0..256 {
+            for (d, &s) in survivals.iter().enumerate() {
+                pop.observe(d, s);
+            }
+        }
+        let mut prof = AcceptanceProfile::from_population(&pop);
+        for _ in 0..obs_per_depth {
+            prof.observe_survival(&survivals, &mut pop);
+        }
+        prof
+    }
+
+    #[test]
+    fn c8_spec_b8_d2_and_b8_d3_wakeup_refresh_depth_selection_and_inflight2() {
+        let decode_b8 = make_batched_prog(0, "decode_b8", ProgramKind::Decode, 8, None, None);
+        let spec_b4_d3 = make_batched_prog(
+            1,
+            "speculative_mtp_b4_d3",
+            ProgramKind::Speculative,
+            4,
+            Some(3),
+            Some(4),
+        );
+        let spec_b8_d2 = make_batched_prog(
+            2,
+            "speculative_mtp_b8_d2",
+            ProgramKind::Speculative,
+            8,
+            Some(2),
+            Some(3),
+        );
+        let spec_b8_d3 = make_batched_prog(
+            3,
+            "speculative_mtp_b8_d3",
+            ProgramKind::Speculative,
+            8,
+            Some(3),
+            Some(4),
+        );
+        let catalog = vec![
+            decode_b8.clone(),
+            spec_b4_d3.clone(),
+            spec_b8_d2.clone(),
+            spec_b8_d3.clone(),
+        ];
+
+        let mut costs = CostCatalog::new(DEFAULT_ESTIMATE_TTL_NS);
+        for p in &catalog {
+            costs.register(p.cost_key);
+        }
+        // Realistic M5 Ultra C=8 timings:
+        // decode_b8 = 20 ms (0.400 tok/ms), spec_b4_d3 = 30 ms,
+        // spec_b8_d2 = 28 ms (max 24 tok = 0.857 tok/ms),
+        // spec_b8_d3 = 33 ms (max 32 tok = 0.970 tok/ms).
+        costs.observe(decode_b8.cost_key, 20_000_000, 0, 1_000);
+        costs.observe(spec_b4_d3.cost_key, 30_000_000, 0, 1_000);
+        costs.observe(spec_b8_d2.cost_key, 28_000_000, 0, 1_000);
+        costs.observe(spec_b8_d3.cost_key, 33_000_000, 0, 1_000);
+
+        let make_c8_reqs = |prof_fn: &dyn Fn(usize) -> AcceptanceProfile| -> Vec<RunnableRequestView> {
+            (0..8)
+                .map(|i| {
+                    let mut r = make_decoder(prof_fn(i));
+                    r.index = i;
+                    r.request_id = (i + 1) as u64;
+                    r.slot = i + 1;
+                    r
+                })
+                .collect()
+        };
+
+        // 1. C=8 wakeup probe: when decode_b8 wins Ordinary on low empirical acceptance (alpha ~ 1.15)
+        //    with aged weights, full-width b8_d2/b8_d3 MUST NOT be blocked by the C>=8 undersized gate!
+        let mut acc_ledgers = RefreshLedgers::new();
+        acc_ledgers.record_ordinary(400_000_000, 400_000_000);
+        assert!(acc_ledgers.can_probe_acceptance());
+        assert!(!acc_ledgers.can_refresh_timing());
+
+        let c8_low_aged = make_c8_reqs(&|_| {
+            let mut p = profile_with_depth_survivals([0.10, 0.05, 0.0], 64);
+            p.age(128);
+            p
+        });
+        let wakeup = select_plan(
+            &catalog,
+            &c8_low_aged,
+            &costs,
+            &acc_ledgers,
+            &PolicyConfig::balanced(),
+            2_000,
+            0,
+        )
+        .expect("full-width b8 speculative wakeup probe must not be blocked at C=8");
+        assert_eq!(wakeup.reason, SelectionReason::AcceptanceLearning);
+        assert!(
+            matches!(
+                wakeup.program_name.as_str(),
+                "speculative_mtp_b8_d2" | "speculative_mtp_b8_d3"
+            ),
+            "expected full-width b8_d2/b8_d3 wakeup probe, got {}",
+            wakeup.program_name
+        );
+        assert_eq!(wakeup.lanes.len(), 8);
+
+        // 2. TimingRefresh at C=8: stale full-width b8_d2/b8_d3 MUST refresh while stale undersized
+        //    spec_b4_d3 is deferred!
+        let t_late = DEFAULT_ESTIMATE_TTL_NS + 10_000_000_000;
+        let mut stale_costs = costs.clone();
+        stale_costs.observe(decode_b8.cost_key, 20_000_000, 0, t_late);
+        // spec_b4_d3, spec_b8_d2, spec_b8_d3 are all Stale at t_late.
+        let mut refresh_ledgers = RefreshLedgers::new();
+        refresh_ledgers.record_ordinary(3_000_000_000, 3_000_000_000);
+        let refresh = select_plan(
+            &catalog,
+            &c8_low_aged,
+            &stale_costs,
+            &refresh_ledgers,
+            &PolicyConfig::balanced(),
+            t_late + 1_000,
+            0,
+        )
+        .expect("full-width b8 speculative program must be eligible for TimingRefresh at C=8");
+        assert_eq!(refresh.reason, SelectionReason::TimingRefresh);
+        assert!(
+            matches!(
+                refresh.program_name.as_str(),
+                "speculative_mtp_b8_d2" | "speculative_mtp_b8_d3"
+            ),
+            "TimingRefresh at C=8 must pick full-width b8_d2/b8_d3 (not undersized b4_d3), got {}",
+            refresh.program_name
+        );
+        assert_eq!(refresh.lanes.len(), 8);
+
+        // 3. Cost-model depth selection + inflight == 2 pipelining:
+        //    (a) Strong d0/d1, weak d2 (0.85, 0.65, 0.15) with well-learned weight:
+        //        b8_d2 = 8 * 2.50 / 28ms = 0.714 tok/ms > b8_d3 = 8 * 2.65 / 36ms = 0.589 tok/ms.
+        //        Even with full acceptance credit & inflight == 1, MUST stay on b8_d2 (inflight == 2)!
+        let c8_d2_wins = make_c8_reqs(&|_| profile_with_depth_survivals([0.85, 0.65, 0.15], 128));
+        let p_d2 = select_plan(
+            &catalog,
+            &c8_d2_wins,
+            &costs,
+            &acc_ledgers,
+            &PolicyConfig::balanced(),
+            2_000,
+            1, // pipelined inflight == 2!
+        )
+        .expect("b8_d2 must stay pipelined (inflight==2) without thrashing into b8_d3");
+        assert_eq!(p_d2.reason, SelectionReason::Ordinary);
+        assert_eq!(p_d2.program_name, "speculative_mtp_b8_d2");
+        assert_eq!(p_d2.lanes.len(), 8);
+        assert!(p_d2
+            .lanes
+            .iter()
+            .all(|l| l.phase == PlannedPhase::Decode { width: 3 }));
+        assert!(!p_d2.requires_empty_window);
+
+        //    (b) Strong across all 3 drafts (0.95, 0.90, 0.85):
+        //        b8_d3 = 8 * 3.70 / 36ms = 0.822 tok/ms > b8_d2 = 8 * 2.85 / 28ms = 0.814 tok/ms.
+        //        Automatically switches to b8_d3 and maintains inflight == 2 pipelining!
+        let c8_d3_wins = make_c8_reqs(&|_| profile_with_depth_survivals([0.95, 0.90, 0.85], 128));
+        let p_d3 = select_plan(
+            &catalog,
+            &c8_d3_wins,
+            &costs,
+            &acc_ledgers,
+            &PolicyConfig::balanced(),
+            2_000,
+            1, // pipelined inflight == 2!
+        )
+        .expect("b8_d3 must win on high depth-2 survival and stay pipelined (inflight==2)");
+        assert_eq!(p_d3.reason, SelectionReason::Ordinary);
+        assert_eq!(p_d3.program_name, "speculative_mtp_b8_d3");
+        assert_eq!(p_d3.lanes.len(), 8);
+        assert!(p_d3
+            .lanes
+            .iter()
+            .all(|l| l.phase == PlannedPhase::Decode { width: 4 }));
+        assert!(!p_d3.requires_empty_window);
+
+        //    (c) When b8_d2 is faster empirically (0.90, 0.85, 0.50 -> b8_d2=0.786 vs b8_d3=0.722)
+        //        but depth-2 weight is still tiny (uncertain -> UCB(d2) bounded by s1=0.85 -> 3.60/36=0.800 > 0.786),
+        //        AcceptanceLearning probes b8_d3 cleanly and records displaced_tokens_per_ns!
+        let c8_d2_uncertain_d3 = make_c8_reqs(&|_| {
+            let mut pop = PopulationPrior::new();
+            for _ in 0..128 {
+                pop.observe(0, 0.90);
+                pop.observe(1, 0.85);
+                pop.observe(2, 0.50);
+            }
+            let mut prof = AcceptanceProfile::from_population(&pop);
+            for _ in 0..32 {
+                // Observe depths 0 and 1 via b8_d2 (offered=2), leaving depth 2 at low weight!
+                prof.observe_survival(&[0.90, 0.85], &mut pop);
+            }
+            prof
+        });
+        let p_probe_d3 = select_plan(
+            &catalog,
+            &c8_d2_uncertain_d3,
+            &costs,
+            &acc_ledgers,
+            &PolicyConfig::balanced(),
+            2_000,
+            0,
+        )
+        .expect("uncertain depth-2 should probe b8_d3");
+        assert_eq!(p_probe_d3.reason, SelectionReason::AcceptanceLearning);
+        assert_eq!(p_probe_d3.program_name, "speculative_mtp_b8_d3");
+        assert_eq!(p_probe_d3.lanes.len(), 8);
+        // Displaced ordinary winner was b8_d2 (~0.786 tok/ms >> decode_b8 0.400 tok/ms).
+        assert!(
+            p_probe_d3.displaced_tokens_per_ns * 1_000_000.0 > 0.75,
+            "expected displaced_tokens_per_ns from b8_d2 (>0.75 tok/ms), got {}",
+            p_probe_d3.displaced_tokens_per_ns * 1_000_000.0
+        );
     }
 }

@@ -603,12 +603,29 @@ impl ProgramExecutor {
         byte_offset: u64,
         data: &[u8],
     ) -> Result<(), ForgeError> {
-        if data.is_empty() {
+        self.stage_input_write_with(allocation_id, byte_offset, data.len(), |dst| {
+            dst.copy_from_slice(data);
+        })
+    }
+
+    /// Stage a host-to-GPU input write of `len` bytes by writing directly into the upcoming
+    /// frame's disjoint UMA staging buffer via `fill` (zero intermediate scratch copies).
+    pub fn stage_input_write_with<F>(
+        &mut self,
+        allocation_id: u32,
+        byte_offset: u64,
+        len: usize,
+        fill: F,
+    ) -> Result<(), ForgeError>
+    where
+        F: FnOnce(&mut [u8]),
+    {
+        if len == 0 {
             return Ok(());
         }
         let aligned_start = (self.staging_cursor + 15) & !15;
         let end = aligned_start
-            .checked_add(data.len())
+            .checked_add(len)
             .ok_or_else(|| ForgeError::Capacity("frame staging buffer size overflow".to_string()))?;
         if end > MAX_FRAME_STAGING_BYTES {
             return Err(ForgeError::Capacity(format!(
@@ -619,13 +636,13 @@ impl ProgramExecutor {
         if end > self.staging_bufs[frame_idx].len() {
             self.grow_frame_staging(frame_idx, end)?;
         }
-        self.staging_bufs[frame_idx].as_bytes_mut()[aligned_start..end].copy_from_slice(data);
+        fill(&mut self.staging_bufs[frame_idx].as_bytes_mut()[aligned_start..end]);
         self.staging_cursor = end;
         self.pending_copies.push(StagedCopy {
             src_offset: aligned_start as u64,
             dst_alloc_id: allocation_id,
             dst_offset: byte_offset,
-            size: data.len() as u64,
+            size: len as u64,
         });
         Ok(())
     }
@@ -803,7 +820,6 @@ impl ProgramExecutor {
             }
         }
 
-        let copies = std::mem::take(&mut self.pending_copies);
         self.staging_cursor = 0;
 
         let ts_start_idx = (frame_index as u32) * 2;
@@ -816,7 +832,7 @@ impl ProgramExecutor {
             if base_prog.is_empty() {
                 // Empty synthetic program (no GPU ops): signal event directly on queue.
                 model.queue.signal_event(&self.shared_event, fence)
-            } else if copies.is_empty() {
+            } else if self.pending_copies.is_empty() {
                 let n_cbs = self.cmd_buf_ptrs[frame_index].len().max(1);
                 let eff_split = if ops_split == 0 {
                     0
@@ -836,13 +852,15 @@ impl ProgramExecutor {
             } else {
                 // Assemble staged BufferCopies + DeviceFlush barrier + prepared model ops into
                 // the pre-allocated reusable `staged_program` scratch buffer (zero per-step allocs!).
-                build_staged_program_into(
+                let build_res = build_staged_program_into(
                     &mut self.staged_program,
                     &self.staging_bufs[frame_index],
-                    &copies,
+                    &self.pending_copies,
                     model,
                     base_prog,
-                )?;
+                );
+                self.pending_copies.clear();
+                build_res?;
                 let n_cbs = self.cmd_buf_ptrs[frame_index].len().max(1);
                 let eff_split = if ops_split == 0 {
                     0
@@ -861,6 +879,7 @@ impl ProgramExecutor {
                 )
             }
         };
+        self.pending_copies.clear();
 
         if let Err(e) = submit_res {
             self.poison.poison(format!("Metal 4 submit failed: {e}"));
@@ -999,11 +1018,34 @@ impl ProgramExecutor {
             .unwrap_or(1);
 
         let buf = model.completion_records_buffer();
-        let all_words: Vec<i64> = buf.read_vec(COMPLETION_FRAMES * frame_words)?;
-        let start = frame_index * frame_words;
-        let slice = &all_words[start..start + frame_words];
+        let bytes = buf.as_bytes();
+        let word_size = std::mem::size_of::<i64>();
+        let byte_start = frame_index * frame_words * word_size;
+        let byte_end = byte_start + frame_words * word_size;
+        if byte_end > bytes.len() {
+            let err = ForgeError::Poisoned(format!(
+                "ABI 6 completion buffer too short: {} bytes < required {byte_end}",
+                bytes.len()
+            ));
+            self.poison.poison(err.to_string());
+            return Err(err);
+        }
+        let frame_bytes = &bytes[byte_start..byte_end];
+        let res = if (frame_bytes.as_ptr() as usize) % std::mem::align_of::<i64>() == 0 {
+            // Zero-copy direct UMA read of only the active completion frame (no Vec alloc).
+            // SAFETY: length & 8-byte alignment verified above; GPU fence completed before read.
+            let slice =
+                unsafe { std::slice::from_raw_parts(frame_bytes.as_ptr() as *const i64, frame_words) };
+            validate_completion_frame(slice, c, t, expected_sequence, vocab)
+        } else {
+            let mut words = Vec::with_capacity(frame_words);
+            for chunk in frame_bytes.chunks_exact(word_size) {
+                words.push(i64::from_le_bytes(chunk.try_into().unwrap()));
+            }
+            validate_completion_frame(&words, c, t, expected_sequence, vocab)
+        };
 
-        match validate_completion_frame(slice, c, t, expected_sequence, vocab) {
+        match res {
             Ok(recs) => Ok(recs),
             Err(e) => {
                 self.poison.poison(e.to_string());

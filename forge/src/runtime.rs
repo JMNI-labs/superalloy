@@ -803,6 +803,9 @@ fn run_worker_loop(
     let mut streams: HashMap<u64, ActiveStreamState> = HashMap::new();
     let mut staging_scratch: Vec<u8> = Vec::with_capacity(64 * 1024);
     let default_grammar_mask: Vec<u8> = vec![0xFFu8; tokenizer.vocab_size().div_ceil(32) * 4];
+    // Track which `(alloc_id, byte_offset)` grammar-mask buffers are already filled with all-0xFF
+    // so unconstrained decode/prefill steps skip redundant 16–32 KiB CPU memcpy + GPU blit copies!
+    let mut grammar_mask_is_default: Vec<(u32, u64, bool)> = Vec::with_capacity(4);
     let mut shutting_down = false;
     let mut shutdown_timeout = Duration::from_secs(5);
 
@@ -1048,6 +1051,7 @@ fn run_worker_loop(
                     &streams,
                     &tokenizer,
                     &default_grammar_mask,
+                    &mut grammar_mask_is_default,
                     &mut staging_scratch,
                 ) {
                     executor.inject_fault(format!("input upload failed: {e}"));
@@ -1179,8 +1183,8 @@ fn run_worker_loop(
                                 let mut out_content = String::new();
                                 let mut out_reasoning = String::new();
                                 let mut out_tools = Vec::new();
-                                let mut emitted_ids = Vec::new();
-                                let mut emitted_ts = Vec::new();
+                                let mut emitted_ids = Vec::with_capacity(burst.tokens.len());
+                                let mut emitted_ts = Vec::with_capacity(burst.tokens.len());
 
                                 for &tok in &burst.tokens {
                                     let tok_bytes = tokenizer.decode_token_bytes(tok);
@@ -1321,16 +1325,9 @@ fn run_worker_loop(
                             }
                         }
 
-                        // Prune completed streams; `tracked_ingress` is released strictly in sync
-                        // with actual scheduler slot retirement below (M3).
-                        let done_ids: Vec<u64> = streams
-                            .iter()
-                            .filter(|(_, s)| s.finished)
-                            .map(|(&id, _)| id)
-                            .collect();
-                        for id in done_ids {
-                            streams.remove(&id);
-                        }
+                        // Prune completed streams in place; `tracked_ingress` is released strictly
+                        // in sync with actual scheduler slot retirement below (M3).
+                        streams.retain(|_, s| !s.finished);
                     }
                     Err(e) => {
                         executor.inject_fault(format!("scheduler complete failed: {e}"));
@@ -1806,10 +1803,29 @@ fn encode_value_source_bytes(
     }
 }
 
+#[inline]
+fn set_grammar_mask_default_state(
+    cache: &mut Vec<(u32, u64, bool)>,
+    alloc_id: u32,
+    byte_offset: u64,
+    is_default: bool,
+) -> bool {
+    for entry in cache.iter_mut() {
+        if entry.0 == alloc_id && entry.1 == byte_offset {
+            let prev = entry.2;
+            entry.2 = is_default;
+            return prev;
+        }
+    }
+    cache.push((alloc_id, byte_offset, is_default));
+    false
+}
+
 /// Stage per-lane host input bindings (`RequestSlot`, `RequestGeneration`, `QueryLength`,
 /// `PromptToken`, `PendingToken`, `PromptPosition`, `PageTable`, `ConsumedTokens`, `PrefillRow`,
 /// `SamplingSeed`, `SamplingParameters`, `GrammarMask`, `CoreParameter`) into the upcoming
-/// frame's disjoint staging buffer with zero per-step prompt/page-chain cloning.
+/// frame's disjoint staging buffer with zero per-step prompt/page-chain cloning and zero
+/// redundant full-table copies.
 #[allow(clippy::too_many_arguments)]
 fn upload_plan_inputs(
     executor: &mut ProgramExecutor,
@@ -1818,6 +1834,7 @@ fn upload_plan_inputs(
     streams: &HashMap<u64, ActiveStreamState>,
     tokenizer: &NativeTokenizer,
     default_grammar_mask: &[u8],
+    grammar_mask_is_default: &mut Vec<(u32, u64, bool)>,
     scratch_bytes: &mut Vec<u8>,
 ) -> Result<(), ForgeError> {
     let num_inputs = executor.model().programs()[plan.program_index]
@@ -1843,7 +1860,8 @@ fn upload_plan_inputs(
             .map(|a| a.buffer.len().saturating_sub(binding.byte_offset as usize))
             .unwrap_or(0);
 
-        // Zero-copy fast paths for unconstrained GrammarMask & ImageTensor (avoid copying into scratch).
+        // Fast path 1: GrammarMask — skip redundant 16–32 KiB all-0xFF staging on unconstrained
+        // steps once the GPU buffer has already been initialized to all-0xFF.
         if src == ValueSource::GrammarMask && avail_bytes > 0 {
             let has_grammar = plan
                 .lanes
@@ -1852,16 +1870,30 @@ fn upload_plan_inputs(
                 .and_then(|st| st.grammar.as_ref())
                 .is_some();
             if !has_grammar {
-                let n = default_grammar_mask.len().min(avail_bytes);
-                if n > 0 {
-                    executor.stage_input_write(
-                        binding.allocation_id,
-                        binding.byte_offset,
-                        &default_grammar_mask[..n],
-                    )?;
+                let was_default = set_grammar_mask_default_state(
+                    grammar_mask_is_default,
+                    binding.allocation_id,
+                    binding.byte_offset,
+                    true,
+                );
+                if !was_default {
+                    let n = default_grammar_mask.len().min(avail_bytes);
+                    if n > 0 {
+                        executor.stage_input_write(
+                            binding.allocation_id,
+                            binding.byte_offset,
+                            &default_grammar_mask[..n],
+                        )?;
+                    }
                 }
                 continue;
             }
+            set_grammar_mask_default_state(
+                grammar_mask_is_default,
+                binding.allocation_id,
+                binding.byte_offset,
+                false,
+            );
         } else if src == ValueSource::ImageTensor && avail_bytes > 0 {
             if let Some(first_img) = plan.lanes.iter().find_map(|l| {
                 streams
@@ -1878,6 +1910,112 @@ fn upload_plan_inputs(
                 }
             }
             continue;
+        } else if src == ValueSource::PageTable && lane_cap > 0 {
+            // Fast path 2: PageTable — write only each active lane's populated page entries
+            // directly into the frame staging buffer instead of zeroing/copying the entire
+            // `lane_cap * max_pages_per_seq * 4` table (up to 1 MiB at 1M ctx) on every step!
+            let max_pages_per_seq = avail_bytes / (4 * lane_cap);
+            if max_pages_per_seq > 0 {
+                let row_stride_bytes = max_pages_per_seq * 4;
+                for i in 0..plan.lanes.len().min(lane_cap) {
+                    if let Some(view) = lane_views.get(i).and_then(|v| v.as_ref()) {
+                        let used_pages =
+                            (view.pinned_pages.len() + view.owned_pages.len()).min(max_pages_per_seq);
+                        if used_pages == 0 {
+                            continue;
+                        }
+                        let dst_offset = binding.byte_offset + (i * row_stride_bytes) as u64;
+                        executor.stage_input_write_with(
+                            binding.allocation_id,
+                            dst_offset,
+                            used_pages * 4,
+                            |dst| {
+                                let mut p = 0usize;
+                                for &phys in view.pinned_pages {
+                                    if p >= used_pages {
+                                        break;
+                                    }
+                                    let off = p * 4;
+                                    dst[off..off + 4].copy_from_slice(&(phys as i32).to_le_bytes());
+                                    p += 1;
+                                }
+                                for &pid in view.owned_pages {
+                                    if p >= used_pages {
+                                        break;
+                                    }
+                                    let off = p * 4;
+                                    dst[off..off + 4]
+                                        .copy_from_slice(&(pid.0 as i32).to_le_bytes());
+                                    p += 1;
+                                }
+                            },
+                        )?;
+                    }
+                }
+                continue;
+            }
+        } else if src == ValueSource::PromptToken && avail_bytes >= 4 {
+            // Fast path 3: Prefill PromptToken — write directly into frame staging buffer with
+            // zero intermediate `staging_scratch` copy (32 KiB direct copy on prefill_8192).
+            let prefill_idx = if matches!(
+                plan.kind,
+                ProgramKind::Prefill | ProgramKind::TerminalPrefill | ProgramKind::ScoredPrefill
+            ) && plan.lanes.len() == 1
+            {
+                Some(0usize)
+            } else if plan.kind == ProgramKind::Mixed && plan.prefill_row >= 0 {
+                let idx = plan.prefill_row as usize;
+                plan.lanes
+                    .get(idx)
+                    .filter(|l| matches!(l.phase, PlannedPhase::Prefill { .. }))
+                    .map(|_| idx)
+            } else {
+                None
+            };
+            if let Some(pidx) = prefill_idx {
+                if let (Some(lane), Some(view)) = (
+                    plan.lanes.get(pidx),
+                    lane_views.get(pidx).and_then(|v| v.as_ref()),
+                ) {
+                    let max_elems = avail_bytes / 4;
+                    let query_len = lane_query_len(lane, view);
+                    if max_elems >= query_len {
+                        let slice = &view.prompt_tokens
+                            [view.consumed_tokens..view.consumed_tokens + query_len];
+                        let active_bytes = query_len * 4;
+                        let total_bytes = max_elems * 4;
+                        executor.stage_input_write_with(
+                            binding.allocation_id,
+                            binding.byte_offset,
+                            total_bytes,
+                            |dst| {
+                                #[cfg(target_endian = "little")]
+                                {
+                                    // SAFETY: `u32` has identical little-endian byte layout to `i32`.
+                                    let src_bytes = unsafe {
+                                        std::slice::from_raw_parts(
+                                            slice.as_ptr() as *const u8,
+                                            active_bytes,
+                                        )
+                                    };
+                                    dst[..active_bytes].copy_from_slice(src_bytes);
+                                }
+                                #[cfg(not(target_endian = "little"))]
+                                {
+                                    for (k, &tok) in slice.iter().enumerate() {
+                                        dst[k * 4..(k + 1) * 4]
+                                            .copy_from_slice(&(tok as i32).to_le_bytes());
+                                    }
+                                }
+                                if active_bytes < total_bytes {
+                                    dst[active_bytes..total_bytes].fill(0);
+                                }
+                            },
+                        )?;
+                        continue;
+                    }
+                }
+            }
         }
 
         let has_bytes = if src == ValueSource::PromptPosition

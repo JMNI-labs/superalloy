@@ -43,13 +43,44 @@ pub fn optimistic_expected_output(
     alpha: f64,
     max_emit: usize,
 ) -> f64 {
-    if width == 0 || max_emit == 0 {
+    incremental_optimistic_expected_output(profile, 1, width, alpha, max_emit)
+}
+
+/// Optimistic expected emitted tokens at `target_width` when comparing against an ordinary
+/// winner already executing at `base_width`:
+/// - Depths `0..(base_width - 1)` are already observed on every ordinary step and use their
+///   empirical `monotonic_mean` (preventing apples-to-oranges UCB inflation when comparing
+///   e.g. `spec_b8_d3` against `spec_b8_d2`).
+/// - Newly explored depths `(base_width - 1)..(target_width - 1)` receive bounded monotonic UCB
+///   clamped above by the shallowest empirical boundary.
+/// - When `base_width <= 1` (width-1 wakeup probe), this is identical to full UCB across all depths.
+pub fn incremental_optimistic_expected_output(
+    profile: &AcceptanceProfile,
+    base_width: usize,
+    target_width: usize,
+    alpha: f64,
+    max_emit: usize,
+) -> f64 {
+    if target_width == 0 || max_emit == 0 {
         return 0.0;
     }
     let mut expected = 1.0;
-    let drafts = (width - 1).min(MAX_DRAFT_DEPTH);
-    for ucb in monotonic_optimistic_survivals(profile, drafts) {
-        expected += survival_score(ucb, alpha);
+    let total_drafts = (target_width - 1).min(MAX_DRAFT_DEPTH);
+    let empirical_drafts = base_width.saturating_sub(1).min(total_drafts);
+    let mut prev_mean = 1.0f64;
+    let mut prev_opt = 1.0f64;
+    for d in 0..total_drafts {
+        let eff_mean = profile.mean(d).clamp(0.0, 1.0).min(prev_mean);
+        prev_mean = eff_mean;
+        if d < empirical_drafts {
+            prev_opt = eff_mean;
+            expected += survival_score(eff_mean, alpha);
+        } else {
+            let raw_ucb = optimistic_survival(eff_mean, profile.weight(d));
+            let bounded = raw_ucb.min(prev_opt).max(eff_mean);
+            prev_opt = bounded;
+            expected += survival_score(bounded, alpha);
+        }
     }
     expected.min(max_emit as f64)
 }

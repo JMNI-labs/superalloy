@@ -905,3 +905,132 @@ def test_resume_program_missing_core_parameter_binding_fails_validation() -> Non
     )
     good_art.contract.core_parameters = (cp,)
     good_art.contract.validate(good_art.storage)
+
+
+def test_compute_dispatch_indirect_record_serialize_and_validate() -> None:
+    """OpType.COMPUTE_DISPATCH_INDIRECT = 3 records, validates alignment/bounds, and matches forge JSON schema."""
+    from smelt.preparation.programs import ProgramBuilder
+
+    assert int(OpType.COMPUTE_DISPATCH_INDIRECT) == 3
+
+    storage = CoreStorage(rank=0)
+    frame_a = storage.allocate_retained("executor.frame_index", 256, dtype="int32")
+    seq_a = storage.allocate_retained("executor.submission_sequence", 256, dtype="int64")
+    ind_a = storage.allocate_retained("retained.indirect_args", 64, dtype="uint32")
+    out_a = storage.allocate_retained("retained.out", 256, dtype="uint32")
+
+    builder = ProgramBuilder(
+        ProgramSignature(
+            name="decode_indirect_b1",
+            kind=ProgramKind.DECODE,
+            batch_capacity=1,
+            token_capacity=1,
+        )
+    )
+    builder.bind_input(frame_a.id, ValueSourceKind.FRAME_INDEX)
+    builder.bind_input(seq_a.id, ValueSourceKind.SUBMISSION_SEQUENCE)
+    builder.dispatch(
+        "write_grid",
+        "write_grid_entry",
+        grid=(1, 1, 1),
+        tg=(1, 1, 1),
+        bindings=(SymbolicArgBinding.buffer(0, ind_a.id, 16),),
+    )
+    builder.dispatch_indirect(
+        "indirect_worker",
+        "indirect_worker_entry",
+        ind_a.id,
+        16,
+        tg=(64, 1, 1),
+        bindings=(SymbolicArgBinding.buffer(0, out_a.id, 0),),
+        tg_mem_bytes=256,
+        barrier_before=BarrierKind.DEVICE_FLUSH,
+    )
+    prog = builder.finalize()
+    assert prog.op_count == 2
+    assert prog.unique_entry_points() == ("write_grid_entry", "indirect_worker_entry")
+    assert prog.dispatch_counts() == {"write_grid_entry": 1, "indirect_worker_entry": 1}
+
+    ind_op = prog.ops[1]
+    assert ind_op.op_type is OpType.COMPUTE_DISPATCH_INDIRECT
+    assert ind_op.indirect_allocation_id == ind_a.id
+    assert ind_op.indirect_offset == 16
+    bundle_op = ind_op.to_bundle_op(pipeline_idx=1)
+    assert bundle_op == {
+        "op": "compute_dispatch_indirect",
+        "pipeline_idx": 1,
+        "indirect_allocation_id": ind_a.id,
+        "indirect_offset": 16,
+        "tg": [64, 1, 1],
+        "tg_mem_bytes": 256,
+        "barrier_before": 2,
+        "bindings": [
+            {
+                "slot": 0,
+                "kind": "buffer_offset",
+                "allocation_id": out_a.id,
+                "byte_offset": 0,
+            }
+        ],
+    }
+
+    catalog = ProgramCatalog()
+    catalog.add_program(prog)
+    assert catalog.unique_kernels() == (
+        ("write_grid", "write_grid_entry"),
+        ("indirect_worker", "indirect_worker_entry"),
+    )
+    catalog.validate(storage)
+
+    # Unaligned indirect_offset MUST fail immediately.
+    bad_align = ProgramBuilder(
+        ProgramSignature(name="bad_align", kind=ProgramKind.DECODE, batch_capacity=1, token_capacity=1)
+    )
+    with pytest.raises(ValueError, match="4-byte aligned"):
+        bad_align.dispatch_indirect(
+            "indirect_worker",
+            "indirect_worker_entry",
+            ind_a.id,
+            2,
+            tg=(32, 1, 1),
+            bindings=(),
+        )
+
+    # Out-of-bounds indirect_offset + 12 > nbytes (56 + 12 = 68 > 64) MUST fail catalog.validate().
+    oob_builder = ProgramBuilder(
+        ProgramSignature(name="oob_ind", kind=ProgramKind.DECODE, batch_capacity=1, token_capacity=1)
+    )
+    oob_builder.bind_input(frame_a.id, ValueSourceKind.FRAME_INDEX)
+    oob_builder.bind_input(seq_a.id, ValueSourceKind.SUBMISSION_SEQUENCE)
+    oob_builder.dispatch_indirect(
+        "indirect_worker",
+        "indirect_worker_entry",
+        ind_a.id,
+        56,
+        tg=(32, 1, 1),
+        bindings=(),
+    )
+    bad_cat = ProgramCatalog()
+    bad_cat.add_program(oob_builder.finalize())
+    with pytest.raises(ValueError, match="exceeds allocation"):
+        bad_cat.validate(storage)
+
+    # SymbolicArgBinding as indirect_buf adds byte_offset + indirect_offset cleanly.
+    ref_builder = ProgramBuilder(
+        ProgramSignature(name="ref_ind", kind=ProgramKind.DECODE, batch_capacity=1, token_capacity=1)
+    )
+    ref_builder.bind_input(frame_a.id, ValueSourceKind.FRAME_INDEX)
+    ref_builder.bind_input(seq_a.id, ValueSourceKind.SUBMISSION_SEQUENCE)
+    ref_builder.dispatch_indirect(
+        "indirect_worker",
+        "indirect_worker_entry",
+        SymbolicArgBinding.buffer(0, ind_a.id, 40),
+        12,  # 40 + 12 = 52; 52 + 12 == 64 -> exact boundary OK!
+        tg=(32, 1, 1),
+        bindings=(),
+    )
+    ref_prog = ref_builder.finalize()
+    assert ref_prog.ops[0].indirect_offset == 52
+    ok_cat = ProgramCatalog()
+    ok_cat.add_program(ref_prog)
+    ok_cat.validate(storage)

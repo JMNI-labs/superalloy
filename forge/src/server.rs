@@ -425,17 +425,18 @@ fn canonicalize_tool_calls(raw: Option<&Value>) -> Option<Value> {
 }
 
 /// Normalize OpenAI chat messages (supporting both plain string `content` and multimodal
-/// content-part arrays containing `text` and `image_url` data URIs).
+/// content-part arrays containing `text` and `image_url` data URIs), taking ownership to avoid
+/// cloning multi-100 KiB prompt strings on 8K–128K requests.
 fn normalize_chat_messages(
-    inputs: &[ChatMessageInput],
+    inputs: Vec<ChatMessageInput>,
 ) -> Result<(Vec<ChatMessage>, Vec<String>), ForgeError> {
     let mut messages = Vec::with_capacity(inputs.len());
     let mut image_urls = Vec::new();
     for m in inputs {
         let mut content_parts: Option<Vec<Value>> = None;
-        let text = match &m.content {
+        let text = match m.content {
             Value::Null => String::new(),
-            Value::String(s) => s.clone(),
+            Value::String(s) => s,
             Value::Array(parts) => {
                 let mut buf = String::new();
                 let mut structured = Vec::with_capacity(parts.len());
@@ -490,12 +491,12 @@ fn normalize_chat_messages(
             }
         };
         messages.push(ChatMessage {
-            role: m.role.clone(),
+            role: m.role,
             content: text,
             content_parts,
-            reasoning_content: m.reasoning_content.clone(),
-            name: m.name.clone(),
-            tool_call_id: m.tool_call_id.clone(),
+            reasoning_content: m.reasoning_content,
+            name: m.name,
+            tool_call_id: m.tool_call_id,
             tool_calls: canonicalize_tool_calls(m.tool_calls.as_ref()),
         });
     }
@@ -928,7 +929,7 @@ async fn tokenize_handler(
     let tokens = match (req.prompt, req.messages) {
         (Some(prompt), None) => engine.tokenizer.encode(&prompt),
         (None, Some(msgs)) => {
-            let (normalized, _images) = match normalize_chat_messages(&msgs) {
+            let (normalized, _images) = match normalize_chat_messages(msgs) {
                 Ok(p) => p,
                 Err(e) => return error_response(e),
             };
@@ -1012,7 +1013,7 @@ async fn chat_completions_handler(
             Ok(pair) => pair,
             Err(e) => return error_response(e),
         };
-    let (normalized_messages, image_urls) = match normalize_chat_messages(&req.messages) {
+    let (normalized_messages, image_urls) = match normalize_chat_messages(req.messages) {
         Ok(pair) => pair,
         Err(e) => return error_response(e),
     };
@@ -1259,6 +1260,65 @@ async fn chat_completions_handler(
     .into_response()
 }
 
+#[derive(Serialize)]
+struct SseChatDelta<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    role: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    content: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reasoning_content: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tool_calls: Option<Vec<OpenAiToolCall<'a>>>,
+}
+
+#[derive(Serialize)]
+struct SseChatChoice<'a> {
+    index: usize,
+    delta: SseChatDelta<'a>,
+    finish_reason: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    token_ids: Option<&'a [u32]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    token_timestamps: Option<&'a [u64]>,
+}
+
+#[derive(Serialize)]
+struct SseUsagePromptDetails {
+    cached_tokens: usize,
+}
+
+#[derive(Serialize)]
+struct SseChatUsage {
+    prompt_tokens: usize,
+    completion_tokens: usize,
+    total_tokens: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    prompt_tokens_details: Option<SseUsagePromptDetails>,
+}
+
+#[derive(Serialize)]
+struct SseChatChunk<'a> {
+    id: &'a str,
+    object: &'static str,
+    created: u64,
+    model: &'a str,
+    choices: [SseChatChoice<'a>; 1],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    usage: Option<SseChatUsage>,
+}
+
+struct ChatSseState {
+    id: String,
+    model_name: String,
+    rx: tokio::sync::mpsc::UnboundedReceiver<StreamEvent>,
+    role_sent: bool,
+    had_tool_calls: bool,
+    cum_completion_tokens: usize,
+    done_stage: u8,
+    guard: CancelGuard,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_chat_sse_stream(
     id: String,
@@ -1272,172 +1332,161 @@ fn build_chat_sse_stream(
     rx: tokio::sync::mpsc::UnboundedReceiver<StreamEvent>,
     cancel_engine: EngineHandle,
 ) -> impl Stream<Item = Result<Event, Infallible>> {
-    let guard = CancelGuard::new(req_id, cancel_engine);
+    let state = ChatSseState {
+        id,
+        model_name,
+        rx,
+        role_sent: false,
+        had_tool_calls: false,
+        cum_completion_tokens: 0,
+        done_stage: 0,
+        guard: CancelGuard::new(req_id, cancel_engine),
+    };
 
-    futures_util::stream::unfold(
-        (rx, false, false, 0usize, 0u8, guard),
-        move |(
-            mut rx,
-            mut role_sent,
-            mut had_tool_calls,
-            mut cum_completion_tokens,
-            mut done_stage,
-            mut guard,
-        )| {
-            let id = id.clone();
-            let model_name = model_name.clone();
-            async move {
-                if done_stage == 2 {
-                    return None;
-                }
-                if done_stage == 1 {
-                    done_stage = 2;
-                    return Some((
-                        Ok(Event::default().data("[DONE]")),
-                        (
-                            rx,
-                            role_sent,
-                            had_tool_calls,
-                            cum_completion_tokens,
-                            done_stage,
-                            guard,
-                        ),
-                    ));
-                }
-                match rx.recv().await {
-                    Some(StreamEvent::Delta {
-                        content,
-                        reasoning,
-                        tool_calls,
-                        token_ids,
-                        token_timestamps_ms,
-                    }) => {
-                        cum_completion_tokens += token_ids.len();
-                        // Delayed role delta: attach `"role": "assistant"` only on the FIRST
-                        // resolved visible token chunk!
-                        let mut delta = serde_json::Map::new();
-                        if !role_sent {
-                            delta.insert("role".to_string(), json!("assistant"));
-                            role_sent = true;
-                        }
-                        if !content.is_empty() {
-                            delta.insert("content".to_string(), json!(content));
-                        }
-                        if !reasoning.is_empty() {
-                            delta.insert("reasoning_content".to_string(), json!(reasoning));
-                        }
-                        if !tool_calls.is_empty() {
-                            had_tool_calls = true;
-                            delta.insert(
-                                "tool_calls".to_string(),
-                                format_tool_calls_json(&tool_calls),
-                            );
-                        }
-                        let mut choice = json!({
-                            "index": 0,
-                            "delta": Value::Object(delta),
-                            "finish_reason": Value::Null,
-                        });
-                        if return_ids {
-                            choice["token_ids"] = json!(token_ids);
-                        }
-                        if return_ts {
-                            choice["token_timestamps"] = json!(token_timestamps_ms);
-                        }
-                        let mut chunk = json!({
-                            "id": id,
-                            "object": "chat.completion.chunk",
-                            "created": created,
-                            "model": model_name,
-                            "choices": [choice],
-                        });
-                        if continuous_usage_stats {
-                            chunk["usage"] = json!({
-                                "prompt_tokens": prompt_tokens,
-                                "completion_tokens": cum_completion_tokens,
-                                "total_tokens": prompt_tokens + cum_completion_tokens,
-                            });
-                        }
-                        let ev = Event::default().data(chunk.to_string());
-                        Some((
-                            Ok(ev),
-                            (
-                                rx,
-                                role_sent,
-                                had_tool_calls,
-                                cum_completion_tokens,
-                                done_stage,
-                                guard,
-                            ),
-                        ))
-                    }
-                    Some(StreamEvent::Done {
-                        finish_reason,
-                        prompt_tokens,
-                        cached_prompt_tokens,
-                        completion_tokens,
-                    }) => {
-                        guard.completed = true;
-                        done_stage = 1;
-                        let chunk = json!({
-                            "id": id,
-                            "object": "chat.completion.chunk",
-                            "created": created,
-                            "model": model_name,
-                            "choices": [{
-                                "index": 0,
-                                "delta": {},
-                                "finish_reason": finish_reason_str(finish_reason, had_tool_calls),
-                            }],
-                            "usage": {
-                                "prompt_tokens": prompt_tokens,
-                                "completion_tokens": completion_tokens,
-                                "total_tokens": prompt_tokens + completion_tokens,
-                                "prompt_tokens_details": {
-                                    "cached_tokens": cached_prompt_tokens,
-                                }
-                            }
-                        });
-                        Some((
-                            Ok(Event::default().data(chunk.to_string())),
-                            (
-                                rx,
-                                role_sent,
-                                had_tool_calls,
-                                cum_completion_tokens,
-                                done_stage,
-                                guard,
-                            ),
-                        ))
-                    }
-                    Some(StreamEvent::Error { message, poisoned }) => {
-                        // Gate G7: terminal SSE `error` event WITHOUT `[DONE]`!
-                        guard.completed = true;
-                        done_stage = 2;
-                        let payload = json!({
-                            "error": {
-                                "message": message,
-                                "type": if poisoned { "executor_poisoned" } else { "server_error" },
-                            }
-                        });
-                        let ev = Event::default().event("error").data(payload.to_string());
-                        Some((
-                            Ok(ev),
-                            (
-                                rx,
-                                role_sent,
-                                had_tool_calls,
-                                cum_completion_tokens,
-                                done_stage,
-                                guard,
-                            ),
-                        ))
-                    }
-                    None => None,
-                }
+    futures_util::stream::unfold(state, move |mut st| async move {
+        if st.done_stage == 2 {
+            return None;
+        }
+        if st.done_stage == 1 {
+            st.done_stage = 2;
+            return Some((Ok(Event::default().data("[DONE]")), st));
+        }
+        match st.rx.recv().await {
+            Some(StreamEvent::Delta {
+                content,
+                reasoning,
+                tool_calls,
+                token_ids,
+                token_timestamps_ms,
+            }) => {
+                st.cum_completion_tokens += token_ids.len();
+                // Delayed role delta: attach `"role": "assistant"` only on the FIRST
+                // resolved visible token chunk!
+                let role = if !st.role_sent {
+                    st.role_sent = true;
+                    Some("assistant")
+                } else {
+                    None
+                };
+                let tool_calls_out = if !tool_calls.is_empty() {
+                    st.had_tool_calls = true;
+                    Some(
+                        tool_calls
+                            .iter()
+                            .map(|c| OpenAiToolCall {
+                                index: c.index,
+                                id: &c.id,
+                                kind: "function",
+                                function: OpenAiToolFunction {
+                                    name: &c.name,
+                                    arguments: &c.arguments,
+                                },
+                            })
+                            .collect(),
+                    )
+                } else {
+                    None
+                };
+                let chunk = SseChatChunk {
+                    id: &st.id,
+                    object: "chat.completion.chunk",
+                    created,
+                    model: &st.model_name,
+                    choices: [SseChatChoice {
+                        index: 0,
+                        delta: SseChatDelta {
+                            role,
+                            content: if content.is_empty() {
+                                None
+                            } else {
+                                Some(content.as_str())
+                            },
+                            reasoning_content: if reasoning.is_empty() {
+                                None
+                            } else {
+                                Some(reasoning.as_str())
+                            },
+                            tool_calls: tool_calls_out,
+                        },
+                        finish_reason: None,
+                        token_ids: if return_ids {
+                            Some(token_ids.as_slice())
+                        } else {
+                            None
+                        },
+                        token_timestamps: if return_ts {
+                            Some(token_timestamps_ms.as_slice())
+                        } else {
+                            None
+                        },
+                    }],
+                    usage: if continuous_usage_stats {
+                        Some(SseChatUsage {
+                            prompt_tokens,
+                            completion_tokens: st.cum_completion_tokens,
+                            total_tokens: prompt_tokens + st.cum_completion_tokens,
+                            prompt_tokens_details: None,
+                        })
+                    } else {
+                        None
+                    },
+                };
+                let data = serde_json::to_string(&chunk).unwrap_or_else(|_| "{}".to_string());
+                Some((Ok(Event::default().data(data)), st))
             }
-        },
-    )
+            Some(StreamEvent::Done {
+                finish_reason,
+                prompt_tokens,
+                cached_prompt_tokens,
+                completion_tokens,
+            }) => {
+                st.guard.completed = true;
+                st.done_stage = 1;
+                let chunk = SseChatChunk {
+                    id: &st.id,
+                    object: "chat.completion.chunk",
+                    created,
+                    model: &st.model_name,
+                    choices: [SseChatChoice {
+                        index: 0,
+                        delta: SseChatDelta {
+                            role: None,
+                            content: None,
+                            reasoning_content: None,
+                            tool_calls: None,
+                        },
+                        finish_reason: Some(finish_reason_str(finish_reason, st.had_tool_calls)),
+                        token_ids: None,
+                        token_timestamps: None,
+                    }],
+                    usage: Some(SseChatUsage {
+                        prompt_tokens,
+                        completion_tokens,
+                        total_tokens: prompt_tokens + completion_tokens,
+                        prompt_tokens_details: Some(SseUsagePromptDetails {
+                            cached_tokens: cached_prompt_tokens,
+                        }),
+                    }),
+                };
+                let data = serde_json::to_string(&chunk).unwrap_or_else(|_| "{}".to_string());
+                Some((Ok(Event::default().data(data)), st))
+            }
+            Some(StreamEvent::Error { message, poisoned }) => {
+                // Gate G7: terminal SSE `error` event WITHOUT `[DONE]`!
+                st.guard.completed = true;
+                st.done_stage = 2;
+                let payload = json!({
+                    "error": {
+                        "message": message,
+                        "type": if poisoned { "executor_poisoned" } else { "server_error" },
+                    }
+                });
+                let ev = Event::default().event("error").data(payload.to_string());
+                Some((Ok(ev), st))
+            }
+            None => None,
+        }
+    })
 }
 
 // ============================================================================
@@ -1535,64 +1584,86 @@ async fn completions_handler(
     let created = unix_timestamp_s();
 
     if req.stream {
+        #[derive(Serialize)]
+        struct SseTextChoice<'a> {
+            index: usize,
+            text: &'a str,
+            finish_reason: Option<&'static str>,
+        }
+        #[derive(Serialize)]
+        struct SseTextChunk<'a> {
+            id: &'a str,
+            object: &'static str,
+            created: u64,
+            model: &'a str,
+            choices: [SseTextChoice<'a>; 1],
+        }
         let guard = CancelGuard::new(req_id, engine.clone());
         let stream = futures_util::stream::unfold(
-            (rx, 0u8, guard),
-            move |(mut rx, mut done_stage, mut guard)| {
-                let id = id.clone();
-                let model_name = model_name.clone();
-                async move {
-                    if done_stage == 2 {
-                        return None;
+            (id, model_name, rx, 0u8, guard),
+            move |(id, model_name, mut rx, mut done_stage, mut guard)| async move {
+                if done_stage == 2 {
+                    return None;
+                }
+                if done_stage == 1 {
+                    done_stage = 2;
+                    return Some((
+                        Ok::<Event, Infallible>(Event::default().data("[DONE]")),
+                        (id, model_name, rx, done_stage, guard),
+                    ));
+                }
+                match rx.recv().await {
+                    Some(StreamEvent::Delta { content, .. }) => {
+                        let chunk = SseTextChunk {
+                            id: &id,
+                            object: "text_completion",
+                            created,
+                            model: &model_name,
+                            choices: [SseTextChoice {
+                                index: 0,
+                                text: &content,
+                                finish_reason: None,
+                            }],
+                        };
+                        let data =
+                            serde_json::to_string(&chunk).unwrap_or_else(|_| "{}".to_string());
+                        Some((
+                            Ok(Event::default().data(data)),
+                            (id, model_name, rx, done_stage, guard),
+                        ))
                     }
-                    if done_stage == 1 {
+                    Some(StreamEvent::Done { finish_reason, .. }) => {
+                        guard.disarm();
+                        done_stage = 1;
+                        let chunk = SseTextChunk {
+                            id: &id,
+                            object: "text_completion",
+                            created,
+                            model: &model_name,
+                            choices: [SseTextChoice {
+                                index: 0,
+                                text: "",
+                                finish_reason: Some(finish_reason_str(finish_reason, false)),
+                            }],
+                        };
+                        let data =
+                            serde_json::to_string(&chunk).unwrap_or_else(|_| "{}".to_string());
+                        Some((
+                            Ok(Event::default().data(data)),
+                            (id, model_name, rx, done_stage, guard),
+                        ))
+                    }
+                    Some(StreamEvent::Error { message, .. }) => {
+                        guard.disarm();
                         done_stage = 2;
-                        return Some((
-                            Ok::<Event, Infallible>(Event::default().data("[DONE]")),
-                            (rx, done_stage, guard),
-                        ));
+                        Some((
+                            Ok(Event::default()
+                                .event("error")
+                                .data(json!({"error": {"message": message}}).to_string())),
+                            (id, model_name, rx, done_stage, guard),
+                        ))
                     }
-                    match rx.recv().await {
-                        Some(StreamEvent::Delta { content, .. }) => {
-                            let chunk = json!({
-                                "id": id,
-                                "object": "text_completion",
-                                "created": created,
-                                "model": model_name,
-                                "choices": [{"index": 0, "text": content, "finish_reason": Value::Null}],
-                            });
-                            Some((
-                                Ok(Event::default().data(chunk.to_string())),
-                                (rx, done_stage, guard),
-                            ))
-                        }
-                        Some(StreamEvent::Done { finish_reason, .. }) => {
-                            guard.disarm();
-                            done_stage = 1;
-                            let chunk = json!({
-                                "id": id,
-                                "object": "text_completion",
-                                "created": created,
-                                "model": model_name,
-                                "choices": [{"index": 0, "text": "", "finish_reason": finish_reason_str(finish_reason, false)}],
-                            });
-                            Some((
-                                Ok(Event::default().data(chunk.to_string())),
-                                (rx, done_stage, guard),
-                            ))
-                        }
-                        Some(StreamEvent::Error { message, .. }) => {
-                            guard.disarm();
-                            done_stage = 2;
-                            Some((
-                                Ok(Event::default()
-                                    .event("error")
-                                    .data(json!({"error": {"message": message}}).to_string())),
-                                (rx, done_stage, guard),
-                            ))
-                        }
-                        None => None,
-                    }
+                    None => None,
                 }
             },
         );
@@ -3388,7 +3459,7 @@ mod tests {
                 tool_calls: None,
             },
         ];
-        let (msgs, urls) = normalize_chat_messages(&inputs).unwrap();
+        let (msgs, urls) = normalize_chat_messages(inputs).unwrap();
         assert_eq!(urls.len(), 2);
         assert!(msgs[0].content_parts.is_none());
         let parts = msgs[1].content_parts.as_ref().expect("structured parts preserved");

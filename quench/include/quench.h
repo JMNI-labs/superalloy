@@ -281,9 +281,10 @@ typedef enum QuenchArgKind {
 } QuenchArgKind;
 
 typedef enum QuenchOpType {
-    QUENCH_OP_COMPUTE_DISPATCH = 0,
-    QUENCH_OP_BUFFER_COPY      = 1,
-    QUENCH_OP_BUFFER_FILL      = 2,
+    QUENCH_OP_COMPUTE_DISPATCH          = 0,
+    QUENCH_OP_BUFFER_COPY               = 1,
+    QUENCH_OP_BUFFER_FILL               = 2,
+    QUENCH_OP_COMPUTE_DISPATCH_INDIRECT = 3,
 } QuenchOpType;
 
 typedef enum QuenchBarrierMode {
@@ -300,9 +301,9 @@ typedef struct QuenchArgBinding {
 } QuenchArgBinding;
 
 typedef struct QuenchOpDesc {
-    uint32_t op_type;        // QuenchOpType: 0=ComputeDispatch, 1=BufferCopy, 2=BufferFill
-    uint32_t pipeline_idx;   // Index into loaded QuenchPipeline table (for ComputeDispatch)
-    uint32_t grid[3];        // threadgroupsPerGrid (or copy/fill [size, src/dst_off, dst_off/val])
+    uint32_t op_type;        // QuenchOpType: 0=ComputeDispatch, 1=BufferCopy, 2=BufferFill, 3=ComputeDispatchIndirect
+    uint32_t pipeline_idx;   // Index into loaded QuenchPipeline table (for ComputeDispatch / Indirect)
+    uint32_t grid[3];        // threadgroupsPerGrid (copy/fill: [size, off, off/val]; indirect: [addr_lo, addr_hi, 0])
     uint32_t tg[3];          // threadsPerThreadgroup
     uint32_t tg_mem_bytes;   // [[threadgroup(0)]] dynamic shared memory (multiple of 16, or 0)
     uint32_t arg_offset;     // Start index in flat QuenchArgBinding slice
