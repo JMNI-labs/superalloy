@@ -852,15 +852,16 @@ impl ProgramExecutor {
             } else {
                 // Assemble staged BufferCopies + DeviceFlush barrier + prepared model ops into
                 // the pre-allocated reusable `staged_program` scratch buffer (zero per-step allocs!).
-                let build_res = build_staged_program_into(
+                if let Err(e) = build_staged_program_into(
                     &mut self.staged_program,
                     &self.staging_bufs[frame_index],
                     &self.pending_copies,
                     model,
                     base_prog,
-                );
-                self.pending_copies.clear();
-                build_res?;
+                ) {
+                    self.pending_copies.clear();
+                    return Err(e);
+                }
                 let n_cbs = self.cmd_buf_ptrs[frame_index].len().max(1);
                 let eff_split = if ops_split == 0 {
                     0

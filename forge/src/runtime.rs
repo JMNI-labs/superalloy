@@ -806,6 +806,11 @@ fn run_worker_loop(
     // Track which `(alloc_id, byte_offset)` grammar-mask buffers are already filled with all-0xFF
     // so unconstrained decode/prefill steps skip redundant 16–32 KiB CPU memcpy + GPU blit copies!
     let mut grammar_mask_is_default: Vec<(u32, u64, bool)> = Vec::with_capacity(4);
+    // High-water written page counts per lane for each `(alloc_id, byte_offset)` PageTable
+    // binding (initialized to 0 since GPU allocations start zeroed). Steady-state decode stages
+    // only `used_pages * 4` bytes per active lane while shorter/reassigned plans zero stale tails
+    // and previously populated inactive rows.
+    let mut page_table_written_pages: HashMap<(u32, u64), Vec<usize>> = HashMap::new();
     let mut shutting_down = false;
     let mut shutdown_timeout = Duration::from_secs(5);
 
@@ -1052,6 +1057,7 @@ fn run_worker_loop(
                     &tokenizer,
                     &default_grammar_mask,
                     &mut grammar_mask_is_default,
+                    &mut page_table_written_pages,
                     &mut staging_scratch,
                 ) {
                     executor.inject_fault(format!("input upload failed: {e}"));
@@ -1804,21 +1810,213 @@ fn encode_value_source_bytes(
 }
 
 #[inline]
+fn is_grammar_mask_default(
+    cache: &[(u32, u64, bool)],
+    alloc_id: u32,
+    byte_offset: u64,
+) -> bool {
+    cache
+        .iter()
+        .find(|entry| entry.0 == alloc_id && entry.1 == byte_offset)
+        .map(|entry| entry.2)
+        .unwrap_or(false)
+}
+
+#[inline]
 fn set_grammar_mask_default_state(
     cache: &mut Vec<(u32, u64, bool)>,
     alloc_id: u32,
     byte_offset: u64,
     is_default: bool,
-) -> bool {
+) {
     for entry in cache.iter_mut() {
         if entry.0 == alloc_id && entry.1 == byte_offset {
-            let prev = entry.2;
             entry.2 = is_default;
-            return prev;
+            return;
         }
     }
     cache.push((alloc_id, byte_offset, is_default));
-    false
+}
+
+trait InputStageSink {
+    fn stage_write_with<F>(
+        &mut self,
+        allocation_id: u32,
+        byte_offset: u64,
+        len: usize,
+        fill: F,
+    ) -> Result<(), ForgeError>
+    where
+        F: FnOnce(&mut [u8]);
+}
+
+impl InputStageSink for ProgramExecutor {
+    #[inline]
+    fn stage_write_with<F>(
+        &mut self,
+        allocation_id: u32,
+        byte_offset: u64,
+        len: usize,
+        fill: F,
+    ) -> Result<(), ForgeError>
+    where
+        F: FnOnce(&mut [u8]),
+    {
+        self.stage_input_write_with(allocation_id, byte_offset, len, fill)
+    }
+}
+
+/// Fast path for `ValueSource::PageTable`: write only active lanes' populated page entries
+/// directly into the frame staging buffer while tracking per-lane high-water written page counts
+/// so shrinking active lanes and newly inactive lanes always zero any stale page IDs.
+#[allow(clippy::too_many_arguments)]
+fn stage_page_table_fast(
+    sink: &mut impl InputStageSink,
+    allocation_id: u32,
+    byte_offset: u64,
+    avail_bytes: usize,
+    lane_cap: usize,
+    plan: &ScheduledPlan,
+    lane_views: &[Option<ActiveRequestStageRef<'_>>],
+    page_table_written_pages: &mut HashMap<(u32, u64), Vec<usize>>,
+) -> Result<bool, ForgeError> {
+    if lane_cap == 0 {
+        return Ok(false);
+    }
+    let max_pages_per_seq = avail_bytes / (4 * lane_cap);
+    if max_pages_per_seq == 0 {
+        return Ok(false);
+    }
+    let row_stride_bytes = max_pages_per_seq * 4;
+    let active_lanes = plan.lanes.len().min(lane_cap);
+    let written = page_table_written_pages
+        .entry((allocation_id, byte_offset))
+        .or_insert_with(|| vec![0usize; lane_cap]);
+    if written.len() < lane_cap {
+        written.resize(lane_cap, 0);
+    }
+
+    for lane_idx in 0..lane_cap {
+        let active_view = if lane_idx < active_lanes {
+            lane_views.get(lane_idx).and_then(|v| v.as_ref())
+        } else {
+            None
+        };
+        let used_pages = active_view.map_or(0, |v| {
+            (v.pinned_pages.len() + v.owned_pages.len()).min(max_pages_per_seq)
+        });
+        let prev_written = written[lane_idx].min(max_pages_per_seq);
+        let write_pages = used_pages.max(prev_written);
+        if write_pages == 0 {
+            continue;
+        }
+        let dst_offset = byte_offset + (lane_idx * row_stride_bytes) as u64;
+        sink.stage_write_with(allocation_id, dst_offset, write_pages * 4, |dst| {
+            if let Some(view) = active_view {
+                let mut p = 0usize;
+                for &phys in view.pinned_pages {
+                    if p >= used_pages {
+                        break;
+                    }
+                    let off = p * 4;
+                    dst[off..off + 4].copy_from_slice(&(phys as i32).to_le_bytes());
+                    p += 1;
+                }
+                for &pid in view.owned_pages {
+                    if p >= used_pages {
+                        break;
+                    }
+                    let off = p * 4;
+                    dst[off..off + 4].copy_from_slice(&(pid.0 as i32).to_le_bytes());
+                    p += 1;
+                }
+            }
+            if used_pages < write_pages {
+                dst[used_pages * 4..write_pages * 4].fill(0);
+            }
+        })?;
+    }
+
+    // Update high-water written counts only after every lane staged cleanly so a staging
+    // error never understates stale entries left in the retained GPU allocation.
+    for lane_idx in 0..lane_cap {
+        let active_view = if lane_idx < active_lanes {
+            lane_views.get(lane_idx).and_then(|v| v.as_ref())
+        } else {
+            None
+        };
+        written[lane_idx] = active_view.map_or(0, |v| {
+            (v.pinned_pages.len() + v.owned_pages.len()).min(max_pages_per_seq)
+        });
+    }
+    Ok(true)
+}
+
+/// Fast path for prefill `ValueSource::PromptToken`: write exact little-endian token IDs and
+/// trailing zero padding directly into the frame staging buffer with zero scratch copy.
+fn stage_prefill_prompt_tokens_fast(
+    sink: &mut impl InputStageSink,
+    allocation_id: u32,
+    byte_offset: u64,
+    avail_bytes: usize,
+    plan: &ScheduledPlan,
+    lane_views: &[Option<ActiveRequestStageRef<'_>>],
+) -> Result<bool, ForgeError> {
+    if avail_bytes < 4 {
+        return Ok(false);
+    }
+    let prefill_idx = if matches!(
+        plan.kind,
+        ProgramKind::Prefill | ProgramKind::TerminalPrefill | ProgramKind::ScoredPrefill
+    ) && plan.lanes.len() == 1
+    {
+        Some(0usize)
+    } else if plan.kind == ProgramKind::Mixed && plan.prefill_row >= 0 {
+        let idx = plan.prefill_row as usize;
+        plan.lanes
+            .get(idx)
+            .filter(|l| matches!(l.phase, PlannedPhase::Prefill { .. }))
+            .map(|_| idx)
+    } else {
+        None
+    };
+    let Some(pidx) = prefill_idx else {
+        return Ok(false);
+    };
+    let (Some(lane), Some(view)) = (
+        plan.lanes.get(pidx),
+        lane_views.get(pidx).and_then(|v| v.as_ref()),
+    ) else {
+        return Ok(false);
+    };
+    let max_elems = avail_bytes / 4;
+    let query_len = lane_query_len(lane, view);
+    if max_elems < query_len {
+        return Ok(false);
+    }
+    let slice = &view.prompt_tokens[view.consumed_tokens..view.consumed_tokens + query_len];
+    let active_bytes = query_len * 4;
+    let total_bytes = max_elems * 4;
+    sink.stage_write_with(allocation_id, byte_offset, total_bytes, |dst| {
+        #[cfg(target_endian = "little")]
+        {
+            // SAFETY: `u32` has identical little-endian byte layout to `i32`.
+            let src_bytes = unsafe {
+                std::slice::from_raw_parts(slice.as_ptr() as *const u8, active_bytes)
+            };
+            dst[..active_bytes].copy_from_slice(src_bytes);
+        }
+        #[cfg(not(target_endian = "little"))]
+        {
+            for (k, &tok) in slice.iter().enumerate() {
+                dst[k * 4..(k + 1) * 4].copy_from_slice(&(tok as i32).to_le_bytes());
+            }
+        }
+        if active_bytes < total_bytes {
+            dst[active_bytes..total_bytes].fill(0);
+        }
+    })?;
+    Ok(true)
 }
 
 /// Stage per-lane host input bindings (`RequestSlot`, `RequestGeneration`, `QueryLength`,
@@ -1835,6 +2033,7 @@ fn upload_plan_inputs(
     tokenizer: &NativeTokenizer,
     default_grammar_mask: &[u8],
     grammar_mask_is_default: &mut Vec<(u32, u64, bool)>,
+    page_table_written_pages: &mut HashMap<(u32, u64), Vec<usize>>,
     scratch_bytes: &mut Vec<u8>,
 ) -> Result<(), ForgeError> {
     let num_inputs = executor.model().programs()[plan.program_index]
@@ -1870,13 +2069,11 @@ fn upload_plan_inputs(
                 .and_then(|st| st.grammar.as_ref())
                 .is_some();
             if !has_grammar {
-                let was_default = set_grammar_mask_default_state(
+                if !is_grammar_mask_default(
                     grammar_mask_is_default,
                     binding.allocation_id,
                     binding.byte_offset,
-                    true,
-                );
-                if !was_default {
+                ) {
                     let n = default_grammar_mask.len().min(avail_bytes);
                     if n > 0 {
                         executor.stage_input_write(
@@ -1885,6 +2082,12 @@ fn upload_plan_inputs(
                             &default_grammar_mask[..n],
                         )?;
                     }
+                    set_grammar_mask_default_state(
+                        grammar_mask_is_default,
+                        binding.allocation_id,
+                        binding.byte_offset,
+                        true,
+                    );
                 }
                 continue;
             }
@@ -1910,112 +2113,30 @@ fn upload_plan_inputs(
                 }
             }
             continue;
-        } else if src == ValueSource::PageTable && lane_cap > 0 {
-            // Fast path 2: PageTable — write only each active lane's populated page entries
-            // directly into the frame staging buffer instead of zeroing/copying the entire
-            // `lane_cap * max_pages_per_seq * 4` table (up to 1 MiB at 1M ctx) on every step!
-            let max_pages_per_seq = avail_bytes / (4 * lane_cap);
-            if max_pages_per_seq > 0 {
-                let row_stride_bytes = max_pages_per_seq * 4;
-                for i in 0..plan.lanes.len().min(lane_cap) {
-                    if let Some(view) = lane_views.get(i).and_then(|v| v.as_ref()) {
-                        let used_pages =
-                            (view.pinned_pages.len() + view.owned_pages.len()).min(max_pages_per_seq);
-                        if used_pages == 0 {
-                            continue;
-                        }
-                        let dst_offset = binding.byte_offset + (i * row_stride_bytes) as u64;
-                        executor.stage_input_write_with(
-                            binding.allocation_id,
-                            dst_offset,
-                            used_pages * 4,
-                            |dst| {
-                                let mut p = 0usize;
-                                for &phys in view.pinned_pages {
-                                    if p >= used_pages {
-                                        break;
-                                    }
-                                    let off = p * 4;
-                                    dst[off..off + 4].copy_from_slice(&(phys as i32).to_le_bytes());
-                                    p += 1;
-                                }
-                                for &pid in view.owned_pages {
-                                    if p >= used_pages {
-                                        break;
-                                    }
-                                    let off = p * 4;
-                                    dst[off..off + 4]
-                                        .copy_from_slice(&(pid.0 as i32).to_le_bytes());
-                                    p += 1;
-                                }
-                            },
-                        )?;
-                    }
-                }
-                continue;
-            }
-        } else if src == ValueSource::PromptToken && avail_bytes >= 4 {
-            // Fast path 3: Prefill PromptToken — write directly into frame staging buffer with
-            // zero intermediate `staging_scratch` copy (32 KiB direct copy on prefill_8192).
-            let prefill_idx = if matches!(
-                plan.kind,
-                ProgramKind::Prefill | ProgramKind::TerminalPrefill | ProgramKind::ScoredPrefill
-            ) && plan.lanes.len() == 1
-            {
-                Some(0usize)
-            } else if plan.kind == ProgramKind::Mixed && plan.prefill_row >= 0 {
-                let idx = plan.prefill_row as usize;
-                plan.lanes
-                    .get(idx)
-                    .filter(|l| matches!(l.phase, PlannedPhase::Prefill { .. }))
-                    .map(|_| idx)
-            } else {
-                None
-            };
-            if let Some(pidx) = prefill_idx {
-                if let (Some(lane), Some(view)) = (
-                    plan.lanes.get(pidx),
-                    lane_views.get(pidx).and_then(|v| v.as_ref()),
-                ) {
-                    let max_elems = avail_bytes / 4;
-                    let query_len = lane_query_len(lane, view);
-                    if max_elems >= query_len {
-                        let slice = &view.prompt_tokens
-                            [view.consumed_tokens..view.consumed_tokens + query_len];
-                        let active_bytes = query_len * 4;
-                        let total_bytes = max_elems * 4;
-                        executor.stage_input_write_with(
-                            binding.allocation_id,
-                            binding.byte_offset,
-                            total_bytes,
-                            |dst| {
-                                #[cfg(target_endian = "little")]
-                                {
-                                    // SAFETY: `u32` has identical little-endian byte layout to `i32`.
-                                    let src_bytes = unsafe {
-                                        std::slice::from_raw_parts(
-                                            slice.as_ptr() as *const u8,
-                                            active_bytes,
-                                        )
-                                    };
-                                    dst[..active_bytes].copy_from_slice(src_bytes);
-                                }
-                                #[cfg(not(target_endian = "little"))]
-                                {
-                                    for (k, &tok) in slice.iter().enumerate() {
-                                        dst[k * 4..(k + 1) * 4]
-                                            .copy_from_slice(&(tok as i32).to_le_bytes());
-                                    }
-                                }
-                                if active_bytes < total_bytes {
-                                    dst[active_bytes..total_bytes].fill(0);
-                                }
-                            },
-                        )?;
-                        continue;
-                    }
-                }
-            }
+        } else if src == ValueSource::PageTable
+            && stage_page_table_fast(
+                executor,
+                binding.allocation_id,
+                binding.byte_offset,
+                avail_bytes,
+                lane_cap,
+                plan,
+                &lane_views,
+                page_table_written_pages,
+            )?
+        {
+            continue;
+        } else if src == ValueSource::PromptToken
+            && stage_prefill_prompt_tokens_fast(
+                executor,
+                binding.allocation_id,
+                binding.byte_offset,
+                avail_bytes,
+                plan,
+                &lane_views,
+            )?
+        {
+            continue;
         }
 
         let has_bytes = if src == ValueSource::PromptPosition
@@ -3501,5 +3622,356 @@ mod tests {
         assert_eq!(sched.inflight_count(), 2);
         // 3rd frame MUST be blocked while 2 frames are in flight!
         assert!(sched.plan().is_none());
+    }
+
+    struct MockStageSink {
+        gpu_buf: Vec<u8>,
+        writes: Vec<(u64, usize)>,
+        fail_on_write_index: Option<usize>,
+    }
+
+    impl MockStageSink {
+        fn new(len: usize, fill: u8) -> Self {
+            Self {
+                gpu_buf: vec![fill; len],
+                writes: Vec::new(),
+                fail_on_write_index: None,
+            }
+        }
+
+        fn reset_writes(&mut self) {
+            self.writes.clear();
+        }
+    }
+
+    impl InputStageSink for MockStageSink {
+        fn stage_write_with<F>(
+            &mut self,
+            _allocation_id: u32,
+            byte_offset: u64,
+            len: usize,
+            fill: F,
+        ) -> Result<(), ForgeError>
+        where
+            F: FnOnce(&mut [u8]),
+        {
+            if self.fail_on_write_index == Some(self.writes.len()) {
+                return Err(ForgeError::Capacity("injected staging overflow".to_string()));
+            }
+            let start = byte_offset as usize;
+            let end = start + len;
+            fill(&mut self.gpu_buf[start..end]);
+            self.writes.push((byte_offset, len));
+            Ok(())
+        }
+    }
+
+    fn make_stage_ref<'a>(
+        prompt_tokens: &'a [u32],
+        consumed_tokens: usize,
+        pinned_pages: &'a [u32],
+        owned_pages: &'a [superalloy_temper::PageId],
+    ) -> ActiveRequestStageRef<'a> {
+        ActiveRequestStageRef {
+            prompt_tokens,
+            consumed_tokens,
+            generated_len: 0,
+            last_token: None,
+            inflight_decode_tokens: 0,
+            pinned_pages,
+            owned_pages,
+            max_output_tokens: 16,
+            temperature: 0.0,
+            top_p: 1.0,
+            top_k: 0,
+            seed: 0,
+            core_parameters: &[],
+        }
+    }
+
+    fn make_plan_for_staging(
+        kind: ProgramKind,
+        prefill_row: i32,
+        lanes: Vec<crate::scheduler::policy::PlannedLane>,
+    ) -> ScheduledPlan {
+        ScheduledPlan::test_stub(kind, prefill_row, lanes)
+    }
+
+    fn make_planned_lane(
+        slot: usize,
+        request_id: u64,
+        phase: PlannedPhase,
+    ) -> crate::scheduler::policy::PlannedLane {
+        let expected_tokens = match phase {
+            PlannedPhase::Prefill { tokens, .. } => tokens as u32,
+            PlannedPhase::Decode { width } => width as u32,
+            _ => 1,
+        };
+        crate::scheduler::policy::PlannedLane {
+            slot,
+            request_id,
+            generation: 1,
+            phase,
+            expected_tokens,
+        }
+    }
+
+    #[test]
+    fn r1_sf1_active_only_page_table_staging_zeroes_shrinking_tails_and_inactive_lanes() {
+        use superalloy_temper::PageId;
+
+        let lane_cap = 4usize;
+        let max_pages_per_seq = 8usize;
+        let row_bytes = max_pages_per_seq * 4;
+        let total_bytes = lane_cap * row_bytes;
+        let alloc_id = 7u32;
+        let base_offset = 16u64;
+
+        let mut sink = MockStageSink::new(base_offset as usize + total_bytes, 0);
+        let mut written_pages: HashMap<(u32, u64), Vec<usize>> = HashMap::new();
+
+        // Step 1: 2 active lanes (lane 0: 5 pages, lane 1: 4 pages; lanes 2..4 inactive).
+        let plan1 = make_plan_for_staging(
+            ProgramKind::Decode,
+            -1,
+            vec![
+                make_planned_lane(0, 1, PlannedPhase::Decode { width: 1 }),
+                make_planned_lane(1, 2, PlannedPhase::Decode { width: 1 }),
+            ],
+        );
+        let pinned0 = [10u32, 11u32];
+        let owned0 = [PageId(20), PageId(21), PageId(22)];
+        let owned1 = [PageId(30), PageId(31), PageId(32), PageId(33)];
+        let views1 = vec![
+            Some(make_stage_ref(&[], 0, &pinned0, &owned0)),
+            Some(make_stage_ref(&[], 0, &[], &owned1)),
+        ];
+        assert!(
+            stage_page_table_fast(
+                &mut sink,
+                alloc_id,
+                base_offset,
+                total_bytes,
+                lane_cap,
+                &plan1,
+                &views1,
+                &mut written_pages,
+            )
+            .unwrap()
+        );
+        // Only active populated entries were staged (5*4 + 4*4 = 36 bytes, NOT 128 bytes).
+        assert_eq!(
+            sink.writes,
+            vec![(base_offset, 20), (base_offset + row_bytes as u64, 16)]
+        );
+        let table = decode_i32s(&sink.gpu_buf[base_offset as usize..]);
+        assert_eq!(&table[0..8], &[10, 11, 20, 21, 22, 0, 0, 0]);
+        assert_eq!(&table[8..16], &[30, 31, 32, 33, 0, 0, 0, 0]);
+        assert_eq!(&table[16..32], &[0; 16]);
+
+        // Step 2: steady-state growing decode (lane 0 grows to 6 pages, lane 1 stays 4 pages).
+        sink.reset_writes();
+        let owned0_grow = [PageId(20), PageId(21), PageId(22), PageId(23)];
+        let views2 = vec![
+            Some(make_stage_ref(&[], 0, &pinned0, &owned0_grow)),
+            Some(make_stage_ref(&[], 0, &[], &owned1)),
+        ];
+        assert!(
+            stage_page_table_fast(
+                &mut sink,
+                alloc_id,
+                base_offset,
+                total_bytes,
+                lane_cap,
+                &plan1,
+                &views2,
+                &mut written_pages,
+            )
+            .unwrap()
+        );
+        assert_eq!(
+            sink.writes,
+            vec![(base_offset, 24), (base_offset + row_bytes as u64, 16)]
+        );
+        let table = decode_i32s(&sink.gpu_buf[base_offset as usize..]);
+        assert_eq!(&table[0..8], &[10, 11, 20, 21, 22, 23, 0, 0]);
+        assert_eq!(&table[8..16], &[30, 31, 32, 33, 0, 0, 0, 0]);
+
+        // Step 3: error path — fail while staging lane 1; tracking state MUST remain [6, 4, 0, 0].
+        sink.reset_writes();
+        sink.fail_on_write_index = Some(1);
+        let plan_short = make_plan_for_staging(
+            ProgramKind::Decode,
+            -1,
+            vec![make_planned_lane(0, 3, PlannedPhase::Decode { width: 1 })],
+        );
+        let owned0_short = [PageId(91), PageId(92)];
+        let views_short = vec![Some(make_stage_ref(&[], 0, &[], &owned0_short))];
+        assert!(
+            stage_page_table_fast(
+                &mut sink,
+                alloc_id,
+                base_offset,
+                total_bytes,
+                lane_cap,
+                &plan_short,
+                &views_short,
+                &mut written_pages,
+            )
+            .is_err()
+        );
+        assert_eq!(written_pages[&(alloc_id, base_offset)], vec![6, 4, 0, 0]);
+
+        // Step 4: retry shorter/reassigned plan cleanly — lane 0 shrinks 6 -> 2, lane 1 becomes inactive.
+        sink.reset_writes();
+        sink.fail_on_write_index = None;
+        assert!(
+            stage_page_table_fast(
+                &mut sink,
+                alloc_id,
+                base_offset,
+                total_bytes,
+                lane_cap,
+                &plan_short,
+                &views_short,
+                &mut written_pages,
+            )
+            .unwrap()
+        );
+        // Lane 0 wrote 6 pages (2 new + 4 zeroes); lane 1 zeroed its 4 stale pages; lanes 2..4 skipped!
+        assert_eq!(
+            sink.writes,
+            vec![(base_offset, 24), (base_offset + row_bytes as u64, 16)]
+        );
+        assert_eq!(written_pages[&(alloc_id, base_offset)], vec![2, 0, 0, 0]);
+        let table = decode_i32s(&sink.gpu_buf[base_offset as usize..]);
+        assert_eq!(&table[0..8], &[91, 92, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(&table[8..16], &[0, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(&table[16..32], &[0; 16]);
+
+        // Step 5: next steady-state step (1 active lane, 3 pages) stages ONLY 12 bytes total.
+        sink.reset_writes();
+        let owned0_next = [PageId(91), PageId(92), PageId(93)];
+        let views_next = vec![Some(make_stage_ref(&[], 0, &[], &owned0_next))];
+        assert!(
+            stage_page_table_fast(
+                &mut sink,
+                alloc_id,
+                base_offset,
+                total_bytes,
+                lane_cap,
+                &plan_short,
+                &views_next,
+                &mut written_pages,
+            )
+            .unwrap()
+        );
+        assert_eq!(sink.writes, vec![(base_offset, 12)]);
+        let table = decode_i32s(&sink.gpu_buf[base_offset as usize..]);
+        assert_eq!(&table[0..8], &[91, 92, 93, 0, 0, 0, 0, 0]);
+        assert_eq!(&table[8..32], &[0; 24]);
+    }
+
+    #[test]
+    fn direct_prefill_prompt_token_staging_writes_exact_le_u32_and_padding() {
+        let base_offset = 8u64;
+        let max_elems = 8usize;
+        let avail_bytes = max_elems * 4;
+        let mut sink = MockStageSink::new(base_offset as usize + avail_bytes, 0xAB);
+
+        let prompt = [10u32, 20u32, 0x1234_5678u32, 0x00FE_DCBAu32, 42u32, 99u32];
+        let plan_prefill = make_plan_for_staging(
+            ProgramKind::TerminalPrefill,
+            -1,
+            vec![make_planned_lane(
+                0,
+                1,
+                PlannedPhase::Prefill {
+                    tokens: 4,
+                    terminal: true,
+                },
+            )],
+        );
+        let views_prefill = vec![Some(make_stage_ref(&prompt, 2, &[], &[]))];
+
+        assert!(
+            stage_prefill_prompt_tokens_fast(
+                &mut sink,
+                3,
+                base_offset,
+                avail_bytes,
+                &plan_prefill,
+                &views_prefill,
+            )
+            .unwrap()
+        );
+        assert_eq!(sink.writes, vec![(base_offset, avail_bytes)]);
+        // Leading guard bytes before `base_offset` untouched.
+        assert_eq!(&sink.gpu_buf[..base_offset as usize], &[0xAB; 8]);
+        let actual = &sink.gpu_buf[base_offset as usize..];
+        let expected_words: [u32; 8] = [0x1234_5678, 0x00FE_DCBA, 42, 99, 0, 0, 0, 0];
+        let mut expected_bytes = Vec::with_capacity(avail_bytes);
+        for w in expected_words {
+            expected_bytes.extend_from_slice(&w.to_le_bytes());
+        }
+        assert_eq!(actual, expected_bytes.as_slice());
+
+        // Also verify Mixed plan with `prefill_row == 1` writes lane 1's prefill slice + zero pad.
+        let mut sink_mixed = MockStageSink::new(avail_bytes, 0xCD);
+        let prompt_mixed = [700u32, 800u32, 900u32];
+        let plan_mixed = make_plan_for_staging(
+            ProgramKind::Mixed,
+            1,
+            vec![
+                make_planned_lane(0, 1, PlannedPhase::Decode { width: 1 }),
+                make_planned_lane(
+                    1,
+                    2,
+                    PlannedPhase::Prefill {
+                        tokens: 3,
+                        terminal: false,
+                    },
+                ),
+            ],
+        );
+        let views_mixed = vec![
+            Some(make_stage_ref(&[1], 1, &[], &[])),
+            Some(make_stage_ref(&prompt_mixed, 0, &[], &[])),
+        ];
+        assert!(
+            stage_prefill_prompt_tokens_fast(
+                &mut sink_mixed,
+                3,
+                0,
+                avail_bytes,
+                &plan_mixed,
+                &views_mixed,
+            )
+            .unwrap()
+        );
+        assert_eq!(
+            decode_i32s(&sink_mixed.gpu_buf),
+            vec![700, 800, 900, 0, 0, 0, 0, 0]
+        );
+
+        // Pure Decode plan must decline the prefill fast path cleanly.
+        let plan_decode = make_plan_for_staging(
+            ProgramKind::Decode,
+            -1,
+            vec![make_planned_lane(0, 1, PlannedPhase::Decode { width: 1 })],
+        );
+        let mut sink_decode = MockStageSink::new(avail_bytes, 0xEE);
+        assert!(
+            !stage_prefill_prompt_tokens_fast(
+                &mut sink_decode,
+                3,
+                0,
+                avail_bytes,
+                &plan_decode,
+                &[Some(make_stage_ref(&[1], 1, &[], &[]))],
+            )
+            .unwrap()
+        );
+        assert!(sink_decode.writes.is_empty());
     }
 }

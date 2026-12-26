@@ -222,6 +222,39 @@ impl ScheduledPlan {
     pub fn selection_log_scale(&self) -> f64 {
         self.selection_log_scale
     }
+
+    #[cfg(test)]
+    pub(crate) fn test_stub(
+        kind: ProgramKind,
+        prefill_row: i32,
+        lanes: Vec<PlannedLane>,
+    ) -> Self {
+        Self {
+            program_index: 0,
+            program_name: "test".to_string(),
+            kind,
+            cost_key: GraphCostKey {
+                kind,
+                batch_capacity: lanes.len().max(1) as u64,
+                token_capacity: 1,
+                draft_tokens: 0,
+                prefill_capacity: 0,
+                packed_token_capacity: 0,
+            },
+            lanes,
+            prefill_row,
+            estimated_duration_ns: 1_000,
+            reason: SelectionReason::Ordinary,
+            requires_empty_window: false,
+            constrained: false,
+            has_host_stops: false,
+            has_host_pending_tokens: false,
+            selection_value_rate: 0.0,
+            selection_log_scale: 0.0,
+            total_padding: 0,
+            displaced_tokens_per_ns: 0.0,
+        }
+    }
 }
 
 /// Snapshot of one active request's runnable state fed into policy selection.
