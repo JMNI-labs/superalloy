@@ -63,6 +63,8 @@ const RH_END_OF_TEXT: &str = "<|end_of_text|>";
 
 const ATEM_CALL_OPEN: &str = "<atem:call";
 const ATEM_CALL_CLOSE: &str = "</atem:call>";
+const ATEM_FUNC_CALLS_OPEN: &str = "<atem:function_calls";
+const ATEM_FUNC_CALLS_CLOSE: &str = "</atem:function_calls>";
 const ATEM_INVOKE_OPEN: &str = "<atem:invoke";
 const ATEM_INVOKE_CLOSE: &str = "</atem:invoke>";
 const ATEM_PARAM_OPEN: &str = "<atem:parameter";
@@ -1490,8 +1492,8 @@ impl StreamingOutputParser {
                     if self.rh_inline_atem {
                         self.append_tool_bytes(s)?;
                         if self.atem_in_call_wrapper {
-                            if let Some(close_pos) = self.tool_buf.find(ATEM_CALL_CLOSE) {
-                                let after_close = close_pos + ATEM_CALL_CLOSE.len();
+                            if let Some((close_pos, close_len)) = find_atem_wrapper_close(&self.tool_buf) {
+                                let after_close = close_pos + close_len;
                                 let remainder = self.tool_buf[after_close..].to_string();
                                 self.tool_buf.truncate(after_close);
                                 self.flush_atem_tool_buf(delta);
@@ -1626,7 +1628,7 @@ impl StreamingOutputParser {
                     }
                     self.tool_buf.clear();
                     self.rh_inline_atem = true;
-                    self.atem_in_call_wrapper = self.text_pending.starts_with(ATEM_CALL_OPEN);
+                    self.atem_in_call_wrapper = starts_with_atem_wrapper_open(&self.text_pending);
                     continue;
                 }
             }
@@ -2145,7 +2147,7 @@ impl StreamingOutputParser {
                             // ATEM extractor handles both single `<atem:invoke>` and `<atem:call>` wrappers.
                             self.tool_buf.clear();
                             self.atem_in_call_wrapper =
-                                self.text_pending.starts_with(ATEM_CALL_OPEN);
+                                starts_with_atem_wrapper_open(&self.text_pending);
                             self.mode = ParserMode::Tool;
                             continue;
                         }
@@ -2355,8 +2357,8 @@ impl StreamingOutputParser {
                         let chunk: String = std::mem::take(&mut self.text_pending);
                         self.append_tool_bytes(&chunk)?;
                         if self.atem_in_call_wrapper {
-                            if let Some(close_pos) = self.tool_buf.find(ATEM_CALL_CLOSE) {
-                                let after_close = close_pos + ATEM_CALL_CLOSE.len();
+                            if let Some((close_pos, close_len)) = find_atem_wrapper_close(&self.tool_buf) {
+                                let after_close = close_pos + close_len;
                                 let remainder = self.tool_buf[after_close..].to_string();
                                 self.tool_buf.truncate(after_close);
                                 self.flush_atem_tool_buf(delta);
@@ -2595,11 +2597,38 @@ fn find_xml_tag_open(haystack: &str, tag: &str) -> Option<usize> {
     None
 }
 
-fn find_atem_open_in_str(s: &str) -> Option<usize> {
+fn starts_with_atem_wrapper_open(s: &str) -> bool {
+    s.starts_with(ATEM_CALL_OPEN) || s.starts_with(ATEM_FUNC_CALLS_OPEN)
+}
+
+fn find_atem_wrapper_open(s: &str) -> Option<(usize, usize)> {
     match (
-        find_xml_tag_open(s, ATEM_CALL_OPEN),
-        find_xml_tag_open(s, ATEM_INVOKE_OPEN),
+        find_xml_tag_open(s, ATEM_CALL_OPEN).map(|p| (p, ATEM_CALL_OPEN.len())),
+        find_xml_tag_open(s, ATEM_FUNC_CALLS_OPEN).map(|p| (p, ATEM_FUNC_CALLS_OPEN.len())),
     ) {
+        (Some(a), Some(b)) => Some(if a.0 <= b.0 { a } else { b }),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    }
+}
+
+fn find_atem_wrapper_close(s: &str) -> Option<(usize, usize)> {
+    match (
+        s.find(ATEM_CALL_CLOSE).map(|p| (p, ATEM_CALL_CLOSE.len())),
+        s.find(ATEM_FUNC_CALLS_CLOSE).map(|p| (p, ATEM_FUNC_CALLS_CLOSE.len())),
+    ) {
+        (Some(a), Some(b)) => Some(if a.0 <= b.0 { a } else { b }),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    }
+}
+
+fn find_atem_open_in_str(s: &str) -> Option<usize> {
+    let w = find_atem_wrapper_open(s).map(|(p, _)| p);
+    let inv = find_xml_tag_open(s, ATEM_INVOKE_OPEN);
+    match (w, inv) {
         (Some(a), Some(b)) => Some(a.min(b)),
         (Some(a), None) => Some(a),
         (None, Some(b)) => Some(b),
@@ -2609,12 +2638,16 @@ fn find_atem_open_in_str(s: &str) -> Option<usize> {
 
 fn longest_atem_open_holdback(s: &str) -> usize {
     let mut h = longest_partial_marker_suffix(s, ATEM_INVOKE_OPEN)
-        .max(longest_partial_marker_suffix(s, ATEM_CALL_OPEN));
+        .max(longest_partial_marker_suffix(s, ATEM_CALL_OPEN))
+        .max(longest_partial_marker_suffix(s, ATEM_FUNC_CALLS_OPEN));
     if s.ends_with(ATEM_INVOKE_OPEN) {
         h = h.max(ATEM_INVOKE_OPEN.len());
     }
     if s.ends_with(ATEM_CALL_OPEN) {
         h = h.max(ATEM_CALL_OPEN.len());
+    }
+    if s.ends_with(ATEM_FUNC_CALLS_OPEN) {
+        h = h.max(ATEM_FUNC_CALLS_OPEN.len());
     }
     h
 }
@@ -2623,12 +2656,12 @@ fn strip_atem_call_wrappers(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut cursor = s;
     while !cursor.is_empty() {
-        let open_pos = find_xml_tag_open(cursor, ATEM_CALL_OPEN);
-        let close_pos = cursor.find(ATEM_CALL_CLOSE);
+        let open_pos = find_atem_wrapper_open(cursor);
+        let close_pos = find_atem_wrapper_close(cursor);
         match (open_pos, close_pos) {
-            (Some(op), Some(cp)) if op <= cp => {
+            (Some((op, olen)), Some((cp, _))) if op <= cp => {
                 out.push_str(&cursor[..op]);
-                let after = &cursor[op + ATEM_CALL_OPEN.len()..];
+                let after = &cursor[op + olen..];
                 if let Some(gt) = find_xml_tag_end(after) {
                     cursor = &after[gt + 1..];
                 } else {
@@ -2636,9 +2669,9 @@ fn strip_atem_call_wrappers(s: &str) -> String {
                     break;
                 }
             }
-            (Some(op), None) => {
+            (Some((op, olen)), None) => {
                 out.push_str(&cursor[..op]);
-                let after = &cursor[op + ATEM_CALL_OPEN.len()..];
+                let after = &cursor[op + olen..];
                 if let Some(gt) = find_xml_tag_end(after) {
                     cursor = &after[gt + 1..];
                 } else {
@@ -2646,9 +2679,9 @@ fn strip_atem_call_wrappers(s: &str) -> String {
                     break;
                 }
             }
-            (_, Some(cp)) => {
+            (_, Some((cp, clen))) => {
                 out.push_str(&cursor[..cp]);
-                cursor = &cursor[cp + ATEM_CALL_CLOSE.len()..];
+                cursor = &cursor[cp + clen..];
             }
             (None, None) => {
                 out.push_str(cursor);
@@ -4067,6 +4100,53 @@ mod tests {
         assert_eq!(st.len(), 1);
         assert_eq!(st[0].name, "search");
         assert_eq!(st[0].arguments, r#"{"q":"hi"}"#);
+
+        // 4. `<atem:function_calls>...</atem:function_calls>` wrapper (Muse Glimmer 1.5 real wire format)
+        //    must NEVER leak `</atem:function_calls>` into content (both RecipientHeaders and standalone).
+        let fc_rh = recipient_headers_atem_contract();
+        let mut p_fc = StreamingOutputParser::from_contract(
+            Some(&fc_rh),
+            false,
+            StopConfig::default(),
+            OutputStart::RecipientFrame,
+            None,
+        )
+        .with_registered_tool_names(vec!["get_weather".to_string()]);
+        let glimmer_stream = concat!(
+            "<|start|>assistant to=self<|message|>Check weather.<|eom|>",
+            "<|start|>assistant to=commentary<|message|>I'll check Tokyo.<|eom|>",
+            "<|start|>assistant to=get_weather<|message|>",
+            "<atem:function_calls><atem:invoke name=\"get_weather\"><atem:parameter name=\"city\">Tokyo</atem:parameter></atem:invoke></atem:function_calls>",
+            "<|eom|><|eot|>"
+        );
+        let (gr, gc, gt, gstop) = push_chunked_1_to_3(&mut p_fc, glimmer_stream);
+        assert!(gstop);
+        assert_eq!(gr, "Check weather.");
+        assert_eq!(gc, "I'll check Tokyo.");
+        assert_eq!(gt.len(), 1);
+        assert_eq!(gt[0].name, "get_weather");
+        assert_eq!(gt[0].arguments, r#"{"city":"Tokyo"}"#);
+
+        // Also test inline `<atem:function_calls>` inside `to=user` content body.
+        let mut p_fc_inline = StreamingOutputParser::from_contract(
+            Some(&fc_rh),
+            false,
+            StopConfig::default(),
+            OutputStart::RecipientFrame,
+            None,
+        )
+        .with_registered_tool_names(vec!["get_weather".to_string()]);
+        let glimmer_inline = concat!(
+            "<|start|>assistant<|message|>Checking Tokyo.",
+            "<atem:function_calls><atem:invoke name=\"get_weather\"><atem:parameter name=\"city\">Tokyo</atem:parameter></atem:invoke></atem:function_calls>",
+            "<|eot|>"
+        );
+        let (_, gic, git, gistop) = push_chunked_1_to_3(&mut p_fc_inline, glimmer_inline);
+        assert!(gistop);
+        assert_eq!(gic, "Checking Tokyo.");
+        assert_eq!(git.len(), 1);
+        assert_eq!(git[0].name, "get_weather");
+        assert_eq!(git[0].arguments, r#"{"city":"Tokyo"}"#);
     }
 
     #[test]
