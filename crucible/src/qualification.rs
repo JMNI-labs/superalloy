@@ -62,7 +62,11 @@ pub struct ReplayOpSpec {
     pub barrier_before: String,
     #[serde(default)]
     pub bindings: Vec<ReplayArgBindingSpec>,
-    // BufferCopy / BufferFill fields
+    // BufferCopy / BufferFill / ComputeDispatchIndirect fields
+    #[serde(default)]
+    pub indirect_allocation_id: Option<u32>,
+    #[serde(default)]
+    pub indirect_offset: u64,
     #[serde(default)]
     pub src_allocation_id: Option<u32>,
     #[serde(default)]
@@ -609,6 +613,83 @@ impl ReplaySession {
                     program.push_dispatch(
                         pso_idx,
                         op.grid,
+                        op.tg,
+                        op.tg_mem_bytes,
+                        barrier,
+                        &args,
+                    );
+                }
+                "compute_dispatch_indirect" | "dispatch_indirect" | "3" => {
+                    let pso_idx = if let Some(idx) = op.pipeline_idx {
+                        idx
+                    } else if let Some(lbl) = op.pipeline_label.as_deref() {
+                        *self.pipeline_by_label.get(lbl).ok_or_else(|| {
+                            CrucibleError::Replay(format!(
+                                "pipeline label `{lbl}` has not been loaded from archive"
+                            ))
+                        })?
+                    } else {
+                        return Err(CrucibleError::InvalidArg(
+                            "compute_dispatch_indirect requires `pipeline_idx` or `pipeline_label`"
+                                .to_string(),
+                        ));
+                    };
+                    if (pso_idx as usize) >= self.pipelines.len() {
+                        return Err(CrucibleError::InvalidArg(format!(
+                            "pipeline_idx {pso_idx} out of bounds (loaded: {})",
+                            self.pipelines.len()
+                        )));
+                    }
+                    let ind_id = op.indirect_allocation_id.ok_or_else(|| {
+                        CrucibleError::InvalidArg(
+                            "compute_dispatch_indirect requires `indirect_allocation_id`"
+                                .to_string(),
+                        )
+                    })?;
+                    if op.indirect_offset % 4 != 0 {
+                        return Err(CrucibleError::InvalidArg(format!(
+                            "indirect_offset {} must be 4-byte aligned",
+                            op.indirect_offset
+                        )));
+                    }
+                    let ind_buf = self.buffers.get(&ind_id).ok_or_else(|| {
+                        CrucibleError::InvalidArg(format!(
+                            "unknown indirect_allocation_id {ind_id}"
+                        ))
+                    })?;
+                    let ind_end = op.indirect_offset.checked_add(12).ok_or_else(|| {
+                        CrucibleError::InvalidArg("indirect_offset overflow".to_string())
+                    })?;
+                    if ind_end > ind_buf.len() as u64 {
+                        return Err(CrucibleError::InvalidArg(format!(
+                            "indirect_offset {} + 12 exceeds allocation {} size {}",
+                            op.indirect_offset,
+                            ind_id,
+                            ind_buf.len()
+                        )));
+                    }
+                    let mut args = Vec::with_capacity(op.bindings.len());
+                    for b in &op.bindings {
+                        let buf = self.buffers.get(&b.allocation_id).ok_or_else(|| {
+                            CrucibleError::InvalidArg(format!(
+                                "binding slot {} references unknown allocation_id {}",
+                                b.slot, b.allocation_id
+                            ))
+                        })?;
+                        if b.byte_offset >= buf.len() as u64 {
+                            return Err(CrucibleError::InvalidArg(format!(
+                                "binding byte_offset {} >= allocation {} size {}",
+                                b.byte_offset,
+                                b.allocation_id,
+                                buf.len()
+                            )));
+                        }
+                        args.push(ArgBinding::buffer(b.slot, buf, b.byte_offset));
+                    }
+                    program.push_compute_dispatch_indirect(
+                        pso_idx,
+                        ind_buf,
+                        op.indirect_offset,
                         op.tg,
                         op.tg_mem_bytes,
                         barrier,

@@ -4624,3 +4624,376 @@ async fn e2e_metal4_two_frame_pipelining_overlap_eos_trim_poison_scratch_and_fal
 
     engine.shutdown_drain();
 }
+
+#[test]
+fn compute_dispatch_indirect_e2e_on_metal4() {
+    let dir = temp_dir("indirect_dispatch");
+    let _cleanup = TempCleanup(dir.clone());
+
+    const INDIRECT_MSL: &str = r#"
+#include <metal_stdlib>
+using namespace metal;
+
+kernel void write_indirect_grid(
+    device const uint* grid_in [[buffer(0)]],
+    device uint* indirect_args [[buffer(1)]],
+    uint tid [[thread_position_in_grid]])
+{
+    if (tid == 0) {
+        indirect_args[0] = grid_in[0];
+        indirect_args[1] = grid_in[1];
+        indirect_args[2] = grid_in[2];
+    }
+}
+
+kernel void indirect_worker(
+    device uint* out_buf [[buffer(0)]],
+    uint3 gid [[thread_position_in_grid]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint3 tid_in_tg [[thread_position_in_threadgroup]])
+{
+    // Encode (tgid.x, tid_in_tg.x, gid.x) deterministically into out_buf[gid.x].
+    out_buf[gid.x] = (tgid.x + 1u) * 1000u + tid_in_tg.x * 10u + gid.x + 1u;
+}
+"#;
+
+    // 1. Compile real MSL 4.1 archive with both kernels.
+    let dev = Device::open(0).expect("Metal 4 device required");
+    let comp = dev.create_compiler(true).expect("create compiler");
+    let lib = comp
+        .compile_library(INDIRECT_MSL, None)
+        .expect("compile indirect MSL 4.1");
+    let _p0 = comp
+        .build_pipeline(&lib, "write_indirect_grid", "write_indirect_grid", 0, false)
+        .expect("build write_indirect_grid");
+    let _p1 = comp
+        .build_pipeline(&lib, "indirect_worker", "indirect_worker", 0, false)
+        .expect("build indirect_worker");
+    let archive_tmp = dir.join("indirect.mtl4archive");
+    comp.flush_archive(&archive_tmp).expect("flush archive");
+    let archive_bytes = fs::read(&archive_tmp).expect("read archive");
+
+    // 2. Package into a real signed ingot using SymbolicOp::ComputeDispatchIndirect at offset 16.
+    let enc_archive =
+        encode_executable(1, ExecutableKind::Mtl4Archive, &archive_bytes).expect("encode archive");
+
+    let bundle = SerializedProgramBundle {
+        version: PROGRAM_BUNDLE_VERSION,
+        pipelines: vec![
+            PipelineSpec {
+                fn_name: "write_indirect_grid".to_string(),
+                archive_label: "write_indirect_grid".to_string(),
+                req_threads_x: 0,
+                support_icb: false,
+            },
+            PipelineSpec {
+                fn_name: "indirect_worker".to_string(),
+                archive_label: "indirect_worker".to_string(),
+                req_threads_x: 0,
+                support_icb: false,
+            },
+        ],
+        programs: vec![SerializedProgram {
+            name: "indirect_prog".to_string(),
+            ops: vec![
+                // Op 1: GPU writes {x, y, z} into alloc 2 at byte_offset 16.
+                SymbolicOp::ComputeDispatch {
+                    pipeline_idx: 0,
+                    grid: [1, 1, 1],
+                    tg: [1, 1, 1],
+                    tg_mem_bytes: 0,
+                    barrier_before: 0,
+                    bindings: vec![
+                        SymbolicArg::BufferOffset {
+                            slot: 0,
+                            allocation_id: 1,
+                            byte_offset: 0,
+                        },
+                        SymbolicArg::BufferOffset {
+                            slot: 1,
+                            allocation_id: 2,
+                            byte_offset: 16,
+                        },
+                    ],
+                },
+                // Op 2: GPU indirectly dispatches `indirect_worker` reading {x, y, z} at alloc 2 + 16.
+                SymbolicOp::ComputeDispatchIndirect {
+                    pipeline_idx: 1,
+                    indirect_allocation_id: 2,
+                    indirect_offset: 16,
+                    tg: [4, 1, 1],
+                    tg_mem_bytes: 0,
+                    barrier_before: 2, // DeviceFlush so Op 1's indirect args write is visible
+                    bindings: vec![SymbolicArg::BufferOffset {
+                        slot: 0,
+                        allocation_id: 3,
+                        byte_offset: 0,
+                    }],
+                },
+            ],
+        }],
+    };
+    let bundle_bytes = bundle.to_bytes().expect("serialize indirect bundle");
+    let enc_prog =
+        encode_executable(2, ExecutableKind::Program, &bundle_bytes).expect("encode program");
+
+    let serving = ServingContract {
+        model_id: "org/indirect-test".to_string(),
+        identity: "indirect-test-v1".to_string(),
+        execution_abi: 6,
+        model_contract_version: 3,
+        payload_format_version: SUPPORTED_PAYLOAD_FORMAT_VERSION,
+        vocab: Some(VocabContract {
+            vocabulary: 256,
+            input_vocabulary: 256,
+            eos_token_ids: vec![0],
+            rejected_tokens: vec![],
+        }),
+        sampling_defaults: Some(DefaultSamplingParameters {
+            seed: Some(1),
+            temperature: 1.0,
+            top_k: 0,
+            top_p: 1.0,
+            min_p: 0.0,
+            repetition_penalty: 1.0,
+            presence_penalty: 0.0,
+            frequency_penalty: 0.0,
+            ranges: None,
+        }),
+        vision: Some(VisionCapacity::text_only()),
+        frontend: None,
+        cache_geometry: Some(CacheGeometry {
+            page_tokens: 64,
+            planes: vec![PagePlane {
+                name: "kv.layer0.k".to_string(),
+                unit_bytes: 4096,
+            }],
+            row_plane_name: "continuation.rows".to_string(),
+            row_bytes: 256,
+        }),
+        continuation: Some(ContinuationLayout {
+            row_bytes: 256,
+            regions: vec![],
+            state_rows_per_request: 1,
+        }),
+        max_active: 1,
+        max_sequence_tokens: 64,
+        prefill_chunk_size: 64,
+        page_tokens: 64,
+        completion_token_capacity: 8,
+        reserve_bytes: Some(64 * 1024 * 1024),
+        embedding_tables: vec![],
+        graphs: vec![GraphContract {
+            name: "indirect_prog".to_string(),
+            kind: ProgramKind::Decode as i32,
+            batch_capacity: 1,
+            token_capacity: 1,
+            prefill_capacity: 0,
+            draft_tokens: None,
+            verify_tokens: None,
+            packed_token_capacity: 1,
+            state_rows_per_request: 1,
+            inputs: vec![],
+            state: vec![],
+            draft_cursor: None,
+            embedding_tables: vec![],
+            tuned_bindings: vec![],
+            arg_bindings: vec![],
+        }],
+        startup_tuning: vec![],
+        tensors: vec![],
+        core_parameters: vec![],
+        speculative: None,
+    };
+
+    let make_ret = |id: u32, name: &str, nbytes: u64| Allocation {
+        id,
+        name: name.to_string(),
+        storage_class: StorageClass::RetainedStorage as i32,
+        nbytes,
+        alignment: 256,
+        sizing: None,
+        relocations: vec![],
+    };
+    let allocations = vec![
+        make_ret(1, "retained.grid_in", 256),
+        make_ret(2, "retained.indirect_args", 256),
+        make_ret(3, "retained.out_buf", 256),
+        make_ret(4, ALLOC_FRAME_INDEX, 256),
+        make_ret(5, ALLOC_SUBMISSION_SEQUENCE, 256),
+        make_ret(6, ALLOC_COMPLETION_RECORDS, 4096),
+    ];
+
+    let rank_body = RankBody {
+        rank: 0,
+        deployment_id: "apple10-tp1".to_string(),
+        allocations,
+        initializers: vec![],
+        payloads: vec![
+            PayloadDescriptor {
+                id: enc_archive.payload_id.to_vec(),
+                nbytes: enc_archive.compressed_bytes.len() as u64,
+            },
+            PayloadDescriptor {
+                id: enc_prog.payload_id.to_vec(),
+                nbytes: enc_prog.compressed_bytes.len() as u64,
+            },
+        ],
+        resources: vec![enc_archive.resource, enc_prog.resource],
+    };
+    let dep_body = DeploymentBody {
+        deployment_id: "apple10-tp1".to_string(),
+        tensor_parallel: 1,
+        contract: Some(serving),
+        payloads: vec![],
+        ranks: vec![],
+    };
+    let namespace = "superalloy-test".to_string();
+    let core_body = CoreBody {
+        format_version: SUPPORTED_PAYLOAD_FORMAT_VERSION,
+        core_id: vec![0x77; 32],
+        model_identity: "indirect-test-v1".to_string(),
+        hardware_identity: "apple10".to_string(),
+        publisher: Some(PublisherMetadata {
+            namespace: namespace.clone(),
+            official_source: "https://example.invalid/superalloy-test/indirect".to_string(),
+            development: true,
+            license_name: "Apache-2.0".to_string(),
+            license_link: "https://www.apache.org/licenses/LICENSE-2.0".to_string(),
+            ranks: 1,
+        }),
+        payloads: vec![],
+        assets: vec![],
+        deployments: vec![],
+    };
+    let key = SigningKey::from_bytes(&[0x3Bu8; 32]);
+    let protected =
+        sign_protected_core(&key, core_body, vec![(dep_body, vec![rank_body])]).expect("sign");
+
+    let ingot_path = dir.join("indirect.safetensors");
+    write_packed_ingot(
+        &ingot_path,
+        &protected,
+        vec!["apple10-tp1".to_string()],
+        &[
+            NamedPayload {
+                payload_id: enc_archive.payload_id,
+                directory_rel_path: String::new(),
+                packed_tensor_name: "exec.archive".to_string(),
+                bytes: &enc_archive.compressed_bytes,
+            },
+            NamedPayload {
+                payload_id: enc_prog.payload_id,
+                directory_rel_path: String::new(),
+                packed_tensor_name: "exec.program".to_string(),
+                bytes: &enc_prog.compressed_bytes,
+            },
+        ],
+    )
+    .expect("write packed ingot");
+
+    let mut trust = PublisherTrustStore::new();
+    trust
+        .add_profile(PublisherProfile {
+            name: "Local Test".to_string(),
+            namespace: namespace.clone(),
+            public_key: key.verifying_key().to_bytes(),
+            development: true,
+        })
+        .expect("add profile");
+
+    let verified = VerifiedCore::open(&ingot_path, &trust).expect("verify core");
+    let authorized = verified.authorize(&namespace, true).expect("authorize core");
+    let model = NativeModel::load(
+        &authorized,
+        ModelLoadConfig {
+            cache_dir: dir.join("verified_cache"),
+            state_rows_override: Some(4),
+            kv_pages_override: Some(0),
+            ..ModelLoadConfig::default()
+        },
+    )
+    .expect("NativeModel::load indirect");
+
+    let poison = PoisonState::new();
+    let constrained_max = std::sync::Arc::new(AtomicU64::new(0));
+    let mut exec = ProgramExecutor::new(model, poison, constrained_max).expect("executor");
+
+    // Case 1: GPU writes {3, 1, 1} -> indirect dispatch runs 3 threadgroups x 4 threads = 12 threads!
+    const SENTINEL: u32 = 0xCAFE_BABE;
+    let init_out = vec![SENTINEL; 16];
+    let init_out_bytes: Vec<u8> = init_out.iter().flat_map(|v| v.to_le_bytes()).collect();
+    exec.model_mut()
+        .allocation_mut(3)
+        .unwrap()
+        .buffer
+        .as_bytes_mut()[..init_out_bytes.len()]
+        .copy_from_slice(&init_out_bytes);
+    let grid_311: [u32; 3] = [3, 1, 1];
+    let grid_311_bytes: Vec<u8> = grid_311.iter().flat_map(|v| v.to_le_bytes()).collect();
+    exec.stage_input_write(1, 0, &grid_311_bytes)
+        .expect("stage {3,1,1}");
+
+    let _fence1 = exec
+        .submit(0, PipeliningContext::default())
+        .expect("submit indirect {3,1,1}");
+    exec.wait_next_completion(10_000)
+        .expect("wait indirect {3,1,1}");
+    assert!(!exec.is_poisoned());
+
+    let out1: Vec<u32> = exec
+        .model()
+        .allocation(3)
+        .unwrap()
+        .buffer
+        .read_vec(16)
+        .expect("read out1");
+    for gid in 0..12u32 {
+        let tgid = gid / 4;
+        let tid_in_tg = gid % 4;
+        let expected = (tgid + 1) * 1000 + tid_in_tg * 10 + gid + 1;
+        assert_eq!(
+            out1[gid as usize], expected,
+            "mismatch at gid={gid} for {{3,1,1}} indirect dispatch"
+        );
+    }
+    for idx in 12..16 {
+        assert_eq!(
+            out1[idx], SENTINEL,
+            "out-of-grid element {idx} must remain untouched sentinel"
+        );
+    }
+
+    // Case 2: GPU writes {0, 0, 0} -> zero-dispatch executes 0 threadgroups cleanly!
+    exec.model_mut()
+        .allocation_mut(3)
+        .unwrap()
+        .buffer
+        .as_bytes_mut()[..init_out_bytes.len()]
+        .copy_from_slice(&init_out_bytes);
+    let grid_000: [u32; 3] = [0, 0, 0];
+    let grid_000_bytes: Vec<u8> = grid_000.iter().flat_map(|v| v.to_le_bytes()).collect();
+    exec.stage_input_write(1, 0, &grid_000_bytes)
+        .expect("stage {0,0,0}");
+
+    let _fence2 = exec
+        .submit(0, PipeliningContext::default())
+        .expect("submit indirect {0,0,0}");
+    exec.wait_next_completion(10_000)
+        .expect("wait indirect {0,0,0}");
+    assert!(!exec.is_poisoned());
+
+    let out2: Vec<u32> = exec
+        .model()
+        .allocation(3)
+        .unwrap()
+        .buffer
+        .read_vec(16)
+        .expect("read out2");
+    assert!(
+        out2.iter().all(|&v| v == SENTINEL),
+        "zero-dispatch {{0,0,0}} must not touch output buffer, got {out2:?}"
+    );
+
+    assert!(exec.shutdown_drain(Duration::from_secs(5)));
+}

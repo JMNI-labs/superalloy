@@ -250,6 +250,14 @@ fn extract_replay_op(obj: &Bound<'_, PyDict>) -> PyResult<ReplayOpSpec> {
             }
         }
     }
+    let indirect_allocation_id: Option<u32> = match obj.get_item("indirect_allocation_id")? {
+        Some(v) if !v.is_none() => Some(v.extract()?),
+        _ => None,
+    };
+    let indirect_offset: u64 = match obj.get_item("indirect_offset")? {
+        Some(v) if !v.is_none() => v.extract()?,
+        _ => 0,
+    };
     let src_allocation_id: Option<u32> = match obj.get_item("src_allocation_id")? {
         Some(v) if !v.is_none() => Some(v.extract()?),
         _ => None,
@@ -283,6 +291,8 @@ fn extract_replay_op(obj: &Bound<'_, PyDict>) -> PyResult<ReplayOpSpec> {
         tg_mem_bytes,
         barrier_before,
         bindings,
+        indirect_allocation_id,
+        indirect_offset,
         src_allocation_id,
         src_offset,
         dst_allocation_id,
@@ -1195,6 +1205,8 @@ mod tests {
                         ReplayArgBindingSpec { slot: 1, allocation_id: 2, byte_offset: 0 },
                         ReplayArgBindingSpec { slot: 2, allocation_id: 3, byte_offset: 0 },
                     ],
+                    indirect_allocation_id: None,
+                    indirect_offset: 0,
                     src_allocation_id: None,
                     src_offset: 0,
                     dst_allocation_id: None,
@@ -1214,6 +1226,8 @@ mod tests {
                         ReplayArgBindingSpec { slot: 0, allocation_id: 3, byte_offset: 0 },
                         ReplayArgBindingSpec { slot: 1, allocation_id: 4, byte_offset: 0 },
                     ],
+                    indirect_allocation_id: None,
+                    indirect_offset: 0,
                     src_allocation_id: None,
                     src_offset: 0,
                     dst_allocation_id: None,

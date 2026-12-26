@@ -1553,6 +1553,63 @@ fn barrier_from_u16(raw: u16) -> Result<BarrierMode, ForgeError> {
     }
 }
 
+fn rebase_symbolic_bindings(
+    program_name: &str,
+    bindings: &[SymbolicArg],
+    allocations: &HashMap<u32, LiveAllocation>,
+    tensors: &HashMap<u32, Tensor>,
+) -> Result<Vec<ArgBinding>, ForgeError> {
+    let mut resolved_args = Vec::with_capacity(bindings.len());
+    let mut used_slots = HashSet::with_capacity(bindings.len());
+    for b in bindings {
+        match *b {
+            SymbolicArg::BufferOffset {
+                slot,
+                allocation_id,
+                byte_offset,
+            } => {
+                if slot > 30 {
+                    return Err(ForgeError::Contract(format!(
+                        "program `{program_name}` arg slot {slot} exceeds Metal 31-slot cap"
+                    )));
+                }
+                used_slots.insert(slot);
+                let live = allocations.get(&allocation_id).ok_or_else(|| {
+                    ForgeError::Contract(format!(
+                        "program `{program_name}` references unknown allocation {allocation_id}"
+                    ))
+                })?;
+                if byte_offset > live.buffer.len() as u64 {
+                    return Err(ForgeError::Contract(format!(
+                        "program `{program_name}` byte_offset {byte_offset} exceeds allocation `{}` len {}",
+                        live.name,
+                        live.buffer.len()
+                    )));
+                }
+                resolved_args.push(ArgBinding::buffer(slot, &live.buffer, byte_offset));
+            }
+            SymbolicArg::TensorDesc {
+                slot,
+                tensor_desc_id,
+            } => {
+                if slot > 30 {
+                    return Err(ForgeError::Contract(format!(
+                        "program `{program_name}` arg slot {slot} exceeds Metal 31-slot cap"
+                    )));
+                }
+                used_slots.insert(slot);
+                let tensor = tensors.get(&tensor_desc_id).ok_or_else(|| {
+                    ForgeError::Contract(format!(
+                        "program `{program_name}` references unknown TensorDesc {tensor_desc_id}"
+                    ))
+                })?;
+                resolved_args.push(ArgBinding::tensor(slot, tensor));
+            }
+        }
+    }
+    Ok(resolved_args)
+}
+
 fn rebase_symbolic_program(
     sym: &SerializedProgram,
     allocations: &HashMap<u32, LiveAllocation>,
@@ -1576,62 +1633,71 @@ fn rebase_symbolic_program(
                         sym.name
                     )));
                 }
-                let mut resolved_args = Vec::with_capacity(bindings.len());
-                let mut used_slots = HashSet::with_capacity(bindings.len());
-                for b in bindings {
-                    match *b {
-                        SymbolicArg::BufferOffset {
-                            slot,
-                            allocation_id,
-                            byte_offset,
-                        } => {
-                            if slot > 30 {
-                                return Err(ForgeError::Contract(format!(
-                                    "program `{}` arg slot {slot} exceeds Metal 31-slot cap",
-                                    sym.name
-                                )));
-                            }
-                            used_slots.insert(slot);
-                            let live = allocations.get(&allocation_id).ok_or_else(|| {
-                                ForgeError::Contract(format!(
-                                    "program `{}` references unknown allocation {allocation_id}",
-                                    sym.name
-                                ))
-                            })?;
-                            if byte_offset > live.buffer.len() as u64 {
-                                return Err(ForgeError::Contract(format!(
-                                    "program `{}` byte_offset {byte_offset} exceeds allocation `{}` len {}",
-                                    sym.name,
-                                    live.name,
-                                    live.buffer.len()
-                                )));
-                            }
-                            resolved_args.push(ArgBinding::buffer(slot, &live.buffer, byte_offset));
-                        }
-                        SymbolicArg::TensorDesc {
-                            slot,
-                            tensor_desc_id,
-                        } => {
-                            if slot > 30 {
-                                return Err(ForgeError::Contract(format!(
-                                    "program `{}` arg slot {slot} exceeds Metal 31-slot cap",
-                                    sym.name
-                                )));
-                            }
-                            used_slots.insert(slot);
-                            let tensor = tensors.get(&tensor_desc_id).ok_or_else(|| {
-                                ForgeError::Contract(format!(
-                                    "program `{}` references unknown TensorDesc {tensor_desc_id}",
-                                    sym.name
-                                ))
-                            })?;
-                            resolved_args.push(ArgBinding::tensor(slot, tensor));
-                        }
-                    }
-                }
+                let resolved_args =
+                    rebase_symbolic_bindings(&sym.name, bindings, allocations, tensors)?;
                 prog.push_dispatch(
                     *pipeline_idx,
                     *grid,
+                    *tg,
+                    *tg_mem_bytes,
+                    barrier_from_u16(*barrier_before)?,
+                    &resolved_args,
+                );
+            }
+            SymbolicOp::ComputeDispatchIndirect {
+                pipeline_idx,
+                indirect_allocation_id,
+                indirect_offset,
+                tg,
+                tg_mem_bytes,
+                barrier_before,
+                bindings,
+            } => {
+                if (*pipeline_idx as usize) >= pipeline_count {
+                    return Err(ForgeError::Contract(format!(
+                        "program `{}` indirect dispatch references pipeline_idx {pipeline_idx} >= {pipeline_count}",
+                        sym.name
+                    )));
+                }
+                if tg[0] == 0 || tg[1] == 0 || tg[2] == 0 {
+                    return Err(ForgeError::Contract(format!(
+                        "program `{}` indirect dispatch requires non-zero tg dimensions (got {:?})",
+                        sym.name, tg
+                    )));
+                }
+                if *indirect_offset % 4 != 0 {
+                    return Err(ForgeError::Contract(format!(
+                        "program `{}` indirect_offset {indirect_offset} is not 4-byte aligned",
+                        sym.name
+                    )));
+                }
+                let indirect = allocations.get(indirect_allocation_id).ok_or_else(|| {
+                    ForgeError::Contract(format!(
+                        "program `{}` indirect dispatch allocation {indirect_allocation_id} missing",
+                        sym.name
+                    ))
+                })?;
+                // MTLDispatchThreadgroupsIndirectArguments is 3 x u32 = 12 bytes.
+                let indirect_end = indirect_offset.checked_add(12).ok_or_else(|| {
+                    ForgeError::Contract(format!(
+                        "program `{}` indirect dispatch offset {indirect_offset} overflow",
+                        sym.name
+                    ))
+                })?;
+                if indirect_end > indirect.buffer.len() as u64 {
+                    return Err(ForgeError::Contract(format!(
+                        "program `{}` indirect dispatch [{indirect_offset}..{indirect_end}) exceeds allocation `{}` len {}",
+                        sym.name,
+                        indirect.name,
+                        indirect.buffer.len()
+                    )));
+                }
+                let resolved_args =
+                    rebase_symbolic_bindings(&sym.name, bindings, allocations, tensors)?;
+                prog.push_compute_dispatch_indirect(
+                    *pipeline_idx,
+                    &indirect.buffer,
+                    *indirect_offset,
                     *tg,
                     *tg_mem_bytes,
                     barrier_from_u16(*barrier_before)?,
@@ -2104,5 +2170,92 @@ mod tests {
             }],
         };
         assert!(rebase_symbolic_program(&ok_copy, &allocs, &tensors, 0).is_ok());
+
+        // ComputeDispatchIndirect alignment, bounds, overflow, and missing-allocation guards.
+        let unaligned_ind = SerializedProgram {
+            name: "unaligned_ind".to_string(),
+            ops: vec![SymbolicOp::ComputeDispatchIndirect {
+                pipeline_idx: 0,
+                indirect_allocation_id: 1,
+                indirect_offset: 2, // not 4-byte aligned!
+                tg: [4, 1, 1],
+                tg_mem_bytes: 0,
+                barrier_before: 2,
+                bindings: vec![],
+            }],
+        };
+        let err = rebase_symbolic_program(&unaligned_ind, &allocs, &tensors, 1)
+            .expect_err("unaligned indirect_offset must fail");
+        assert!(err.to_string().contains("4-byte aligned"));
+
+        let oob_ind = SerializedProgram {
+            name: "oob_ind".to_string(),
+            ops: vec![SymbolicOp::ComputeDispatchIndirect {
+                pipeline_idx: 0,
+                indirect_allocation_id: 1,
+                indirect_offset: 56, // 56 + 12 = 68 > 64 -> OOB!
+                tg: [4, 1, 1],
+                tg_mem_bytes: 0,
+                barrier_before: 2,
+                bindings: vec![],
+            }],
+        };
+        assert!(rebase_symbolic_program(&oob_ind, &allocs, &tensors, 1).is_err());
+
+        let overflow_ind = SerializedProgram {
+            name: "overflow_ind".to_string(),
+            ops: vec![SymbolicOp::ComputeDispatchIndirect {
+                pipeline_idx: 0,
+                indirect_allocation_id: 1,
+                indirect_offset: u64::MAX - 3, // divisible by 4, overflows + 12
+                tg: [4, 1, 1],
+                tg_mem_bytes: 0,
+                barrier_before: 0,
+                bindings: vec![],
+            }],
+        };
+        assert!(rebase_symbolic_program(&overflow_ind, &allocs, &tensors, 1).is_err());
+
+        let missing_alloc_ind = SerializedProgram {
+            name: "missing_ind".to_string(),
+            ops: vec![SymbolicOp::ComputeDispatchIndirect {
+                pipeline_idx: 0,
+                indirect_allocation_id: 99,
+                indirect_offset: 0,
+                tg: [4, 1, 1],
+                tg_mem_bytes: 0,
+                barrier_before: 0,
+                bindings: vec![],
+            }],
+        };
+        assert!(rebase_symbolic_program(&missing_alloc_ind, &allocs, &tensors, 1).is_err());
+
+        let ok_ind = SerializedProgram {
+            name: "ok_ind".to_string(),
+            ops: vec![SymbolicOp::ComputeDispatchIndirect {
+                pipeline_idx: 0,
+                indirect_allocation_id: 1,
+                indirect_offset: 52, // 52 + 12 == 64, 52 % 4 == 0 -> exact boundary OK!
+                tg: [4, 1, 1],
+                tg_mem_bytes: 0,
+                barrier_before: 2,
+                bindings: vec![SymbolicArg::BufferOffset {
+                    slot: 0,
+                    allocation_id: 2,
+                    byte_offset: 0,
+                }],
+            }],
+        };
+        let rebased = rebase_symbolic_program(&ok_ind, &allocs, &tensors, 1)
+            .expect("exact-boundary indirect dispatch must succeed");
+        assert_eq!(rebased.ops().len(), 1);
+        assert_eq!(
+            rebased.ops()[0].op_type,
+            superalloy_quench::OpType::ComputeDispatchIndirect as u32
+        );
+        let expected_addr = allocs[&1].buffer.gpu_address() + 52;
+        let encoded_addr = (rebased.ops()[0].grid[0] as u64)
+            | ((rebased.ops()[0].grid[1] as u64) << 32);
+        assert_eq!(encoded_addr, expected_addr);
     }
 }

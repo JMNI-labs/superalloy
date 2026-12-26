@@ -56,6 +56,19 @@ pub enum SymbolicOp {
         barrier_before: u16,
         bindings: Vec<SymbolicArg>,
     },
+    ComputeDispatchIndirect {
+        pipeline_idx: u32,
+        indirect_allocation_id: u32,
+        #[serde(default)]
+        indirect_offset: u64,
+        tg: [u32; 3],
+        #[serde(default)]
+        tg_mem_bytes: u32,
+        /// 0 = None, 1 = ExecOnly, 2 = DeviceFlush.
+        #[serde(default)]
+        barrier_before: u16,
+        bindings: Vec<SymbolicArg>,
+    },
     BufferCopy {
         src_allocation_id: u32,
         src_offset: u32,
@@ -137,5 +150,37 @@ mod tests {
         let bundle3 = SerializedProgramBundle::from_bytes(bad_ver).expect("bad version json");
         let err = bundle3.validate().expect_err("version 99 must fail");
         assert!(err.contains("99") && err.contains("expected 1"));
+
+        // ComputeDispatchIndirect round-trips cleanly with exact snake_case tag.
+        let indirect_bundle = SerializedProgramBundle {
+            version: PROGRAM_BUNDLE_VERSION,
+            pipelines: vec![PipelineSpec {
+                fn_name: "k_ind".to_string(),
+                archive_label: "k_ind".to_string(),
+                req_threads_x: 0,
+                support_icb: false,
+            }],
+            programs: vec![SerializedProgram {
+                name: "p_ind".to_string(),
+                ops: vec![SymbolicOp::ComputeDispatchIndirect {
+                    pipeline_idx: 0,
+                    indirect_allocation_id: 7,
+                    indirect_offset: 16,
+                    tg: [64, 1, 1],
+                    tg_mem_bytes: 256,
+                    barrier_before: 2,
+                    bindings: vec![SymbolicArg::BufferOffset {
+                        slot: 0,
+                        allocation_id: 3,
+                        byte_offset: 0,
+                    }],
+                }],
+            }],
+        };
+        let bytes = indirect_bundle.to_bytes().expect("serialize indirect");
+        let json_str = std::str::from_utf8(&bytes).unwrap();
+        assert!(json_str.contains(r#""op":"compute_dispatch_indirect""#));
+        let decoded = SerializedProgramBundle::from_bytes(&bytes).expect("decode indirect");
+        assert_eq!(decoded, indirect_bundle);
     }
 }

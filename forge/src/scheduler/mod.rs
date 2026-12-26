@@ -1682,23 +1682,32 @@ impl UsefulWorkScheduler {
                     .filter(|r| !r.cancelled && r.remaining_prompt() == 0)
                     .count()
                     .max(committed.plan.lanes.len());
-                let charge_ns = match self.best_counterfactual_decode_throughput(active_decoders) {
-                    Some((dec_lanes, dec_ns)) if dec_lanes > 0 && dec_ns > 0 => {
-                        let spec_ns = raw_gpu_ns as u128;
-                        let emitted = probe_emitted_tokens as u128;
-                        let excess_ns = if emitted.saturating_mul(dec_ns as u128)
-                            >= (dec_lanes as u128).saturating_mul(spec_ns)
-                        {
-                            0u64
+                let decode_tps_per_ns = self
+                    .best_counterfactual_decode_throughput(active_decoders)
+                    .and_then(|(dec_lanes, dec_ns)| {
+                        if dec_lanes > 0 && dec_ns > 0 {
+                            Some((dec_lanes as f64) / (dec_ns as f64))
                         } else {
-                            let equiv_decode_ns =
-                                (dec_ns as u128).saturating_mul(emitted) / (dec_lanes as u128);
-                            spec_ns.saturating_sub(equiv_decode_ns) as u64
-                        };
-                        let floor_ns = ACCEPTANCE_PROBE_MIN_CHARGE_NS.min(raw_gpu_ns.max(1));
-                        excess_ns.max(floor_ns)
-                    }
-                    _ => raw_gpu_ns.max(1),
+                            None
+                        }
+                    })
+                    .unwrap_or(0.0);
+                // Compare probe throughput against the better of ordinary Decode and the actual
+                // displaced ordinary winner (e.g., `spec_b8_d2` displaced by a `spec_b8_d3` probe).
+                let baseline_tps_per_ns =
+                    decode_tps_per_ns.max(committed.plan.displaced_tokens_per_ns);
+                let charge_ns = if baseline_tps_per_ns > 0.0 {
+                    let spec_ns = raw_gpu_ns as f64;
+                    let equiv_ns = (probe_emitted_tokens as f64) / baseline_tps_per_ns;
+                    let excess_ns = if equiv_ns >= spec_ns {
+                        0u64
+                    } else {
+                        (spec_ns - equiv_ns).round() as u64
+                    };
+                    let floor_ns = ACCEPTANCE_PROBE_MIN_CHARGE_NS.min(raw_gpu_ns.max(1));
+                    excess_ns.max(floor_ns)
+                } else {
+                    raw_gpu_ns.max(1)
                 };
                 self.ledgers.acceptance.finish_episode(charge_ns);
             }
@@ -3453,5 +3462,209 @@ mod tests {
             0.0,
             "on_idle() must clear negative acceptance debt between requests"
         );
+    }
+
+    #[test]
+    fn c8_spec_b8_d3_unprofitable_probe_over_b8_d2_pays_true_excess_and_stays_pipelined() {
+        let mk = |name: &str, kind: ProgramKind, batch: u64, draft: Option<u32>, verify: Option<u32>| {
+            let w = verify.unwrap_or(1) as u64;
+            GraphContract {
+                name: name.to_string(),
+                kind: kind as i32,
+                batch_capacity: batch,
+                token_capacity: w,
+                prefill_capacity: if kind == ProgramKind::TerminalPrefill { w } else { 0 },
+                draft_tokens: draft,
+                verify_tokens: verify,
+                packed_token_capacity: batch * w,
+                state_rows_per_request: 1,
+                inputs: vec![],
+                state: vec![],
+                draft_cursor: None,
+                embedding_tables: vec![],
+                tuned_bindings: vec![],
+                arg_bindings: vec![],
+            }
+        };
+        let graphs = vec![
+            mk("terminal_prefill_64", ProgramKind::TerminalPrefill, 1, None, Some(64)),
+            mk("decode_b8", ProgramKind::Decode, 8, None, None),
+            mk("speculative_mtp_b4_d3", ProgramKind::Speculative, 4, Some(3), Some(4)),
+            mk("speculative_mtp_b8_d2", ProgramKind::Speculative, 8, Some(2), Some(3)),
+            mk("speculative_mtp_b8_d3", ProgramKind::Speculative, 8, Some(3), Some(4)),
+        ];
+        let mut sched = UsefulWorkScheduler::new(
+            "c8-b8-spec-test",
+            &graphs,
+            8,
+            4096,
+            64,
+            1024,
+            256,
+            256,
+            9,
+            16,
+            16,
+            PolicyConfig::balanced(),
+            None,
+        )
+        .unwrap();
+
+        let mut now_ns = 1_000_000u64;
+        // Seed measured timings:
+        // decode_b8 = 20ms (0.400 tok/ms), b4_d3 = 30ms, b8_d2 = 28ms, b8_d3 = 33ms.
+        sched.costs.observe(GraphCostKey::from_contract(&graphs[0]), 10_000_000, 0, now_ns);
+        sched.costs.observe(GraphCostKey::from_contract(&graphs[1]), 20_000_000, 0, now_ns);
+        sched.costs.observe(GraphCostKey::from_contract(&graphs[2]), 30_000_000, 0, now_ns);
+        sched.costs.observe(GraphCostKey::from_contract(&graphs[3]), 28_000_000, 0, now_ns);
+        sched.costs.observe(GraphCostKey::from_contract(&graphs[4]), 33_000_000, 0, now_ns);
+
+        // Admit 8 requests and complete their terminal prefill so all 8 are active decoders.
+        for id in 1..=8u64 {
+            sched
+                .enqueue_request(SchedulerRequest {
+                    id,
+                    prompt_tokens: vec![1, 2, 3, 4],
+                    message_cuts: Vec::new(),
+                    max_output_tokens: 256,
+                    seed: id,
+                    sampling: None,
+                    core_parameters: Vec::new(),
+                    cache_salt: None,
+                    skip_prefix_cache_write: true,
+                    constrained: false,
+                    has_host_stops: false,
+                    arrival_ns: now_ns,
+                })
+                .unwrap();
+        }
+        sched.advance_to(now_ns).unwrap();
+        assert_eq!(sched.active_count(), 8);
+
+        let mut fence = 0u64;
+        for _ in 0..8 {
+            fence += 1;
+            let p = sched.plan().unwrap();
+            assert_eq!(p.kind, ProgramKind::TerminalPrefill);
+            sched.commit(&p, fence).unwrap();
+            now_ns += 10_000_000;
+            let rec = CompletionRecord {
+                lane: 0,
+                generation: p.lanes[0].generation as i64,
+                submission_sequence: fence as i64,
+                consumed_tokens: 4,
+                generated_tokens: 1,
+                token_id: 10,
+                status: CompletionStatus::Running,
+                error_code: 0,
+                emitted_count: 1,
+                offered_drafts: 0,
+                accepted_drafts: 0,
+                copy_offered_mask: 0,
+                draft_cache_consumed: -1,
+                verification_width: 1,
+                tokens: vec![10],
+            };
+            let timing = FrameTiming {
+                fence,
+                frame_index: 0,
+                gpu_duration_ns: 10_000_000,
+                wall_duration_ns: 10_000_000,
+                was_isolated: true,
+            };
+            let bursts = sched.complete(fence, &[rec], timing, now_ns).unwrap();
+            for b in bursts {
+                sched.published_output(b.handle, fence, now_ns);
+            }
+        }
+
+        // Prime all 8 decoders so d0=0.90, d1=0.85 are well-learned (making b8_d2 win Ordinary at
+        // ~0.786 tok/ms), while d2=0.50 has low weight so b8_d3 triggers an AcceptanceLearning probe!
+        for r in sched.resident.values_mut() {
+            let mut pop = PopulationPrior::new();
+            for _ in 0..128 {
+                pop.observe(0, 0.90);
+                pop.observe(1, 0.85);
+                pop.observe(2, 0.50);
+            }
+            let mut prof = AcceptanceProfile::from_population(&pop);
+            for _ in 0..32 {
+                prof.observe_survival(&[0.90, 0.85], &mut pop);
+            }
+            r.acceptance = prof;
+        }
+        // Fill acceptance ledger to full 10 ms cap (without filling timing refresh cap).
+        sched.ledgers.record_ordinary(400_000_000, 400_000_000);
+        assert!(sched.ledgers.can_probe_acceptance());
+
+        // Plan should select b8_d3 as AcceptanceLearning displacing b8_d2!
+        let probe = sched.plan().expect("b8_d3 probe");
+        assert_eq!(probe.reason, SelectionReason::AcceptanceLearning);
+        assert_eq!(probe.program_name, "speculative_mtp_b8_d3");
+        assert_eq!(probe.lanes.len(), 8);
+
+        // Execute probe where all 8 lanes accept only 1 draft (2 tokens/lane = 16 tokens in 33ms = 0.485 tok/ms).
+        // Even though 0.485 > decode_b8 (0.400), it is MUCH slower than displaced b8_d2 (~0.786)!
+        // Therefore counterfactual excess charge MUST exceed the 1 ms floor (~12.6 ms excess)!
+        let credit_before = sched.ledgers.acceptance.credit_ns();
+        fence += 1;
+        sched.commit(&probe, fence).unwrap();
+        now_ns += 33_000_000;
+        let recs: Vec<CompletionRecord> = probe
+            .lanes
+            .iter()
+            .enumerate()
+            .map(|(idx, l)| CompletionRecord {
+                lane: idx,
+                generation: l.generation as i64,
+                submission_sequence: fence as i64,
+                consumed_tokens: 6,
+                generated_tokens: 3,
+                token_id: 21,
+                status: CompletionStatus::Running,
+                error_code: 0,
+                emitted_count: 2,
+                offered_drafts: 3,
+                accepted_drafts: 1,
+                copy_offered_mask: 0,
+                draft_cache_consumed: -1,
+                verification_width: 4,
+                tokens: vec![20, 21],
+            })
+            .collect();
+        let timing_d3 = FrameTiming {
+            fence,
+            frame_index: 0,
+            gpu_duration_ns: 33_000_000,
+            wall_duration_ns: 33_000_000,
+            was_isolated: true,
+        };
+        let bursts = sched.complete(fence, &recs, timing_d3, now_ns).unwrap();
+        for b in bursts {
+            sched.published_output(b.handle, fence, now_ns);
+        }
+        let charged_ms = (credit_before - sched.ledgers.acceptance.credit_ns()) / 1_000_000.0;
+        assert!(
+            charged_ms > 10.0,
+            "unprofitable b8_d3 probe over faster b8_d2 must charge true excess (>10 ms), not 1 ms decode floor; got {charged_ms:.3} ms"
+        );
+
+        // Immediately after, scheduler settles on b8_d2 AND pipelines 2 frames in flight (inflight == 2)!
+        let f1 = sched.plan().expect("frame 1 b8_d2");
+        assert_eq!(f1.reason, SelectionReason::Ordinary);
+        assert_eq!(f1.program_name, "speculative_mtp_b8_d2");
+        assert!(!f1.requires_empty_window);
+        fence += 1;
+        sched.commit(&f1, fence).unwrap();
+        assert_eq!(sched.inflight_count(), 1);
+
+        let f2 = sched
+            .plan()
+            .expect("frame 2 b8_d2 must pipeline with inflight == 2!");
+        assert_eq!(f2.reason, SelectionReason::Ordinary);
+        assert_eq!(f2.program_name, "speculative_mtp_b8_d2");
+        fence += 1;
+        sched.commit(&f2, fence).unwrap();
+        assert_eq!(sched.inflight_count(), 2);
     }
 }

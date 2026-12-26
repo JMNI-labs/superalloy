@@ -156,6 +156,25 @@ fn validate_program_bundle_json(raw_json: &str) -> Result<Vec<u8>, CrucibleError
                 })?;
             match tag {
                 "compute_dispatch" | "buffer_copy" | "buffer_fill" => {}
+                "compute_dispatch_indirect" => {
+                    let op_obj = op.as_object().unwrap();
+                    if op_obj
+                        .get("indirect_allocation_id")
+                        .and_then(Value::as_u64)
+                        .is_none()
+                    {
+                        return Err(CrucibleError::Contract(format!(
+                            "program_bundle.programs[{idx}].ops[{op_idx}] compute_dispatch_indirect missing uint `indirect_allocation_id`"
+                        )));
+                    }
+                    if let Some(off) = op_obj.get("indirect_offset").and_then(Value::as_u64) {
+                        if off % 4 != 0 {
+                            return Err(CrucibleError::Contract(format!(
+                                "program_bundle.programs[{idx}].ops[{op_idx}] indirect_offset {off} must be 4-byte aligned"
+                            )));
+                        }
+                    }
+                }
                 other => {
                     return Err(CrucibleError::Contract(format!(
                         "program_bundle.programs[{idx}].ops[{op_idx}] unknown op `{other}`"

@@ -15,6 +15,7 @@ pub enum OpType {
     ComputeDispatch = 0,
     BufferCopy = 1,
     BufferFill = 2,
+    ComputeDispatchIndirect = 3,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -108,6 +109,42 @@ impl Program {
             op_type: OpType::ComputeDispatch as u32,
             pipeline_idx,
             grid,
+            tg,
+            tg_mem_bytes,
+            arg_offset,
+            arg_count: args.len() as u16,
+            barrier_before: barrier_before as u16,
+        });
+    }
+
+    /// Append an indirect compute dispatch op (`dispatchThreadgroupsWithIndirectBuffer:threadsPerThreadgroup:`).
+    ///
+    /// `indirect_buf` at `indirect_byte_offset` must be 4-byte aligned and contain a 12-byte
+    /// `MTLDispatchThreadgroupsIndirectArguments` (`[u32; 3]`) populated on GPU or host.
+    #[allow(clippy::too_many_arguments)]
+    pub fn push_compute_dispatch_indirect(
+        &mut self,
+        pipeline_idx: u32,
+        indirect_buf: &Buffer,
+        indirect_byte_offset: u64,
+        tg: [u32; 3],
+        tg_mem_bytes: u32,
+        barrier_before: BarrierMode,
+        args: &[ArgBinding],
+    ) {
+        let arg_offset = self.bindings.len() as u32;
+        for a in args {
+            self.bindings.push(a.raw);
+        }
+        let indirect_gpu_addr = indirect_buf.gpu_address().wrapping_add(indirect_byte_offset);
+        self.ops.push(QuenchOpDesc {
+            op_type: OpType::ComputeDispatchIndirect as u32,
+            pipeline_idx,
+            grid: [
+                indirect_gpu_addr as u32,
+                (indirect_gpu_addr >> 32) as u32,
+                0,
+            ],
             tg,
             tg_mem_bytes,
             arg_offset,
