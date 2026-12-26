@@ -29,7 +29,34 @@ const MIN_SCRYPT_LOG_N: u8 = 10;
 const MAX_SCRYPT_LOG_N: u8 = 20;
 const MAX_SCRYPT_R: u32 = 32;
 const MAX_SCRYPT_P: u32 = 16;
+const MAX_SCRYPT_MEM_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_PBKDF2_ITERATIONS: u32 = 10_000_000;
+
+fn validate_scrypt_params(
+    log_n: u8,
+    r: u32,
+    p: u32,
+    min_log_n: u8,
+    label: &str,
+) -> Result<(), SuperalloyError> {
+    if !(min_log_n..=MAX_SCRYPT_LOG_N).contains(&log_n)
+        || !(1..=MAX_SCRYPT_R).contains(&r)
+        || !(1..=MAX_SCRYPT_P).contains(&p)
+    {
+        return Err(SuperalloyError::SigningKey(format!(
+            "{label} scrypt parameters out of safe bounds (log_n={log_n}, r={r}, p={p})"
+        )));
+    }
+    let mem_bytes = 128u64
+        .checked_mul(u64::from(r))
+        .and_then(|v| 1u64.checked_shl(u32::from(log_n)).and_then(|n| v.checked_mul(n)));
+    if !matches!(mem_bytes, Some(bytes) if bytes <= MAX_SCRYPT_MEM_BYTES) {
+        return Err(SuperalloyError::SigningKey(format!(
+            "{label} scrypt memory cost exceeds {MAX_SCRYPT_MEM_BYTES} bytes (log_n={log_n}, r={r}, p={p})"
+        )));
+    }
+    Ok(())
+}
 
 const ED25519_OID: pkcs8::ObjectIdentifier = pkcs8::ObjectIdentifier::new_unwrap("1.3.101.112");
 
@@ -288,14 +315,7 @@ pub fn encode_encrypted_signing_key_pem_with_params(
     p: u32,
 ) -> Result<String, SuperalloyError> {
     validate_passphrase(passphrase)?;
-    if !(MIN_SCRYPT_LOG_N..=MAX_SCRYPT_LOG_N).contains(&log_n)
-        || !(1..=MAX_SCRYPT_R).contains(&r)
-        || !(1..=MAX_SCRYPT_P).contains(&p)
-    {
-        return Err(SuperalloyError::SigningKey(format!(
-            "invalid scrypt parameters (log_n={log_n}, r={r}, p={p})"
-        )));
-    }
+    validate_scrypt_params(log_n, r, p, MIN_SCRYPT_LOG_N, "encrypted key")?;
     let params = scrypt::Params::new(log_n, r, p, 32)
         .map_err(|e| SuperalloyError::SigningKey(format!("invalid scrypt params: {e}")))?;
 
@@ -394,14 +414,7 @@ pub fn parse_encrypted_signing_key_pem(
     let log_n = header[12];
     let r = u32::from_le_bytes(header[13..17].try_into().unwrap());
     let p = u32::from_le_bytes(header[17..21].try_into().unwrap());
-    if !(MIN_SCRYPT_LOG_N..=MAX_SCRYPT_LOG_N).contains(&log_n)
-        || !(1..=MAX_SCRYPT_R).contains(&r)
-        || !(1..=MAX_SCRYPT_P).contains(&p)
-    {
-        return Err(SuperalloyError::SigningKey(format!(
-            "encrypted key scrypt parameters out of safe bounds (log_n={log_n}, r={r}, p={p})"
-        )));
-    }
+    validate_scrypt_params(log_n, r, p, MIN_SCRYPT_LOG_N, "encrypted key")?;
     let salt = &header[21..53];
     let nonce_bytes = &header[53..65];
     let ciphertext = &envelope[ENC_HEADER_LEN..];
@@ -496,14 +509,7 @@ fn parse_pkcs8_pbes2_signing_key_der(
                 let log_n = sp.cost_parameter.trailing_zeros() as u8;
                 let r = u32::from(sp.block_size);
                 let p = u32::from(sp.parallelization);
-                if !(1..=MAX_SCRYPT_LOG_N).contains(&log_n)
-                    || !(1..=MAX_SCRYPT_R).contains(&r)
-                    || !(1..=MAX_SCRYPT_P).contains(&p)
-                {
-                    return Err(SuperalloyError::SigningKey(format!(
-                        "OpenSSL PBES2 scrypt parameters out of safe bounds (log_n={log_n}, r={r}, p={p})"
-                    )));
-                }
+                validate_scrypt_params(log_n, r, p, 1, "OpenSSL PBES2")?;
             }
             _ => {
                 return Err(SuperalloyError::SigningKey(
@@ -535,10 +541,6 @@ fn parse_pkcs8_pbes2_signing_key_der(
                         .to_string(),
                 )
             }
-            pkcs8::pkcs5::Error::NoPbes1CryptSupport => SuperalloyError::SigningKey(
-                "legacy PKCS#5 PBES1 encryption is unsupported; re-encode the key with PBES2 or `superalloy key-password`"
-                    .to_string(),
-            ),
             pkcs8::pkcs5::Error::UnsupportedAlgorithm { oid } => SuperalloyError::SigningKey(
                 format!(
                     "unsupported OpenSSL PBES2 algorithm OID {oid}; use PBKDF2-HMAC-SHA256/SHA512 or scrypt with AES-128/192/256-CBC"

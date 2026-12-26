@@ -910,6 +910,64 @@ MFgwHAYKKoZIhvcNAQwBAzAOBAhw1MR2uDXjJwICCAAEOG7f06SAxC0kknVPAxzJ
     }
 
     #[test]
+    fn scrypt_memory_cap_rejects_excessive_pbes2_and_native_params_before_derivation() {
+        use pkcs8::der::Encode;
+
+        // 1. OpenSSL PBES2 scrypt with log_n=20 (N=2^20), r=32 -> 128 * N * r = 4 GiB > 256 MiB.
+        let salt = [0x33u8; 16];
+        let iv = [0x44u8; 16];
+        let oom_pbes2 = pkcs8::EncryptedPrivateKeyInfo {
+            encryption_algorithm: pkcs8::pkcs5::EncryptionScheme::Pbes2(
+                pkcs8::pkcs5::pbes2::Parameters {
+                    kdf: pkcs8::pkcs5::pbes2::Kdf::Scrypt(pkcs8::pkcs5::pbes2::ScryptParams {
+                        salt: &salt,
+                        cost_parameter: 1u64 << 20,
+                        block_size: 32,
+                        parallelization: 1,
+                        key_length: None,
+                    }),
+                    encryption: pkcs8::pkcs5::pbes2::EncryptionScheme::Aes256Cbc { iv: &iv },
+                },
+            ),
+            encrypted_data: &[0xDD; 16],
+        };
+        let oom_pbes2_pem = wrap_der_as_encrypted_pem(&oom_pbes2.to_der().unwrap());
+        let pbes2_err = parse_encrypted_signing_key_pem(&oom_pbes2_pem, TEST_OPENSSL_PASSPHRASE)
+            .err()
+            .expect("4 GiB PBES2 scrypt params must be rejected before derivation");
+        assert!(
+            pbes2_err.to_string().contains("memory cost exceeds"),
+            "unexpected PBES2 scrypt memory error: {pbes2_err}"
+        );
+
+        // 2. Native SA-ENCKEY-V1 encode and decode must enforce the same 256 MiB scrypt cap.
+        let key = SigningKey::from_bytes(&TEST_OPENSSL_SEED);
+        let encode_err =
+            encode_encrypted_signing_key_pem_with_params(&key, TEST_OPENSSL_PASSPHRASE, 20, 32, 1)
+                .err()
+                .expect("4 GiB native scrypt encode must be rejected before derivation");
+        assert!(
+            encode_err.to_string().contains("memory cost exceeds"),
+            "unexpected native encode scrypt memory error: {encode_err}"
+        );
+
+        let mut native_env = vec![0u8; 65 + 48 + 16];
+        native_env[0..12].copy_from_slice(b"SA-ENCKEY-V1");
+        native_env[12] = 20;
+        native_env[13..17].copy_from_slice(&32u32.to_le_bytes());
+        native_env[17..21].copy_from_slice(&1u32.to_le_bytes());
+        let native_oom_pem = wrap_der_as_encrypted_pem(&native_env);
+        let native_err =
+            parse_encrypted_signing_key_pem(&native_oom_pem, TEST_OPENSSL_PASSPHRASE)
+                .err()
+                .expect("4 GiB native SA-ENCKEY-V1 envelope must be rejected before derivation");
+        assert!(
+            native_err.to_string().contains("memory cost exceeds"),
+            "unexpected native decode scrypt memory error: {native_err}"
+        );
+    }
+
+    #[test]
     fn openssl_pbes2_end_to_end_sign_ingot_and_verify_publisher_json() {
         use superalloy_ingot::{write_packed_ingot, NamedPayload, VerifiedCore};
 
