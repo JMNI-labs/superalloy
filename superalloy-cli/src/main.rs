@@ -87,7 +87,8 @@ fn parse_embedding_workers(value: &str) -> Result<usize, String> {
         "2" => Ok(2),
         "4" => Ok(4),
         "8" => Ok(8),
-        _ => Err("embedding table workers must be 1, 2, 4, or 8".into()),
+        "16" => Ok(16),
+        _ => Err("embedding table workers must be 1, 2, 4, 8, or 16".into()),
     }
 }
 
@@ -395,7 +396,7 @@ struct RunArgs {
     )]
     no_embedding_table_resident_scales: bool,
 
-    /// Disk gather workers per embedding table (`1`, `2`, `4`, or `8`).
+    /// Disk gather workers per embedding table (`1`, `2`, `4`, `8`, or `16`).
     #[arg(
         long,
         value_name = "N",
@@ -1450,6 +1451,31 @@ mod tests {
         assert_eq!(run.embedding_table_cache_size, Some(2 << 30));
         assert!(run.embedding_table_resident_scales);
         assert_eq!(run.embedding_table_workers, Some(4));
+
+        // Verify `--embedding-table-workers 16` is accepted and invalid counts fail closed.
+        let cli_w16 = Cli::try_parse_from([
+            "superalloy",
+            "run",
+            "/tmp/core.safetensors",
+            "--embedding-table-workers",
+            "16",
+            "--embedding-table-cache-size",
+            "256M",
+        ])
+        .expect("parse 16 embedding table workers");
+        let Command::Run(run_w16) = cli_w16.command else {
+            panic!("expected Run");
+        };
+        assert_eq!(run_w16.embedding_table_workers, Some(16));
+        assert_eq!(run_w16.embedding_table_cache_size, Some(256 << 20));
+        assert!(Cli::try_parse_from([
+            "superalloy",
+            "run",
+            "/tmp/core.safetensors",
+            "--embedding-table-workers",
+            "32",
+        ])
+        .is_err());
         assert_eq!(run.hosts, vec!["mac1", "mac2"]);
         assert!(run.stage_only);
         assert_eq!(

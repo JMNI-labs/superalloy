@@ -324,8 +324,8 @@ fn apply_kv(cfg: &mut SuperalloyConfig, key: &str, raw_val: &str) -> Result<(), 
         }
         "embedding_table.workers" | "embedding_table_workers" => {
             let v = parse_toml_u64(raw_val)? as usize;
-            if !matches!(v, 1 | 2 | 4 | 8) {
-                return Err("embedding_table.workers must be 1, 2, 4, or 8".into());
+            if !matches!(v, 1 | 2 | 4 | 8 | 16) {
+                return Err("embedding_table.workers must be 1, 2, 4, 8, or 16".into());
             }
             cfg.embedding_table_workers = Some(v);
         }
@@ -601,6 +601,9 @@ mod tests {
         assert_eq!(cfg.embedding_table_cache_size, Some(2 << 30));
         assert_eq!(cfg.embedding_table_resident_scales, Some(true));
         assert_eq!(cfg.embedding_table_workers, Some(4));
+        let cfg16 = SuperalloyConfig::parse_toml("[embedding_table]\nworkers = 16\n")
+            .expect("parse 16 embedding_table workers");
+        assert_eq!(cfg16.embedding_table_workers, Some(16));
         assert_eq!(cfg.core_parameters.get("steering_scale").copied(), Some(1.0));
         assert_eq!(cfg.core_parameters.get("alpha").copied(), Some(-0.25));
 

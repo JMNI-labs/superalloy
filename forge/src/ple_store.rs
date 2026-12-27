@@ -8,10 +8,10 @@
 //! provides recipe-free host unigram / multi-head XOR n-gram `compute_row_ids`, and reports
 //! exact committed `host_ram_bytes()` for UMA budget accounting.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::thread;
 
 use sha2::{Digest, Sha256};
@@ -36,7 +36,7 @@ pub struct EmbeddingTableRuntimeConfig {
     pub cache_size_bytes: u64,
     /// Retain embedding scales in host RAM while weights remain on disk (default `false` on UMA).
     pub resident_scales: bool,
-    /// Disk gather workers per embedding table (`1 | 2 | 4 | 8`; default `1` on macOS/Linux).
+    /// Disk gather workers per embedding table (`1 | 2 | 4 | 8 | 16`; default `8` on macOS/Linux).
     pub worker_threads: usize,
 }
 
@@ -46,16 +46,16 @@ impl Default for EmbeddingTableRuntimeConfig {
             storage: EmbeddingTableStorage::Disk,
             cache_size_bytes: 1024 * 1024 * 1024, // 1 GiB UMA default
             resident_scales: false,               // UMA default
-            worker_threads: 1,
+            worker_threads: DEFAULT_PLE_WORKERS,
         }
     }
 }
 
 impl EmbeddingTableRuntimeConfig {
     pub fn validate(&self) -> Result<(), ForgeError> {
-        if !matches!(self.worker_threads, 1 | 2 | 4 | 8) {
+        if !matches!(self.worker_threads, 1 | 2 | 4 | 8 | 16) {
             return Err(ForgeError::InvalidRequest(format!(
-                "embedding table workers must be 1, 2, 4, or 8 (got {})",
+                "embedding table workers must be 1, 2, 4, 8, or 16 (got {})",
                 self.worker_threads
             )));
         }
@@ -66,7 +66,11 @@ impl EmbeddingTableRuntimeConfig {
 /// Hard ceiling on the pre-allocated PLE staging buffer (`8 MiB`), enforcing zero UMA growth.
 pub const MAX_PLE_STAGING_BYTES: usize = 8 * 1024 * 1024;
 /// Default worker thread count for parallel `F_NOCACHE` scattered row gathers.
-pub const DEFAULT_PLE_WORKERS: usize = 4;
+pub const DEFAULT_PLE_WORKERS: usize = 8;
+/// Maximum adjacent-offset read coalescing window (`16 KiB`, Apple Silicon NVMe / APFS page size).
+const COALESCE_WINDOW_BYTES: usize = 16 * 1024;
+/// Upper bound on persistent background gather threads owned by a single [`EmbeddingTableStore`].
+const MAX_GATHER_POOL_THREADS: usize = 64;
 
 /// Opened, validated `F_NOCACHE` NVMe shard backing one `EmbeddingTableDesc`.
 #[derive(Debug)]
@@ -616,138 +620,330 @@ impl<T: Copy + Default, const N: usize> InlineOrVec<T, N> {
     }
 
     #[inline]
+    fn as_mut_slice(&mut self) -> &mut [T] {
+        match self {
+            Self::Inline { buf, len } => &mut buf[..*len],
+            Self::Heap(v) => v.as_mut_slice(),
+        }
+    }
+
+    #[inline]
     fn is_empty(&self) -> bool {
         self.as_slice().is_empty()
     }
 }
 
-/// Read unique `(row_id, file_offset, dst_slot_idx)` entries (strictly ascending `dst_slot_idx`)
-/// directly into their disjoint destination slots in `dst` via `F_NOCACHE` `pread(2)`.
+/// Send+Sync destination slice writer for parallel disjoint-slot scatters.
 ///
-/// - `0` entries: no-op.
-/// - `1` entry: inline `pread_exact` (zero thread spawn).
-/// - Contiguous file offsets and destination slots: single coalesced `pread_exact`.
-/// - Scattered with `worker_threads <= 1`: inline loop (zero thread spawn).
-/// - Scattered with `worker_threads >= 2`: calling thread runs chunk 0 while `n_workers - 1`
-///   scoped workers execute concurrent `pread_exact` calls on disjoint slices of `dst`.
-fn parallel_direct_read_miss_slots(
+/// Safety invariant: before dispatching any work, callers must prove that every
+/// `(row_id, file_offset, dst_slot_idx)` entry has a pairwise-distinct `dst_slot_idx` and that
+/// `(dst_slot_idx + 1) * elem_bytes <= len`.
+#[derive(Clone, Copy)]
+struct DisjointSlotWriter {
+    base: *mut u8,
+    len: usize,
+}
+
+// SAFETY: Each worker operates exclusively on its own disjoint subset of verified pairwise-distinct
+// and in-bounds destination slots.
+unsafe impl Send for DisjointSlotWriter {}
+unsafe impl Sync for DisjointSlotWriter {}
+
+impl DisjointSlotWriter {
+    #[inline]
+    fn from_slice(dst: &mut [u8]) -> Self {
+        Self {
+            base: dst.as_mut_ptr(),
+            len: dst.len(),
+        }
+    }
+
+    /// Return a mutable slice for `slot_idx` (`elem_bytes` wide).
+    ///
+    /// # Safety
+    /// Caller must guarantee exclusive ownership of `slot_idx` among all concurrent workers and
+    /// that `(slot_idx + 1) * elem_bytes <= self.len`.
+    #[inline]
+    unsafe fn slot_mut(&self, slot_idx: usize, elem_bytes: usize) -> &mut [u8] {
+        let byte_off = slot_idx * elem_bytes;
+        debug_assert!(byte_off + elem_bytes <= self.len);
+        unsafe { std::slice::from_raw_parts_mut(self.base.add(byte_off), elem_bytes) }
+    }
+}
+
+/// Execute `F_NOCACHE` `pread_exact` reads for a chunk of `(row_id, file_offset, dst_slot_idx)`.
+///
+/// For chunks of 2+ entries sorted by ascending file offset with `elem_bytes <= 16 KiB`,
+/// consecutive misses whose byte span fits within [`COALESCE_WINDOW_BYTES`] are coalesced into
+/// one `pread_exact` into a 16 KiB stack buffer and scattered into their destination slots.
+///
+/// # Safety
+/// Every `slot_idx` in `chunk` must be exclusively owned by this call and satisfy
+/// `(slot_idx + 1) * elem_bytes <= dst.len`.
+unsafe fn read_miss_chunk(
     file: &DirectFile,
-    unique_misses: &[(u64, u64, usize)],
-    row_bytes: usize,
-    dst: &mut [u8],
-    worker_threads: usize,
+    chunk: &[(u64, u64, usize)],
+    elem_bytes: usize,
+    dst: DisjointSlotWriter,
 ) -> Result<(), ForgeError> {
-    if unique_misses.is_empty() {
+    if chunk.is_empty() {
         return Ok(());
     }
-    if unique_misses.len() == 1 {
-        let (_rid, off, slot) = unique_misses[0];
-        let dst_off = slot * row_bytes;
-        file.pread_exact(off, &mut dst[dst_off..dst_off + row_bytes])?;
-        return Ok(());
-    }
-
-    let is_contiguous = unique_misses
-        .windows(2)
-        .all(|w| w[1].1 == w[0].1 + row_bytes as u64 && w[1].2 == w[0].2 + 1);
-    if is_contiguous {
-        let start_byte = unique_misses[0].2 * row_bytes;
-        let total_bytes = unique_misses.len() * row_bytes;
-        file.pread_exact(
-            unique_misses[0].1,
-            &mut dst[start_byte..start_byte + total_bytes],
-        )?;
-        return Ok(());
-    }
-
-    let n_workers = worker_threads.min(unique_misses.len());
-    if n_workers <= 1 {
-        for &(_rid, off, slot) in unique_misses {
-            let dst_off = slot * row_bytes;
-            file.pread_exact(off, &mut dst[dst_off..dst_off + row_bytes])?;
-        }
-        return Ok(());
-    }
-
-    fn read_miss_chunk(
-        file: &DirectFile,
-        chunk: &[(u64, u64, usize)],
-        base_slot: usize,
-        row_bytes: usize,
-        part_dst: &mut [u8],
-    ) -> Result<(), ForgeError> {
+    if chunk.len() == 1 || elem_bytes > COALESCE_WINDOW_BYTES {
         for &(_rid, off, slot) in chunk {
-            let local_off = (slot - base_slot) * row_bytes;
-            file.pread_exact(off, &mut part_dst[local_off..local_off + row_bytes])?;
+            // SAFETY: Caller guarantees exclusive ownership and bounds for `slot`.
+            let dst_slice = unsafe { dst.slot_mut(slot, elem_bytes) };
+            file.pread_exact(off, dst_slice)?;
         }
-        Ok(())
+        return Ok(());
     }
+    // SAFETY: Forwarded from caller's exclusive-slot and bounds contract.
+    unsafe { read_miss_chunk_coalesced(file, chunk, elem_bytes, dst) }
+}
 
-    let rows_per_worker = unique_misses.len().div_ceil(n_workers);
-    let mut first_err: Option<ForgeError> = None;
-
-    let first_base_slot = unique_misses[0].2;
-    let first_end = rows_per_worker.min(unique_misses.len());
-    let first_chunk = &unique_misses[..first_end];
-
-    let (_, tail_dst) = dst.split_at_mut(first_base_slot * row_bytes);
-    let (first_dst, mut rem_dst) = if first_end < unique_misses.len() {
-        let next_base = unique_misses[first_end].2;
-        tail_dst.split_at_mut((next_base - first_base_slot) * row_bytes)
-    } else {
-        (tail_dst, &mut [][..])
-    };
-
-    thread::scope(|scope| {
-        let mut handles = Vec::with_capacity(n_workers.saturating_sub(1));
-        let mut cursor = first_end;
-        while cursor < unique_misses.len() {
-            let chunk_end = (cursor + rows_per_worker).min(unique_misses.len());
-            let chunk = &unique_misses[cursor..chunk_end];
-            let base_slot = chunk[0].2;
-            let part_dst = if chunk_end < unique_misses.len() {
-                let next_base = unique_misses[chunk_end].2;
-                let (part, rest) = rem_dst.split_at_mut((next_base - base_slot) * row_bytes);
-                rem_dst = rest;
-                part
+#[inline(never)]
+unsafe fn read_miss_chunk_coalesced(
+    file: &DirectFile,
+    chunk: &[(u64, u64, usize)],
+    elem_bytes: usize,
+    dst: DisjointSlotWriter,
+) -> Result<(), ForgeError> {
+    let mut stack_buf = [0u8; COALESCE_WINDOW_BYTES];
+    let mut i = 0usize;
+    while i < chunk.len() {
+        let (_rid, start_off, first_slot) = chunk[i];
+        let mut end_i = i + 1;
+        let mut span_end = start_off + elem_bytes as u64;
+        while end_i < chunk.len() {
+            let next_off = chunk[end_i].1;
+            if next_off < start_off {
+                break;
+            }
+            let next_end = next_off + elem_bytes as u64;
+            if next_end.saturating_sub(start_off) <= COALESCE_WINDOW_BYTES as u64 {
+                if next_end > span_end {
+                    span_end = next_end;
+                }
+                end_i += 1;
             } else {
-                std::mem::take(&mut rem_dst)
-            };
-            cursor = chunk_end;
-
-            handles.push(scope.spawn(move || -> Result<(), ForgeError> {
-                read_miss_chunk(file, chunk, base_slot, row_bytes, part_dst)
-            }));
-        }
-
-        // Execute chunk 0 on the calling thread while worker threads are already in-flight.
-        if let Err(e) = read_miss_chunk(file, first_chunk, first_base_slot, row_bytes, first_dst) {
-            first_err = Some(e);
-        }
-
-        for h in handles {
-            match h.join() {
-                Ok(Ok(())) => {}
-                Ok(Err(e)) => {
-                    if first_err.is_none() {
-                        first_err = Some(e);
-                    }
-                }
-                Err(_) => {
-                    if first_err.is_none() {
-                        first_err = Some(ForgeError::Io(std::io::Error::other(
-                            "PLE gather worker panicked",
-                        )));
-                    }
-                }
+                break;
             }
         }
-    });
 
-    if let Some(e) = first_err {
-        return Err(e);
+        if end_i == i + 1 {
+            // Single isolated miss: read directly into destination slot (zero extra copy).
+            // SAFETY: Caller guarantees exclusive ownership and bounds for `first_slot`.
+            let dst_slice = unsafe { dst.slot_mut(first_slot, elem_bytes) };
+            file.pread_exact(start_off, dst_slice)?;
+        } else {
+            // Coalesced multi-miss read: one `pread_exact` into 16 KiB stack buffer.
+            let read_len = (span_end - start_off) as usize;
+            file.pread_exact(start_off, &mut stack_buf[..read_len])?;
+            for &(_rid, off, slot) in &chunk[i..end_i] {
+                let rel = (off - start_off) as usize;
+                // SAFETY: Caller guarantees exclusive ownership and bounds for `slot`.
+                let dst_slice = unsafe { dst.slot_mut(slot, elem_bytes) };
+                dst_slice.copy_from_slice(&stack_buf[rel..rel + elem_bytes]);
+            }
+        }
+        i = end_i;
     }
     Ok(())
+}
+
+struct BatchCompletion {
+    remaining: AtomicUsize,
+    state: Mutex<(bool, Option<ForgeError>)>,
+    cvar: Condvar,
+}
+
+impl BatchCompletion {
+    fn new(worker_jobs: usize) -> Self {
+        Self {
+            remaining: AtomicUsize::new(worker_jobs),
+            state: Mutex::new((worker_jobs == 0, None)),
+            cvar: Condvar::new(),
+        }
+    }
+
+    fn record_error(&self, err: ForgeError) {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.1.is_none() {
+            guard.1 = Some(err);
+        }
+    }
+
+    fn finish_one(&self) {
+        if self.remaining.fetch_sub(1, Ordering::AcqRel) == 1 {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.0 = true;
+            self.cvar.notify_one();
+        }
+    }
+
+    fn wait(&self) {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        while !guard.0 {
+            guard = self.cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    fn take_error(&self) -> Option<ForgeError> {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.1.take()
+    }
+}
+
+/// Ensures every dispatched pool worker finishes before the caller's stack frame (holding
+/// `BatchCompletion`, `unique_misses`, and `dst` borrow) can exit or unwind.
+struct BatchWaitGuard<'a> {
+    completion: &'a BatchCompletion,
+    waited: bool,
+}
+
+impl<'a> BatchWaitGuard<'a> {
+    fn new(completion: &'a BatchCompletion) -> Self {
+        Self {
+            completion,
+            waited: false,
+        }
+    }
+
+    fn wait_now(&mut self) {
+        if !self.waited {
+            self.completion.wait();
+            self.waited = true;
+        }
+    }
+}
+
+impl Drop for BatchWaitGuard<'_> {
+    fn drop(&mut self) {
+        self.wait_now();
+    }
+}
+
+#[derive(Clone, Copy)]
+struct GatherChunkJob {
+    file: *const DirectFile,
+    chunk_ptr: *const (u64, u64, usize),
+    chunk_len: usize,
+    elem_bytes: usize,
+    dst: DisjointSlotWriter,
+    completion: *const BatchCompletion,
+}
+
+// SAFETY: `file` (`&DirectFile`) and `completion` (`&BatchCompletion`) are `Sync`,
+// `chunk_ptr..chunk_ptr+chunk_len` is immutable and kept alive by `BatchWaitGuard` until
+// completion, and `dst` writes only to verified disjoint in-bounds destination slots.
+unsafe impl Send for GatherChunkJob {}
+
+fn execute_gather_chunk_job(job: GatherChunkJob) {
+    // SAFETY: Caller keeps `completion`, `file`, `chunk`, and `dst` alive until `finish_one()`
+    // signals completion via `BatchCompletion::wait`.
+    let completion = unsafe { &*job.completion };
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+        let file = &*job.file;
+        let chunk = std::slice::from_raw_parts(job.chunk_ptr, job.chunk_len);
+        read_miss_chunk(file, chunk, job.elem_bytes, job.dst)
+    }));
+    match res {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => completion.record_error(e),
+        Err(_) => completion.record_error(ForgeError::Io(std::io::Error::other(
+            "PLE gather worker panicked",
+        ))),
+    }
+    completion.finish_one();
+}
+
+struct PoolQueue {
+    jobs: VecDeque<GatherChunkJob>,
+    shutdown: bool,
+}
+
+struct PoolShared {
+    queue: Mutex<PoolQueue>,
+    cvar: Condvar,
+}
+
+/// Persistent worker thread pool for high-QD `F_NOCACHE` `pread` streaming without per-step
+/// OS thread-spawn overhead. Lazily initialized on the first multi-worker disk gather and
+/// cleanly joined on `Drop`.
+struct GatherWorkerPool {
+    shared: Arc<PoolShared>,
+    workers: Vec<thread::JoinHandle<()>>,
+}
+
+impl GatherWorkerPool {
+    fn new(num_threads: usize) -> Self {
+        let num_threads = num_threads.clamp(1, MAX_GATHER_POOL_THREADS);
+        let shared = Arc::new(PoolShared {
+            queue: Mutex::new(PoolQueue {
+                jobs: VecDeque::with_capacity(num_threads * 2),
+                shutdown: false,
+            }),
+            cvar: Condvar::new(),
+        });
+        let mut workers = Vec::with_capacity(num_threads);
+        for idx in 0..num_threads {
+            let shared_clone = Arc::clone(&shared);
+            let Ok(handle) = thread::Builder::new()
+                .name(format!("ple-io-{idx}"))
+                .spawn(move || loop {
+                    let job = {
+                        let mut q = shared_clone
+                            .queue
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        while q.jobs.is_empty() && !q.shutdown {
+                            q = shared_clone
+                                .cvar
+                                .wait(q)
+                                .unwrap_or_else(|e| e.into_inner());
+                        }
+                        if q.shutdown && q.jobs.is_empty() {
+                            break;
+                        }
+                        q.jobs.pop_front()
+                    };
+                    if let Some(job) = job {
+                        execute_gather_chunk_job(job);
+                    }
+                })
+            else {
+                break;
+            };
+            workers.push(handle);
+        }
+        Self { shared, workers }
+    }
+
+    fn dispatch_batch(&self, jobs: &[GatherChunkJob]) {
+        if jobs.is_empty() {
+            return;
+        }
+        let mut q = self.shared.queue.lock().unwrap_or_else(|e| e.into_inner());
+        q.jobs.extend(jobs.iter().copied());
+        if jobs.len() == 1 {
+            self.shared.cvar.notify_one();
+        } else {
+            self.shared.cvar.notify_all();
+        }
+    }
+}
+
+impl Drop for GatherWorkerPool {
+    fn drop(&mut self) {
+        {
+            let mut q = self.shared.queue.lock().unwrap_or_else(|e| e.into_inner());
+            q.shutdown = true;
+            self.shared.cvar.notify_all();
+        }
+        for h in self.workers.drain(..) {
+            let _ = h.join();
+        }
+    }
 }
 
 /// Shared, thread-safe (`Sync`) table storage backing [`EmbeddingTableStore`] so multiple tables
@@ -760,9 +956,161 @@ struct StoreTables {
     canonical_luts: HashMap<u32, Vec<i32>>,
     disk_reads: AtomicU64,
     worker_threads: usize,
+    worker_pool: OnceLock<GatherWorkerPool>,
 }
 
 impl StoreTables {
+    fn get_or_init_worker_pool(&self) -> &GatherWorkerPool {
+        self.worker_pool.get_or_init(|| {
+            let num_tables = self.shards.len().max(1);
+            let per_table_helpers = self.worker_threads.saturating_sub(1).max(1);
+            let pool_threads = num_tables
+                .saturating_mul(per_table_helpers)
+                .clamp(per_table_helpers, MAX_GATHER_POOL_THREADS);
+            GatherWorkerPool::new(pool_threads)
+        })
+    }
+
+    /// Read unique `(row_id, file_offset, dst_slot_idx)` entries (strictly ascending
+    /// `dst_slot_idx` on entry) directly into their disjoint destination slots in `dst` via
+    /// `F_NOCACHE` `pread(2)`.
+    ///
+    /// - `0` entries: no-op.
+    /// - `1` entry: inline `pread_exact` (zero pool wake / thread spawn).
+    /// - Contiguous file offsets and destination slots: single coalesced `pread_exact`.
+    /// - Multi-row batches (`len > n_workers`): sorted in-place by ascending file offset (LBA
+    ///   order) for flash-channel locality and 16 KiB adjacent-page coalescing.
+    /// - `worker_threads <= 1`: inline coalesced loop (zero background threads ever spawned).
+    /// - `worker_threads >= 2`: calling thread runs chunk 0 while `n_workers - 1` persistent
+    ///   worker-pool threads execute concurrent `pread_exact` chunks with zero thread creation.
+    fn parallel_direct_read_miss_slots(
+        &self,
+        file: &DirectFile,
+        unique_misses: &mut [(u64, u64, usize)],
+        elem_bytes: usize,
+        dst: &mut [u8],
+    ) -> Result<(), ForgeError> {
+        if unique_misses.is_empty() {
+            return Ok(());
+        }
+        if unique_misses.len() == 1 {
+            let (_rid, off, slot) = unique_misses[0];
+            let dst_off = slot * elem_bytes;
+            file.pread_exact(off, &mut dst[dst_off..dst_off + elem_bytes])?;
+            return Ok(());
+        }
+
+        // Single pass before sorting: prove strictly ascending (hence pairwise-distinct) and
+        // in-bounds destination slots, and detect contiguous file/slot fast paths.
+        let mut is_contiguous = true;
+        for w in unique_misses.windows(2) {
+            assert!(
+                w[1].2 > w[0].2,
+                "PLE unique_misses must have strictly increasing dst slot indices"
+            );
+            if w[1].1 != w[0].1 + elem_bytes as u64 || w[1].2 != w[0].2 + 1 {
+                is_contiguous = false;
+            }
+        }
+        let last_end = unique_misses
+            .last()
+            .unwrap()
+            .2
+            .checked_add(1)
+            .and_then(|n| n.checked_mul(elem_bytes))
+            .expect("PLE destination slot byte offset overflow");
+        assert!(
+            last_end <= dst.len(),
+            "PLE destination slot range ({last_end} B) exceeds dst capacity ({} B)",
+            dst.len()
+        );
+
+        if is_contiguous {
+            let start_byte = unique_misses[0].2 * elem_bytes;
+            let total_bytes = unique_misses.len() * elem_bytes;
+            file.pread_exact(
+                unique_misses[0].1,
+                &mut dst[start_byte..start_byte + total_bytes],
+            )?;
+            return Ok(());
+        }
+
+        let n_workers = self.worker_threads.min(unique_misses.len());
+
+        // Sort in-place by ascending file offset whenever any worker will issue >= 2 reads
+        // (covers all prefill batches >= 32 and multi-row single-worker batches).
+        if unique_misses.len() > n_workers {
+            unique_misses.sort_unstable_by_key(|m| m.1);
+        }
+
+        let writer = DisjointSlotWriter::from_slice(dst);
+
+        if n_workers <= 1 {
+            // SAFETY: `unique_misses` slots were verified pairwise-distinct and in-bounds above.
+            return unsafe { read_miss_chunk(file, unique_misses, elem_bytes, writer) };
+        }
+
+        let pool = self.get_or_init_worker_pool();
+        if pool.workers.is_empty() {
+            // SAFETY: `unique_misses` slots were verified pairwise-distinct and in-bounds above.
+            return unsafe { read_miss_chunk(file, unique_misses, elem_bytes, writer) };
+        }
+
+        let base = unique_misses.len() / n_workers;
+        let rem = unique_misses.len() % n_workers;
+        let first_end = base + usize::from(0 < rem);
+        let first_chunk = &unique_misses[..first_end];
+
+        // Stack-allocated job array (n_workers <= 16 -> at most 15 helper jobs, zero heap alloc).
+        let mut jobs_buf = [GatherChunkJob {
+            file: std::ptr::null(),
+            chunk_ptr: std::ptr::null(),
+            chunk_len: 0,
+            elem_bytes: 0,
+            dst: writer,
+            completion: std::ptr::null(),
+        }; 16];
+        let job_count = n_workers - 1;
+        debug_assert!(job_count <= jobs_buf.len());
+
+        let completion = BatchCompletion::new(job_count);
+        let completion_ptr: *const BatchCompletion = &completion;
+
+        let mut cursor = first_end;
+        for (slot_idx, job_slot) in jobs_buf[..job_count].iter_mut().enumerate() {
+            let chunk_idx = slot_idx + 1;
+            let chunk_len = base + usize::from(chunk_idx < rem);
+            let chunk = &unique_misses[cursor..cursor + chunk_len];
+            *job_slot = GatherChunkJob {
+                file: file as *const DirectFile,
+                chunk_ptr: chunk.as_ptr(),
+                chunk_len: chunk.len(),
+                elem_bytes,
+                dst: writer,
+                completion: completion_ptr,
+            };
+            cursor += chunk_len;
+        }
+        debug_assert_eq!(cursor, unique_misses.len());
+
+        let mut guard = BatchWaitGuard::new(&completion);
+        pool.dispatch_batch(&jobs_buf[..job_count]);
+
+        // Execute chunk 0 on the calling thread while persistent pool workers are in-flight.
+        // SAFETY: `first_chunk` is disjoint from every dispatched worker chunk, and every slot
+        // was verified pairwise-distinct and in-bounds above.
+        let local_res = unsafe { read_miss_chunk(file, first_chunk, elem_bytes, writer) };
+
+        guard.wait_now();
+
+        if let Err(e) = local_res {
+            return Err(e);
+        }
+        if let Some(e) = completion.take_error() {
+            return Err(e);
+        }
+        Ok(())
+    }
     fn row_ids_per_token(&self, table_id: u32) -> Result<usize, ForgeError> {
         let shard = self.shards.get(&table_id).ok_or_else(|| {
             ForgeError::Contract(format!("unknown PLE embedding table id {table_id}"))
@@ -1018,21 +1366,15 @@ impl StoreTables {
 
             // Phase 2: lock-free parallel F_NOCACHE pread directly into first-occurrence dst slots.
             if !unique_misses.is_empty() {
-                let unique_slice = unique_misses.as_slice();
-                parallel_direct_read_miss_slots(
-                    &shard.file,
-                    unique_slice,
-                    row_bytes,
-                    dst,
-                    self.worker_threads,
-                )?;
+                let unique_slice = unique_misses.as_mut_slice();
+                self.parallel_direct_read_miss_slots(&shard.file, unique_slice, row_bytes, dst)?;
                 self.disk_reads
                     .fetch_add(unique_slice.len() as u64, Ordering::Relaxed);
 
                 // Phase 3a: lock briefly to insert fetched unique rows into RowCache.
                 {
                     let mut rc = rc_mutex.lock().unwrap_or_else(|e| e.into_inner());
-                    for &(rid, _off, first_slot_idx) in unique_slice {
+                    for &(rid, _off, first_slot_idx) in unique_slice.iter() {
                         let src_off = first_slot_idx * row_bytes;
                         rc.insert(table_id, rid, &dst[src_off..src_off + row_bytes]);
                     }
@@ -1096,14 +1438,8 @@ impl StoreTables {
             }
         }
 
-        let unique_slice = unique_misses.as_slice();
-        parallel_direct_read_miss_slots(
-            &shard.file,
-            unique_slice,
-            row_bytes,
-            dst,
-            self.worker_threads,
-        )?;
+        let unique_slice = unique_misses.as_mut_slice();
+        self.parallel_direct_read_miss_slots(&shard.file, unique_slice, row_bytes, dst)?;
         self.disk_reads
             .fetch_add(unique_slice.len() as u64, Ordering::Relaxed);
 
@@ -1211,14 +1547,8 @@ impl StoreTables {
             }
         }
 
-        let unique_slice = unique_misses.as_slice();
-        parallel_direct_read_miss_slots(
-            &shard.file,
-            unique_slice,
-            scale_bytes,
-            dst,
-            self.worker_threads,
-        )?;
+        let unique_slice = unique_misses.as_mut_slice();
+        self.parallel_direct_read_miss_slots(&shard.file, unique_slice, scale_bytes, dst)?;
         self.disk_reads
             .fetch_add(unique_slice.len() as u64, Ordering::Relaxed);
 
@@ -1324,18 +1654,19 @@ impl EmbeddingTableStore {
                 canonical_luts: HashMap::new(),
                 disk_reads: AtomicU64::new(0),
                 worker_threads: DEFAULT_PLE_WORKERS,
+                worker_pool: OnceLock::new(),
             },
             staging: vec![0u8; staging_bytes],
-            runtime_config: EmbeddingTableRuntimeConfig {
-                worker_threads: DEFAULT_PLE_WORKERS,
-                ..EmbeddingTableRuntimeConfig::default()
-            },
+            runtime_config: EmbeddingTableRuntimeConfig::default(),
         })
     }
 
     pub fn with_worker_threads(mut self, threads: usize) -> Self {
         let clamped = threads.clamp(1, 16);
-        self.tables.worker_threads = clamped;
+        if self.tables.worker_threads != clamped {
+            self.tables.worker_threads = clamped;
+            self.tables.worker_pool = OnceLock::new();
+        }
         self.runtime_config.worker_threads = clamped;
         self
     }
@@ -1347,6 +1678,11 @@ impl EmbeddingTableStore {
         cfg: EmbeddingTableRuntimeConfig,
     ) -> Result<Self, ForgeError> {
         cfg.validate()?;
+        if self.tables.worker_threads != cfg.worker_threads
+            || cfg.storage == EmbeddingTableStorage::Ram
+        {
+            self.tables.worker_pool = OnceLock::new();
+        }
         self.tables.worker_threads = cfg.worker_threads;
         self.runtime_config = cfg;
         self.tables.row_caches.clear();
@@ -2169,7 +2505,7 @@ mod tests {
             ref_tables.push(data);
         }
 
-        for worker_threads in [1usize, 4usize] {
+        for worker_threads in [1usize, 4usize, 8usize, 16usize] {
             let cfg = EmbeddingTableRuntimeConfig {
                 storage: EmbeddingTableStorage::Disk,
                 cache_size_bytes: 4 * 64 * row_bytes as u64, // 64 cached rows per table (16 sets)
@@ -2313,6 +2649,379 @@ mod tests {
                 let par_sc = &par_scales[t * 16 * scale_row_bytes..(t + 1) * 16 * scale_row_bytes];
                 assert_eq!(par_sc, seq_sc, "round4 scales table {t} parity mismatch");
             }
+        }
+    }
+
+    #[test]
+    fn default_config_allows_sixteen_workers_and_preserves_cache_default() {
+        assert_eq!(DEFAULT_PLE_WORKERS, 8);
+        let def = EmbeddingTableRuntimeConfig::default();
+        assert_eq!(def.storage, EmbeddingTableStorage::Disk);
+        assert_eq!(def.cache_size_bytes, 1024 * 1024 * 1024);
+        assert!(!def.resident_scales);
+        assert_eq!(def.worker_threads, 8);
+        assert!(def.validate().is_ok());
+
+        for valid in [1usize, 2, 4, 8, 16] {
+            let cfg = EmbeddingTableRuntimeConfig {
+                worker_threads: valid,
+                ..EmbeddingTableRuntimeConfig::default()
+            };
+            assert!(cfg.validate().is_ok(), "worker_threads={valid} must be valid");
+        }
+        for invalid in [0usize, 3, 5, 12, 32] {
+            let cfg = EmbeddingTableRuntimeConfig {
+                worker_threads: invalid,
+                ..EmbeddingTableRuntimeConfig::default()
+            };
+            assert!(
+                cfg.validate().is_err(),
+                "worker_threads={invalid} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn persistent_worker_pool_lazy_reuse_zero_thread_modes_and_clean_drop() {
+        let dir = temp_dir("persistent_pool");
+        let _c = Cleanup(dir.clone());
+
+        let rows = 1024usize;
+        let row_bytes = 192usize;
+        let ref_data = make_reference_table(rows, row_bytes);
+        let ple_path = dir.join("pool.table.ple");
+        write_ple_shard(&ple_path, rows as u64, row_bytes, &ref_data).unwrap();
+        let desc = simple_desc(0, "pool.table", rows as u64, 96);
+
+        // 1. worker_threads == 1 must NEVER spawn background worker threads.
+        let mut store_w1 =
+            EmbeddingTableStore::open_explicit(vec![(desc.clone(), ple_path.clone())], 64 * 1024, true)
+                .unwrap()
+                .with_runtime_config(EmbeddingTableRuntimeConfig {
+                    storage: EmbeddingTableStorage::Disk,
+                    cache_size_bytes: 0,
+                    resident_scales: false,
+                    worker_threads: 1,
+                })
+                .unwrap();
+        let _ = store_w1
+            .gather_rows(0, &[900, 10, 500, 2, 800, 100, 300, 700])
+            .unwrap();
+        assert!(
+            store_w1.tables.worker_pool.get().is_none(),
+            "worker_threads == 1 must not spawn persistent worker pool"
+        );
+
+        // 2. Ram storage must NEVER spawn background worker threads even when worker_threads == 16.
+        let mut store_ram =
+            EmbeddingTableStore::open_explicit(vec![(desc.clone(), ple_path.clone())], 64 * 1024, true)
+                .unwrap()
+                .with_runtime_config(EmbeddingTableRuntimeConfig {
+                    storage: EmbeddingTableStorage::Ram,
+                    cache_size_bytes: 0,
+                    resident_scales: false,
+                    worker_threads: 16,
+                })
+                .unwrap();
+        let _ = store_ram
+            .gather_rows(0, &[900, 10, 500, 2, 800, 100, 300, 700])
+            .unwrap();
+        assert!(
+            store_ram.tables.worker_pool.get().is_none(),
+            "Ram storage must not spawn persistent worker pool"
+        );
+
+        // 3. Disk + worker_threads == 16 lazily initializes pool on first multi-miss gather,
+        // reuses the exact same pool instance across subsequent steps, and drops cleanly.
+        for _ in 0..3 {
+            let mut store_w16 = EmbeddingTableStore::open_explicit(
+                vec![(desc.clone(), ple_path.clone())],
+                64 * 1024,
+                true,
+            )
+            .unwrap()
+            .with_runtime_config(EmbeddingTableRuntimeConfig {
+                storage: EmbeddingTableStorage::Disk,
+                cache_size_bytes: 0,
+                resident_scales: false,
+                worker_threads: 16,
+            })
+            .unwrap();
+            assert!(
+                store_w16.tables.worker_pool.get().is_none(),
+                "worker pool must initialize lazily"
+            );
+
+            // Small decode-like batch (8 misses).
+            let _ = store_w16
+                .gather_rows(0, &[900, 10, 500, 2, 800, 100, 300, 700])
+                .unwrap();
+            let pool_ptr_1 = store_w16
+                .tables
+                .worker_pool
+                .get()
+                .expect("pool initialized") as *const GatherWorkerPool;
+            assert_eq!(
+                store_w16.tables.worker_pool.get().unwrap().workers.len(),
+                15
+            );
+
+            // Second gather must reuse the exact same pool without respawning threads.
+            let _ = store_w16
+                .gather_rows(0, &[1023, 1, 777, 3, 555, 5, 333, 7, 111, 9, 444, 11])
+                .unwrap();
+            let pool_ptr_2 = store_w16
+                .tables
+                .worker_pool
+                .get()
+                .expect("pool still initialized") as *const GatherWorkerPool;
+            assert_eq!(pool_ptr_1, pool_ptr_2);
+
+            // Reconfiguring back to 1 worker cleanly tears down the pool.
+            let store_reset = store_w16.with_worker_threads(1);
+            assert!(store_reset.tables.worker_pool.get().is_none());
+            drop(store_reset);
+        }
+    }
+
+    #[test]
+    fn sorted_coalesced_multi_worker_gather_matches_single_worker_bit_for_bit() {
+        let dir = temp_dir("sorted_coalesced_parity");
+        let _c = Cleanup(dir.clone());
+
+        // Table 0: 4096 rows * 192 B (160 B payload + 32 B trailing scales), ~768 KiB.
+        let rows = 4096usize;
+        let row_bytes = 192usize;
+        let scale_row_bytes = 32usize;
+        let ref_data = make_reference_table(rows, row_bytes);
+        let ple_path = dir.join("clustered.table.ple");
+        write_ple_shard(&ple_path, rows as u64, row_bytes, &ref_data).unwrap();
+        let desc = EmbeddingTableDesc {
+            id: 0,
+            name: "clustered.table".to_string(),
+            rows: rows as u64,
+            embedding_width: 160,
+            scale_block: 32,
+            row_bytes: row_bytes as u32,
+            scale_row_bytes: scale_row_bytes as u32,
+            ..EmbeddingTableDesc::default()
+        };
+
+        // Table 1: wide rows > COALESCE_WINDOW_BYTES (20 KiB) to test bypass path.
+        let wide_rows = 32usize;
+        let wide_row_bytes = 20 * 1024;
+        let wide_ref = make_reference_table(wide_rows, wide_row_bytes);
+        let wide_path = dir.join("wide.table.ple");
+        write_ple_shard(&wide_path, wide_rows as u64, wide_row_bytes, &wide_ref).unwrap();
+        let wide_desc = EmbeddingTableDesc {
+            id: 1,
+            name: "wide.table".to_string(),
+            rows: wide_rows as u64,
+            embedding_width: (wide_row_bytes / 2) as u32,
+            row_bytes: wide_row_bytes as u32,
+            ..EmbeddingTableDesc::default()
+        };
+
+        // Unsorted batch combining:
+        // - dense 16 KiB clusters (e.g. offsets within 16384 B -> coalesced single pread)
+        // - widely scattered rows across the full 4096-row table
+        // - repeated row IDs (in-batch dedup + scatter)
+        let mut mixed_ids = Vec::with_capacity(512);
+        let mut x: u64 = 0x9E37_79B9_7F4A_7C15;
+        for i in 0..512usize {
+            let rid = match i % 8 {
+                // Tight clusters inside same 16 KiB blocks (out of order!)
+                0 => 4000 + ((i / 8) % 12) as u64,
+                1 => 200 + ((15 - ((i / 8) % 16)) as u64) * 2,
+                2 => 1500 + ((i / 8) % 20) as u64 * 3,
+                // Intentional duplicates
+                3 => 4000 + ((i / 16) % 4) as u64,
+                // Pseudo-random full-range scattered misses
+                _ => {
+                    x ^= x << 13;
+                    x ^= x >> 7;
+                    x ^= x << 17;
+                    x % (rows as u64)
+                }
+            };
+            mixed_ids.push(rid);
+        }
+        let small_decode_ids: Vec<u64> = vec![4095, 3, 2048, 4, 1024, 2049, 512, 0];
+        let wide_ids: Vec<u64> = vec![31, 0, 17, 3, 28, 17, 12, 5];
+
+        let mut expected_rows = vec![0u8; mixed_ids.len() * row_bytes];
+        let mut expected_scales = vec![0u8; mixed_ids.len() * scale_row_bytes];
+        let mut expected_small = vec![0u8; small_decode_ids.len() * row_bytes];
+        let mut expected_wide = vec![0u8; wide_ids.len() * wide_row_bytes];
+
+        let baseline_store = EmbeddingTableStore::open_explicit(
+            vec![
+                (desc.clone(), ple_path.clone()),
+                (wide_desc.clone(), wide_path.clone()),
+            ],
+            1024 * 1024,
+            true,
+        )
+        .unwrap()
+        .with_runtime_config(EmbeddingTableRuntimeConfig {
+            storage: EmbeddingTableStorage::Disk,
+            cache_size_bytes: 0,
+            resident_scales: false,
+            worker_threads: 1,
+        })
+        .unwrap();
+        baseline_store
+            .gather_rows_into(0, &mixed_ids, &mut expected_rows)
+            .unwrap();
+        baseline_store
+            .gather_scales_into(0, &mixed_ids, &mut expected_scales)
+            .unwrap();
+        baseline_store
+            .gather_rows_into(0, &small_decode_ids, &mut expected_small)
+            .unwrap();
+        baseline_store
+            .gather_rows_into(1, &wide_ids, &mut expected_wide)
+            .unwrap();
+
+        // Cross-check baseline against in-memory reference table too.
+        for (i, &rid) in mixed_ids.iter().enumerate() {
+            let r = rid as usize;
+            assert_eq!(
+                &expected_rows[i * row_bytes..(i + 1) * row_bytes],
+                &ref_data[r * row_bytes..(r + 1) * row_bytes]
+            );
+            assert_eq!(
+                &expected_scales[i * scale_row_bytes..(i + 1) * scale_row_bytes],
+                &ref_data[r * row_bytes + (row_bytes - scale_row_bytes)..(r + 1) * row_bytes]
+            );
+        }
+
+        for workers in [2usize, 4, 8, 16] {
+            for cache_bytes in [0u64, 64 * 1024] {
+                let store = EmbeddingTableStore::open_explicit(
+                    vec![
+                        (desc.clone(), ple_path.clone()),
+                        (wide_desc.clone(), wide_path.clone()),
+                    ],
+                    1024 * 1024,
+                    true,
+                )
+                .unwrap()
+                .with_runtime_config(EmbeddingTableRuntimeConfig {
+                    storage: EmbeddingTableStorage::Disk,
+                    cache_size_bytes: cache_bytes,
+                    resident_scales: false,
+                    worker_threads: workers,
+                })
+                .unwrap();
+
+                let mut got_rows = vec![0u8; expected_rows.len()];
+                let mut got_scales = vec![0u8; expected_scales.len()];
+                let mut got_small = vec![0u8; expected_small.len()];
+                let mut got_wide = vec![0u8; expected_wide.len()];
+
+                store.gather_rows_into(0, &mixed_ids, &mut got_rows).unwrap();
+                store
+                    .gather_scales_into(0, &mixed_ids, &mut got_scales)
+                    .unwrap();
+                store
+                    .gather_rows_into(0, &small_decode_ids, &mut got_small)
+                    .unwrap();
+                store.gather_rows_into(1, &wide_ids, &mut got_wide).unwrap();
+
+                assert_eq!(
+                    got_rows, expected_rows,
+                    "rows parity mismatch (workers={workers}, cache={cache_bytes})"
+                );
+                assert_eq!(
+                    got_scales, expected_scales,
+                    "scales parity mismatch (workers={workers}, cache={cache_bytes})"
+                );
+                assert_eq!(
+                    got_small, expected_small,
+                    "small decode batch parity mismatch (workers={workers}, cache={cache_bytes})"
+                );
+                assert_eq!(
+                    got_wide, expected_wide,
+                    "wide row parity mismatch (workers={workers}, cache={cache_bytes})"
+                );
+
+                // Second pass verifies warm RowCache hits produce identical bytes.
+                got_rows.fill(0);
+                store.gather_rows_into(0, &mixed_ids, &mut got_rows).unwrap();
+                assert_eq!(
+                    got_rows, expected_rows,
+                    "second-pass rows parity mismatch (workers={workers}, cache={cache_bytes})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn ssd_high_qd_scattered_gather_microbench_and_parity() {
+        let dir = temp_dir("ssd_high_qd_microbench");
+        let _c = Cleanup(dir.clone());
+
+        // 16,384 rows * 192 B = 3 MiB `.ple` shard (~192 distinct 16 KiB NVMe pages).
+        let rows = 16_384usize;
+        let row_bytes = 192usize;
+        let ref_data = make_reference_table(rows, row_bytes);
+        let ple_path = dir.join("bench.table.ple");
+        write_ple_shard(&ple_path, rows as u64, row_bytes, &ref_data).unwrap();
+        let desc = EmbeddingTableDesc {
+            id: 0,
+            name: "bench.table".to_string(),
+            rows: rows as u64,
+            embedding_width: 192,
+            row_bytes: row_bytes as u32,
+            ..EmbeddingTableDesc::default()
+        };
+
+        // 2,048 unsorted pseudo-random misses (simulates chunked prefill gather).
+        let mut ids = Vec::with_capacity(2048);
+        let mut rng: u64 = 0xD1B5_4A32_D192_ED03;
+        for _ in 0..2048 {
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ids.push((rng >> 33) % (rows as u64));
+        }
+
+        let mut outputs: Vec<(usize, u128, Vec<u8>)> = Vec::new();
+        for workers in [1usize, 8, 16] {
+            let store = EmbeddingTableStore::open_explicit(
+                vec![(desc.clone(), ple_path.clone())],
+                1024 * 1024,
+                false,
+            )
+            .unwrap()
+            .with_runtime_config(EmbeddingTableRuntimeConfig {
+                storage: EmbeddingTableStorage::Disk,
+                cache_size_bytes: 0,
+                resident_scales: false,
+                worker_threads: workers,
+            })
+            .unwrap();
+
+            let mut out = vec![0u8; ids.len() * row_bytes];
+            // Warm up persistent worker pool on first call.
+            store.gather_rows_into(0, &ids, &mut out).unwrap();
+
+            let t0 = Instant::now();
+            for _ in 0..3 {
+                store.gather_rows_into(0, &ids, &mut out).unwrap();
+            }
+            let avg_us = t0.elapsed().as_micros() / 3;
+            assert!(
+                avg_us < 500_000,
+                "expected < 500 ms for 2048-row F_NOCACHE gather (workers={workers}), got {avg_us} us"
+            );
+            outputs.push((workers, avg_us, out));
+        }
+
+        for &(workers, _us, ref out) in &outputs[1..] {
+            assert_eq!(
+                out, &outputs[0].2,
+                "high-QD microbench parity mismatch for workers={workers}"
+            );
         }
     }
 }
