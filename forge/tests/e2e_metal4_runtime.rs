@@ -5016,3 +5016,449 @@ kernel void indirect_worker(
 
     assert!(exec.shutdown_drain(Duration::from_secs(5)));
 }
+
+#[test]
+fn e2e_split_speculative_auxiliary_draft_and_timing() {
+    let dir = temp_dir("e2e_split_spec_aux");
+    let _cleanup = TempCleanup(dir.clone());
+
+    const SPLIT_SPEC_MSL: &str = r#"
+#include <metal_stdlib>
+using namespace metal;
+
+kernel void draft_write_tokens(
+    device const int* seed_token [[buffer(0)]],
+    device int* draft_out [[buffer(1)]],
+    uint tid [[thread_position_in_grid]])
+{
+    if (tid == 0) {
+        int base = seed_token[0];
+        draft_out[0] = base + 1;
+        draft_out[1] = base + 2;
+        draft_out[2] = base + 3;
+    }
+}
+
+kernel void verify_emit_completion(
+    device const int* frame_idx_buf [[buffer(0)]],
+    device const long* seq_buf [[buffer(1)]],
+    device const int* host_sum_in [[buffer(2)]],
+    device long* completions [[buffer(3)]],
+    uint tid [[thread_position_in_grid]])
+{
+    if (tid == 0) {
+        int frame_idx = frame_idx_buf[0];
+        long seq = seq_buf[0];
+        // C = 1, T = 8 => stride = 24 i64 words per frame.
+        long base = long(frame_idx) * 24L;
+        for (int i = 0; i < 24; ++i) completions[base + i] = 0L;
+        completions[base + 0] = 1L;          // generation
+        completions[base + 1] = seq;         // submission_sequence
+        completions[base + 2] = 4L;          // consumed_tokens
+        completions[base + 3] = 2L;          // generated_tokens
+        completions[base + 4] = long(host_sum_in[0]); // token_id
+        completions[base + 5] = 1L;          // status = Running
+        completions[base + 6] = 0L;          // error_code
+        completions[base + 8] = 1L;          // emitted_count
+        completions[base + 9] = 3L;          // offered_drafts
+        completions[base + 10] = 0L;         // accepted_drafts
+        completions[base + 12] = -1L;        // contract_reserved
+        completions[base + 13] = -1L;        // draft_cache_consumed
+        completions[base + 15] = 4L;         // verification_width
+        completions[base + 16] = long(host_sum_in[0]); // tokens[0]
+    }
+}
+"#;
+
+    let dev = Device::open(0).expect("Metal 4 device required");
+    let comp = dev.create_compiler(true).expect("create compiler");
+    let lib = comp
+        .compile_library(SPLIT_SPEC_MSL, None)
+        .expect("compile split-spec MSL 4.1");
+    let _p0 = comp
+        .build_pipeline(&lib, "draft_write_tokens", "draft_write_tokens", 0, false)
+        .expect("build draft_write_tokens");
+    let _p1 = comp
+        .build_pipeline(&lib, "verify_emit_completion", "verify_emit_completion", 0, false)
+        .expect("build verify_emit_completion");
+    let archive_tmp = dir.join("split_spec.mtl4archive");
+    comp.flush_archive(&archive_tmp).expect("flush archive");
+    let archive_bytes = fs::read(&archive_tmp).expect("read archive");
+
+    let enc_archive =
+        encode_executable(1, ExecutableKind::Mtl4Archive, &archive_bytes).expect("encode archive");
+
+    let bundle = SerializedProgramBundle {
+        version: PROGRAM_BUNDLE_VERSION,
+        pipelines: vec![
+            PipelineSpec {
+                fn_name: "draft_write_tokens".to_string(),
+                archive_label: "draft_write_tokens".to_string(),
+                req_threads_x: 0,
+                support_icb: false,
+            },
+            PipelineSpec {
+                fn_name: "verify_emit_completion".to_string(),
+                archive_label: "verify_emit_completion".to_string(),
+                req_threads_x: 0,
+                support_icb: false,
+            },
+        ],
+        programs: vec![
+            SerializedProgram {
+                name: "spec_b1_d3".to_string(),
+                ops: vec![SymbolicOp::ComputeDispatch {
+                    pipeline_idx: 1,
+                    grid: [1, 1, 1],
+                    tg: [1, 1, 1],
+                    tg_mem_bytes: 0,
+                    barrier_before: 0,
+                    bindings: vec![
+                        SymbolicArg::BufferOffset {
+                            slot: 0,
+                            allocation_id: 4,
+                            byte_offset: 0,
+                        },
+                        SymbolicArg::BufferOffset {
+                            slot: 1,
+                            allocation_id: 5,
+                            byte_offset: 0,
+                        },
+                        SymbolicArg::BufferOffset {
+                            slot: 2,
+                            allocation_id: 3,
+                            byte_offset: 0,
+                        },
+                        SymbolicArg::BufferOffset {
+                            slot: 3,
+                            allocation_id: 6,
+                            byte_offset: 0,
+                        },
+                    ],
+                }],
+            },
+            SerializedProgram {
+                name: "spec_b1_d3__draft".to_string(),
+                ops: vec![SymbolicOp::ComputeDispatch {
+                    pipeline_idx: 0,
+                    grid: [1, 1, 1],
+                    tg: [1, 1, 1],
+                    tg_mem_bytes: 0,
+                    barrier_before: 0,
+                    bindings: vec![
+                        SymbolicArg::BufferOffset {
+                            slot: 0,
+                            allocation_id: 1,
+                            byte_offset: 0,
+                        },
+                        SymbolicArg::BufferOffset {
+                            slot: 1,
+                            allocation_id: 2,
+                            byte_offset: 16,
+                        },
+                    ],
+                }],
+            },
+        ],
+    };
+    let bundle_bytes = bundle.to_bytes().expect("serialize split-spec bundle");
+    let enc_prog =
+        encode_executable(2, ExecutableKind::Program, &bundle_bytes).expect("encode program");
+
+    let serving = ServingContract {
+        model_id: "org/split-spec-test".to_string(),
+        identity: "split-spec-test-v1".to_string(),
+        execution_abi: 6,
+        model_contract_version: 3,
+        payload_format_version: SUPPORTED_PAYLOAD_FORMAT_VERSION,
+        vocab: Some(VocabContract {
+            vocabulary: 512,
+            input_vocabulary: 512,
+            eos_token_ids: vec![0],
+            rejected_tokens: vec![],
+        }),
+        sampling_defaults: Some(DefaultSamplingParameters {
+            seed: Some(1),
+            temperature: 1.0,
+            top_k: 0,
+            top_p: 1.0,
+            min_p: 0.0,
+            repetition_penalty: 1.0,
+            presence_penalty: 0.0,
+            frequency_penalty: 0.0,
+            ranges: None,
+        }),
+        vision: Some(VisionCapacity::text_only()),
+        frontend: None,
+        cache_geometry: Some(CacheGeometry {
+            page_tokens: 64,
+            planes: vec![PagePlane {
+                name: "kv.layer0.k".to_string(),
+                unit_bytes: 4096,
+            }],
+            row_plane_name: "continuation.rows".to_string(),
+            row_bytes: 256,
+        }),
+        continuation: Some(ContinuationLayout {
+            row_bytes: 256,
+            regions: vec![],
+            state_rows_per_request: 1,
+        }),
+        max_active: 1,
+        max_sequence_tokens: 64,
+        prefill_chunk_size: 64,
+        page_tokens: 64,
+        completion_token_capacity: 8,
+        reserve_bytes: Some(64 * 1024 * 1024),
+        embedding_tables: vec![],
+        graphs: vec![
+            GraphContract {
+                name: "spec_b1_d3".to_string(),
+                kind: ProgramKind::Speculative as i32,
+                batch_capacity: 1,
+                token_capacity: 4,
+                prefill_capacity: 0,
+                draft_tokens: Some(3),
+                verify_tokens: Some(4),
+                packed_token_capacity: 4,
+                state_rows_per_request: 1,
+                inputs: vec![
+                    ValueBinding {
+                        allocation_id: 4,
+                        byte_offset: 0,
+                        source: ValueSource::FrameIndex as i32,
+                        indexing: InputIndexing::Scalar as i32,
+                        value_offset: 0,
+                        padding: 0,
+                        core_parameter_index: 0,
+                        embedding_table_id: 0,
+                    },
+                    ValueBinding {
+                        allocation_id: 5,
+                        byte_offset: 0,
+                        source: ValueSource::SubmissionSequence as i32,
+                        indexing: InputIndexing::Scalar as i32,
+                        value_offset: 0,
+                        padding: 0,
+                        core_parameter_index: 0,
+                        embedding_table_id: 0,
+                    },
+                ],
+                state: vec![],
+                draft_cursor: None,
+                embedding_tables: vec![],
+                tuned_bindings: vec![],
+                arg_bindings: vec![],
+            },
+            GraphContract {
+                name: "spec_b1_d3__draft".to_string(),
+                kind: ProgramKind::SpeculativeDraft as i32,
+                batch_capacity: 1,
+                token_capacity: 3,
+                prefill_capacity: 0,
+                draft_tokens: Some(3),
+                verify_tokens: None,
+                packed_token_capacity: 3,
+                state_rows_per_request: 1,
+                inputs: vec![ValueBinding {
+                    allocation_id: 2,
+                    byte_offset: 16,
+                    source: ValueSource::DraftTokens as i32,
+                    indexing: InputIndexing::SubmissionRow as i32,
+                    value_offset: 0,
+                    padding: 0,
+                    core_parameter_index: 0,
+                    embedding_table_id: 0,
+                }],
+                state: vec![],
+                draft_cursor: None,
+                embedding_tables: vec![],
+                tuned_bindings: vec![],
+                arg_bindings: vec![],
+            },
+        ],
+        startup_tuning: vec![],
+        tensors: vec![],
+        core_parameters: vec![],
+        speculative: None,
+    };
+
+    let make_ret = |id: u32, name: &str, nbytes: u64| Allocation {
+        id,
+        name: name.to_string(),
+        storage_class: StorageClass::RetainedStorage as i32,
+        nbytes,
+        alignment: 256,
+        sizing: None,
+        relocations: vec![],
+    };
+    let allocations = vec![
+        make_ret(1, "retained.seed_token", 256),
+        make_ret(2, "retained.draft_tokens", 256),
+        make_ret(3, "retained.host_sum", 256),
+        make_ret(4, ALLOC_FRAME_INDEX, 256),
+        make_ret(5, ALLOC_SUBMISSION_SEQUENCE, 256),
+        make_ret(6, ALLOC_COMPLETION_RECORDS, 4096),
+    ];
+
+    let rank_body = RankBody {
+        rank: 0,
+        deployment_id: "apple10-tp1".to_string(),
+        allocations,
+        initializers: vec![],
+        payloads: vec![
+            PayloadDescriptor {
+                id: enc_archive.payload_id.to_vec(),
+                nbytes: enc_archive.compressed_bytes.len() as u64,
+            },
+            PayloadDescriptor {
+                id: enc_prog.payload_id.to_vec(),
+                nbytes: enc_prog.compressed_bytes.len() as u64,
+            },
+        ],
+        resources: vec![enc_archive.resource, enc_prog.resource],
+    };
+    let dep_body = DeploymentBody {
+        deployment_id: "apple10-tp1".to_string(),
+        tensor_parallel: 1,
+        contract: Some(serving),
+        payloads: vec![],
+        ranks: vec![],
+    };
+    let namespace = "superalloy-test".to_string();
+    let core_body = CoreBody {
+        format_version: SUPPORTED_PAYLOAD_FORMAT_VERSION,
+        core_id: vec![0x88; 32],
+        model_identity: "split-spec-test-v1".to_string(),
+        hardware_identity: "apple10".to_string(),
+        publisher: Some(PublisherMetadata {
+            namespace: namespace.clone(),
+            official_source: "https://example.invalid/superalloy-test/split-spec".to_string(),
+            development: true,
+            license_name: "Apache-2.0".to_string(),
+            license_link: "https://www.apache.org/licenses/LICENSE-2.0".to_string(),
+            ranks: 1,
+        }),
+        payloads: vec![],
+        assets: vec![],
+        deployments: vec![],
+    };
+    let key = SigningKey::from_bytes(&[0x4Cu8; 32]);
+    let protected =
+        sign_protected_core(&key, core_body, vec![(dep_body, vec![rank_body])]).expect("sign");
+
+    let ingot_path = dir.join("split_spec.safetensors");
+    write_packed_ingot(
+        &ingot_path,
+        &protected,
+        vec!["apple10-tp1".to_string()],
+        &[
+            NamedPayload {
+                payload_id: enc_archive.payload_id,
+                directory_rel_path: String::new(),
+                packed_tensor_name: "exec.archive".to_string(),
+                bytes: &enc_archive.compressed_bytes,
+            },
+            NamedPayload {
+                payload_id: enc_prog.payload_id,
+                directory_rel_path: String::new(),
+                packed_tensor_name: "exec.program".to_string(),
+                bytes: &enc_prog.compressed_bytes,
+            },
+        ],
+    )
+    .expect("write packed ingot");
+
+    let mut trust = PublisherTrustStore::new();
+    trust
+        .add_profile(PublisherProfile {
+            name: "Local Test".to_string(),
+            namespace: namespace.clone(),
+            public_key: key.verifying_key().to_bytes(),
+            development: true,
+        })
+        .expect("add profile");
+
+    let verified = VerifiedCore::open(&ingot_path, &trust).expect("verify core");
+    let authorized = verified.authorize(&namespace, true).expect("authorize core");
+    let model = NativeModel::load(
+        &authorized,
+        ModelLoadConfig {
+            cache_dir: dir.join("verified_cache"),
+            state_rows_override: Some(4),
+            kv_pages_override: Some(0),
+            ..ModelLoadConfig::default()
+        },
+    )
+    .expect("NativeModel::load split-spec");
+
+    // 1. Verify precomputed Speculative -> SpeculativeDraft pairing.
+    let verify_idx = model.program_index("spec_b1_d3").expect("verify idx");
+    let draft_idx = model.program_index("spec_b1_d3__draft").expect("draft idx");
+    assert_eq!(model.speculative_draft_program(verify_idx), Some(draft_idx));
+    assert_eq!(model.speculative_draft_program(draft_idx), None);
+
+    let poison = PoisonState::new();
+    let constrained_max = std::sync::Arc::new(AtomicU64::new(0));
+    let mut exec = ProgramExecutor::new(model, poison, constrained_max).expect("executor");
+
+    // 2. Phase 1: Stage seed token 40, execute auxiliary draft GPU program synchronously.
+    exec.stage_input_write(1, 0, &40i32.to_le_bytes())
+        .expect("stage seed token");
+    let draft_gpu_ns = exec
+        .execute_auxiliary_program(draft_idx, 10_000)
+        .expect("execute_auxiliary_program");
+    assert!(draft_gpu_ns > 0);
+    assert_eq!(exec.inflight_count(), 0);
+    assert!(!exec.is_poisoned());
+
+    // 3. Phase 1.5: Read back [41, 42, 43] from DraftTokens allocation 2 at byte_offset 16.
+    let mut raw_draft = [0u8; 12];
+    exec.model()
+        .read_allocation_into(2, 16, &mut raw_draft)
+        .expect("read DraftTokens into stack buf");
+    let draft_ids: Vec<i32> = raw_draft
+        .chunks_exact(4)
+        .map(|c| i32::from_le_bytes(c.try_into().unwrap()))
+        .collect();
+    assert_eq!(draft_ids, vec![41, 42, 43]);
+    let host_sum: i32 = draft_ids.iter().sum(); // 126 < vocab 512
+
+    // 4. Phase 2: Stage host-computed value, attach auxiliary timing, submit verify & validate!
+    let extra_wall_ns = draft_gpu_ns.saturating_add(250_000);
+    exec.stage_input_write(3, 0, &host_sum.to_le_bytes())
+        .expect("stage host sum");
+    exec.add_pending_auxiliary_timing(draft_gpu_ns, extra_wall_ns);
+    let _fence = exec
+        .submit(
+            verify_idx,
+            PipeliningContext {
+                program_kind: Some(ProgramKind::Speculative),
+                has_host_pending_tokens: true,
+                ..PipeliningContext::default()
+            },
+        )
+        .expect("submit verify");
+
+    // Executing auxiliary while a frame is in flight MUST fail closed without poisoning!
+    assert!(exec.execute_auxiliary_program(draft_idx, 10_000).is_err());
+
+    let completed = exec
+        .wait_next_completion(10_000)
+        .expect("wait verify")
+        .expect("completed frame");
+    assert!(!exec.is_poisoned());
+    assert_eq!(completed.records[0].tokens, vec![126]);
+    assert!(
+        completed.timing.gpu_duration_ns >= draft_gpu_ns,
+        "verify gpu_duration_ns ({}) must include draft_gpu_ns ({draft_gpu_ns})",
+        completed.timing.gpu_duration_ns
+    );
+    assert!(
+        completed.timing.wall_duration_ns >= extra_wall_ns,
+        "verify wall_duration_ns ({}) must include extra_wall_ns ({extra_wall_ns})",
+        completed.timing.wall_duration_ns
+    );
+
+    assert!(exec.shutdown_drain(Duration::from_secs(5)));
+}

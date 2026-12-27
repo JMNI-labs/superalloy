@@ -215,7 +215,7 @@ pub struct FrontendContract {
     pub message_end_markers: Vec<String>,
 }
 
-/// All 11 serving program kinds plus `StartupTuning` producer programs.
+/// All 11 serving program kinds plus `StartupTuning` and split-speculative `SpeculativeDraft` programs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Enumeration, Serialize)]
 #[repr(i32)]
 pub enum ProgramKind {
@@ -232,6 +232,7 @@ pub enum ProgramKind {
     Resume = 10,
     Vision = 11,
     StartupTuning = 12,
+    SpeculativeDraft = 13,
 }
 
 /// The 4 explicit `CoreStorage` preparation/fixed lifetime classes.
@@ -429,6 +430,7 @@ pub enum ValueSource {
     CoreParameter = 43,
     EmbeddingRows = 44,
     EmbeddingScales = 45,
+    DraftTokens = 46,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Enumeration, Serialize)]

@@ -266,8 +266,8 @@ def test_programs_recorder_catalog_validation_and_banned_kinds() -> None:
         with pytest.raises(ValueError, match="Banned program kind"):
             validate_program_kind(banned)
 
-    # All 11 serving kinds + StartupTuning validate cleanly.
-    assert len(list(ProgramKind)) == 12
+    # All 11 serving kinds + StartupTuning + SpeculativeDraft validate cleanly.
+    assert len(list(ProgramKind)) == 13
     for kind in ProgramKind:
         assert validate_program_kind(kind.value) is kind
 
@@ -1034,3 +1034,152 @@ def test_compute_dispatch_indirect_record_serialize_and_validate() -> None:
     ok_cat = ProgramCatalog()
     ok_cat.add_program(ref_prog)
     ok_cat.validate(storage)
+
+
+def test_speculative_draft_and_draft_tokens_contract() -> None:
+    """2-Phase split-speculative ProgramKind.SPECULATIVE_DRAFT (13) + ValueSourceKind.DRAFT_TOKENS (46)."""
+    from smelt.preparation.contract import EmbeddingTableDesc
+
+    assert ProgramKind.SPECULATIVE_DRAFT.value == "speculative_draft"
+    assert int(ValueSourceKind.DRAFT_TOKENS) == 46
+
+    storage = CoreStorage()
+    buf_a = storage.allocate_retained("buf_a", 4096)
+    frame_a = storage.allocate_retained("frame_idx", 256)
+    seq_a = storage.allocate_retained("sub_seq", 256)
+    draft_tok_buf = storage.allocate_retained("abi.draft_tokens", 64)
+    emb_rows_buf = storage.allocate_retained("abi.emb_rows", 4096)
+
+    def _build_contract(
+        *,
+        draft_name: str = "spec_b1_d3__draft",
+        draft_batch: int = 1,
+        bind_draft_tokens: bool = True,
+        draft_tok_offset: int = 0,
+        bind_emb_on_draft: bool = False,
+    ) -> ServingContractSpec:
+        verify_rec = ProgramRecorder(
+            ProgramSignature(
+                name="spec_b1_d3",
+                kind=ProgramKind.SPECULATIVE,
+                batch_capacity=1,
+                token_capacity=4,
+                draft_tokens=3,
+                verify_tokens=4,
+                packed_token_capacity=4,
+            )
+        )
+        verify_rec.bind_input(frame_a.id, ValueSourceKind.FRAME_INDEX)
+        verify_rec.bind_input(seq_a.id, ValueSourceKind.SUBMISSION_SEQUENCE)
+        verify_rec.bind_input(
+            emb_rows_buf.id,
+            ValueSourceKind.EMBEDDING_ROWS,
+            indexing=InputIndexingKind.PACKED_TOKEN,
+            embedding_table_id=0,
+        )
+        verify_rec.add_embedding_table(0)
+        verify_rec.dispatch(
+            "verify_k",
+            "verify_entry",
+            (1, 1, 1),
+            (32, 1, 1),
+            [SymbolicArgBinding.buffer(0, buf_a.id)],
+        )
+
+        draft_rec = ProgramRecorder(
+            ProgramSignature(
+                name=draft_name,
+                kind=ProgramKind.SPECULATIVE_DRAFT,
+                batch_capacity=draft_batch,
+                token_capacity=3,
+                draft_tokens=3,
+                packed_token_capacity=draft_batch * 3,
+            )
+        )
+        if bind_draft_tokens:
+            draft_rec.bind_input(
+                draft_tok_buf.id,
+                ValueSourceKind.DRAFT_TOKENS,
+                byte_offset=draft_tok_offset,
+                indexing=InputIndexingKind.SUBMISSION_ROW,
+            )
+        if bind_emb_on_draft:
+            draft_rec.bind_input(
+                emb_rows_buf.id,
+                ValueSourceKind.EMBEDDING_ROWS,
+                indexing=InputIndexingKind.PACKED_TOKEN,
+                embedding_table_id=0,
+            )
+        draft_rec.dispatch(
+            "draft_k",
+            "draft_entry",
+            (1, 1, 1),
+            (32, 1, 1),
+            [SymbolicArgBinding.buffer(0, draft_tok_buf.id)],
+        )
+
+        cat = ProgramCatalog()
+        cat.add_program(verify_rec.finalize())
+        cat.add_program(draft_rec.finalize())
+        return ServingContractSpec(
+            model_id="test/split-spec",
+            identity="test-split-spec-v1",
+            vocab=VocabContract(vocabulary=1024, input_vocabulary=1024, eos_token_ids=(2,)),
+            sampling_defaults=DefaultSamplingParameters(temperature=0.7),
+            vision=VisionCapacity(),
+            frontend=FrontendContract(),
+            cache_geometry=CacheGeometryContract(
+                page_tokens=64,
+                planes=(PagePlaneContract("kv", 1024),),
+                row_bytes=256,
+            ),
+            continuation=ContinuationPoolLayout(
+                total_rows=4,
+                execution_rows=1,
+                regions=(StateRegion("r0", 0, 256),),
+                row_bytes=256,
+            ),
+            max_active=1,
+            max_sequence_tokens=8192,
+            prefill_chunk_size=256,
+            page_tokens=64,
+            catalog=cat,
+            embedding_tables=(
+                EmbeddingTableDesc(
+                    id=0,
+                    name="emb0",
+                    rows=1024,
+                    embedding_width=64,
+                    row_bytes=128,
+                    scale_row_bytes=16,
+                    ngram_max_order=1,
+                ),
+            ),
+            rebuild_manifest=RebuildManifest(
+                reproduction_args=("--split-spec",),
+                recipe_name="synthetic",
+                arm_name="base",
+                model_id="test/split-spec",
+                hardware_identity="apple10",
+            ),
+        )
+
+    valid_contract = _build_contract()
+    valid_contract.validate(storage)
+    pb_bytes = valid_contract.to_protobuf_bytes()
+    assert len(pb_bytes) > 0
+
+    with pytest.raises(ValueError, match="no matching SPECULATIVE"):
+        _build_contract(draft_name="other__draft").validate(storage)
+
+    with pytest.raises(ValueError, match="batch_capacity"):
+        _build_contract(draft_batch=2).validate(storage)
+
+    with pytest.raises(ValueError, match="EMBEDDING_ROWS"):
+        _build_contract(bind_emb_on_draft=True).validate(storage)
+
+    with pytest.raises(ValueError, match="DRAFT_TOKENS"):
+        _build_contract(bind_draft_tokens=False).validate(storage)
+
+    with pytest.raises(ValueError, match="available bytes"):
+        _build_contract(draft_tok_offset=60).validate(storage)

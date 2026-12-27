@@ -1640,6 +1640,7 @@ fn parse_program_kind(val: &Value) -> Result<i32, CrucibleError> {
             "resume" => ProgramKind::Resume,
             "vision" => ProgramKind::Vision,
             "startup_tuning" => ProgramKind::StartupTuning,
+            "speculative_draft" => ProgramKind::SpeculativeDraft,
             other => {
                 return Err(CrucibleError::Contract(format!(
                     "unknown ProgramKind `{other}`"
@@ -1705,6 +1706,7 @@ fn parse_value_source(val: &Value) -> Result<i32, CrucibleError> {
             "embedding_rows" => ValueSource::EmbeddingRows,
             "embedding_scales" => ValueSource::EmbeddingScales,
             "core_parameter" => ValueSource::CoreParameter,
+            "draft_tokens" => ValueSource::DraftTokens,
             other => {
                 return Err(CrucibleError::Contract(format!(
                     "unknown ValueSource `{other}`"

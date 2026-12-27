@@ -1241,7 +1241,10 @@ pub fn select_plan(
                     padding,
                 ));
             }
-            ProgramKind::Vision | ProgramKind::StartupTuning | ProgramKind::Unspecified => {}
+            ProgramKind::Vision
+            | ProgramKind::StartupTuning
+            | ProgramKind::SpeculativeDraft
+            | ProgramKind::Unspecified => {}
         }
     }
 

@@ -342,6 +342,8 @@ struct InflightFrame {
     was_isolated: bool,
     was_constrained: bool,
     was_exclusive: bool,
+    extra_gpu_ns: u64,
+    extra_wall_ns: u64,
 }
 
 /// Staged host-to-GPU copy queued into a frame's command buffer so 2-frame pipelining
@@ -392,6 +394,10 @@ pub struct ProgramExecutor {
     /// Count of frames submitted while another frame was already in flight (`inflight == 2`).
     pipelined_frames_total: Arc<AtomicU64>,
     last_program_kind: Option<ProgramKind>,
+    /// Accumulated auxiliary GPU/wall time (e.g. Phase 1 split-speculative draft + Phase 1.5 host gather)
+    /// to attach to the next submitted frame so cost accounting reflects the true full step time.
+    pending_aux_gpu_ns: u64,
+    pending_aux_wall_ns: u64,
 }
 
 struct AsyncErrorContext {
@@ -556,6 +562,8 @@ impl ProgramExecutor {
             max_inflight_observed: Arc::new(AtomicU64::new(0)),
             pipelined_frames_total: Arc::new(AtomicU64::new(0)),
             last_program_kind: None,
+            pending_aux_gpu_ns: 0,
+            pending_aux_wall_ns: 0,
         })
     }
 
@@ -727,6 +735,154 @@ impl ProgramExecutor {
         Ok(())
     }
 
+    /// Accumulate auxiliary GPU and wall-clock time (such as Phase 1 split-speculative GPU draft
+    /// + Phase 1.5 host embedding gather) to attach to the next submitted frame's [`FrameTiming`].
+    #[inline]
+    pub fn add_pending_auxiliary_timing(&mut self, extra_gpu_ns: u64, extra_wall_ns: u64) {
+        self.pending_aux_gpu_ns = self.pending_aux_gpu_ns.saturating_add(extra_gpu_ns);
+        self.pending_aux_wall_ns = self.pending_aux_wall_ns.saturating_add(extra_wall_ns);
+    }
+
+    /// Execute an auxiliary GPU program (such as `ProgramKind::SpeculativeDraft`) synchronously
+    /// while the main pipeline is idle (`inflight.is_empty()`).
+    ///
+    /// Reuses the current idle frame's allocator, command buffers, staging buffer, shared event,
+    /// and timestamp counter heap WITHOUT advancing `next_frame`, touching `inflight`, modifying
+    /// `last_program_kind`, or reading ABI 6 completion records. Returns the measured GPU duration
+    /// in nanoseconds; poisons the executor on timeout or Metal error identically to `submit`.
+    pub fn execute_auxiliary_program(
+        &mut self,
+        program_index: usize,
+        timeout_ms: u64,
+    ) -> Result<u64, ForgeError> {
+        self.check_not_poisoned()?;
+        if !self.inflight.is_empty() {
+            self.pending_copies.clear();
+            self.staging_cursor = 0;
+            return Err(ForgeError::Contract(format!(
+                "execute_auxiliary_program requires empty inflight window (currently {} in flight)",
+                self.inflight.len()
+            )));
+        }
+        if program_index >= self.model().programs().len() {
+            self.pending_copies.clear();
+            self.staging_cursor = 0;
+            return Err(ForgeError::Contract(format!(
+                "invalid auxiliary program_index {program_index}"
+            )));
+        }
+
+        let frame_index = self.next_frame;
+        if let Err(e) = self.allocators[frame_index].reset() {
+            self.pending_copies.clear();
+            self.staging_cursor = 0;
+            self.poison
+                .poison(format!("auxiliary allocator reset failed: {e}"));
+            return Err(ForgeError::Poisoned(e.to_string()));
+        }
+
+        if self.model().config.poison_scratch {
+            self.model_mut().poison_scratch_arenas();
+        }
+
+        let aux_fence = self.next_fence + 1;
+        self.staging_cursor = 0;
+
+        let ts_start_idx = (frame_index as u32) * 2;
+        let ts_resolve_addr = self.timestamp_buf.gpu_address() + (frame_index as u64) * 16;
+        let err_ctx_ptr = (&*self.async_err_ctx as *const AsyncErrorContext) as *mut c_void;
+        let started_at = Instant::now();
+        let ran_gpu_ops = !self.model().programs()[program_index]
+            .quench_program
+            .is_empty();
+
+        let submit_res = {
+            let model = self.model.as_ref().unwrap();
+            let base_prog = &model.programs()[program_index].quench_program;
+            if base_prog.is_empty() {
+                model.queue.signal_event(&self.shared_event, aux_fence)
+            } else if self.pending_copies.is_empty() {
+                model.queue.submit_program_raw(
+                    &self.allocators[frame_index],
+                    &self.cmd_buf_ptrs[frame_index],
+                    0,
+                    model.pipeline_ptrs(),
+                    base_prog,
+                    Some((&self.counter_heap, ts_start_idx, ts_resolve_addr)),
+                    Some((&self.shared_event, aux_fence)),
+                    Some((metal_commit_error_cb, err_ctx_ptr)),
+                )
+            } else {
+                if let Err(e) = build_staged_program_into(
+                    &mut self.staged_program,
+                    &self.staging_bufs[frame_index],
+                    &self.pending_copies,
+                    model,
+                    base_prog,
+                ) {
+                    self.pending_copies.clear();
+                    return Err(e);
+                }
+                model.queue.submit_program_raw(
+                    &self.allocators[frame_index],
+                    &self.cmd_buf_ptrs[frame_index],
+                    0,
+                    model.pipeline_ptrs(),
+                    &self.staged_program,
+                    Some((&self.counter_heap, ts_start_idx, ts_resolve_addr)),
+                    Some((&self.shared_event, aux_fence)),
+                    Some((metal_commit_error_cb, err_ctx_ptr)),
+                )
+            }
+        };
+        self.pending_copies.clear();
+
+        if let Err(e) = submit_res {
+            self.poison
+                .poison(format!("Metal 4 auxiliary submit failed: {e}"));
+            return Err(ForgeError::Poisoned(e.to_string()));
+        }
+        self.next_fence = aux_fence;
+
+        if let Err(e) = self.shared_event.wait(aux_fence, timeout_ms) {
+            self.poison.poison(format!(
+                "GPU auxiliary fence {aux_fence} wait failed: {e}"
+            ));
+            return Err(ForgeError::Poisoned(e.to_string()));
+        }
+
+        // Check if Metal async commit feedback handler observed a GPU error.
+        self.check_not_poisoned()?;
+        self.completed_fence = self.completed_fence.max(aux_fence);
+
+        if self.model().config.poison_scratch {
+            if let Err(e) = self.model().verify_null_state_row_zero() {
+                self.poison.poison(e.to_string());
+                return Err(e);
+            }
+        }
+
+        let wall_ns = started_at.elapsed().as_nanos() as u64;
+        let gpu_duration_ns = if ran_gpu_ops {
+            let freq_hz = self.model().device_info.timestamp_frequency_hz;
+            match self.counter_heap.resolve_cpu(ts_start_idx, 2) {
+                Ok(ts) if ts.len() == 2 && ts[1] > ts[0] => {
+                    let us = ticks_to_us(ts[1] - ts[0], freq_hz);
+                    let ns = (us * 1_000.0) as u64;
+                    if ns > 0 {
+                        ns
+                    } else {
+                        wall_ns.max(1)
+                    }
+                }
+                _ => wall_ns.max(1),
+            }
+        } else {
+            wall_ns.max(1)
+        };
+        Ok(gpu_duration_ns)
+    }
+
     /// Submit one prepared `Program` by index, enforcing two-frame pipelining rules,
     /// `--poison-scratch`, ABI 6 `frame_index`/`submission_sequence` binding, and Metal 4 fencing.
     ///
@@ -736,6 +892,8 @@ impl ProgramExecutor {
         program_index: usize,
         mut ctx: PipeliningContext,
     ) -> Result<u64, ForgeError> {
+        let extra_gpu_ns = std::mem::take(&mut self.pending_aux_gpu_ns);
+        let extra_wall_ns = std::mem::take(&mut self.pending_aux_wall_ns);
         self.check_not_poisoned()?;
 
         let kind = self
@@ -939,6 +1097,8 @@ impl ProgramExecutor {
             was_isolated,
             was_constrained,
             was_exclusive,
+            extra_gpu_ns,
+            extra_wall_ns,
         });
 
         let depth = self.inflight.len() as u64;
@@ -976,24 +1136,26 @@ impl ProgramExecutor {
         self.check_not_poisoned()?;
         self.completed_fence = self.completed_fence.max(entry.fence);
 
-        let wall_duration_ns = entry.submitted_at.elapsed().as_nanos() as u64;
+        let verify_wall_ns = entry.submitted_at.elapsed().as_nanos() as u64;
+        let wall_duration_ns = verify_wall_ns.saturating_add(entry.extra_wall_ns);
 
         // Resolve GPU duration from counter heap / timestamp buffer, falling back to
-        // `wall_duration_ns.max(1)` when counters return 0/Err so programs never stick in Discovery (M3).
+        // `verify_wall_ns.max(1)` when counters return 0/Err so programs never stick in Discovery (M3).
         let freq_hz = self.model().device_info.timestamp_frequency_hz;
         let ts_start_idx = (entry.frame_index as u32) * 2;
-        let gpu_duration_ns = match self.counter_heap.resolve_cpu(ts_start_idx, 2) {
+        let verify_gpu_ns = match self.counter_heap.resolve_cpu(ts_start_idx, 2) {
             Ok(ts) if ts.len() == 2 && ts[1] > ts[0] => {
                 let us = ticks_to_us(ts[1] - ts[0], freq_hz);
                 let ns = (us * 1_000.0) as u64;
                 if ns > 0 {
                     ns
                 } else {
-                    wall_duration_ns.max(1)
+                    verify_wall_ns.max(1)
                 }
             }
-            _ => wall_duration_ns.max(1),
+            _ => verify_wall_ns.max(1),
         };
+        let gpu_duration_ns = verify_gpu_ns.saturating_add(entry.extra_gpu_ns);
 
         // Gate G4: verify ContinuationPool null row 0 is still all zeros.
         if self.model().config.poison_scratch {

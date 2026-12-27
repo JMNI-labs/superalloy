@@ -390,7 +390,7 @@ impl PreparedContract {
         validate_embedding_tables(&s.embedding_tables)?;
 
         // 10. Validate graphs & collect request input/state allocation IDs for startup-tuning isolation.
-        let mut graph_names: HashSet<&str> = HashSet::new();
+        let mut graphs_by_name: HashMap<&str, &GraphContract> = HashMap::new();
         let mut request_input_or_state_allocs: HashSet<u32> = HashSet::new();
         request_input_or_state_allocs.extend(state_row_allocs.iter().copied());
         request_input_or_state_allocs.extend(kv_page_allocs.iter().copied());
@@ -417,7 +417,7 @@ impl PreparedContract {
                     "graph name must be non-empty".to_string(),
                 ));
             }
-            if !graph_names.insert(graph.name.as_str()) {
+            if graphs_by_name.insert(graph.name.as_str(), graph).is_some() {
                 return Err(IngotError::ContractValidation(format!(
                     "duplicate graph name `{}`",
                     graph.name
@@ -437,6 +437,95 @@ impl PreparedContract {
             }
             for st in &graph.state {
                 request_input_or_state_allocs.insert(st.allocation_id);
+            }
+        }
+
+        // 10b. Validate split-speculative `SpeculativeDraft` -> `Speculative` graph pairing and
+        //      `ValueSource::DraftTokens` output buffer sizing.
+        for graph in &s.graphs {
+            if ProgramKind::try_from(graph.kind) != Ok(ProgramKind::SpeculativeDraft) {
+                continue;
+            }
+            let base_name = graph
+                .name
+                .strip_suffix("__draft")
+                .filter(|b| !b.is_empty())
+                .ok_or_else(|| {
+                    IngotError::ContractValidation(format!(
+                        "SpeculativeDraft graph `{}` name must end with \"__draft\" with a non-empty base name",
+                        graph.name
+                    ))
+                })?;
+            let base_graph = graphs_by_name.get(base_name).copied().ok_or_else(|| {
+                IngotError::ContractValidation(format!(
+                    "SpeculativeDraft graph `{}` has no matching Speculative graph `{base_name}`",
+                    graph.name
+                ))
+            })?;
+            if ProgramKind::try_from(base_graph.kind) != Ok(ProgramKind::Speculative) {
+                return Err(IngotError::ContractValidation(format!(
+                    "SpeculativeDraft graph `{}` base graph `{base_name}` must have ProgramKind::Speculative",
+                    graph.name
+                )));
+            }
+            if graph.batch_capacity != base_graph.batch_capacity {
+                return Err(IngotError::ContractValidation(format!(
+                    "SpeculativeDraft graph `{}` batch_capacity ({}) != paired Speculative graph `{base_name}` batch_capacity ({})",
+                    graph.name, graph.batch_capacity, base_graph.batch_capacity
+                )));
+            }
+            let verify_tokens = u64::from(base_graph.verify_tokens.unwrap_or(1));
+            if verify_tokens < 2 {
+                return Err(IngotError::ContractValidation(format!(
+                    "SpeculativeDraft graph `{}` paired Speculative graph `{base_name}` verify_tokens ({verify_tokens}) must be >= 2",
+                    graph.name
+                )));
+            }
+            let draft_k = verify_tokens - 1;
+            let required_bytes = graph
+                .batch_capacity
+                .checked_mul(draft_k)
+                .and_then(|n| n.checked_mul(4))
+                .ok_or_else(|| {
+                    IngotError::ContractValidation(format!(
+                        "SpeculativeDraft graph `{}` DraftTokens byte size overflow",
+                        graph.name
+                    ))
+                })?;
+            let dt_binding = graph
+                .inputs
+                .iter()
+                .find(|inp| {
+                    ValueSource::try_from(inp.source).unwrap_or(ValueSource::Unspecified)
+                        == ValueSource::DraftTokens
+                })
+                .ok_or_else(|| {
+                    IngotError::ContractValidation(format!(
+                        "SpeculativeDraft graph `{}` must declare exactly one ValueSource::DraftTokens binding",
+                        graph.name
+                    ))
+                })?;
+            let alloc = alloc_by_id[&dt_binding.allocation_id];
+            if alloc.sizing.is_some() {
+                return Err(IngotError::ContractValidation(format!(
+                    "SpeculativeDraft graph `{}` DraftTokens binding cannot target runtime-sized dynamic allocation `{}`",
+                    graph.name, alloc.name
+                )));
+            }
+            let avail = alloc
+                .nbytes
+                .checked_sub(dt_binding.byte_offset)
+                .ok_or_else(|| {
+                    IngotError::ContractValidation(format!(
+                        "SpeculativeDraft graph `{}` DraftTokens byte_offset ({}) exceeds allocation `{}` size ({})",
+                        graph.name, dt_binding.byte_offset, alloc.name, alloc.nbytes
+                    ))
+                })?;
+            if avail < required_bytes {
+                return Err(IngotError::ContractValidation(format!(
+                    "SpeculativeDraft graph `{}` DraftTokens allocation `{}` available bytes ({avail}) < required batch_capacity*draft_tokens*4 ({required_bytes})",
+                    graph.name, alloc.name
+                )));
             }
         }
 
@@ -1467,7 +1556,28 @@ fn validate_graph_contract(
             )));
         }
     }
+    if kind == ProgramKind::SpeculativeDraft {
+        if g.name.strip_suffix("__draft").is_none_or(str::is_empty) {
+            return Err(IngotError::ContractValidation(format!(
+                "SpeculativeDraft graph `{}` name must end with \"__draft\"",
+                g.name
+            )));
+        }
+        if g.batch_capacity == 0 {
+            return Err(IngotError::ContractValidation(format!(
+                "SpeculativeDraft graph `{}` batch_capacity must be > 0",
+                g.name
+            )));
+        }
+        if !g.embedding_tables.is_empty() {
+            return Err(IngotError::ContractValidation(format!(
+                "SpeculativeDraft graph `{}` must not declare host embedding_tables",
+                g.name
+            )));
+        }
+    }
     let mut bound_core_params: HashSet<u32> = HashSet::new();
+    let mut draft_tokens_binding_count: usize = 0;
     for inp in &g.inputs {
         if !allocs.contains_key(&inp.allocation_id) {
             return Err(IngotError::ContractValidation(format!(
@@ -1483,6 +1593,9 @@ fn validate_graph_contract(
                 g.name
             )));
         }
+        if src == ValueSource::DraftTokens {
+            draft_tokens_binding_count += 1;
+        }
         if src == ValueSource::CoreParameter {
             if !core_param_indices.contains(&inp.core_parameter_index) {
                 return Err(IngotError::ContractValidation(format!(
@@ -1493,6 +1606,12 @@ fn validate_graph_contract(
             bound_core_params.insert(inp.core_parameter_index);
         }
         if matches!(src, ValueSource::EmbeddingRows | ValueSource::EmbeddingScales) {
+            if kind == ProgramKind::SpeculativeDraft {
+                return Err(IngotError::ContractValidation(format!(
+                    "SpeculativeDraft graph `{}` must not bind {:?}",
+                    g.name, src
+                )));
+            }
             let tid = inp.embedding_table_id as usize;
             if tid >= embedding_catalog_len {
                 return Err(IngotError::ContractValidation(format!(
@@ -1507,6 +1626,12 @@ fn validate_graph_contract(
                 )));
             }
         }
+    }
+    if kind == ProgramKind::SpeculativeDraft && draft_tokens_binding_count != 1 {
+        return Err(IngotError::ContractValidation(format!(
+            "SpeculativeDraft graph `{}` must declare exactly one ValueSource::DraftTokens binding (got {draft_tokens_binding_count})",
+            g.name
+        )));
     }
     if !core_param_indices.is_empty() && is_text_forward_program(kind) {
         let mut missing: Vec<u32> = core_param_indices
@@ -1696,5 +1821,238 @@ mod tests {
                 "default temperature={bad} must be rejected"
             );
         }
+    }
+
+    fn minimal_split_spec_contract(
+        batch_capacity: u64,
+        verify_tokens: u32,
+        draft_alloc_bytes: u64,
+        draft_byte_offset: u64,
+    ) -> PreparedContract {
+        use crate::proto::{PagePlane, StateRegion, ValueBinding};
+
+        let serving = ServingContract {
+            model_id: "split-spec-test".to_string(),
+            identity: "split-spec-test-v1".to_string(),
+            execution_abi: 6,
+            model_contract_version: 3,
+            payload_format_version: 2,
+            vocab: Some(VocabContract {
+                vocabulary: 1024,
+                input_vocabulary: 1024,
+                eos_token_ids: vec![2],
+                rejected_tokens: vec![],
+            }),
+            sampling_defaults: Some(sample_defaults(0.7)),
+            vision: Some(VisionCapacity::text_only()),
+            frontend: None,
+            cache_geometry: Some(CacheGeometry {
+                page_tokens: 64,
+                planes: vec![PagePlane {
+                    name: "kv".to_string(),
+                    unit_bytes: 1024,
+                }],
+                row_plane_name: "state".to_string(),
+                row_bytes: 256,
+            }),
+            continuation: Some(ContinuationLayout {
+                row_bytes: 256,
+                regions: vec![StateRegion {
+                    name: "r0".to_string(),
+                    offset_bytes: 0,
+                    size_bytes: 256,
+                }],
+                state_rows_per_request: 1,
+            }),
+            max_active: 4,
+            max_sequence_tokens: 4096,
+            prefill_chunk_size: 256,
+            page_tokens: 64,
+            completion_token_capacity: 8,
+            reserve_bytes: None,
+            embedding_tables: vec![EmbeddingTableDesc {
+                id: 0,
+                name: "emb0".to_string(),
+                rows: 1024,
+                embedding_width: 64,
+                scale_block: 32,
+                row_bytes: 128,
+                scale_row_bytes: 16,
+                ngram_max_order: 1,
+                hash_multipliers: vec![],
+                head_vocab_sizes: vec![],
+                head_offsets: vec![],
+                canonical_map_asset: String::new(),
+                shard_filename: "emb0.ple".to_string(),
+                shard_sha256: vec![],
+            }],
+            graphs: vec![
+                GraphContract {
+                    name: "decode_b1".to_string(),
+                    kind: ProgramKind::Decode as i32,
+                    batch_capacity: 1,
+                    token_capacity: 1,
+                    prefill_capacity: 0,
+                    draft_tokens: None,
+                    verify_tokens: None,
+                    packed_token_capacity: 1,
+                    state_rows_per_request: 1,
+                    inputs: vec![],
+                    state: vec![],
+                    draft_cursor: None,
+                    embedding_tables: vec![],
+                    tuned_bindings: vec![],
+                    arg_bindings: vec![],
+                },
+                GraphContract {
+                    name: "spec_b1_d3".to_string(),
+                    kind: ProgramKind::Speculative as i32,
+                    batch_capacity,
+                    token_capacity: u64::from(verify_tokens),
+                    prefill_capacity: 0,
+                    draft_tokens: Some(verify_tokens.saturating_sub(1)),
+                    verify_tokens: Some(verify_tokens),
+                    packed_token_capacity: batch_capacity * u64::from(verify_tokens),
+                    state_rows_per_request: 1,
+                    inputs: vec![ValueBinding {
+                        allocation_id: 2,
+                        byte_offset: 0,
+                        source: ValueSource::EmbeddingRows as i32,
+                        indexing: InputIndexing::PackedToken as i32,
+                        value_offset: 0,
+                        padding: 0,
+                        core_parameter_index: 0,
+                        embedding_table_id: 0,
+                    }],
+                    state: vec![],
+                    draft_cursor: None,
+                    embedding_tables: vec![0],
+                    tuned_bindings: vec![],
+                    arg_bindings: vec![],
+                },
+                GraphContract {
+                    name: "spec_b1_d3__draft".to_string(),
+                    kind: ProgramKind::SpeculativeDraft as i32,
+                    batch_capacity,
+                    token_capacity: u64::from(verify_tokens.saturating_sub(1)),
+                    prefill_capacity: 0,
+                    draft_tokens: Some(verify_tokens.saturating_sub(1)),
+                    verify_tokens: None,
+                    packed_token_capacity: batch_capacity * u64::from(verify_tokens.saturating_sub(1)),
+                    state_rows_per_request: 1,
+                    inputs: vec![ValueBinding {
+                        allocation_id: 1,
+                        byte_offset: draft_byte_offset,
+                        source: ValueSource::DraftTokens as i32,
+                        indexing: InputIndexing::SubmissionRow as i32,
+                        value_offset: 0,
+                        padding: 0,
+                        core_parameter_index: 0,
+                        embedding_table_id: 0,
+                    }],
+                    state: vec![],
+                    draft_cursor: None,
+                    embedding_tables: vec![],
+                    tuned_bindings: vec![],
+                    arg_bindings: vec![],
+                },
+            ],
+            startup_tuning: vec![],
+            tensors: vec![],
+            core_parameters: vec![],
+            speculative: None,
+        };
+        let allocations = vec![
+            Allocation {
+                id: 1,
+                name: "abi.draft_tokens".to_string(),
+                storage_class: StorageClass::RetainedStorage as i32,
+                nbytes: draft_alloc_bytes,
+                alignment: 256,
+                sizing: None,
+                relocations: vec![],
+            },
+            Allocation {
+                id: 2,
+                name: "abi.emb_rows".to_string(),
+                storage_class: StorageClass::RetainedStorage as i32,
+                nbytes: 4096,
+                alignment: 256,
+                sizing: None,
+                relocations: vec![],
+            },
+        ];
+        PreparedContract::new(serving, allocations, vec![])
+    }
+
+    #[test]
+    fn speculative_draft_pair_and_draft_tokens_validation() {
+        use crate::proto::ValueBinding;
+
+        // 1. Valid b=1, verify_tokens=4 (draft_k=3 => 12 B) passes, including EmbeddingRows on Speculative.
+        let valid_b1 = minimal_split_spec_contract(1, 4, 256, 0);
+        valid_b1.validate().expect("valid b=1 split-spec contract");
+
+        // 2. Valid b=4, verify_tokens=4 (draft_k=3 => 48 B) with exact tail offset passes.
+        let valid_b4 = minimal_split_spec_contract(4, 4, 64, 16);
+        valid_b4.validate().expect("valid b=4 split-spec contract with offset");
+
+        // 3. Name not ending with "__draft" rejected.
+        let mut bad_suffix = minimal_split_spec_contract(1, 4, 256, 0);
+        bad_suffix.serving.graphs[2].name = "spec_b1_d3_draft".to_string();
+        assert!(bad_suffix.validate().is_err());
+
+        // 4. Missing base Speculative graph rejected.
+        let mut missing_base = minimal_split_spec_contract(1, 4, 256, 0);
+        missing_base.serving.graphs[2].name = "nonexistent__draft".to_string();
+        assert!(missing_base.validate().is_err());
+
+        // 5. Base graph with non-Speculative kind (Decode) rejected.
+        let mut decode_base = minimal_split_spec_contract(1, 4, 256, 0);
+        decode_base.serving.graphs[2].name = "decode_b1__draft".to_string();
+        assert!(decode_base.validate().is_err());
+
+        // 6. Mismatched batch_capacity rejected.
+        let mut bad_batch = minimal_split_spec_contract(1, 4, 256, 0);
+        bad_batch.serving.graphs[2].batch_capacity = 2;
+        assert!(bad_batch.validate().is_err());
+
+        // 7. EmbeddingRows or EmbeddingScales on SpeculativeDraft rejected.
+        for src in [ValueSource::EmbeddingRows, ValueSource::EmbeddingScales] {
+            let mut emb_on_draft = minimal_split_spec_contract(1, 4, 256, 0);
+            emb_on_draft.serving.graphs[2].inputs.push(ValueBinding {
+                allocation_id: 2,
+                byte_offset: 0,
+                source: src as i32,
+                indexing: InputIndexing::PackedToken as i32,
+                value_offset: 0,
+                padding: 0,
+                core_parameter_index: 0,
+                embedding_table_id: 0,
+            });
+            assert!(
+                emb_on_draft.validate().is_err(),
+                "{src:?} must be rejected on SpeculativeDraft"
+            );
+        }
+
+        // 8. Missing DraftTokens binding rejected.
+        let mut missing_dt = minimal_split_spec_contract(1, 4, 256, 0);
+        missing_dt.serving.graphs[2].inputs.clear();
+        assert!(missing_dt.validate().is_err());
+
+        // 9. Duplicate DraftTokens binding rejected.
+        let mut dup_dt = minimal_split_spec_contract(1, 4, 256, 0);
+        let extra = dup_dt.serving.graphs[2].inputs[0];
+        dup_dt.serving.graphs[2].inputs.push(extra);
+        assert!(dup_dt.validate().is_err());
+
+        // 10. Undersized DraftTokens allocation (b=4, K=3 => needs 48 B, only 44 B available) rejected.
+        let undersized = minimal_split_spec_contract(4, 4, 44, 0);
+        assert!(undersized.validate().is_err());
+
+        // 11. Offset leaving fewer than required bytes (64 - 20 = 44 < 48) rejected.
+        let undersized_off = minimal_split_spec_contract(4, 4, 64, 20);
+        assert!(undersized_off.validate().is_err());
     }
 }

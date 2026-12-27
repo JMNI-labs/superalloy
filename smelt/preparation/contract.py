@@ -113,6 +113,7 @@ _PROGRAM_KIND_TO_PROTO: dict[ProgramKind, int] = {
     ProgramKind.RESUME: 10,
     ProgramKind.VISION: 11,
     ProgramKind.STARTUP_TUNING: 12,
+    ProgramKind.SPECULATIVE_DRAFT: 13,
 }
 
 _TENSOR_DTYPE_TO_PROTO: dict[str, int] = {
@@ -644,6 +645,58 @@ class ServingContractSpec:
                         f"is missing ValueSourceKind.CORE_PARAMETER bindings for declared "
                         f"core_parameter_index values {missing_indices} "
                         f"(bound: {sorted(bound_param_indices)}, declared: {sorted(seen_param_indices)})"
+                    )
+        prog_by_name = {p.name: p for p in self.catalog.programs}
+        for prog in self.catalog.programs:
+            if prog.signature.kind is not ProgramKind.SPECULATIVE_DRAFT:
+                continue
+            if not prog.name.endswith("__draft") or len(prog.name) <= len("__draft"):
+                raise ValueError(
+                    f"SPECULATIVE_DRAFT program {prog.name!r} name must end with '__draft'"
+                )
+            base_name = prog.name[: -len("__draft")]
+            base_prog = prog_by_name.get(base_name)
+            if base_prog is None or base_prog.signature.kind is not ProgramKind.SPECULATIVE:
+                raise ValueError(
+                    f"SPECULATIVE_DRAFT program {prog.name!r} has no matching SPECULATIVE "
+                    f"program {base_name!r}"
+                )
+            if prog.signature.batch_capacity != base_prog.signature.batch_capacity:
+                raise ValueError(
+                    f"SPECULATIVE_DRAFT program {prog.name!r} batch_capacity "
+                    f"({prog.signature.batch_capacity}) != paired SPECULATIVE {base_name!r} "
+                    f"batch_capacity ({base_prog.signature.batch_capacity})"
+                )
+            if prog.embedding_tables or any(
+                inp.source in (ValueSourceKind.EMBEDDING_ROWS, ValueSourceKind.EMBEDDING_SCALES)
+                for inp in prog.inputs
+            ):
+                raise ValueError(
+                    f"SPECULATIVE_DRAFT program {prog.name!r} must not bind EMBEDDING_ROWS/EMBEDDING_SCALES"
+                )
+            dt_bindings = [
+                inp for inp in prog.inputs if inp.source is ValueSourceKind.DRAFT_TOKENS
+            ]
+            if len(dt_bindings) != 1:
+                raise ValueError(
+                    f"SPECULATIVE_DRAFT program {prog.name!r} must bind exactly one "
+                    f"ValueSourceKind.DRAFT_TOKENS (got {len(dt_bindings)})"
+                )
+            verify_tokens = base_prog.signature.verify_tokens or 1
+            if verify_tokens < 2:
+                raise ValueError(
+                    f"SPECULATIVE_DRAFT program {prog.name!r} paired SPECULATIVE {base_name!r} "
+                    f"requires verify_tokens >= 2 (got {verify_tokens})"
+                )
+            if storage is not None:
+                dt = dt_bindings[0]
+                rec = storage.get(dt.allocation_id)
+                required_bytes = prog.signature.batch_capacity * (verify_tokens - 1) * 4
+                avail_bytes = rec.nbytes - dt.byte_offset
+                if rec.sizing is not None or avail_bytes < required_bytes:
+                    raise ValueError(
+                        f"SPECULATIVE_DRAFT program {prog.name!r} DRAFT_TOKENS allocation "
+                        f"{rec.name!r} available bytes ({avail_bytes}) < required ({required_bytes})"
                     )
         if self.speculative is not None:
             self.speculative.validate(

@@ -186,6 +186,8 @@ pub struct NativeModel {
     /// Rebased serving programs indexed by `GraphContract.name`.
     programs: Vec<PreparedProgram>,
     program_index_by_name: HashMap<String, usize>,
+    /// Precomputed `Speculative` -> paired `SpeculativeDraft` (`<name>__draft`) program index map.
+    speculative_draft_pair: Vec<Option<usize>>,
     /// Fallback executor-owned completion buffer if the core did not declare one in allocations.
     fallback_completion_buf: Option<Buffer>,
     /// Optional `F_NOCACHE` / RAM auxiliary embedding table store (PLE / n-gram lookup tables).
@@ -544,6 +546,7 @@ impl NativeModel {
                 quench_program,
             });
         }
+        let speculative_draft_pair = pair_speculative_draft_programs(&programs, &program_index_by_name);
 
         let mut draft_kv_ring_state_rows: u32 = sizing.total_state_rows;
         for alloc in &dynamic_specs {
@@ -619,6 +622,7 @@ impl NativeModel {
             residency_set,
             programs,
             program_index_by_name,
+            speculative_draft_pair,
             fallback_completion_buf,
             embedding_store,
             post_load_residency_bytes,
@@ -682,6 +686,62 @@ impl NativeModel {
 
     pub fn program_index(&self, name: &str) -> Option<usize> {
         self.program_index_by_name.get(name).copied()
+    }
+
+    /// Return the paired `ProgramKind::SpeculativeDraft` (`<name>__draft`) program index
+    /// for a `ProgramKind::Speculative` verify program, if one is declared in this core.
+    #[inline]
+    pub fn speculative_draft_program(&self, verify_program_index: usize) -> Option<usize> {
+        self.speculative_draft_pair
+            .get(verify_program_index)
+            .copied()
+            .flatten()
+    }
+
+    /// Copy `dst.len()` bytes from a live UMA allocation at `byte_offset` into `dst` (zero heap alloc).
+    pub fn read_allocation_into(
+        &self,
+        allocation_id: u32,
+        byte_offset: u64,
+        dst: &mut [u8],
+    ) -> Result<(), ForgeError> {
+        let alloc = self.allocations.get(&allocation_id).ok_or_else(|| {
+            ForgeError::Contract(format!("allocation {allocation_id} missing"))
+        })?;
+        let start = usize::try_from(byte_offset).map_err(|_| {
+            ForgeError::Capacity(format!(
+                "allocation `{}` (id={allocation_id}) byte_offset {byte_offset} overflow",
+                alloc.name
+            ))
+        })?;
+        let end = start.checked_add(dst.len()).ok_or_else(|| {
+            ForgeError::Capacity(format!(
+                "allocation `{}` (id={allocation_id}) read range overflow",
+                alloc.name
+            ))
+        })?;
+        let bytes = alloc.buffer.as_bytes();
+        if end > bytes.len() {
+            return Err(ForgeError::Capacity(format!(
+                "allocation `{}` (id={allocation_id}) read [{start}..{end}) exceeds len {}",
+                alloc.name,
+                bytes.len()
+            )));
+        }
+        dst.copy_from_slice(&bytes[start..end]);
+        Ok(())
+    }
+
+    /// Read `len` bytes from a live UMA allocation at `byte_offset`.
+    pub fn read_allocation_bytes(
+        &self,
+        allocation_id: u32,
+        byte_offset: u64,
+        len: usize,
+    ) -> Result<Vec<u8>, ForgeError> {
+        let mut out = vec![0u8; len];
+        self.read_allocation_into(allocation_id, byte_offset, &mut out)?;
+        Ok(out)
     }
 
     pub fn pipeline_ptrs(&self) -> &[*mut superalloy_quench::ffi::QuenchPipeline] {
@@ -1987,6 +2047,51 @@ fn validate_graph_arg_bindings(
         }
     }
     Ok(())
+}
+
+fn pair_speculative_draft_programs(
+    programs: &[PreparedProgram],
+    index_by_name: &HashMap<String, usize>,
+) -> Vec<Option<usize>> {
+    programs
+        .iter()
+        .map(|prog| {
+            if prog.kind != ProgramKind::Speculative {
+                return None;
+            }
+            let draft_name = format!("{}__draft", prog.contract.name);
+            index_by_name
+                .get(&draft_name)
+                .copied()
+                .filter(|&d_idx| programs[d_idx].kind == ProgramKind::SpeculativeDraft)
+        })
+        .collect()
+}
+
+/// Pure contract-level helper matching each `ProgramKind::Speculative` graph `N` to its
+/// paired `ProgramKind::SpeculativeDraft` graph `N__draft` (if present).
+#[cfg(test)]
+pub(crate) fn pair_speculative_draft_contracts(graphs: &[GraphContract]) -> Vec<Option<usize>> {
+    let index_by_name: HashMap<&str, usize> = graphs
+        .iter()
+        .enumerate()
+        .map(|(i, g)| (g.name.as_str(), i))
+        .collect();
+    graphs
+        .iter()
+        .map(|g| {
+            if ProgramKind::try_from(g.kind) != Ok(ProgramKind::Speculative) {
+                return None;
+            }
+            let draft_name = format!("{}__draft", g.name);
+            index_by_name
+                .get(draft_name.as_str())
+                .copied()
+                .filter(|&d_idx| {
+                    ProgramKind::try_from(graphs[d_idx].kind) == Ok(ProgramKind::SpeculativeDraft)
+                })
+        })
+        .collect()
 }
 
 fn resolve_transport_layout(

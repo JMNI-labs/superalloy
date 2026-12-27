@@ -1051,8 +1051,110 @@ fn run_worker_loop(
                 }
                 // Upload per-lane input bindings & optional grammar allowlist mask before dispatch
                 // using zero-copy borrowed lane views and a single reusable staging scratch buffer.
-                if let Err(e) = upload_plan_inputs(
+                // For split-speculative pairs (`<name>__draft` + `<name>`), run Phase 1 GPU draft,
+                // read `[batch_capacity, draft_k]` i32 drafted token IDs from UMA, gather Phase 1.5
+                // host SSD embeddings for all `K + 1` tokens in parallel, and attach combined timing
+                // to the Phase 2 verification submission.
+                if let Some(draft_prog_idx) =
+                    executor.model().speculative_draft_program(plan.program_index)
+                {
+                    let t0 = Instant::now();
+                    if let Err(e) = upload_plan_inputs(
+                        &mut executor,
+                        draft_prog_idx,
+                        &plan,
+                        &scheduler,
+                        &streams,
+                        &tokenizer,
+                        &default_grammar_mask,
+                        &mut grammar_mask_is_default,
+                        &mut page_table_written_pages,
+                        &mut staging_scratch,
+                        None,
+                    ) {
+                        executor.inject_fault(format!("draft input upload failed: {e}"));
+                        break;
+                    }
+                    let draft_gpu_ns =
+                        match executor.execute_auxiliary_program(draft_prog_idx, gpu_timeout_ms) {
+                            Ok(ns) => ns,
+                            Err(e) => {
+                                executor.inject_fault(format!("draft execution failed: {e}"));
+                                break;
+                            }
+                        };
+
+                    let (draft_alloc_id, draft_byte_offset, draft_batch_cap, draft_k) = {
+                        let verify_contract =
+                            &executor.model().programs()[plan.program_index].contract;
+                        let draft_contract = &executor.model().programs()[draft_prog_idx].contract;
+                        let verify_tokens = verify_contract.verify_tokens.unwrap_or(1) as usize;
+                        let dk = verify_tokens.saturating_sub(1);
+                        let bcap = (draft_contract.batch_capacity as usize).max(1);
+                        let Some(dt_binding) = draft_contract.inputs.iter().find(|b| {
+                            ValueSource::try_from(b.source).unwrap_or(ValueSource::Unspecified)
+                                == ValueSource::DraftTokens
+                        }) else {
+                            executor.inject_fault(format!(
+                                "SpeculativeDraft program `{}` missing DraftTokens binding",
+                                draft_contract.name
+                            ));
+                            break;
+                        };
+                        (dt_binding.allocation_id, dt_binding.byte_offset, bcap, dk)
+                    };
+
+                    let total_draft_elems = draft_batch_cap.saturating_mul(draft_k);
+                    let mut stack_draft_ids = [0i32; 128];
+                    let mut heap_draft_ids: Vec<i32>;
+                    let draft_ids: &mut [i32] = if total_draft_elems <= stack_draft_ids.len() {
+                        &mut stack_draft_ids[..total_draft_elems]
+                    } else {
+                        heap_draft_ids = vec![0i32; total_draft_elems];
+                        &mut heap_draft_ids[..total_draft_elems]
+                    };
+                    if total_draft_elems > 0 {
+                        let raw_bytes_len = total_draft_elems * 4;
+                        if staging_scratch.len() < raw_bytes_len {
+                            staging_scratch.resize(raw_bytes_len, 0);
+                        }
+                        if let Err(e) = executor.model().read_allocation_into(
+                            draft_alloc_id,
+                            draft_byte_offset,
+                            &mut staging_scratch[..raw_bytes_len],
+                        ) {
+                            executor.inject_fault(format!("DraftTokens readback failed: {e}"));
+                            break;
+                        }
+                        for (dst, chunk) in draft_ids
+                            .iter_mut()
+                            .zip(staging_scratch[..raw_bytes_len].chunks_exact(4))
+                        {
+                            *dst = i32::from_le_bytes(chunk.try_into().unwrap());
+                        }
+                    }
+
+                    if let Err(e) = upload_plan_inputs(
+                        &mut executor,
+                        plan.program_index,
+                        &plan,
+                        &scheduler,
+                        &streams,
+                        &tokenizer,
+                        &default_grammar_mask,
+                        &mut grammar_mask_is_default,
+                        &mut page_table_written_pages,
+                        &mut staging_scratch,
+                        Some((draft_ids, draft_k)),
+                    ) {
+                        executor.inject_fault(format!("verify input upload failed: {e}"));
+                        break;
+                    }
+                    let extra_wall_ns = t0.elapsed().as_nanos() as u64;
+                    executor.add_pending_auxiliary_timing(draft_gpu_ns, extra_wall_ns);
+                } else if let Err(e) = upload_plan_inputs(
                     &mut executor,
+                    plan.program_index,
                     &plan,
                     &scheduler,
                     &streams,
@@ -1061,6 +1163,7 @@ fn run_worker_loop(
                     &mut grammar_mask_is_default,
                     &mut page_table_written_pages,
                     &mut staging_scratch,
+                    None,
                 ) {
                     executor.inject_fault(format!("input upload failed: {e}"));
                     break;
@@ -1368,11 +1471,17 @@ fn run_worker_loop(
 }
 
 /// Returns true when a `Decode` or `Speculative` program consumes host-staged inputs whose
-/// values depend on the previous GPU frame's unknown output (cannot safely run `inflight == 2`).
+/// values depend on the previous GPU frame's unknown output (cannot safely run `inflight == 2`),
+/// or when a `Speculative` program is paired with a `SpeculativeDraft` auxiliary program.
 #[inline]
 fn plan_binds_host_decode_tokens(plan: &ScheduledPlan, model: &NativeModel) -> bool {
     if !matches!(plan.kind, ProgramKind::Decode | ProgramKind::Speculative) {
         return false;
+    }
+    if plan.kind == ProgramKind::Speculative
+        && model.speculative_draft_program(plan.program_index).is_some()
+    {
+        return true;
     }
     model
         .programs()
@@ -2047,6 +2156,7 @@ fn execute_single_embedding_task(
     lane_views: &[Option<ActiveRequestStageRef<'_>>],
     lane_cap: usize,
     prefill_idx: Option<usize>,
+    spec_draft_tokens: Option<(&[i32], usize, usize)>,
     row_count: usize,
     dst: &mut [u8],
 ) -> Result<(), ForgeError> {
@@ -2096,6 +2206,67 @@ fn execute_single_embedding_task(
             };
             debug_assert_eq!(written, row_count);
         }
+    } else if let Some((draft_ids, draft_k, spec_lanes)) = spec_draft_tokens {
+        let width = draft_k + 1;
+        let mut stack_toks = [0u32; 32];
+        let mut heap_toks: Vec<u32>;
+        let step_toks: &mut [u32] = if width <= stack_toks.len() {
+            &mut stack_toks[..width]
+        } else {
+            heap_toks = vec![0u32; width];
+            &mut heap_toks[..width]
+        };
+        let mut cursor = 0usize;
+        let mut heap_tbuf = Vec::new();
+        for i in 0..spec_lanes {
+            if let Some(view) = lane_views.get(i).and_then(|v| v.as_ref()) {
+                step_toks[0] = view.last_token.unwrap_or(task.pad_token_id);
+                let row_drafts = &draft_ids[i * draft_k..(i + 1) * draft_k];
+                for k in 0..draft_k {
+                    let raw = row_drafts[k];
+                    step_toks[1 + k] = if raw < 0 {
+                        task.pad_token_id
+                    } else {
+                        raw as u32
+                    };
+                }
+                let written = if view.max_ngram_order <= 9 {
+                    let mut tbuf = [0u32; 8];
+                    let tlen = view.fill_trailing_tokens_slice(&mut tbuf);
+                    store.compute_row_ids_into_slice(
+                        task.table_id,
+                        step_toks,
+                        &tbuf[..tlen],
+                        task.pad_token_id,
+                        &[],
+                        &mut ids_buf[cursor..],
+                    )?
+                } else {
+                    view.fill_trailing_tokens(&mut heap_tbuf);
+                    store.compute_row_ids_into_slice(
+                        task.table_id,
+                        step_toks,
+                        &heap_tbuf,
+                        task.pad_token_id,
+                        &[],
+                        &mut ids_buf[cursor..],
+                    )?
+                };
+                cursor += written;
+            } else {
+                step_toks.fill(task.pad_token_id);
+                let written = store.compute_row_ids_into_slice(
+                    task.table_id,
+                    step_toks,
+                    &[],
+                    task.pad_token_id,
+                    &[],
+                    &mut ids_buf[cursor..],
+                )?;
+                cursor += written;
+            }
+        }
+        debug_assert_eq!(cursor, row_count);
     } else {
         let mut cursor = 0usize;
         let mut heap_tbuf = Vec::new();
@@ -2145,12 +2316,18 @@ fn execute_single_embedding_task(
 /// - `>= 2` tasks: computes `row_ids` and issues `F_NOCACHE` gathers concurrently across all
 ///   bound tables via `std::thread::scope` (spawning `N - 1` helper threads while the calling
 ///   thread executes task 0).
+/// - When `spec_draft_tokens` is `Some((flat_draft_ids, draft_k))` on a non-prefill step,
+///   builds `[last_token, d_0, ..., d_{draft_k - 1}]` per lane (padding inactive lanes up to
+///   `batch_capacity` with `pad_token_id`) so every verify slot `lane * (K + 1) + k` gets
+///   exact rolling n-gram embedding rows in parallel.
+#[allow(clippy::too_many_arguments)]
 fn gather_embedding_tasks_into_scratch(
     store: &EmbeddingTableStore,
     tasks: &[EmbeddingGatherTask],
     plan: &ScheduledPlan,
     lane_views: &[Option<ActiveRequestStageRef<'_>>],
     lane_cap: usize,
+    spec_draft_tokens: Option<(&[i32], usize)>,
     scratch_bytes: &mut Vec<u8>,
 ) -> Result<Vec<EmbeddingTaskSpan>, ForgeError> {
     let prefill_idx = if matches!(
@@ -2169,6 +2346,30 @@ fn gather_embedding_tasks_into_scratch(
         None
     };
 
+    let resolved_spec_draft: Option<(&[i32], usize, usize)> = if prefill_idx.is_none() {
+        match spec_draft_tokens {
+            Some((draft_ids, draft_k)) if draft_k > 0 => {
+                let spec_lanes = (plan.cost_key.batch_capacity as usize)
+                    .max(plan.lanes.len())
+                    .max(1)
+                    .min(lane_cap);
+                let needed_drafts = spec_lanes
+                    .checked_mul(draft_k)
+                    .ok_or_else(|| ForgeError::Capacity("spec draft token count overflow".to_string()))?;
+                if draft_ids.len() < needed_drafts {
+                    return Err(ForgeError::Capacity(format!(
+                        "spec_draft_tokens slice length ({}) < required spec_lanes ({spec_lanes}) * draft_k ({draft_k}) = {needed_drafts}",
+                        draft_ids.len()
+                    )));
+                }
+                Some((draft_ids, draft_k, spec_lanes))
+            }
+            _ => None,
+        }
+    } else {
+        None
+    };
+
     let step_token_count: usize = if let Some(idx) = prefill_idx {
         if let (Some(lane), Some(view)) = (
             plan.lanes.get(idx),
@@ -2178,6 +2379,10 @@ fn gather_embedding_tasks_into_scratch(
         } else {
             0
         }
+    } else if let Some((_, draft_k, spec_lanes)) = resolved_spec_draft {
+        spec_lanes
+            .checked_mul(draft_k + 1)
+            .ok_or_else(|| ForgeError::Capacity("speculative embedding token count overflow".to_string()))?
     } else {
         (0..plan.lanes.len().min(lane_cap))
             .filter(|&i| lane_views.get(i).and_then(|v| v.as_ref()).is_some())
@@ -2234,6 +2439,7 @@ fn gather_embedding_tasks_into_scratch(
             lane_views,
             lane_cap,
             prefill_idx,
+            resolved_spec_draft,
             spans[0].row_count,
             out_buf,
         )?;
@@ -2257,6 +2463,7 @@ fn gather_embedding_tasks_into_scratch(
                     lane_views,
                     lane_cap,
                     prefill_idx,
+                    resolved_spec_draft,
                     row_count,
                     part_dst,
                 )
@@ -2270,6 +2477,7 @@ fn gather_embedding_tasks_into_scratch(
             lane_views,
             lane_cap,
             prefill_idx,
+            resolved_spec_draft,
             spans[0].row_count,
             first_dst,
         ) {
@@ -2303,12 +2511,16 @@ fn gather_embedding_tasks_into_scratch(
 
 /// Stage per-lane host input bindings (`RequestSlot`, `RequestGeneration`, `QueryLength`,
 /// `PromptToken`, `PendingToken`, `PromptPosition`, `PageTable`, `ConsumedTokens`, `PrefillRow`,
-/// `SamplingSeed`, `SamplingParameters`, `GrammarMask`, `CoreParameter`) into the upcoming
-/// frame's disjoint staging buffer with zero per-step prompt/page-chain cloning and zero
-/// redundant full-table copies.
+/// `SamplingSeed`, `SamplingParameters`, `GrammarMask`, `CoreParameter`, `EmbeddingRows`,
+/// `EmbeddingScales`) for `program_index` into the upcoming frame's disjoint staging buffer with
+/// zero per-step prompt/page-chain cloning and zero redundant full-table copies.
+///
+/// Output-only `ValueSource::DraftTokens` bindings on `ProgramKind::SpeculativeDraft` graphs
+/// are skipped cleanly (the GPU writes drafted token IDs into that buffer for host readback).
 #[allow(clippy::too_many_arguments)]
 fn upload_plan_inputs(
     executor: &mut ProgramExecutor,
+    program_index: usize,
     plan: &ScheduledPlan,
     scheduler: &UsefulWorkScheduler,
     streams: &HashMap<u64, ActiveStreamState>,
@@ -2317,8 +2529,9 @@ fn upload_plan_inputs(
     grammar_mask_is_default: &mut Vec<(u32, u64, bool)>,
     page_table_written_pages: &mut HashMap<(u32, u64), Vec<usize>>,
     scratch_bytes: &mut Vec<u8>,
+    spec_draft_tokens: Option<(&[i32], usize)>,
 ) -> Result<(), ForgeError> {
-    let num_inputs = executor.model().programs()[plan.program_index]
+    let num_inputs = executor.model().programs()[program_index]
         .contract
         .inputs
         .len();
@@ -2331,10 +2544,13 @@ fn upload_plan_inputs(
     let mut embedding_tasks: Vec<EmbeddingGatherTask> = Vec::new();
 
     for idx in 0..num_inputs {
-        let binding = executor.model().programs()[plan.program_index]
+        let binding = executor.model().programs()[program_index]
             .contract
             .inputs[idx];
         let src = ValueSource::try_from(binding.source).unwrap_or(ValueSource::Unspecified);
+        if src == ValueSource::DraftTokens {
+            continue;
+        }
         let indexing = InputIndexing::try_from(binding.indexing).unwrap_or(InputIndexing::Unspecified);
         let avail_bytes = executor
             .model()
@@ -2504,6 +2720,7 @@ fn upload_plan_inputs(
                 plan,
                 &lane_views,
                 lane_cap,
+                spec_draft_tokens,
                 scratch_bytes,
             )?
         };
@@ -4574,6 +4791,7 @@ mod tests {
             &decode_plan,
             &decode_views,
             4,
+            None,
             &mut scratch,
         )
         .unwrap();
@@ -4596,6 +4814,7 @@ mod tests {
             &decode_plan,
             &decode_views,
             4,
+            None,
             &mut scratch,
         )
         .unwrap();
@@ -4648,6 +4867,7 @@ mod tests {
             &prefill_plan,
             &prefill_views,
             4,
+            None,
             &mut scratch,
         )
         .unwrap();
@@ -4672,9 +4892,211 @@ mod tests {
                 &decode_plan,
                 &decode_views,
                 4,
+                None,
                 &mut scratch,
             ),
             Err(ForgeError::Capacity(_))
+        ));
+
+        // 5. Split-speculative 4-table parallel gather for [last_token, d0, d1, d2] with rolling n-grams!
+        let spec_plan_b1 = ScheduledPlan::test_stub(
+            ProgramKind::Speculative,
+            -1,
+            vec![PlannedLane {
+                slot: 0,
+                request_id: 1,
+                generation: 1,
+                phase: PlannedPhase::Decode { width: 4 },
+                expected_tokens: 4,
+            }],
+        );
+        let draft_ids_b1: [i32; 3] = [120, 130, 140];
+        let spec_spans = gather_embedding_tasks_into_scratch(
+            &par_store,
+            &tasks_4,
+            &spec_plan_b1,
+            &decode_views,
+            4,
+            Some((&draft_ids_b1, 3)),
+            &mut scratch,
+        )
+        .unwrap();
+        assert_eq!(spec_spans.len(), 4);
+        for t in 0..4usize {
+            assert_eq!(spec_spans[t].row_count, 4 * heads);
+            let expected_ids = seq_store
+                .compute_row_ids(t as u32, &[110, 120, 130, 140], &trailing_ref, 0, &[])
+                .unwrap();
+            let expected_bytes = seq_store.gather_rows(t as u32, &expected_ids).unwrap();
+            let got = &scratch[spec_spans[t].offset..spec_spans[t].offset + spec_spans[t].len];
+            assert_eq!(
+                got, expected_bytes,
+                "split-speculative parallel rolling n-gram mismatch on table {t}"
+            );
+        }
+
+        // 6. Negative draft IDs clamp to task.pad_token_id (e.g. pad=5).
+        let mut padded_tasks = tasks_4.clone();
+        for task in &mut padded_tasks {
+            task.pad_token_id = 5;
+        }
+        let draft_ids_neg: [i32; 3] = [120, -1, 140];
+        let neg_spans = gather_embedding_tasks_into_scratch(
+            &par_store,
+            &padded_tasks,
+            &spec_plan_b1,
+            &decode_views,
+            4,
+            Some((&draft_ids_neg, 3)),
+            &mut scratch,
+        )
+        .unwrap();
+        for t in 0..4usize {
+            let expected_ids = seq_store
+                .compute_row_ids(t as u32, &[110, 120, 5, 140], &trailing_ref, 5, &[])
+                .unwrap();
+            let expected_bytes = seq_store.gather_rows(t as u32, &expected_ids).unwrap();
+            let got = &scratch[neg_spans[t].offset..neg_spans[t].offset + neg_spans[t].len];
+            assert_eq!(got, expected_bytes, "negative draft ID clamp mismatch on table {t}");
+        }
+
+        // 7. Batched (batch_capacity=2, 1 active lane + 1 inactive lane): lane 0 occupies [0..4],
+        //    inactive lane 1 occupies [4..8] padded deterministically with pad_token_id!
+        let mut spec_plan_b2 = spec_plan_b1.clone();
+        spec_plan_b2.cost_key.batch_capacity = 2;
+        let decode_views_b2 = [Some(decode_view), None];
+        let draft_ids_b2: [i32; 6] = [120, 130, 140, -1, -1, -1];
+        let b2_spans = gather_embedding_tasks_into_scratch(
+            &par_store,
+            &padded_tasks,
+            &spec_plan_b2,
+            &decode_views_b2,
+            4,
+            Some((&draft_ids_b2, 3)),
+            &mut scratch,
+        )
+        .unwrap();
+        for t in 0..4usize {
+            assert_eq!(b2_spans[t].row_count, 8 * heads);
+            let mut expected_ids = seq_store
+                .compute_row_ids(t as u32, &[110, 120, 130, 140], &trailing_ref, 5, &[])
+                .unwrap();
+            let pad_lane_ids = seq_store
+                .compute_row_ids(t as u32, &[5, 5, 5, 5], &[], 5, &[])
+                .unwrap();
+            expected_ids.extend_from_slice(&pad_lane_ids);
+            let expected_bytes = seq_store.gather_rows(t as u32, &expected_ids).unwrap();
+            let got = &scratch[b2_spans[t].offset..b2_spans[t].offset + b2_spans[t].len];
+            assert_eq!(got, expected_bytes, "batched split-spec inactive-lane pad mismatch on table {t}");
+        }
+
+        // 8. Undersized draft_ids slice fails closed with Capacity error.
+        assert!(matches!(
+            gather_embedding_tasks_into_scratch(
+                &par_store,
+                &padded_tasks,
+                &spec_plan_b2,
+                &decode_views_b2,
+                4,
+                Some((&draft_ids_b1, 3)),
+                &mut scratch,
+            ),
+            Err(ForgeError::Capacity(_))
+        ));
+    }
+
+    #[test]
+    fn speculative_draft_pairing_and_scheduler_ignores_draft_kind() {
+        let mut spec_b1 = make_graph("spec_b1_d3", ProgramKind::Speculative, 1, 4);
+        spec_b1.draft_tokens = Some(3);
+        spec_b1.verify_tokens = Some(4);
+        let mut spec_b1_draft = make_graph("spec_b1_d3__draft", ProgramKind::SpeculativeDraft, 1, 3);
+        spec_b1_draft.draft_tokens = Some(3);
+        let mut spec_b2 = make_graph("spec_b2_d3", ProgramKind::Speculative, 2, 4);
+        spec_b2.draft_tokens = Some(3);
+        spec_b2.verify_tokens = Some(4);
+        let graphs = vec![
+            make_graph("terminal_prefill_8", ProgramKind::TerminalPrefill, 1, 8),
+            make_graph("decode_b1", ProgramKind::Decode, 1, 1),
+            spec_b1,
+            spec_b1_draft,
+            spec_b2,
+        ];
+
+        let pairs = crate::model::pair_speculative_draft_contracts(&graphs);
+        assert_eq!(pairs, vec![None, None, Some(3), None, None]);
+
+        // Scheduler must never schedule `ProgramKind::SpeculativeDraft` standalone.
+        let mut sched = UsefulWorkScheduler::new(
+            "split-spec-sched-test",
+            &graphs,
+            2,
+            128,
+            64,
+            1024,
+            256,
+            32,
+            5,
+            8,
+            16,
+            PolicyConfig::balanced(),
+            None,
+        )
+        .unwrap();
+        let req_id = 1u64;
+        sched
+            .enqueue_request(SchedulerRequest {
+                id: req_id,
+                prompt_tokens: vec![10, 20, 30],
+                message_cuts: Vec::new(),
+                max_output_tokens: 16,
+                seed: 1,
+                sampling: None,
+                core_parameters: vec![],
+                cache_salt: None,
+                skip_prefix_cache_write: false,
+                constrained: false,
+                has_host_stops: false,
+                arrival_ns: 0,
+            })
+            .unwrap();
+        sched.advance_to(10).unwrap();
+        let p_tp = sched.plan().expect("terminal prefill plan");
+        assert_eq!(p_tp.kind, ProgramKind::TerminalPrefill);
+        sched.commit(&p_tp, 1).unwrap();
+        let tp_rec = CompletionRecord {
+            lane: 0,
+            generation: p_tp.lanes[0].generation as i64,
+            submission_sequence: 1,
+            consumed_tokens: 3,
+            generated_tokens: 1,
+            token_id: 42,
+            status: CompletionStatus::Running,
+            error_code: 0,
+            emitted_count: 1,
+            offered_drafts: 0,
+            accepted_drafts: 0,
+            copy_offered_mask: 0,
+            draft_cache_consumed: -1,
+            verification_width: 1,
+            tokens: vec![42],
+        };
+        let timing = FrameTiming {
+            fence: 1,
+            frame_index: 0,
+            gpu_duration_ns: 1_000_000,
+            wall_duration_ns: 1_000_000,
+            was_isolated: true,
+        };
+        let bursts = sched.complete(1, &[tp_rec], timing, 2_000).unwrap();
+        assert_eq!(bursts[0].handle.id, req_id);
+
+        // Next plan must be Decode or Speculative — NEVER SpeculativeDraft.
+        let p_next = sched.plan().expect("next decode/spec plan");
+        assert_ne!(p_next.kind, ProgramKind::SpeculativeDraft);
+        assert!(matches!(
+            p_next.kind,
+            ProgramKind::Decode | ProgramKind::Speculative
         ));
     }
 }

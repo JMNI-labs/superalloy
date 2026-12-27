@@ -11,7 +11,7 @@ METAL_DRIVER_MARGIN_BYTES: int = 64 * 1024 * 1024
 
 
 class ProgramKind(StrEnum):
-    """The 11 serving program kinds plus startup tuning producer programs."""
+    """The serving program kinds plus startup tuning and split-speculative draft programs."""
 
     INIT = "init"
     RESTORE = "restore"
@@ -25,6 +25,7 @@ class ProgramKind(StrEnum):
     RESUME = "resume"
     VISION = "vision"
     STARTUP_TUNING = "startup_tuning"
+    SPECULATIVE_DRAFT = "speculative_draft"
 
 
 @dataclass(frozen=True, slots=True)

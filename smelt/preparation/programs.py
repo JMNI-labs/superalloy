@@ -83,6 +83,7 @@ class ValueSourceKind(IntEnum):
     CORE_PARAMETER = 43
     EMBEDDING_ROWS = 44
     EMBEDDING_SCALES = 45
+    DRAFT_TOKENS = 46
 
 
 class InputIndexingKind(IntEnum):
@@ -1026,7 +1027,8 @@ class ProgramCatalog:
                     )
 
             # Serving programs must bind executor-owned frame_index and submission_sequence.
-            if prog.kind is not ProgramKind.STARTUP_TUNING:
+            # Auxiliary StartupTuning and SpeculativeDraft programs do not emit ABI 6 completion records.
+            if prog.kind not in (ProgramKind.STARTUP_TUNING, ProgramKind.SPECULATIVE_DRAFT):
                 input_sources = {inp.source for inp in prog.inputs}
                 if ValueSourceKind.FRAME_INDEX not in input_sources:
                     raise ValueError(f"Serving program {prog.name!r} must bind FRAME_INDEX")
