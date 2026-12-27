@@ -2039,22 +2039,26 @@ extern "C" QuenchStatus quench_submit_program(
             [cb endCommandBuffer];
         }
 
-        if (on_error_cb != nullptr) {
-            MTL4CommitOptions* opts = [[MTL4CommitOptions alloc] init];
-            [opts addFeedbackHandler:^(id<MTL4CommitFeedback> feedback) {
-                @autoreleasepool {
-                    if (feedback.error != nil) {
-                        QuenchStatus st = map_queue_error(feedback.error);
-                        const char* msg = feedback.error.localizedDescription
-                            ? feedback.error.localizedDescription.UTF8String
-                            : "MTL4CommitFeedback error";
-                        on_error_cb(st, msg, cb_ctx);
+        // Commit each split CB individually in FIFO order on the same MTL4CommandQueue so each
+        // split CB gets its own Metal submission boundary without blocking the host thread.
+        for (size_t i = 0; i < used_cbs; ++i) {
+            if (on_error_cb != nullptr) {
+                MTL4CommitOptions* opts = [[MTL4CommitOptions alloc] init];
+                [opts addFeedbackHandler:^(id<MTL4CommitFeedback> feedback) {
+                    @autoreleasepool {
+                        if (feedback.error != nil) {
+                            QuenchStatus st = map_queue_error(feedback.error);
+                            const char* msg = feedback.error.localizedDescription
+                                ? feedback.error.localizedDescription.UTF8String
+                                : "MTL4CommitFeedback error";
+                            on_error_cb(st, msg, cb_ctx);
+                        }
                     }
-                }
-            }];
-            [q->queue commit:commit_cbs count:static_cast<NSUInteger>(used_cbs) options:opts];
-        } else {
-            [q->queue commit:commit_cbs count:static_cast<NSUInteger>(used_cbs)];
+                }];
+                [q->queue commit:&commit_cbs[i] count:1 options:opts];
+            } else {
+                [q->queue commit:&commit_cbs[i] count:1];
+            }
         }
 
         if (fence_event != nullptr) {
