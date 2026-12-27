@@ -339,7 +339,7 @@ alloys/
   } QuenchOpDesc;
   ```
   `quench_submit_program(QuenchQueue*, QuenchAllocator* frame_alloc, QuenchCmdBuf* cbs, size_t n_cbs, uint32_t ops_per_cb_split, QuenchPipeline* const* pipelines, const QuenchOpDesc* ops, size_t n_ops, const QuenchArgBinding* bindings, QuenchCounterHeap* timestamps, uint32_t ts_start_idx, uint64_t resolve_buf_gpu_addr, QuenchSharedEvent* fence_event, uint64_t signal_value, QuenchCommitCallback on_error_cb, void* cb_ctx)`:
-  - Encodes the entire `Program` (splitting across `cbs[0..n_cbs]` every `ops_per_cb_split` ops), writes start/end GPU timestamps into `MTL4CounterHeap`, resolves timestamps, commits `[queue commit:cbs count:n_cbs options:opts]`, and calls `[queue signalEvent:fence_event value:signal_value]` in **one C-ABI call**.
+  - Encodes the entire `Program` (splitting across `cbs[0..n_cbs]` every `ops_per_cb_split` ops), writes start/end GPU timestamps into `MTL4CounterHeap`, resolves timestamps, commits each used CB in FIFO order via `[queue commit:&cb count:1]` (with optional `MTL4CommitOptions`), and calls `[queue signalEvent:fence_event value:signal_value]` in **one C-ABI call**.
 
 ---
 
