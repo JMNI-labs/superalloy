@@ -81,6 +81,10 @@ class ValueSourceKind(IntEnum):
     FRAME_INDEX = 21
     SUBMISSION_SEQUENCE = 22
     CORE_PARAMETER = 43
+    EMBEDDING_ROWS = 44
+    EMBEDDING_SCALES = 45
+    DRAFT_TOKENS = 46
+    VISION_GRID_THW = 47
 
 
 class InputIndexingKind(IntEnum):
@@ -302,11 +306,16 @@ class ValueBindingRecord:
     value_offset: int = 0
     padding: int = 0
     core_parameter_index: int = 0
+    embedding_table_id: int = 0
 
     def __post_init__(self) -> None:
         if self.core_parameter_index < 0:
             raise ValueError(
                 f"core_parameter_index must be >= 0, got {self.core_parameter_index}"
+            )
+        if self.embedding_table_id < 0:
+            raise ValueError(
+                f"embedding_table_id must be >= 0, got {self.embedding_table_id}"
             )
 
     def to_dict(self) -> dict[str, Any]:
@@ -318,6 +327,7 @@ class ValueBindingRecord:
             "value_offset": self.value_offset,
             "padding": self.padding,
             "core_parameter_index": self.core_parameter_index,
+            "embedding_table_id": self.embedding_table_id,
         }
 
 
@@ -783,6 +793,7 @@ class ProgramRecorder:
         value_offset: int = 0,
         padding: int = 0,
         core_parameter_index: int = 0,
+        embedding_table_id: int = 0,
     ) -> None:
         self._inputs.append(
             ValueBindingRecord(
@@ -793,6 +804,7 @@ class ProgramRecorder:
                 value_offset=value_offset,
                 padding=padding,
                 core_parameter_index=core_parameter_index,
+                embedding_table_id=embedding_table_id,
             )
         )
 
@@ -1016,7 +1028,12 @@ class ProgramCatalog:
                     )
 
             # Serving programs must bind executor-owned frame_index and submission_sequence.
-            if prog.kind is not ProgramKind.STARTUP_TUNING:
+            # Auxiliary StartupTuning, SpeculativeDraft, and Vision programs do not emit ABI 6 completion records.
+            if prog.kind not in (
+                ProgramKind.STARTUP_TUNING,
+                ProgramKind.SPECULATIVE_DRAFT,
+                ProgramKind.VISION,
+            ):
                 input_sources = {inp.source for inp in prog.inputs}
                 if ValueSourceKind.FRAME_INDEX not in input_sources:
                     raise ValueError(f"Serving program {prog.name!r} must bind FRAME_INDEX")

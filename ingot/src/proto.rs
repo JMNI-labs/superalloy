@@ -89,6 +89,12 @@ pub struct VisionCapacity {
     pub patches_per_feature: u64,
     #[prost(uint64, repeated, tag = "5")]
     pub patch_capacities: Vec<u64>,
+    #[prost(uint32, tag = "6")]
+    pub patch_size: u32,
+    #[prost(uint32, tag = "7")]
+    pub image_token_id: u32,
+    #[prost(uint32, tag = "8")]
+    pub image_newline_token_id: u32,
 }
 
 impl VisionCapacity {
@@ -100,6 +106,9 @@ impl VisionCapacity {
             max_images: 0,
             patches_per_feature: 0,
             patch_capacities: Vec::new(),
+            patch_size: 0,
+            image_token_id: 0,
+            image_newline_token_id: 0,
         }
     }
 
@@ -165,6 +174,22 @@ pub struct ToolParser {
     pub wrapping_newlines: u32,
     #[prost(string, tag = "3")]
     pub tag_separator: String,
+    #[prost(string, tag = "4")]
+    pub call_open: String,
+    #[prost(string, tag = "5")]
+    pub call_close: String,
+    #[prost(string, tag = "6")]
+    pub block_open: String,
+    #[prost(string, tag = "7")]
+    pub block_close: String,
+    #[prost(string, tag = "8")]
+    pub key_open: String,
+    #[prost(string, tag = "9")]
+    pub key_close: String,
+    #[prost(string, tag = "10")]
+    pub value_open: String,
+    #[prost(string, tag = "11")]
+    pub value_close: String,
 }
 
 #[derive(Clone, PartialEq, Eq, Message, Serialize)]
@@ -199,7 +224,7 @@ pub struct FrontendContract {
     pub message_end_markers: Vec<String>,
 }
 
-/// All 11 serving program kinds plus `StartupTuning` producer programs.
+/// All 11 serving program kinds plus `StartupTuning` and split-speculative `SpeculativeDraft` programs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Enumeration, Serialize)]
 #[repr(i32)]
 pub enum ProgramKind {
@@ -216,6 +241,7 @@ pub enum ProgramKind {
     Resume = 10,
     Vision = 11,
     StartupTuning = 12,
+    SpeculativeDraft = 13,
 }
 
 /// The 4 explicit `CoreStorage` preparation/fixed lifetime classes.
@@ -411,6 +437,10 @@ pub enum ValueSource {
     FrameIndex = 21,
     SubmissionSequence = 22,
     CoreParameter = 43,
+    EmbeddingRows = 44,
+    EmbeddingScales = 45,
+    DraftTokens = 46,
+    VisionGridThw = 47,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Enumeration, Serialize)]
@@ -440,6 +470,8 @@ pub struct ValueBinding {
     pub padding: i64,
     #[prost(uint32, tag = "7")]
     pub core_parameter_index: u32,
+    #[prost(uint32, tag = "8")]
+    pub embedding_table_id: u32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Enumeration, Serialize)]
@@ -541,6 +573,24 @@ pub struct EmbeddingTableDesc {
     pub embedding_width: u32,
     #[prost(uint32, tag = "5")]
     pub scale_block: u32,
+    #[prost(uint32, tag = "6")]
+    pub row_bytes: u32,
+    #[prost(uint32, tag = "7")]
+    pub scale_row_bytes: u32,
+    #[prost(uint32, tag = "8")]
+    pub ngram_max_order: u32,
+    #[prost(uint64, repeated, tag = "9")]
+    pub hash_multipliers: Vec<u64>,
+    #[prost(uint64, repeated, tag = "10")]
+    pub head_vocab_sizes: Vec<u64>,
+    #[prost(uint64, repeated, tag = "11")]
+    pub head_offsets: Vec<u64>,
+    #[prost(string, tag = "12")]
+    pub canonical_map_asset: String,
+    #[prost(string, tag = "13")]
+    pub shard_filename: String,
+    #[prost(bytes = "vec", tag = "14")]
+    pub shard_sha256: Vec<u8>,
 }
 
 #[derive(Clone, PartialEq, Message, Serialize)]

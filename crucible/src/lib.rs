@@ -18,9 +18,7 @@ use std::path::PathBuf;
 
 use pyo3::buffer::PyBuffer;
 use pyo3::prelude::*;
-#[cfg(feature = "qualification")]
-use pyo3::types::PyBytes;
-use pyo3::types::{PyAny, PyDict, PyList};
+use pyo3::types::{PyAny, PyBytes, PyDict, PyList};
 use serde_json::Value;
 
 use crate::archive::{compile_mtl4_archive_native, KernelSourceSpec};
@@ -331,18 +329,93 @@ fn compile_mtl4_archive(
 /// Ed25519 `ProtectedCore`, and return exact digest & path metadata.
 /// Raw read-only slice backed by a pinned `PyBuffer<u8>` or owned `Vec<u8>` that outlives
 /// `py.detach(...)` during `export_ingot`.
-/// Payload byte backing for `export_ingot` while the GIL is released via `py.detach`:
-/// - Read-only C-contiguous Python buffers (`bytes`, read-only `memoryview`) are borrowed
-///   zero-copy behind a pinned `PyBuffer<u8>`.
-/// - Writable buffers (`bytearray`, writable `memoryview`, `numpy.ndarray`) are safely copied
-///   into `Cow::Owned` BEFORE releasing the GIL so concurrent Python threads cannot race.
+/// Read-only kernel-enforced `PROT_READ | MAP_PRIVATE` file mapping (`munmap` on drop).
+/// Backed by a spill file opened `O_RDONLY` with `F_NOCACHE` and immediately closed after `mmap`.
+struct ReadOnlyFileMmap {
+    ptr: *const u8,
+    len: usize,
+}
+
+impl ReadOnlyFileMmap {
+    fn open(path: &std::path::Path) -> PyResult<Self> {
+        use std::os::unix::io::AsRawFd;
+        let file = std::fs::File::open(path).map_err(|source| CrucibleError::Io {
+            op: "open payload file",
+            source,
+        })?;
+        let meta = file.metadata().map_err(|source| CrucibleError::Io {
+            op: "stat payload file",
+            source,
+        })?;
+        let len = usize::try_from(meta.len()).map_err(|_| {
+            CrucibleError::InvalidArg(format!("payload file `{}` exceeds usize", path.display()))
+        })?;
+        if len == 0 {
+            return Ok(Self {
+                ptr: std::ptr::NonNull::<u8>::dangling().as_ptr(),
+                len: 0,
+            });
+        }
+        let fd = file.as_raw_fd();
+        #[cfg(target_os = "macos")]
+        unsafe {
+            let _ = libc::fcntl(fd, libc::F_NOCACHE, 1);
+        }
+        let mapped = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                len,
+                libc::PROT_READ,
+                libc::MAP_PRIVATE,
+                fd,
+                0,
+            )
+        };
+        if mapped == libc::MAP_FAILED {
+            let source = std::io::Error::last_os_error();
+            return Err(CrucibleError::Io {
+                op: "mmap payload file",
+                source,
+            }
+            .into());
+        }
+        unsafe {
+            let _ = libc::madvise(mapped, len, libc::MADV_SEQUENTIAL);
+        }
+        // `file` closes here; POSIX guarantees the mapping remains valid until `munmap`.
+        Ok(Self {
+            ptr: mapped as *const u8,
+            len,
+        })
+    }
+}
+
+impl Drop for ReadOnlyFileMmap {
+    fn drop(&mut self) {
+        if self.len > 0 {
+            unsafe {
+                let _ = libc::munmap(self.ptr as *mut libc::c_void, self.len);
+            }
+        }
+    }
+}
+
+/// Payload byte backing while the GIL is released via `py.detach`:
+/// - Strictly immutable `PyBytes` objects are borrowed zero-copy behind a pinned `PyBuffer<u8>`.
+/// - `os.PathLike` (e.g. `pathlib.Path`) spill files are mapped read-only via `ReadOnlyFileMmap`
+///   (`PROT_READ | MAP_PRIVATE`, `F_NOCACHE`, `MADV_SEQUENTIAL`) so multi-10 GiB exports stay
+///   zero-copy and 0-swap without borrowing any mutable Python buffer across `py.detach`.
+/// - All other Python buffers (including `bytearray`, `memoryview`, `numpy.ndarray`) are safely
+///   copied into `PinnedBytes::Owned` BEFORE releasing the GIL.
 enum PinnedBytes {
     Borrowed { ptr: *const u8, len: usize },
+    Mapped(ReadOnlyFileMmap),
     Owned(Vec<u8>),
 }
 
-// SAFETY: `Borrowed` points into a read-only `PyBuffer<u8>` pinned on the caller's stack for the
-// entire duration of `py.detach(...)`; `Owned` is uniquely owned.
+// SAFETY: `Borrowed` points exclusively into an immutable `PyBytes` buffer pinned on the caller's
+// stack for the entire duration of `py.detach(...)`; `Mapped` is a kernel `PROT_READ` mapping
+// owned by `ReadOnlyFileMmap`; `Owned` is uniquely owned.
 unsafe impl Send for PinnedBytes {}
 unsafe impl Sync for PinnedBytes {}
 
@@ -354,8 +427,16 @@ impl PinnedBytes {
                 if *len == 0 {
                     Cow::Borrowed(&[])
                 } else {
-                    // SAFETY: Backing read-only `PyBuffer<u8>` stays pinned & immutable.
+                    // SAFETY: Backing immutable `PyBytes` `PyBuffer<u8>` stays pinned & unmodified.
                     Cow::Borrowed(unsafe { std::slice::from_raw_parts(*ptr, *len) })
+                }
+            }
+            PinnedBytes::Mapped(m) => {
+                if m.len == 0 {
+                    Cow::Borrowed(&[])
+                } else {
+                    // SAFETY: `ReadOnlyFileMmap` owns a valid `PROT_READ` mapping for `&self`.
+                    Cow::Borrowed(unsafe { std::slice::from_raw_parts(m.ptr, m.len) })
                 }
             }
             PinnedBytes::Owned(v) => Cow::Borrowed(v.as_slice()),
@@ -371,27 +452,12 @@ fn pin_py_bytes_dict(
     let mut map: BTreeMap<String, PinnedBytes> = BTreeMap::new();
     for (k, v) in dict.iter() {
         let name: String = k.extract()?;
-        if let Ok(buf) = PyBuffer::<u8>::get(&v) {
-            if buf.is_c_contiguous() && buf.item_size() == 1 {
-                if buf.readonly() {
-                    let len = buf.len_bytes();
-                    let ptr = if len == 0 {
-                        std::ptr::NonNull::<u8>::dangling().as_ptr()
-                    } else {
-                        buf.buf_ptr() as *const u8
-                    };
-                    pinned_bufs.push(buf);
-                    map.insert(name, PinnedBytes::Borrowed { ptr, len });
-                } else {
-                    // Writable buffer: copy while holding the GIL before `py.detach`!
-                    let copied = buf.to_vec(py)?;
-                    map.insert(name, PinnedBytes::Owned(copied));
-                }
-                continue;
-            }
+        let mut pinned_one: Option<PyBuffer<u8>> = None;
+        let pinned_bytes = pin_single_py_bytes(py, &v, &mut pinned_one)?;
+        if let Some(buf) = pinned_one {
+            pinned_bufs.push(buf);
         }
-        let bytes: Vec<u8> = v.extract()?;
-        map.insert(name, PinnedBytes::Owned(bytes));
+        map.insert(name, pinned_bytes);
     }
     Ok(map)
 }
@@ -503,6 +569,129 @@ fn release_page_cache(py: Python<'_>, paths: Vec<String>) -> PyResult<Py<PyAny>>
     let path_bufs: Vec<PathBuf> = paths.into_iter().map(PathBuf::from).collect();
     let report = py.detach(|| release_page_cache_paths(&path_bufs))?;
     serialize_to_py(py, &report)
+}
+
+fn ple_header_to_py(
+    py: Python<'_>,
+    hdr: &superalloy_ingot::PleHeader,
+) -> PyResult<Py<PyAny>> {
+    let dict = PyDict::new(py);
+    dict.set_item("version", hdr.version)?;
+    dict.set_item("rows", hdr.rows)?;
+    dict.set_item("row_bytes", hdr.row_bytes)?;
+    dict.set_item("data_offset", hdr.data_offset)?;
+    dict.set_item("sha256", hex::encode(hdr.sha256))?;
+    Ok(dict.into_any().unbind())
+}
+
+fn pin_single_py_bytes(
+    py: Python<'_>,
+    obj: &Bound<'_, PyAny>,
+    pinned: &mut Option<PyBuffer<u8>>,
+) -> PyResult<PinnedBytes> {
+    if let Ok(py_bytes) = obj.cast::<PyBytes>() {
+        let buf = PyBuffer::<u8>::get(py_bytes.as_any())?;
+        let len = buf.len_bytes();
+        let ptr = if len == 0 {
+            std::ptr::NonNull::<u8>::dangling().as_ptr()
+        } else {
+            buf.buf_ptr() as *const u8
+        };
+        *pinned = Some(buf);
+        return Ok(PinnedBytes::Borrowed { ptr, len });
+    }
+    if obj.hasattr("__fspath__")? {
+        let fspath_obj = obj.call_method0("__fspath__")?;
+        let path_str: String = fspath_obj.extract()?;
+        let mapped = ReadOnlyFileMmap::open(std::path::Path::new(&path_str))?;
+        return Ok(PinnedBytes::Mapped(mapped));
+    }
+    if let Ok(buf) = PyBuffer::<u8>::get(obj) {
+        if buf.is_c_contiguous() && buf.item_size() == 1 {
+            let copied = buf.to_vec(py)?;
+            return Ok(PinnedBytes::Owned(copied));
+        }
+    }
+    let bytes: Vec<u8> = obj.extract()?;
+    Ok(PinnedBytes::Owned(bytes))
+}
+
+/// Write a 16 KiB-aligned `SUPLE001` `.ple` shard directly via `F_NOCACHE` (`DirectFile`)
+/// with zero-copy read-only Python buffer borrowing and SHA-256 commitment.
+#[pyfunction]
+fn write_ple_shard(
+    py: Python<'_>,
+    path: String,
+    rows: u64,
+    row_bytes: usize,
+    payload: &Bound<'_, PyAny>,
+) -> PyResult<Py<PyAny>> {
+    let mut pinned: Option<PyBuffer<u8>> = None;
+    let data = pin_single_py_bytes(py, payload, &mut pinned)?;
+    let path_buf = PathBuf::from(path);
+    let hdr = py.detach(|| {
+        // SAFETY: `pinned` stays alive until after `py.detach` returns.
+        let cow = unsafe { data.as_cow() };
+        superalloy_ingot::write_ple_shard(&path_buf, rows, row_bytes, cow.as_ref())
+            .map_err(CrucibleError::from)
+    })?;
+    drop(pinned);
+    ple_header_to_py(py, &hdr)
+}
+
+/// Chunked O(1)-RAM streaming writer for multi-100 GiB 16 KiB-aligned `SUPLE001` `.ple` shards.
+#[pyclass(name = "PleShardWriter")]
+pub struct PyPleShardWriter {
+    inner: Option<superalloy_ingot::PleShardWriter>,
+}
+
+#[pymethods]
+impl PyPleShardWriter {
+    #[new]
+    fn new(path: String, rows: u64, row_bytes: u64) -> PyResult<Self> {
+        let writer = superalloy_ingot::PleShardWriter::create(path, rows, row_bytes)
+            .map_err(CrucibleError::from)?;
+        Ok(Self {
+            inner: Some(writer),
+        })
+    }
+
+    fn write_chunk(&mut self, py: Python<'_>, chunk: &Bound<'_, PyAny>) -> PyResult<()> {
+        let mut pinned: Option<PyBuffer<u8>> = None;
+        let data = pin_single_py_bytes(py, chunk, &mut pinned)?;
+        let writer = self.inner.as_mut().ok_or_else(|| {
+            CrucibleError::InvalidArg("PleShardWriter already finished".to_string())
+        })?;
+        py.detach(|| {
+            // SAFETY: `pinned` stays alive until after `py.detach` returns.
+            let cow = unsafe { data.as_cow() };
+            writer.write_chunk(cow.as_ref()).map_err(CrucibleError::from)
+        })?;
+        drop(pinned);
+        Ok(())
+    }
+
+    fn bytes_written(&self) -> PyResult<u64> {
+        let writer = self.inner.as_ref().ok_or_else(|| {
+            CrucibleError::InvalidArg("PleShardWriter already finished".to_string())
+        })?;
+        Ok(writer.bytes_written())
+    }
+
+    fn expected_bytes(&self) -> PyResult<u64> {
+        let writer = self.inner.as_ref().ok_or_else(|| {
+            CrucibleError::InvalidArg("PleShardWriter already finished".to_string())
+        })?;
+        Ok(writer.expected_bytes())
+    }
+
+    fn finish(&mut self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        let writer = self.inner.take().ok_or_else(|| {
+            CrucibleError::InvalidArg("PleShardWriter already finished".to_string())
+        })?;
+        let hdr = py.detach(|| writer.finish().map_err(CrucibleError::from))?;
+        ple_header_to_py(py, &hdr)
+    }
 }
 
 /// Deterministic preparation arena enforcing 16 KiB / 256 B / 128 B alignment laws
@@ -789,6 +978,8 @@ fn superalloy_crucible(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(verify_ingot, m)?)?;
     m.add_function(wrap_pyfunction!(generate_ed25519_keypair, m)?)?;
     m.add_function(wrap_pyfunction!(release_page_cache, m)?)?;
+    m.add_function(wrap_pyfunction!(write_ple_shard, m)?)?;
+    m.add_class::<PyPleShardWriter>()?;
     m.add_class::<PreparationArena>()?;
     #[cfg(feature = "qualification")]
     m.add_class::<QualificationReplay>()?;
@@ -1526,7 +1717,7 @@ mod tests {
                 name: "test".to_string(),
                 namespace: "superalloy-test".to_string(),
                 public_key: pk_bytes,
-                development: true,
+                development: false,
             })
             .unwrap();
         let verified = superalloy_ingot::VerifiedCore::open(&packed, &trust).unwrap();
@@ -1537,5 +1728,215 @@ mod tests {
         assert_eq!(bindings[0].slot, 0);
         assert_eq!(bindings[1].slot, 1);
         assert_eq!(bindings[2].slot, 2);
+    }
+
+    #[test]
+    fn export_roundtrips_extended_embedding_tables_and_tool_parser_tags() {
+        let dir = temp_dir("engram_tool_tags");
+        let _cleanup = Cleanup(dir.clone());
+
+        let mut val: serde_json::Value = serde_json::from_str(&sample_contract_json()).unwrap();
+        let sha_hex = "ab".repeat(32);
+        val["embedding_tables"] = serde_json::json!([
+            {
+                "id": 0,
+                "name": "ngram.layer1",
+                "rows": 4096,
+                "embedding_width": 96,
+                "scale_block": 0,
+                "row_bytes": 192,
+                "scale_row_bytes": 0,
+                "ngram_max_order": 3,
+                "hash_multipliers": [101, 211, 307],
+                "head_vocab_sizes": [1000, 1000, 1000, 1000],
+                "head_offsets": [0, 1000, 2000, 3000],
+                "canonical_map_asset": "canonical.i32",
+                "shard_filename": "embeddings/ngram.layer1.ple",
+                "shard_sha256": sha_hex
+            }
+        ]);
+        val["graphs"][0]["embedding_tables"] = serde_json::json!([0]);
+        val["graphs"][0]["inputs"] = serde_json::json!([
+            {
+                "allocation_id": 2,
+                "byte_offset": 64,
+                "source": "embedding_rows",
+                "indexing": "packed_token",
+                "value_offset": 0,
+                "padding": 0,
+                "core_parameter_index": 0,
+                "embedding_table_id": 0
+            }
+        ]);
+        val["frontend"]["tools"] = serde_json::json!({
+            "kind": "argument_tags",
+            "wrapping_newlines": 0,
+            "tag_separator": "",
+            "call_open": "<tool_call:custom>",
+            "call_close": "</tool_call:custom>",
+            "block_open": "<tool_calls:custom>",
+            "block_close": "</tool_calls:custom>",
+            "key_open": "<arg_key:custom>",
+            "key_close": "</arg_key:custom>",
+            "value_open": "<arg_value:custom>",
+            "value_close": "</arg_value:custom>"
+        });
+
+        let (sk_hex, pk_hex) = generate_ed25519_keypair_native().unwrap();
+        let mut payloads = BTreeMap::new();
+        payloads.insert("w.scale".to_string(), vec![0x44u8; 16_384]);
+        let packed = dir.join("engram_tags.safetensors");
+        export_ingot_native(
+            &val.to_string(),
+            &payloads,
+            None,
+            &packed,
+            "packed",
+            Some(&sk_hex),
+            Some("superalloy-test"),
+            None,
+            None,
+        )
+        .expect("export extended embedding + tool tags");
+
+        let mut trust = superalloy_ingot::PublisherTrustStore::new();
+        let pk_bytes: [u8; 32] = hex::decode(&pk_hex).unwrap().try_into().unwrap();
+        trust
+            .add_profile(superalloy_ingot::PublisherProfile {
+                name: "test".to_string(),
+                namespace: "superalloy-test".to_string(),
+                public_key: pk_bytes,
+                development: false,
+            })
+            .unwrap();
+        let verified = superalloy_ingot::VerifiedCore::open(&packed, &trust).unwrap();
+        let contract = verified.deployments[0].deployment.contract.as_ref().unwrap();
+        assert_eq!(contract.embedding_tables.len(), 1);
+        let et = &contract.embedding_tables[0];
+        assert_eq!(et.row_bytes, 192);
+        assert_eq!(et.ngram_max_order, 3);
+        assert_eq!(et.hash_multipliers, vec![101, 211, 307]);
+        assert_eq!(et.head_vocab_sizes, vec![1000, 1000, 1000, 1000]);
+        assert_eq!(et.head_offsets, vec![0, 1000, 2000, 3000]);
+        assert_eq!(et.canonical_map_asset, "canonical.i32");
+        assert_eq!(et.shard_filename, "embeddings/ngram.layer1.ple");
+        assert_eq!(et.shard_sha256, vec![0xAB; 32]);
+
+        let tools = contract.frontend.as_ref().unwrap().tools.as_ref().unwrap();
+        assert_eq!(tools.call_open, "<tool_call:custom>");
+        assert_eq!(tools.call_close, "</tool_call:custom>");
+        assert_eq!(tools.block_open, "<tool_calls:custom>");
+        assert_eq!(tools.block_close, "</tool_calls:custom>");
+        assert_eq!(tools.key_open, "<arg_key:custom>");
+        assert_eq!(tools.key_close, "</arg_key:custom>");
+        assert_eq!(tools.value_open, "<arg_value:custom>");
+        assert_eq!(tools.value_close, "</arg_value:custom>");
+
+        let emb_inp = contract.graphs[0]
+            .inputs
+            .iter()
+            .find(|i| i.source == superalloy_ingot::proto::ValueSource::EmbeddingRows as i32)
+            .expect("EmbeddingRows binding");
+        assert_eq!(emb_inp.embedding_table_id, 0);
+    }
+
+    #[test]
+    fn export_and_verify_vision_capacity_and_grid_thw_binding() {
+        let dir = temp_dir("vision_grid_thw");
+        let _cleanup = Cleanup(dir.clone());
+
+        let (sk_hex, pk_hex) = generate_ed25519_keypair_native().unwrap();
+        let mut val: Value = serde_json::from_str(&sample_contract_json()).unwrap();
+        let obj = val.as_object_mut().unwrap();
+        obj.insert(
+            "vision".to_string(),
+            serde_json::json!({
+                "feature_slots": 64,
+                "features_per_request": 64,
+                "max_images": 4,
+                "patches_per_feature": 4,
+                "patch_capacities": [16, 64, 256],
+                "patch_size": 16,
+                "image_token_id": 10,
+                "image_newline_token_id": 12
+            }),
+        );
+        if let Some(fe) = obj.get_mut("frontend").and_then(Value::as_object_mut) {
+            fe.insert(
+                "image_preprocessor".to_string(),
+                serde_json::json!("patch_merge"),
+            );
+            fe.insert(
+                "image_layout".to_string(),
+                serde_json::json!("merged_spatial_2x2"),
+            );
+        }
+        if let Some(graphs) = obj.get_mut("graphs").and_then(Value::as_array_mut) {
+            graphs.push(serde_json::json!({
+                "name": "vision_encode",
+                "kind": "vision",
+                "batch_capacity": 1,
+                "token_capacity": 64,
+                "prefill_capacity": 0,
+                "packed_token_capacity": 64,
+                "state_rows_per_request": 1,
+                "inputs": [
+                    {
+                        "allocation_id": 1,
+                        "byte_offset": 0,
+                        "source": "image_tensor",
+                        "indexing": "scalar"
+                    },
+                    {
+                        "allocation_id": 1,
+                        "byte_offset": 0,
+                        "source": "vision_grid_thw",
+                        "indexing": "scalar"
+                    }
+                ]
+            }));
+        }
+
+        let mut payloads = BTreeMap::new();
+        payloads.insert("w.scale".to_string(), vec![0x22u8; 16_384]);
+        let packed = dir.join("vision_grid.safetensors");
+        export_ingot_native(
+            &val.to_string(),
+            &payloads,
+            None,
+            &packed,
+            "packed",
+            Some(&sk_hex),
+            Some("superalloy-test"),
+            None,
+            None,
+        )
+        .expect("export vision contract with patch_size=16 and vision_grid_thw");
+
+        let mut trust = superalloy_ingot::PublisherTrustStore::new();
+        let pk_bytes: [u8; 32] = hex::decode(&pk_hex).unwrap().try_into().unwrap();
+        trust
+            .add_profile(superalloy_ingot::PublisherProfile {
+                name: "test".to_string(),
+                namespace: "superalloy-test".to_string(),
+                public_key: pk_bytes,
+                development: false,
+            })
+            .unwrap();
+        let verified = superalloy_ingot::VerifiedCore::open(&packed, &trust).unwrap();
+        let contract = verified.deployments[0].deployment.contract.as_ref().unwrap();
+        let vision = contract.vision.as_ref().unwrap();
+        assert_eq!(vision.patch_size, 16);
+        assert_eq!(vision.image_token_id, 10);
+        assert_eq!(vision.image_newline_token_id, 12);
+
+        let vgraph = contract
+            .graphs
+            .iter()
+            .find(|g| g.name == "vision_encode")
+            .expect("vision_encode graph");
+        assert!(vgraph.inputs.iter().any(|i| {
+            i.source == superalloy_ingot::proto::ValueSource::VisionGridThw as i32
+        }));
     }
 }

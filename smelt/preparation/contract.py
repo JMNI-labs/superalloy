@@ -20,6 +20,7 @@ import struct
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from enum import IntEnum
+from pathlib import PurePosixPath
 from typing import Any
 
 from smelt.components.capacity import (
@@ -112,6 +113,7 @@ _PROGRAM_KIND_TO_PROTO: dict[ProgramKind, int] = {
     ProgramKind.RESUME: 10,
     ProgramKind.VISION: 11,
     ProgramKind.STARTUP_TUNING: 12,
+    ProgramKind.SPECULATIVE_DRAFT: 13,
 }
 
 _TENSOR_DTYPE_TO_PROTO: dict[str, int] = {
@@ -165,10 +167,28 @@ class ToolParserContract:
     kind: ToolParserKind
     wrapping_newlines: int = 0
     tag_separator: str = ""
+    call_open: str = ""
+    call_close: str = ""
+    block_open: str = ""
+    block_close: str = ""
+    key_open: str = ""
+    key_close: str = ""
+    value_open: str = ""
+    value_close: str = ""
 
     def validate(self) -> None:
         if self.kind == ToolParserKind.UNSPECIFIED:
             raise ValueError("ToolParserKind.UNSPECIFIED (0) is forbidden")
+        for pair_name, open_tag, close_tag in (
+            ("call_open/call_close", self.call_open, self.call_close),
+            ("block_open/block_close", self.block_open, self.block_close),
+            ("key_open/key_close", self.key_open, self.key_close),
+            ("value_open/value_close", self.value_open, self.value_close),
+        ):
+            if bool(open_tag) != bool(close_tag):
+                raise ValueError(
+                    f"ToolParserContract {pair_name} must both be empty or both be non-empty"
+                )
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -176,6 +196,14 @@ class ToolParserContract:
             "kind_name": self.kind.name,
             "wrapping_newlines": self.wrapping_newlines,
             "tag_separator": self.tag_separator,
+            "call_open": self.call_open,
+            "call_close": self.call_close,
+            "block_open": self.block_open,
+            "block_close": self.block_close,
+            "key_open": self.key_open,
+            "key_close": self.key_close,
+            "value_open": self.value_open,
+            "value_close": self.value_close,
         }
 
 
@@ -357,10 +385,76 @@ class EmbeddingTableDesc:
     rows: int
     embedding_width: int
     scale_block: int = 0
+    row_bytes: int = 0
+    scale_row_bytes: int = 0
+    ngram_max_order: int = 0
+    hash_multipliers: tuple[int, ...] = ()
+    head_vocab_sizes: tuple[int, ...] = ()
+    head_offsets: tuple[int, ...] = ()
+    canonical_map_asset: str = ""
+    shard_filename: str = ""
+    shard_sha256: bytes | str = b""
+
+    def shard_sha256_bytes(self) -> bytes:
+        if not self.shard_sha256:
+            return b""
+        if isinstance(self.shard_sha256, bytes):
+            return self.shard_sha256
+        return bytes.fromhex(self.shard_sha256)
 
     def validate(self) -> None:
         if self.id < 0 or not self.name or self.rows <= 0 or self.embedding_width <= 0:
             raise ValueError(f"Invalid EmbeddingTableDesc: {self}")
+        if self.row_bytes < 0 or self.scale_row_bytes < 0 or self.ngram_max_order < 0:
+            raise ValueError(f"Negative sizing fields in EmbeddingTableDesc: {self}")
+        if self.scale_row_bytes > 0 and self.row_bytes > 0 and self.scale_row_bytes >= self.row_bytes:
+            raise ValueError(
+                f"EmbeddingTableDesc {self.name!r} scale_row_bytes ({self.scale_row_bytes}) "
+                f">= row_bytes ({self.row_bytes})"
+            )
+        if len(self.head_vocab_sizes) != len(self.head_offsets):
+            raise ValueError(
+                f"EmbeddingTableDesc {self.name!r} head_vocab_sizes len "
+                f"({len(self.head_vocab_sizes)}) != head_offsets len ({len(self.head_offsets)})"
+            )
+        for idx, (sz, off) in enumerate(zip(self.head_vocab_sizes, self.head_offsets, strict=True)):
+            if sz <= 0 or off < 0 or off + sz > self.rows:
+                raise ValueError(
+                    f"EmbeddingTableDesc {self.name!r} head[{idx}] span [{off}, {off + sz}) "
+                    f"exceeds rows ({self.rows})"
+                )
+        if self.ngram_max_order > 1:
+            if len(self.hash_multipliers) < self.ngram_max_order:
+                raise ValueError(
+                    f"EmbeddingTableDesc {self.name!r} ngram_max_order={self.ngram_max_order} "
+                    f"requires >= {self.ngram_max_order} hash_multipliers"
+                )
+            if any(m <= 0 for m in self.hash_multipliers):
+                raise ValueError(
+                    f"EmbeddingTableDesc {self.name!r} hash_multipliers must all be positive"
+                )
+            num_orders = self.ngram_max_order - 1
+            if not self.head_vocab_sizes or (len(self.head_vocab_sizes) % num_orders) != 0:
+                raise ValueError(
+                    f"EmbeddingTableDesc {self.name!r} head_vocab_sizes must be non-empty and "
+                    f"divisible by {num_orders}"
+                )
+        sha_raw = self.shard_sha256_bytes()
+        if sha_raw and len(sha_raw) != 32:
+            raise ValueError(
+                f"EmbeddingTableDesc {self.name!r} shard_sha256 must be 0 or 32 bytes (got {len(sha_raw)})"
+            )
+        if self.shard_filename:
+            if (
+                self.shard_filename.startswith("/")
+                or "\\" in self.shard_filename
+                or "\x00" in self.shard_filename
+                or ".." in PurePosixPath(self.shard_filename).parts
+            ):
+                raise ValueError(
+                    f"EmbeddingTableDesc {self.name!r} shard_filename {self.shard_filename!r} "
+                    "must be a safe relative path"
+                )
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -369,6 +463,15 @@ class EmbeddingTableDesc:
             "rows": self.rows,
             "embedding_width": self.embedding_width,
             "scale_block": self.scale_block,
+            "row_bytes": self.row_bytes,
+            "scale_row_bytes": self.scale_row_bytes,
+            "ngram_max_order": self.ngram_max_order,
+            "hash_multipliers": list(self.hash_multipliers),
+            "head_vocab_sizes": list(self.head_vocab_sizes),
+            "head_offsets": list(self.head_offsets),
+            "canonical_map_asset": self.canonical_map_asset,
+            "shard_filename": self.shard_filename,
+            "shard_sha256": self.shard_sha256_bytes().hex(),
         }
 
 
@@ -485,8 +588,16 @@ class ServingContractSpec:
                 f"continuation.row_bytes ({self.continuation.row_bytes}) != "
                 f"cache_geometry.row_bytes ({self.cache_geometry.row_bytes})"
             )
-        for tbl in self.embedding_tables:
+        seen_emb_names: set[str] = set()
+        for idx, tbl in enumerate(self.embedding_tables):
             tbl.validate()
+            if tbl.id != idx:
+                raise ValueError(
+                    f"embedding_tables[{idx}].id ({tbl.id}) must equal positional index {idx}"
+                )
+            if tbl.name in seen_emb_names:
+                raise ValueError(f"Duplicate EmbeddingTableDesc name: {tbl.name!r}")
+            seen_emb_names.add(tbl.name)
         seen_param_names: set[str] = set()
         seen_param_indices: set[int] = set()
         for cp in self.core_parameters:
@@ -508,6 +619,24 @@ class ServingContractSpec:
                             f"ServingContractSpec.core_parameters (declared: {sorted(seen_param_indices)})"
                         )
                     bound_param_indices.add(inp.core_parameter_index)
+                elif inp.source in (
+                    ValueSourceKind.EMBEDDING_ROWS,
+                    ValueSourceKind.EMBEDDING_SCALES,
+                ):
+                    if not (0 <= inp.embedding_table_id < len(self.embedding_tables)):
+                        raise ValueError(
+                            f"Program {prog.name!r} binds {inp.source.name} for absent "
+                            f"embedding_table_id {inp.embedding_table_id} "
+                            f"(catalog len {len(self.embedding_tables)})"
+                        )
+                    if (
+                        inp.source is ValueSourceKind.EMBEDDING_SCALES
+                        and self.embedding_tables[inp.embedding_table_id].scale_row_bytes == 0
+                    ):
+                        raise ValueError(
+                            f"Program {prog.name!r} binds EMBEDDING_SCALES for table "
+                            f"{self.embedding_tables[inp.embedding_table_id].name!r} with scale_row_bytes == 0"
+                        )
             if seen_param_indices and prog.signature.kind in TEXT_FORWARD_PROGRAM_KINDS:
                 missing_indices = sorted(seen_param_indices - bound_param_indices)
                 if missing_indices:
@@ -516,6 +645,58 @@ class ServingContractSpec:
                         f"is missing ValueSourceKind.CORE_PARAMETER bindings for declared "
                         f"core_parameter_index values {missing_indices} "
                         f"(bound: {sorted(bound_param_indices)}, declared: {sorted(seen_param_indices)})"
+                    )
+        prog_by_name = {p.name: p for p in self.catalog.programs}
+        for prog in self.catalog.programs:
+            if prog.signature.kind is not ProgramKind.SPECULATIVE_DRAFT:
+                continue
+            if not prog.name.endswith("__draft") or len(prog.name) <= len("__draft"):
+                raise ValueError(
+                    f"SPECULATIVE_DRAFT program {prog.name!r} name must end with '__draft'"
+                )
+            base_name = prog.name[: -len("__draft")]
+            base_prog = prog_by_name.get(base_name)
+            if base_prog is None or base_prog.signature.kind is not ProgramKind.SPECULATIVE:
+                raise ValueError(
+                    f"SPECULATIVE_DRAFT program {prog.name!r} has no matching SPECULATIVE "
+                    f"program {base_name!r}"
+                )
+            if prog.signature.batch_capacity != base_prog.signature.batch_capacity:
+                raise ValueError(
+                    f"SPECULATIVE_DRAFT program {prog.name!r} batch_capacity "
+                    f"({prog.signature.batch_capacity}) != paired SPECULATIVE {base_name!r} "
+                    f"batch_capacity ({base_prog.signature.batch_capacity})"
+                )
+            if prog.embedding_tables or any(
+                inp.source in (ValueSourceKind.EMBEDDING_ROWS, ValueSourceKind.EMBEDDING_SCALES)
+                for inp in prog.inputs
+            ):
+                raise ValueError(
+                    f"SPECULATIVE_DRAFT program {prog.name!r} must not bind EMBEDDING_ROWS/EMBEDDING_SCALES"
+                )
+            dt_bindings = [
+                inp for inp in prog.inputs if inp.source is ValueSourceKind.DRAFT_TOKENS
+            ]
+            if len(dt_bindings) != 1:
+                raise ValueError(
+                    f"SPECULATIVE_DRAFT program {prog.name!r} must bind exactly one "
+                    f"ValueSourceKind.DRAFT_TOKENS (got {len(dt_bindings)})"
+                )
+            verify_tokens = base_prog.signature.verify_tokens or 1
+            if verify_tokens < 2:
+                raise ValueError(
+                    f"SPECULATIVE_DRAFT program {prog.name!r} paired SPECULATIVE {base_name!r} "
+                    f"requires verify_tokens >= 2 (got {verify_tokens})"
+                )
+            if storage is not None:
+                dt = dt_bindings[0]
+                rec = storage.get(dt.allocation_id)
+                required_bytes = prog.signature.batch_capacity * (verify_tokens - 1) * 4
+                avail_bytes = rec.nbytes - dt.byte_offset
+                if rec.sizing is not None or avail_bytes < required_bytes:
+                    raise ValueError(
+                        f"SPECULATIVE_DRAFT program {prog.name!r} DRAFT_TOKENS allocation "
+                        f"{rec.name!r} available bytes ({avail_bytes}) < required ({required_bytes})"
                     )
         if self.speculative is not None:
             self.speculative.validate(
@@ -563,6 +744,9 @@ class ServingContractSpec:
                 "max_images": self.vision.max_images_per_request,
                 "patches_per_feature": self.vision.patches_per_feature,
                 "patch_capacities": list(self.vision.patch_capacities),
+                "patch_size": self.vision.patch_size,
+                "image_token_id": self.vision.image_token_id,
+                "image_newline_token_id": self.vision.image_newline_token_id,
             },
             "frontend": self.frontend.to_dict(),
             "cache_geometry": self.cache_geometry.to_dict(),
@@ -710,6 +894,9 @@ def _encode_vision_pb(contract: ServingContractSpec) -> bytes:
     if v.patch_capacities:
         packed = b"".join(_pb_varint(x) for x in v.patch_capacities)
         buf += _pb_bytes(5, packed)
+    buf += _pb_uint(6, v.patch_size)
+    buf += _pb_uint(7, v.image_token_id)
+    buf += _pb_uint(8, v.image_newline_token_id)
     return bytes(buf)
 
 
@@ -720,6 +907,14 @@ def _encode_frontend_pb(fe: FrontendContract) -> bytes:
             _pb_uint(1, int(fe.tools.kind))
             + _pb_uint(2, fe.tools.wrapping_newlines)
             + _pb_string(3, fe.tools.tag_separator)
+            + _pb_string(4, fe.tools.call_open)
+            + _pb_string(5, fe.tools.call_close)
+            + _pb_string(6, fe.tools.block_open)
+            + _pb_string(7, fe.tools.block_close)
+            + _pb_string(8, fe.tools.key_open)
+            + _pb_string(9, fe.tools.key_close)
+            + _pb_string(10, fe.tools.value_open)
+            + _pb_string(11, fe.tools.value_close)
         )
         buf += _pb_bytes(1, tbuf)
     if fe.reasoning is not None:
@@ -795,6 +990,14 @@ def _encode_graph_pb(prog: RecordedProgram) -> bytes:
                 7,
                 inp.core_parameter_index,
                 emit_zero=(inp.source is ValueSourceKind.CORE_PARAMETER),
+            )
+            + _pb_uint(
+                8,
+                inp.embedding_table_id,
+                emit_zero=(
+                    inp.source
+                    in (ValueSourceKind.EMBEDDING_ROWS, ValueSourceKind.EMBEDDING_SCALES)
+                ),
             )
         )
         buf += _pb_bytes(10, ibuf)
@@ -879,14 +1082,27 @@ def encode_serving_contract_pb(contract: ServingContractSpec) -> bytes:
     if contract.reserve_bytes is not None:
         buf += _pb_uint(17, contract.reserve_bytes, emit_zero=True)
     for tbl in contract.embedding_tables:
-        tbuf = (
-            _pb_uint(1, tbl.id)
-            + _pb_string(2, tbl.name)
-            + _pb_uint(3, tbl.rows)
-            + _pb_uint(4, tbl.embedding_width)
-            + _pb_uint(5, tbl.scale_block)
-        )
-        buf += _pb_bytes(18, tbuf)
+        tbuf = bytearray()
+        tbuf += _pb_uint(1, tbl.id)
+        tbuf += _pb_string(2, tbl.name)
+        tbuf += _pb_uint(3, tbl.rows)
+        tbuf += _pb_uint(4, tbl.embedding_width)
+        tbuf += _pb_uint(5, tbl.scale_block)
+        tbuf += _pb_uint(6, tbl.row_bytes)
+        tbuf += _pb_uint(7, tbl.scale_row_bytes)
+        tbuf += _pb_uint(8, tbl.ngram_max_order)
+        if tbl.hash_multipliers:
+            tbuf += _pb_bytes(9, b"".join(_pb_varint(int(m)) for m in tbl.hash_multipliers))
+        if tbl.head_vocab_sizes:
+            tbuf += _pb_bytes(10, b"".join(_pb_varint(int(s)) for s in tbl.head_vocab_sizes))
+        if tbl.head_offsets:
+            tbuf += _pb_bytes(11, b"".join(_pb_varint(int(o)) for o in tbl.head_offsets))
+        tbuf += _pb_string(12, tbl.canonical_map_asset)
+        tbuf += _pb_string(13, tbl.shard_filename)
+        sha_raw = tbl.shard_sha256_bytes()
+        if sha_raw:
+            tbuf += _pb_bytes(14, sha_raw)
+        buf += _pb_bytes(18, bytes(tbuf))
     for prog in contract.catalog.programs:
         buf += _pb_bytes(19, _encode_graph_pb(prog))
     for st in contract.catalog.startup_tuning:

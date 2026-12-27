@@ -298,6 +298,7 @@ fn build_real_metal4_ingot(
             value_offset: 0,
             padding: 0,
             core_parameter_index: 0,
+            embedding_table_id: 0,
         },
         ValueBinding {
             allocation_id: 3,
@@ -307,6 +308,7 @@ fn build_real_metal4_ingot(
             value_offset: 0,
             padding: 0,
             core_parameter_index: 0,
+            embedding_table_id: 0,
         },
         ValueBinding {
             allocation_id: 4,
@@ -316,6 +318,7 @@ fn build_real_metal4_ingot(
             value_offset: 0,
             padding: 0,
             core_parameter_index: 0,
+            embedding_table_id: 0,
         },
         ValueBinding {
             allocation_id: 5,
@@ -325,6 +328,7 @@ fn build_real_metal4_ingot(
             value_offset: 0,
             padding: 0,
             core_parameter_index: 0,
+            embedding_table_id: 0,
         },
         ValueBinding {
             allocation_id: 15,
@@ -334,6 +338,7 @@ fn build_real_metal4_ingot(
             value_offset: 0,
             padding: 0,
             core_parameter_index: 0,
+            embedding_table_id: 0,
         },
         ValueBinding {
             allocation_id: 16,
@@ -343,6 +348,7 @@ fn build_real_metal4_ingot(
             value_offset: 0,
             padding: 0,
             core_parameter_index: 0,
+            embedding_table_id: 0,
         },
     ];
 
@@ -392,6 +398,7 @@ fn build_real_metal4_ingot(
                 kind: ToolParserKind::XmlFunctionCall as i32,
                 wrapping_newlines: 1,
                 tag_separator: "\n".to_string(),
+                ..ToolParser::default()
             }),
             reasoning: Some(ReasoningParser {
                 kind: ReasoningParserKind::ThinkTags as i32,
@@ -1205,6 +1212,7 @@ fn frontend_utf8_retraction_free_streaming_reasoning_tools_stops_and_grammar() {
             kind: ToolParserKind::XmlFunctionCall as i32,
             wrapping_newlines: 1,
             tag_separator: "\n".to_string(),
+            ..ToolParser::default()
         }),
         reasoning: Some(ReasoningParser {
             kind: ReasoningParserKind::ThinkTags as i32,
@@ -2204,6 +2212,7 @@ async fn e2e_metal4_speculative_multi_token_eos_trim_and_metrics() {
             value_offset: 0,
             padding: 0,
             core_parameter_index: 0,
+            embedding_table_id: 0,
         },
         ValueBinding {
             allocation_id: 3,
@@ -2213,6 +2222,7 @@ async fn e2e_metal4_speculative_multi_token_eos_trim_and_metrics() {
             value_offset: 0,
             padding: 0,
             core_parameter_index: 0,
+            embedding_table_id: 0,
         },
         ValueBinding {
             allocation_id: 4,
@@ -2222,6 +2232,7 @@ async fn e2e_metal4_speculative_multi_token_eos_trim_and_metrics() {
             value_offset: 0,
             padding: 0,
             core_parameter_index: 0,
+            embedding_table_id: 0,
         },
         ValueBinding {
             allocation_id: 5,
@@ -2231,6 +2242,7 @@ async fn e2e_metal4_speculative_multi_token_eos_trim_and_metrics() {
             value_offset: 0,
             padding: 0,
             core_parameter_index: 0,
+            embedding_table_id: 0,
         },
     ];
     let mut spec_inputs = common_inputs.clone();
@@ -2242,6 +2254,7 @@ async fn e2e_metal4_speculative_multi_token_eos_trim_and_metrics() {
         value_offset: 0,
         padding: 0,
         core_parameter_index: 0,
+        embedding_table_id: 0,
     });
 
     let serving = ServingContract {
@@ -3212,6 +3225,7 @@ async fn e2e_metal4_prompt_opened_think_and_multiturn_prefix_cache_hit() {
             value_offset: 0,
             padding: 0,
             core_parameter_index: 0,
+            embedding_table_id: 0,
         },
         ValueBinding {
             allocation_id: 3,
@@ -3221,6 +3235,7 @@ async fn e2e_metal4_prompt_opened_think_and_multiturn_prefix_cache_hit() {
             value_offset: 0,
             padding: 0,
             core_parameter_index: 0,
+            embedding_table_id: 0,
         },
         ValueBinding {
             allocation_id: 4,
@@ -3230,6 +3245,7 @@ async fn e2e_metal4_prompt_opened_think_and_multiturn_prefix_cache_hit() {
             value_offset: 0,
             padding: 0,
             core_parameter_index: 0,
+            embedding_table_id: 0,
         },
         ValueBinding {
             allocation_id: 5,
@@ -3239,6 +3255,7 @@ async fn e2e_metal4_prompt_opened_think_and_multiturn_prefix_cache_hit() {
             value_offset: 0,
             padding: 0,
             core_parameter_index: 0,
+            embedding_table_id: 0,
         },
     ];
 
@@ -3279,6 +3296,7 @@ async fn e2e_metal4_prompt_opened_think_and_multiturn_prefix_cache_hit() {
                 kind: ToolParserKind::XmlFunctionCall as i32,
                 wrapping_newlines: 1,
                 tag_separator: "\n".to_string(),
+                ..ToolParser::default()
             }),
             reasoning: Some(ReasoningParser {
                 kind: ReasoningParserKind::ThinkTags as i32,
@@ -4144,6 +4162,7 @@ fn build_pipelined_metal4_ingot(
         value_offset: 0,
         padding: 0,
         core_parameter_index: 0,
+        embedding_table_id: 0,
     };
 
     // Note: Decode binds PromptPosition + ConsumedTokens (projected deterministically by forge),
@@ -4714,6 +4733,21 @@ kernel void indirect_worker(
                             allocation_id: 2,
                             byte_offset: 16,
                         },
+                        SymbolicArg::BufferOffset {
+                            slot: 2,
+                            allocation_id: 4,
+                            byte_offset: 0,
+                        },
+                        SymbolicArg::BufferOffset {
+                            slot: 3,
+                            allocation_id: 5,
+                            byte_offset: 0,
+                        },
+                        SymbolicArg::BufferOffset {
+                            slot: 4,
+                            allocation_id: 2,
+                            byte_offset: 64,
+                        },
                     ],
                 },
                 // Op 2: GPU indirectly dispatches `indirect_worker` reading {x, y, z} at alloc 2 + 16.
@@ -4996,4 +5030,2498 @@ kernel void indirect_worker(
     );
 
     assert!(exec.shutdown_drain(Duration::from_secs(5)));
+}
+
+#[test]
+fn e2e_split_speculative_auxiliary_draft_and_timing() {
+    let dir = temp_dir("e2e_split_spec_aux");
+    let _cleanup = TempCleanup(dir.clone());
+
+    const SPLIT_SPEC_MSL: &str = r#"
+#include <metal_stdlib>
+using namespace metal;
+
+kernel void draft_write_tokens(
+    device const int* seed_token [[buffer(0)]],
+    device int* draft_out [[buffer(1)]],
+    device const int* frame_idx_buf [[buffer(2)]],
+    device const long* seq_buf [[buffer(3)]],
+    device long* aux_obs [[buffer(4)]],
+    uint tid [[thread_position_in_grid]])
+{
+    if (tid == 0) {
+        int base = seed_token[0];
+        draft_out[0] = base + 1;
+        draft_out[1] = base + 2;
+        draft_out[2] = base + 3;
+        aux_obs[0] = long(frame_idx_buf[0]);
+        aux_obs[1] = seq_buf[0];
+    }
+}
+
+kernel void verify_emit_completion(
+    device const int* frame_idx_buf [[buffer(0)]],
+    device const long* seq_buf [[buffer(1)]],
+    device const int* host_sum_in [[buffer(2)]],
+    device long* completions [[buffer(3)]],
+    uint tid [[thread_position_in_grid]])
+{
+    if (tid == 0) {
+        int frame_idx = frame_idx_buf[0];
+        long seq = seq_buf[0];
+        // C = 1, T = 8 => stride = 24 i64 words per frame.
+        long base = long(frame_idx) * 24L;
+        for (int i = 0; i < 24; ++i) completions[base + i] = 0L;
+        completions[base + 0] = 1L;          // generation
+        completions[base + 1] = seq;         // submission_sequence
+        completions[base + 2] = 4L;          // consumed_tokens
+        completions[base + 3] = 2L;          // generated_tokens
+        completions[base + 4] = long(host_sum_in[0]); // token_id
+        completions[base + 5] = 1L;          // status = Running
+        completions[base + 6] = 0L;          // error_code
+        completions[base + 8] = 1L;          // emitted_count
+        completions[base + 9] = 3L;          // offered_drafts
+        completions[base + 10] = 0L;         // accepted_drafts
+        completions[base + 12] = -1L;        // contract_reserved
+        completions[base + 13] = -1L;        // draft_cache_consumed
+        completions[base + 15] = 4L;         // verification_width
+        completions[base + 16] = long(host_sum_in[0]); // tokens[0]
+    }
+}
+"#;
+
+    let dev = Device::open(0).expect("Metal 4 device required");
+    let comp = dev.create_compiler(true).expect("create compiler");
+    let lib = comp
+        .compile_library(SPLIT_SPEC_MSL, None)
+        .expect("compile split-spec MSL 4.1");
+    let _p0 = comp
+        .build_pipeline(&lib, "draft_write_tokens", "draft_write_tokens", 0, false)
+        .expect("build draft_write_tokens");
+    let _p1 = comp
+        .build_pipeline(&lib, "verify_emit_completion", "verify_emit_completion", 0, false)
+        .expect("build verify_emit_completion");
+    let archive_tmp = dir.join("split_spec.mtl4archive");
+    comp.flush_archive(&archive_tmp).expect("flush archive");
+    let archive_bytes = fs::read(&archive_tmp).expect("read archive");
+
+    let enc_archive =
+        encode_executable(1, ExecutableKind::Mtl4Archive, &archive_bytes).expect("encode archive");
+
+    let bundle = SerializedProgramBundle {
+        version: PROGRAM_BUNDLE_VERSION,
+        pipelines: vec![
+            PipelineSpec {
+                fn_name: "draft_write_tokens".to_string(),
+                archive_label: "draft_write_tokens".to_string(),
+                req_threads_x: 0,
+                support_icb: false,
+            },
+            PipelineSpec {
+                fn_name: "verify_emit_completion".to_string(),
+                archive_label: "verify_emit_completion".to_string(),
+                req_threads_x: 0,
+                support_icb: false,
+            },
+        ],
+        programs: vec![
+            SerializedProgram {
+                name: "spec_b1_d3".to_string(),
+                ops: vec![SymbolicOp::ComputeDispatch {
+                    pipeline_idx: 1,
+                    grid: [1, 1, 1],
+                    tg: [1, 1, 1],
+                    tg_mem_bytes: 0,
+                    barrier_before: 0,
+                    bindings: vec![
+                        SymbolicArg::BufferOffset {
+                            slot: 0,
+                            allocation_id: 4,
+                            byte_offset: 0,
+                        },
+                        SymbolicArg::BufferOffset {
+                            slot: 1,
+                            allocation_id: 5,
+                            byte_offset: 0,
+                        },
+                        SymbolicArg::BufferOffset {
+                            slot: 2,
+                            allocation_id: 3,
+                            byte_offset: 0,
+                        },
+                        SymbolicArg::BufferOffset {
+                            slot: 3,
+                            allocation_id: 6,
+                            byte_offset: 0,
+                        },
+                    ],
+                }],
+            },
+            SerializedProgram {
+                name: "spec_b1_d3__draft".to_string(),
+                ops: vec![SymbolicOp::ComputeDispatch {
+                    pipeline_idx: 0,
+                    grid: [1, 1, 1],
+                    tg: [1, 1, 1],
+                    tg_mem_bytes: 0,
+                    barrier_before: 0,
+                    bindings: vec![
+                        SymbolicArg::BufferOffset {
+                            slot: 0,
+                            allocation_id: 1,
+                            byte_offset: 0,
+                        },
+                        SymbolicArg::BufferOffset {
+                            slot: 1,
+                            allocation_id: 2,
+                            byte_offset: 16,
+                        },
+                        SymbolicArg::BufferOffset {
+                            slot: 2,
+                            allocation_id: 4,
+                            byte_offset: 0,
+                        },
+                        SymbolicArg::BufferOffset {
+                            slot: 3,
+                            allocation_id: 5,
+                            byte_offset: 0,
+                        },
+                        SymbolicArg::BufferOffset {
+                            slot: 4,
+                            allocation_id: 2,
+                            byte_offset: 64,
+                        },
+                    ],
+                }],
+            },
+        ],
+    };
+    let bundle_bytes = bundle.to_bytes().expect("serialize split-spec bundle");
+    let enc_prog =
+        encode_executable(2, ExecutableKind::Program, &bundle_bytes).expect("encode program");
+
+    let serving = ServingContract {
+        model_id: "org/split-spec-test".to_string(),
+        identity: "split-spec-test-v1".to_string(),
+        execution_abi: 6,
+        model_contract_version: 3,
+        payload_format_version: SUPPORTED_PAYLOAD_FORMAT_VERSION,
+        vocab: Some(VocabContract {
+            vocabulary: 512,
+            input_vocabulary: 512,
+            eos_token_ids: vec![0],
+            rejected_tokens: vec![],
+        }),
+        sampling_defaults: Some(DefaultSamplingParameters {
+            seed: Some(1),
+            temperature: 1.0,
+            top_k: 0,
+            top_p: 1.0,
+            min_p: 0.0,
+            repetition_penalty: 1.0,
+            presence_penalty: 0.0,
+            frequency_penalty: 0.0,
+            ranges: None,
+        }),
+        vision: Some(VisionCapacity::text_only()),
+        frontend: None,
+        cache_geometry: Some(CacheGeometry {
+            page_tokens: 64,
+            planes: vec![PagePlane {
+                name: "kv.layer0.k".to_string(),
+                unit_bytes: 4096,
+            }],
+            row_plane_name: "continuation.rows".to_string(),
+            row_bytes: 256,
+        }),
+        continuation: Some(ContinuationLayout {
+            row_bytes: 256,
+            regions: vec![],
+            state_rows_per_request: 1,
+        }),
+        max_active: 1,
+        max_sequence_tokens: 64,
+        prefill_chunk_size: 64,
+        page_tokens: 64,
+        completion_token_capacity: 8,
+        reserve_bytes: Some(64 * 1024 * 1024),
+        embedding_tables: vec![],
+        graphs: vec![
+            GraphContract {
+                name: "spec_b1_d3".to_string(),
+                kind: ProgramKind::Speculative as i32,
+                batch_capacity: 1,
+                token_capacity: 4,
+                prefill_capacity: 0,
+                draft_tokens: Some(3),
+                verify_tokens: Some(4),
+                packed_token_capacity: 4,
+                state_rows_per_request: 1,
+                inputs: vec![
+                    ValueBinding {
+                        allocation_id: 4,
+                        byte_offset: 0,
+                        source: ValueSource::FrameIndex as i32,
+                        indexing: InputIndexing::Scalar as i32,
+                        value_offset: 0,
+                        padding: 0,
+                        core_parameter_index: 0,
+                        embedding_table_id: 0,
+                    },
+                    ValueBinding {
+                        allocation_id: 5,
+                        byte_offset: 0,
+                        source: ValueSource::SubmissionSequence as i32,
+                        indexing: InputIndexing::Scalar as i32,
+                        value_offset: 0,
+                        padding: 0,
+                        core_parameter_index: 0,
+                        embedding_table_id: 0,
+                    },
+                ],
+                state: vec![],
+                draft_cursor: None,
+                embedding_tables: vec![],
+                tuned_bindings: vec![],
+                arg_bindings: vec![],
+            },
+            GraphContract {
+                name: "spec_b1_d3__draft".to_string(),
+                kind: ProgramKind::SpeculativeDraft as i32,
+                batch_capacity: 1,
+                token_capacity: 3,
+                prefill_capacity: 0,
+                draft_tokens: Some(3),
+                verify_tokens: None,
+                packed_token_capacity: 3,
+                state_rows_per_request: 1,
+                inputs: vec![ValueBinding {
+                    allocation_id: 2,
+                    byte_offset: 16,
+                    source: ValueSource::DraftTokens as i32,
+                    indexing: InputIndexing::SubmissionRow as i32,
+                    value_offset: 0,
+                    padding: 0,
+                    core_parameter_index: 0,
+                    embedding_table_id: 0,
+                }],
+                state: vec![],
+                draft_cursor: None,
+                embedding_tables: vec![],
+                tuned_bindings: vec![],
+                arg_bindings: vec![],
+            },
+        ],
+        startup_tuning: vec![],
+        tensors: vec![],
+        core_parameters: vec![],
+        speculative: None,
+    };
+
+    let make_ret = |id: u32, name: &str, nbytes: u64| Allocation {
+        id,
+        name: name.to_string(),
+        storage_class: StorageClass::RetainedStorage as i32,
+        nbytes,
+        alignment: 256,
+        sizing: None,
+        relocations: vec![],
+    };
+    let allocations = vec![
+        make_ret(1, "retained.seed_token", 256),
+        make_ret(2, "retained.draft_tokens", 256),
+        make_ret(3, "retained.host_sum", 256),
+        make_ret(4, ALLOC_FRAME_INDEX, 256),
+        make_ret(5, ALLOC_SUBMISSION_SEQUENCE, 256),
+        make_ret(6, ALLOC_COMPLETION_RECORDS, 4096),
+    ];
+
+    let rank_body = RankBody {
+        rank: 0,
+        deployment_id: "apple10-tp1".to_string(),
+        allocations,
+        initializers: vec![],
+        payloads: vec![
+            PayloadDescriptor {
+                id: enc_archive.payload_id.to_vec(),
+                nbytes: enc_archive.compressed_bytes.len() as u64,
+            },
+            PayloadDescriptor {
+                id: enc_prog.payload_id.to_vec(),
+                nbytes: enc_prog.compressed_bytes.len() as u64,
+            },
+        ],
+        resources: vec![enc_archive.resource, enc_prog.resource],
+    };
+    let dep_body = DeploymentBody {
+        deployment_id: "apple10-tp1".to_string(),
+        tensor_parallel: 1,
+        contract: Some(serving),
+        payloads: vec![],
+        ranks: vec![],
+    };
+    let namespace = "superalloy-test".to_string();
+    let core_body = CoreBody {
+        format_version: SUPPORTED_PAYLOAD_FORMAT_VERSION,
+        core_id: vec![0x88; 32],
+        model_identity: "split-spec-test-v1".to_string(),
+        hardware_identity: "apple10".to_string(),
+        publisher: Some(PublisherMetadata {
+            namespace: namespace.clone(),
+            official_source: "https://example.invalid/superalloy-test/split-spec".to_string(),
+            development: true,
+            license_name: "Apache-2.0".to_string(),
+            license_link: "https://www.apache.org/licenses/LICENSE-2.0".to_string(),
+            ranks: 1,
+        }),
+        payloads: vec![],
+        assets: vec![],
+        deployments: vec![],
+    };
+    let key = SigningKey::from_bytes(&[0x4Cu8; 32]);
+    let protected =
+        sign_protected_core(&key, core_body, vec![(dep_body, vec![rank_body])]).expect("sign");
+
+    let ingot_path = dir.join("split_spec.safetensors");
+    write_packed_ingot(
+        &ingot_path,
+        &protected,
+        vec!["apple10-tp1".to_string()],
+        &[
+            NamedPayload {
+                payload_id: enc_archive.payload_id,
+                directory_rel_path: String::new(),
+                packed_tensor_name: "exec.archive".to_string(),
+                bytes: &enc_archive.compressed_bytes,
+            },
+            NamedPayload {
+                payload_id: enc_prog.payload_id,
+                directory_rel_path: String::new(),
+                packed_tensor_name: "exec.program".to_string(),
+                bytes: &enc_prog.compressed_bytes,
+            },
+        ],
+    )
+    .expect("write packed ingot");
+
+    let mut trust = PublisherTrustStore::new();
+    trust
+        .add_profile(PublisherProfile {
+            name: "Local Test".to_string(),
+            namespace: namespace.clone(),
+            public_key: key.verifying_key().to_bytes(),
+            development: true,
+        })
+        .expect("add profile");
+
+    let verified = VerifiedCore::open(&ingot_path, &trust).expect("verify core");
+    let authorized = verified.authorize(&namespace, true).expect("authorize core");
+    let model = NativeModel::load(
+        &authorized,
+        ModelLoadConfig {
+            cache_dir: dir.join("verified_cache"),
+            state_rows_override: Some(4),
+            kv_pages_override: Some(0),
+            ..ModelLoadConfig::default()
+        },
+    )
+    .expect("NativeModel::load split-spec");
+
+    // 1. Verify precomputed Speculative -> SpeculativeDraft pairing.
+    let verify_idx = model.program_index("spec_b1_d3").expect("verify idx");
+    let draft_idx = model.program_index("spec_b1_d3__draft").expect("draft idx");
+    assert_eq!(model.speculative_draft_program(verify_idx), Some(draft_idx));
+    assert_eq!(model.speculative_draft_program(draft_idx), None);
+
+    let poison = PoisonState::new();
+    let constrained_max = std::sync::Arc::new(AtomicU64::new(0));
+    let mut exec = ProgramExecutor::new(model, poison, constrained_max).expect("executor");
+
+    // 2. Phase 1: Write stale sentinels into ABI 6 transport allocations (4 & 5), stage seed
+    //    token 40, and execute auxiliary draft GPU program synchronously (R1-SF2 verifies
+    //    execute_auxiliary_program stages fresh frame_index=0 and submission_sequence=1!).
+    exec.model_mut()
+        .write_allocation_bytes(4, 0, &99i32.to_le_bytes())
+        .expect("write stale frame_index");
+    exec.model_mut()
+        .write_allocation_bytes(5, 0, &9999i64.to_le_bytes())
+        .expect("write stale submission_sequence");
+    exec.stage_input_write(1, 0, &40i32.to_le_bytes())
+        .expect("stage seed token");
+    let draft_gpu_ns = exec
+        .execute_auxiliary_program(draft_idx, 10_000)
+        .expect("execute_auxiliary_program");
+    assert!(draft_gpu_ns > 0);
+    assert_eq!(exec.inflight_count(), 0);
+    assert!(!exec.is_poisoned());
+
+    // Verify auxiliary kernel observed fresh staged ABI 6 frame_index=0 and submission_sequence=1.
+    let mut aux_obs_raw = [0u8; 16];
+    exec.model()
+        .read_allocation_into(2, 64, &mut aux_obs_raw)
+        .expect("read aux ABI 6 observation");
+    let obs_frame_0 = i64::from_le_bytes(aux_obs_raw[0..8].try_into().unwrap());
+    let obs_seq_0 = i64::from_le_bytes(aux_obs_raw[8..16].try_into().unwrap());
+    assert_eq!(obs_frame_0, 0, "aux dispatch must stage current frame_index=0");
+    assert_eq!(obs_seq_0, 1, "aux dispatch must stage fresh aux_fence=1");
+
+    // 3. Phase 1.5: Read back [41, 42, 43] from DraftTokens allocation 2 at byte_offset 16.
+    let mut raw_draft = [0u8; 12];
+    exec.model()
+        .read_allocation_into(2, 16, &mut raw_draft)
+        .expect("read DraftTokens into stack buf");
+    let draft_ids: Vec<i32> = raw_draft
+        .chunks_exact(4)
+        .map(|c| i32::from_le_bytes(c.try_into().unwrap()))
+        .collect();
+    assert_eq!(draft_ids, vec![41, 42, 43]);
+    let host_sum: i32 = draft_ids.iter().sum(); // 126 < vocab 512
+
+    // 4. Phase 2: Stage host-computed value, attach auxiliary timing, submit verify & validate!
+    let extra_wall_ns = draft_gpu_ns.saturating_add(250_000);
+    exec.stage_input_write(3, 0, &host_sum.to_le_bytes())
+        .expect("stage host sum");
+    exec.add_pending_auxiliary_timing(draft_gpu_ns, extra_wall_ns);
+    let _fence = exec
+        .submit(
+            verify_idx,
+            PipeliningContext {
+                program_kind: Some(ProgramKind::Speculative),
+                has_host_pending_tokens: true,
+                ..PipeliningContext::default()
+            },
+        )
+        .expect("submit verify");
+
+    // Executing auxiliary while a frame is in flight MUST fail closed without poisoning!
+    assert!(exec.execute_auxiliary_program(draft_idx, 10_000).is_err());
+
+    let completed = exec
+        .wait_next_completion(10_000)
+        .expect("wait verify")
+        .expect("completed frame");
+    assert!(!exec.is_poisoned());
+    assert_eq!(completed.records[0].tokens, vec![126]);
+    assert!(
+        completed.timing.gpu_duration_ns >= draft_gpu_ns,
+        "verify gpu_duration_ns ({}) must include draft_gpu_ns ({draft_gpu_ns})",
+        completed.timing.gpu_duration_ns
+    );
+    assert!(
+        completed.timing.wall_duration_ns >= extra_wall_ns,
+        "verify wall_duration_ns ({}) must include extra_wall_ns ({extra_wall_ns})",
+        completed.timing.wall_duration_ns
+    );
+
+    // 5. After verify advances next_frame -> 1 and next_fence -> 2, poison ABI 6 transport
+    //    buffers again and verify split submit_auxiliary_program + wait_auxiliary_program stages
+    //    frame_index=1 and submission_sequence=3 (and rejects concurrent submit while in flight).
+    exec.model_mut()
+        .write_allocation_bytes(4, 0, &77i32.to_le_bytes())
+        .expect("write stale frame_index");
+    exec.model_mut()
+        .write_allocation_bytes(5, 0, &7777i64.to_le_bytes())
+        .expect("write stale submission_sequence");
+    exec.stage_input_write(1, 0, &50i32.to_le_bytes())
+        .expect("stage second seed token");
+    let aux_sub = exec
+        .submit_auxiliary_program(draft_idx)
+        .expect("submit_auxiliary_program");
+    assert!(
+        exec.submit(
+            verify_idx,
+            PipeliningContext {
+                program_kind: Some(ProgramKind::Speculative),
+                has_host_pending_tokens: true,
+                ..PipeliningContext::default()
+            }
+        )
+        .is_err(),
+        "submit must fail closed while auxiliary submission is in flight"
+    );
+    let draft2_gpu_ns = exec
+        .wait_auxiliary_program(aux_sub, 10_000)
+        .expect("wait_auxiliary_program");
+    assert!(draft2_gpu_ns > 0);
+    exec.model()
+        .read_allocation_into(2, 64, &mut aux_obs_raw)
+        .expect("read second aux ABI 6 observation");
+    let obs_frame_1 = i64::from_le_bytes(aux_obs_raw[0..8].try_into().unwrap());
+    let obs_seq_1 = i64::from_le_bytes(aux_obs_raw[8..16].try_into().unwrap());
+    assert_eq!(obs_frame_1, 1, "aux dispatch must stage advanced frame_index=1");
+    assert_eq!(obs_seq_1, 3, "aux dispatch must stage monotonic aux_fence=3");
+
+    assert!(exec.shutdown_drain(Duration::from_secs(5)));
+}
+
+#[tokio::test]
+async fn e2e_vision_auxiliary_program_runs_once_before_prefill_and_frees_host_bytes() {
+    use superalloy_forge::runtime::InferenceRequest;
+    use superalloy_ingot::proto::{
+        FrontendContract, ImageLayoutKind, ImagePreprocessorKind, VisionCapacity,
+    };
+
+    let dir = temp_dir("e2e_vision_aux");
+    let _cleanup = TempCleanup(dir.clone());
+
+    const VISION_AUX_MSL: &str = r#"
+#include <metal_stdlib>
+using namespace metal;
+
+// Auxiliary ProgramKind::Vision encoder: reads uploaded ImageTensor floats, VisionGridThw
+// `[t, grid_h, grid_w, patch_count]` geometry, RequestSlot, RequestGeneration, and QueryLength,
+// writes per-slot vision signature + generation into retained GPU storage, and increments
+// `vision_call_count[0]`.
+kernel void vision_encode_step(
+    device const float* image_tensor [[buffer(0)]],
+    device const int* request_slots [[buffer(1)]],
+    device const long* request_gens [[buffer(2)]],
+    device const int* query_lens [[buffer(3)]],
+    device uint* vision_features [[buffer(4)]],
+    device long* vision_feature_gens [[buffer(5)]],
+    device uint* vision_call_count [[buffer(6)]],
+    device const int* vision_grid_thw [[buffer(7)]],
+    uint tid [[thread_position_in_grid]])
+{
+    if (tid == 0) {
+        int slot = request_slots[0];
+        long gen = request_gens[0];
+        int qlen = query_lens[0];
+        if (slot > 0 && qlen > 0) {
+            int t0 = vision_grid_thw[0];
+            int gh0 = vision_grid_thw[1];
+            int gw0 = vision_grid_thw[2];
+            int pc0 = vision_grid_thw[3];
+            // Slot 2 (unused in 1- and 2-image tests) must be zero-padded.
+            bool pad_zero = (vision_grid_thw[8] == 0) && (vision_grid_thw[9] == 0)
+                         && (vision_grid_thw[10] == 0) && (vision_grid_thw[11] == 0);
+            bool grid_ok = (t0 == 1) && (gh0 > 0) && (gw0 > 0) && (gh0 * gw0 == pc0) && pad_zero;
+            uint sum = uint(image_tensor[0] * 100.0f + 0.5f)
+                     + uint(image_tensor[1] * 100.0f + 0.5f)
+                     + uint(image_tensor[2] * 100.0f + 0.5f)
+                     + uint(image_tensor[3] * 100.0f + 0.5f);
+            vision_features[uint(slot)] = grid_ok ? sum : 63u; // '?' on VisionGridThw mismatch
+            vision_feature_gens[uint(slot)] = gen;
+            vision_call_count[0] += 1u;
+        }
+    }
+}
+
+// Chunk 1 non-terminal Prefill (4 tokens): verifies retained vision feature when image ran,
+// records 0 emitted tokens, status = Running.
+kernel void vision_prefill_chunk_step(
+    device const int* frame_idx_buf [[buffer(0)]],
+    device const long* seq_buf [[buffer(1)]],
+    device const int* request_slots [[buffer(2)]],
+    device const long* request_gens [[buffer(3)]],
+    device long* completions [[buffer(4)]],
+    device ulong* decode_step_counters [[buffer(5)]],
+    uint tid [[thread_position_in_grid]])
+{
+    if (tid != 0) return;
+    int frame = frame_idx_buf[0] & 1;
+    long seq = seq_buf[0];
+    int slot = request_slots[0];
+    long gen = request_gens[0];
+    // C = 1, T = 8 => stride = 24
+    uint base = uint(frame) * 24u;
+    for (uint i = 0; i < 24u; ++i) completions[base + i] = 0L;
+    if (slot <= 0) {
+        completions[base + 12] = -1L;
+        completions[base + 13] = -1L;
+        return;
+    }
+    decode_step_counters[0] = 0UL;
+    completions[base + 0] = gen;
+    completions[base + 1] = seq;
+    completions[base + 2] = 4L; // consumed_tokens
+    completions[base + 3] = 0L;
+    completions[base + 4] = 0L;
+    completions[base + 5] = 1L; // Running
+    completions[base + 8] = 0L; // emitted_count = 0
+    completions[base + 12] = -1L;
+    completions[base + 13] = -1L;
+    completions[base + 15] = 0L;
+    for (uint k = 0; k < 8u; ++k) completions[base + 16u + k] = -1L;
+}
+
+// Chunk 2 TerminalPrefill (remaining 2 tokens): reads retained `vision_features[slot]` written
+// by `vision_encode_step` before Chunk 1 (or fallback ASCII 'A'=65 for text-only requests).
+kernel void vision_terminal_prefill_step(
+    device const int* frame_idx_buf [[buffer(0)]],
+    device const long* seq_buf [[buffer(1)]],
+    device const int* request_slots [[buffer(2)]],
+    device const long* request_gens [[buffer(3)]],
+    device long* completions [[buffer(4)]],
+    device const uint* vision_features [[buffer(5)]],
+    device const long* vision_feature_gens [[buffer(6)]],
+    device ulong* decode_step_counters [[buffer(7)]],
+    uint tid [[thread_position_in_grid]])
+{
+    if (tid != 0) return;
+    int frame = frame_idx_buf[0] & 1;
+    long seq = seq_buf[0];
+    int slot = request_slots[0];
+    long gen = request_gens[0];
+    uint base = uint(frame) * 24u;
+    for (uint i = 0; i < 24u; ++i) completions[base + i] = 0L;
+    if (slot <= 0) {
+        completions[base + 12] = -1L;
+        completions[base + 13] = -1L;
+        return;
+    }
+    uint tok = (vision_feature_gens[uint(slot)] == gen) ? vision_features[uint(slot)] : 65u;
+    decode_step_counters[0] = 0UL;
+    completions[base + 0] = gen;
+    completions[base + 1] = seq;
+    completions[base + 2] = 6L; // consumed_tokens
+    completions[base + 3] = 1L; // generated_tokens
+    completions[base + 4] = long(tok);
+    completions[base + 5] = 1L; // Running
+    completions[base + 8] = 1L; // emitted_count
+    completions[base + 12] = -1L;
+    completions[base + 13] = -1L;
+    completions[base + 15] = 1L;
+    for (uint k = 0; k < 8u; ++k) completions[base + 16u + k] = -1L;
+    completions[base + 16] = long(tok);
+}
+
+// Decode step: step 0 emits ASCII '0' + vision_call_count[0]; step 1 emits '!' and stops.
+kernel void vision_decode_step(
+    device const int* frame_idx_buf [[buffer(0)]],
+    device const long* seq_buf [[buffer(1)]],
+    device const int* request_slots [[buffer(2)]],
+    device const long* request_gens [[buffer(3)]],
+    device long* completions [[buffer(4)]],
+    device const uint* vision_call_count [[buffer(5)]],
+    device ulong* decode_step_counters [[buffer(6)]],
+    uint tid [[thread_position_in_grid]])
+{
+    if (tid != 0) return;
+    int frame = frame_idx_buf[0] & 1;
+    long seq = seq_buf[0];
+    int slot = request_slots[0];
+    long gen = request_gens[0];
+    uint base = uint(frame) * 24u;
+    for (uint i = 0; i < 24u; ++i) completions[base + i] = 0L;
+    if (slot <= 0) {
+        completions[base + 12] = -1L;
+        completions[base + 13] = -1L;
+        return;
+    }
+    ulong step = decode_step_counters[0];
+    decode_step_counters[0] = step + 1UL;
+    uint tok = (step == 0UL) ? (48u + vision_call_count[0]) : 33u; // '0'+count, then '!'
+    long status = (step == 0UL) ? 1L : 2L; // Running -> StoppedEos
+    completions[base + 0] = gen;
+    completions[base + 1] = seq;
+    completions[base + 2] = 6L;
+    completions[base + 3] = long(step + 2UL);
+    completions[base + 4] = long(tok);
+    completions[base + 5] = status;
+    completions[base + 8] = 1L;
+    completions[base + 12] = -1L;
+    completions[base + 13] = -1L;
+    completions[base + 15] = 1L;
+    for (uint k = 0; k < 8u; ++k) completions[base + 16u + k] = -1L;
+    completions[base + 16] = long(tok);
+}
+"#;
+
+    let dev = Device::open(0).expect("Metal 4 device required");
+    let comp = dev.create_compiler(true).expect("create compiler");
+    let lib = comp
+        .compile_library(VISION_AUX_MSL, None)
+        .expect("compile vision aux MSL 4.1");
+    for fn_name in [
+        "vision_encode_step",
+        "vision_prefill_chunk_step",
+        "vision_terminal_prefill_step",
+        "vision_decode_step",
+    ] {
+        let _p = comp
+            .build_pipeline(&lib, fn_name, fn_name, 0, false)
+            .expect("build vision aux pipeline");
+    }
+    let archive_tmp = dir.join("vision_aux.mtl4archive");
+    comp.flush_archive(&archive_tmp).expect("flush archive");
+    let archive_bytes = fs::read(&archive_tmp).expect("read archive");
+    let enc_archive =
+        encode_executable(1, ExecutableKind::Mtl4Archive, &archive_bytes).expect("encode archive");
+
+    let buf_arg = |slot: u8, allocation_id: u32| SymbolicArg::BufferOffset {
+        slot,
+        allocation_id,
+        byte_offset: 0,
+    };
+    let bundle = SerializedProgramBundle {
+        version: PROGRAM_BUNDLE_VERSION,
+        pipelines: vec![
+            PipelineSpec {
+                fn_name: "vision_encode_step".to_string(),
+                archive_label: "vision_encode_step".to_string(),
+                req_threads_x: 0,
+                support_icb: false,
+            },
+            PipelineSpec {
+                fn_name: "vision_prefill_chunk_step".to_string(),
+                archive_label: "vision_prefill_chunk_step".to_string(),
+                req_threads_x: 0,
+                support_icb: false,
+            },
+            PipelineSpec {
+                fn_name: "vision_terminal_prefill_step".to_string(),
+                archive_label: "vision_terminal_prefill_step".to_string(),
+                req_threads_x: 0,
+                support_icb: false,
+            },
+            PipelineSpec {
+                fn_name: "vision_decode_step".to_string(),
+                archive_label: "vision_decode_step".to_string(),
+                req_threads_x: 0,
+                support_icb: false,
+            },
+        ],
+        programs: vec![
+            SerializedProgram {
+                name: "vision_encode".to_string(),
+                ops: vec![SymbolicOp::ComputeDispatch {
+                    pipeline_idx: 0,
+                    grid: [1, 1, 1],
+                    tg: [1, 1, 1],
+                    tg_mem_bytes: 0,
+                    barrier_before: 0,
+                    bindings: vec![
+                        buf_arg(0, 1),  // image_tensor
+                        buf_arg(1, 4),  // request_slots
+                        buf_arg(2, 5),  // request_gens
+                        buf_arg(3, 6),  // query_lens
+                        buf_arg(4, 7),  // vision_features
+                        buf_arg(5, 8),  // vision_feature_gens
+                        buf_arg(6, 9),  // vision_call_count
+                        buf_arg(7, 14), // vision_grid_thw
+                    ],
+                }],
+            },
+            SerializedProgram {
+                name: "prefill_4".to_string(),
+                ops: vec![SymbolicOp::ComputeDispatch {
+                    pipeline_idx: 1,
+                    grid: [1, 1, 1],
+                    tg: [1, 1, 1],
+                    tg_mem_bytes: 0,
+                    barrier_before: 0,
+                    bindings: vec![
+                        buf_arg(0, 2),  // frame_index
+                        buf_arg(1, 3),  // submission_seq
+                        buf_arg(2, 4),  // request_slots
+                        buf_arg(3, 5),  // request_gens
+                        buf_arg(4, 10), // completions
+                        buf_arg(5, 11), // decode_step_counters
+                    ],
+                }],
+            },
+            SerializedProgram {
+                name: "terminal_prefill_4".to_string(),
+                ops: vec![SymbolicOp::ComputeDispatch {
+                    pipeline_idx: 2,
+                    grid: [1, 1, 1],
+                    tg: [1, 1, 1],
+                    tg_mem_bytes: 0,
+                    barrier_before: 0,
+                    bindings: vec![
+                        buf_arg(0, 2),  // frame_index
+                        buf_arg(1, 3),  // submission_seq
+                        buf_arg(2, 4),  // request_slots
+                        buf_arg(3, 5),  // request_gens
+                        buf_arg(4, 10), // completions
+                        buf_arg(5, 7),  // vision_features
+                        buf_arg(6, 8),  // vision_feature_gens
+                        buf_arg(7, 11), // decode_step_counters
+                    ],
+                }],
+            },
+            SerializedProgram {
+                name: "decode_b1".to_string(),
+                ops: vec![SymbolicOp::ComputeDispatch {
+                    pipeline_idx: 3,
+                    grid: [1, 1, 1],
+                    tg: [1, 1, 1],
+                    tg_mem_bytes: 0,
+                    barrier_before: 0,
+                    bindings: vec![
+                        buf_arg(0, 2),  // frame_index
+                        buf_arg(1, 3),  // submission_seq
+                        buf_arg(2, 4),  // request_slots
+                        buf_arg(3, 5),  // request_gens
+                        buf_arg(4, 10), // completions
+                        buf_arg(5, 9),  // vision_call_count
+                        buf_arg(6, 11), // decode_step_counters
+                    ],
+                }],
+            },
+        ],
+    };
+    let bundle_bytes = bundle.to_bytes().expect("serialize vision aux bundle");
+    let enc_prog =
+        encode_executable(2, ExecutableKind::Program, &bundle_bytes).expect("encode program");
+
+    let vb = |allocation_id: u32, source: ValueSource, indexing: InputIndexing| ValueBinding {
+        allocation_id,
+        byte_offset: 0,
+        source: source as i32,
+        indexing: indexing as i32,
+        value_offset: 0,
+        padding: 0,
+        core_parameter_index: 0,
+        embedding_table_id: 0,
+    };
+    let text_inputs = vec![
+        vb(2, ValueSource::FrameIndex, InputIndexing::Scalar),
+        vb(3, ValueSource::SubmissionSequence, InputIndexing::Scalar),
+        vb(4, ValueSource::RequestSlot, InputIndexing::SubmissionRow),
+        vb(5, ValueSource::RequestGeneration, InputIndexing::SubmissionRow),
+    ];
+
+    let serving = ServingContract {
+        model_id: "org/vision-aux-test".to_string(),
+        identity: "vision-aux-test-v1".to_string(),
+        execution_abi: 6,
+        model_contract_version: 3,
+        payload_format_version: SUPPORTED_PAYLOAD_FORMAT_VERSION,
+        vocab: Some(VocabContract {
+            vocabulary: 512,
+            input_vocabulary: 512,
+            eos_token_ids: vec![256],
+            rejected_tokens: vec![],
+        }),
+        sampling_defaults: Some(DefaultSamplingParameters {
+            seed: Some(1),
+            temperature: 1.0,
+            top_k: 0,
+            top_p: 1.0,
+            min_p: 0.0,
+            repetition_penalty: 1.0,
+            presence_penalty: 0.0,
+            frequency_penalty: 0.0,
+            ranges: None,
+        }),
+        vision: Some(VisionCapacity {
+            feature_slots: 16,
+            features_per_request: 16,
+            max_images: 2,
+            patches_per_feature: 4,
+            patch_capacities: vec![4, 16, 64],
+            patch_size: 16,
+            image_token_id: 10,
+            image_newline_token_id: 12,
+        }),
+        frontend: Some(FrontendContract {
+            tools: None,
+            reasoning: None,
+            image_preprocessor: Some(ImagePreprocessorKind::PatchMerge as i32),
+            image_layout: Some(ImageLayoutKind::MergedSpatial2x2 as i32),
+            position_dimensions: 2,
+            assistant_marker: String::new(),
+            message_end_markers: vec![],
+        }),
+        cache_geometry: Some(CacheGeometry {
+            page_tokens: 64,
+            planes: vec![PagePlane {
+                name: "kv.layer0.k".to_string(),
+                unit_bytes: 4096,
+            }],
+            row_plane_name: "continuation.rows".to_string(),
+            row_bytes: 256,
+        }),
+        continuation: Some(ContinuationLayout {
+            row_bytes: 256,
+            regions: vec![],
+            state_rows_per_request: 1,
+        }),
+        max_active: 1,
+        max_sequence_tokens: 256,
+        prefill_chunk_size: 4,
+        page_tokens: 64,
+        completion_token_capacity: 8,
+        reserve_bytes: Some(64 * 1024 * 1024),
+        embedding_tables: vec![],
+        graphs: vec![
+            GraphContract {
+                name: "vision_encode".to_string(),
+                kind: ProgramKind::Vision as i32,
+                batch_capacity: 1,
+                token_capacity: 16,
+                prefill_capacity: 0,
+                draft_tokens: None,
+                verify_tokens: None,
+                packed_token_capacity: 16,
+                state_rows_per_request: 1,
+                inputs: vec![
+                    vb(1, ValueSource::ImageTensor, InputIndexing::Scalar),
+                    vb(4, ValueSource::RequestSlot, InputIndexing::SubmissionRow),
+                    vb(5, ValueSource::RequestGeneration, InputIndexing::SubmissionRow),
+                    vb(6, ValueSource::QueryLength, InputIndexing::SubmissionRow),
+                    vb(14, ValueSource::VisionGridThw, InputIndexing::Scalar),
+                ],
+                state: vec![],
+                draft_cursor: None,
+                embedding_tables: vec![],
+                tuned_bindings: vec![],
+                arg_bindings: vec![],
+            },
+            GraphContract {
+                name: "prefill_4".to_string(),
+                kind: ProgramKind::Prefill as i32,
+                batch_capacity: 1,
+                token_capacity: 4,
+                prefill_capacity: 4,
+                draft_tokens: None,
+                verify_tokens: None,
+                packed_token_capacity: 4,
+                state_rows_per_request: 1,
+                inputs: text_inputs.clone(),
+                state: vec![],
+                draft_cursor: None,
+                embedding_tables: vec![],
+                tuned_bindings: vec![],
+                arg_bindings: vec![],
+            },
+            GraphContract {
+                name: "terminal_prefill_4".to_string(),
+                kind: ProgramKind::TerminalPrefill as i32,
+                batch_capacity: 1,
+                token_capacity: 4,
+                prefill_capacity: 4,
+                draft_tokens: None,
+                verify_tokens: None,
+                packed_token_capacity: 4,
+                state_rows_per_request: 1,
+                inputs: text_inputs.clone(),
+                state: vec![],
+                draft_cursor: None,
+                embedding_tables: vec![],
+                tuned_bindings: vec![],
+                arg_bindings: vec![],
+            },
+            GraphContract {
+                name: "decode_b1".to_string(),
+                kind: ProgramKind::Decode as i32,
+                batch_capacity: 1,
+                token_capacity: 1,
+                prefill_capacity: 0,
+                draft_tokens: None,
+                verify_tokens: None,
+                packed_token_capacity: 1,
+                state_rows_per_request: 1,
+                inputs: text_inputs,
+                state: vec![],
+                draft_cursor: None,
+                embedding_tables: vec![],
+                tuned_bindings: vec![],
+                arg_bindings: vec![],
+            },
+        ],
+        startup_tuning: vec![],
+        tensors: vec![],
+        core_parameters: vec![],
+        speculative: None,
+    };
+
+    let make_ret = |id: u32, name: &str, nbytes: u64| Allocation {
+        id,
+        name: name.to_string(),
+        storage_class: StorageClass::RetainedStorage as i32,
+        nbytes,
+        alignment: 256,
+        sizing: None,
+        relocations: vec![],
+    };
+    let allocations = vec![
+        make_ret(1, "abi.image_tensor", 65_536),
+        make_ret(2, ALLOC_FRAME_INDEX, 256),
+        make_ret(3, ALLOC_SUBMISSION_SEQUENCE, 256),
+        make_ret(4, "abi.request_slots", 256),
+        make_ret(5, "abi.request_gens", 256),
+        make_ret(6, "abi.query_lens", 256),
+        make_ret(7, "retained.vision_features", 256),
+        make_ret(8, "retained.vision_feature_gens", 256),
+        make_ret(9, "retained.vision_call_count", 256),
+        make_ret(10, ALLOC_COMPLETION_RECORDS, 4096),
+        make_ret(11, "retained.decode_step_counters", 256),
+        make_ret(14, "abi.vision_grid_thw", 256),
+        Allocation {
+            id: 12,
+            name: "continuation.rows".to_string(),
+            storage_class: StorageClass::RetainedStorage as i32,
+            nbytes: 0,
+            alignment: 256,
+            sizing: Some(DynamicSizing {
+                group: DynamicCapacityGroup::StateRows as i32,
+                unit_bytes: 256,
+                maximum: 16,
+            }),
+            relocations: vec![],
+        },
+        Allocation {
+            id: 13,
+            name: "kv.layer0.k".to_string(),
+            storage_class: StorageClass::RetainedStorage as i32,
+            nbytes: 0,
+            alignment: 16_384,
+            sizing: Some(DynamicSizing {
+                group: DynamicCapacityGroup::KvPages as i32,
+                unit_bytes: 4096,
+                maximum: 64,
+            }),
+            relocations: vec![],
+        },
+    ];
+
+    let rank_body = RankBody {
+        rank: 0,
+        deployment_id: "apple10-tp1".to_string(),
+        allocations,
+        initializers: vec![],
+        payloads: vec![
+            PayloadDescriptor {
+                id: enc_archive.payload_id.to_vec(),
+                nbytes: enc_archive.compressed_bytes.len() as u64,
+            },
+            PayloadDescriptor {
+                id: enc_prog.payload_id.to_vec(),
+                nbytes: enc_prog.compressed_bytes.len() as u64,
+            },
+        ],
+        resources: vec![enc_archive.resource, enc_prog.resource],
+    };
+    let dep_body = DeploymentBody {
+        deployment_id: "apple10-tp1".to_string(),
+        tensor_parallel: 1,
+        contract: Some(serving),
+        payloads: vec![],
+        ranks: vec![],
+    };
+    let namespace = "superalloy-test".to_string();
+    let core_body = CoreBody {
+        format_version: SUPPORTED_PAYLOAD_FORMAT_VERSION,
+        core_id: vec![0x91; 32],
+        model_identity: "vision-aux-test-v1".to_string(),
+        hardware_identity: "apple10".to_string(),
+        publisher: Some(PublisherMetadata {
+            namespace: namespace.clone(),
+            official_source: "https://example.invalid/superalloy-test/vision-aux".to_string(),
+            development: true,
+            license_name: "Apache-2.0".to_string(),
+            license_link: "https://www.apache.org/licenses/LICENSE-2.0".to_string(),
+            ranks: 1,
+        }),
+        payloads: vec![],
+        assets: vec![],
+        deployments: vec![],
+    };
+    let key = SigningKey::from_bytes(&[0x5Du8; 32]);
+    let protected =
+        sign_protected_core(&key, core_body, vec![(dep_body, vec![rank_body])]).expect("sign");
+
+    let ingot_path = dir.join("vision_aux.safetensors");
+    write_packed_ingot(
+        &ingot_path,
+        &protected,
+        vec!["apple10-tp1".to_string()],
+        &[
+            NamedPayload {
+                payload_id: enc_archive.payload_id,
+                directory_rel_path: String::new(),
+                packed_tensor_name: "exec.archive".to_string(),
+                bytes: &enc_archive.compressed_bytes,
+            },
+            NamedPayload {
+                payload_id: enc_prog.payload_id,
+                directory_rel_path: String::new(),
+                packed_tensor_name: "exec.program".to_string(),
+                bytes: &enc_prog.compressed_bytes,
+            },
+        ],
+    )
+    .expect("write packed ingot");
+
+    let mut trust = PublisherTrustStore::new();
+    trust
+        .add_profile(PublisherProfile {
+            name: "Local Test".to_string(),
+            namespace: namespace.clone(),
+            public_key: key.verifying_key().to_bytes(),
+            development: true,
+        })
+        .expect("add profile");
+
+    let verified = VerifiedCore::open(&ingot_path, &trust).expect("verify core");
+    let authorized = verified.authorize(&namespace, true).expect("authorize core");
+    let model = NativeModel::load(
+        &authorized,
+        ModelLoadConfig {
+            cache_dir: dir.join("verified_cache"),
+            min_cached_tokens_per_active: 64,
+            state_rows_override: Some(8),
+            kv_pages_override: Some(16),
+            ..ModelLoadConfig::default()
+        },
+    )
+    .expect("NativeModel::load vision aux");
+
+    assert_eq!(
+        model.vision_program_index(),
+        model.program_index("vision_encode")
+    );
+
+    let tok = NativeTokenizer::byte_fallback(512, vec![256]);
+    let tmpl = ChatTemplate::from_authorized_core(&authorized).unwrap();
+    let engine = EngineHandle::start(model, tok, tmpl, None, EngineConfig::default())
+        .expect("EngineHandle::start vision aux");
+
+    let run_req = |prompt: Vec<u32>, img: Option<Vec<u8>>, grid: Option<Vec<[u32; 4]>>| {
+        let eng = engine.clone();
+        async move {
+            let sampling = eng
+                .resolve_sampling(None, None, None, None, None, None, None)
+                .unwrap();
+            let (_id, mut rx) = eng
+                .submit(InferenceRequest {
+                    prompt_tokens: prompt,
+                    message_cuts: Vec::new(),
+                    initial_start: superalloy_forge::OutputStart::Content,
+                    max_output_tokens: 8,
+                    sampling,
+                    core_parameters: Vec::new(),
+                    cache_salt: None,
+                    skip_prefix_cache_write: true,
+                    thinking_token_budget: None,
+                    disable_tool_parsing: true,
+                    registered_tool_names: Vec::new(),
+                    initial_recipient: None,
+                    seed: 1,
+                    verbatim: true,
+                    stops: superalloy_forge::StopConfig::default(),
+                    grammar: None,
+                    image_tensor_bytes: img,
+                    vision_grid_thw: grid,
+                })
+                .expect("submit");
+            let mut text = String::new();
+            while let Some(ev) = rx.recv().await {
+                match ev {
+                    superalloy_forge::StreamEvent::Delta { content, .. } => {
+                        text.push_str(&content);
+                    }
+                    superalloy_forge::StreamEvent::Done { .. } => break,
+                    superalloy_forge::StreamEvent::Error { message, .. } => {
+                        panic!("unexpected stream error: {message}");
+                    }
+                }
+            }
+            text
+        }
+    };
+
+    // 1. Multimodal request #1 (6-token prompt -> Chunk 1 Prefill(4) + Chunk 2 TerminalPrefill(2) + Decode):
+    //    image floats [0.50, 0.25, 0.10, 0.05] -> sum = 90 ('Z'), grid_thw=[1, 4, 6, 24],
+    //    vision_call_count == 1 -> "Z1!".
+    let img1: Vec<u8> = [0.50f32, 0.25, 0.10, 0.05]
+        .iter()
+        .flat_map(|v| v.to_le_bytes())
+        .collect();
+    let out1 = run_req(
+        vec![10, 11, 12, 13, 14, 15],
+        Some(img1),
+        Some(vec![[1, 4, 6, 24]]),
+    )
+    .await;
+    assert_eq!(
+        out1, "Z1!",
+        "Vision must run exactly once before Chunk 1 Prefill with valid VisionGridThw"
+    );
+
+    // 2. Text-only request #2: Vision must NOT run -> fallback 'A' and call_count stays '1' -> "A1!".
+    let out2 = run_req(vec![20, 21, 22, 23, 24, 25], None, None).await;
+    assert_eq!(
+        out2, "A1!",
+        "Text-only request must not invoke ProgramKind::Vision"
+    );
+
+    // 3. Multimodal request #3 with fresh image floats [0.40, 0.30, 0.15, 0.04] -> sum = 89 ('Y'),
+    //    two-image grid_thw=[[1, 2, 4, 8], [1, 4, 4, 16]], call_count increments to 2 -> "Y2!".
+    let img3: Vec<u8> = [0.40f32, 0.30, 0.15, 0.04]
+        .iter()
+        .flat_map(|v| v.to_le_bytes())
+        .collect();
+    let out3 = run_req(
+        vec![30, 31, 32, 33, 34, 35],
+        Some(img3),
+        Some(vec![[1, 2, 4, 8], [1, 4, 4, 16]]),
+    )
+    .await;
+    assert_eq!(
+        out3, "Y2!",
+        "Second multimodal request must invoke Vision with fresh ImageTensor + VisionGridThw bytes"
+    );
+
+    assert!(!engine.is_poisoned());
+    engine.shutdown_drain();
+}
+
+#[tokio::test]
+async fn e2e_direct_uma_embedding_write_exceeds_64mib_with_zero_staging() {
+    use superalloy_forge::ple_store::{write_ple_shard, EmbeddingTableRuntimeConfig};
+    use superalloy_forge::runtime::InferenceRequest;
+    use superalloy_forge::{EmbeddingTableStorage, MAX_FRAME_STAGING_BYTES};
+    use superalloy_ingot::proto::EmbeddingTableDesc;
+
+    assert_eq!(MAX_FRAME_STAGING_BYTES, 128 * 1024 * 1024);
+
+    let dir = temp_dir("e2e_direct_uma_emb_80mib");
+    let _cleanup = TempCleanup(dir.clone());
+
+    // 4-row shard x 10,240 B/row (= 40 KiB on disk) gathered across 8,192 prompt tokens
+    // => 8,192 * 10,240 B = 83,886,080 B (80 MiB, strictly > old 64 MiB MAX_FRAME_STAGING_BYTES!).
+    const NUM_TOKENS: usize = 8_192;
+    const ROW_BYTES: usize = 10_240;
+    const TOTAL_EMB_BYTES: usize = NUM_TOKENS * ROW_BYTES; // 80 MiB
+    const ROWS: usize = 4;
+
+    let mut shard_data = vec![0u8; ROWS * ROW_BYTES];
+    for r in 0..ROWS {
+        let tag_start: u32 = 0x1000_0000 + (r as u32) * 0x1111;
+        let tag_end: u32 = 0x2000_0000 + (r as u32) * 0x2222;
+        let base = r * ROW_BYTES;
+        shard_data[base..base + 4].copy_from_slice(&tag_start.to_le_bytes());
+        shard_data[base + ROW_BYTES - 4..base + ROW_BYTES].copy_from_slice(&tag_end.to_le_bytes());
+    }
+    let shard_path = dir.join("emb_big.ple");
+    let hdr = write_ple_shard(&shard_path, ROWS as u64, ROW_BYTES, &shard_data).expect("write ple");
+
+    const BIG_EMB_MSL: &str = r#"
+#include <metal_stdlib>
+using namespace metal;
+
+kernel void verify_80mib_emb_step(
+    device const int* frame_idx_buf [[buffer(0)]],
+    device const long* seq_buf [[buffer(1)]],
+    device const int* request_slots [[buffer(2)]],
+    device const long* request_gens [[buffer(3)]],
+    device const uint* emb_rows [[buffer(4)]],
+    device long* completions [[buffer(5)]],
+    uint tid [[thread_position_in_grid]])
+{
+    if (tid != 0) return;
+    int frame = frame_idx_buf[0] & 1;
+    long seq = seq_buf[0];
+    int slot = request_slots[0];
+    long gen = request_gens[0];
+    uint base = uint(frame) * 24u;
+    for (uint i = 0; i < 24u; ++i) completions[base + i] = 0L;
+    if (slot <= 0) {
+        completions[base + 12] = -1L;
+        completions[base + 13] = -1L;
+        return;
+    }
+    // Token 0 uses row 1 -> first u32 = 0x10001111; Token 8191 uses row 3 -> last u32 = 0x20006666.
+    // 83,886,080 B / 4 B = 20,971,520 u32s -> last word index = 20,971,519.
+    uint first_word = emb_rows[0];
+    uint last_word = emb_rows[20971519u];
+    bool ok = (first_word == 0x10001111u) && (last_word == 0x20006666u);
+    completions[base + 0] = gen;
+    completions[base + 1] = seq;
+    completions[base + 2] = 8192L;
+    completions[base + 3] = 1L;
+    completions[base + 4] = ok ? 79L : 69L; // 'O' or 'E'
+    completions[base + 5] = ok ? 2L : 4L;   // StoppedEos or Error
+    completions[base + 6] = ok ? 0L : 77L;
+    completions[base + 8] = 1L;
+    completions[base + 12] = -1L;
+    completions[base + 13] = -1L;
+    completions[base + 15] = 1L;
+    for (uint k = 0; k < 8u; ++k) completions[base + 16u + k] = -1L;
+    completions[base + 16] = ok ? 79L : 69L;
+}
+"#;
+
+    let dev = Device::open(0).expect("Metal 4 device required");
+    let comp = dev.create_compiler(true).expect("create compiler");
+    let lib = comp
+        .compile_library(BIG_EMB_MSL, None)
+        .expect("compile 80mib emb MSL 4.1");
+    let _p = comp
+        .build_pipeline(&lib, "verify_80mib_emb_step", "verify_80mib_emb_step", 0, false)
+        .expect("build verify_80mib_emb_step");
+    let archive_tmp = dir.join("big_emb.mtl4archive");
+    comp.flush_archive(&archive_tmp).expect("flush archive");
+    let archive_bytes = fs::read(&archive_tmp).expect("read archive");
+    let enc_archive =
+        encode_executable(1, ExecutableKind::Mtl4Archive, &archive_bytes).expect("encode archive");
+
+    let buf_arg = |slot: u8, allocation_id: u32| SymbolicArg::BufferOffset {
+        slot,
+        allocation_id,
+        byte_offset: 0,
+    };
+    let bundle = SerializedProgramBundle {
+        version: PROGRAM_BUNDLE_VERSION,
+        pipelines: vec![PipelineSpec {
+            fn_name: "verify_80mib_emb_step".to_string(),
+            archive_label: "verify_80mib_emb_step".to_string(),
+            req_threads_x: 0,
+            support_icb: false,
+        }],
+        programs: vec![SerializedProgram {
+            name: "terminal_prefill_8192".to_string(),
+            ops: vec![SymbolicOp::ComputeDispatch {
+                pipeline_idx: 0,
+                grid: [1, 1, 1],
+                tg: [1, 1, 1],
+                tg_mem_bytes: 0,
+                barrier_before: 0,
+                bindings: vec![
+                    buf_arg(0, 1),
+                    buf_arg(1, 2),
+                    buf_arg(2, 3),
+                    buf_arg(3, 4),
+                    buf_arg(4, 5),
+                    buf_arg(5, 6),
+                ],
+            }],
+        }],
+    };
+    let bundle_bytes = bundle.to_bytes().expect("serialize 80mib bundle");
+    let enc_prog =
+        encode_executable(2, ExecutableKind::Program, &bundle_bytes).expect("encode program");
+
+    let vb = |allocation_id: u32, source: ValueSource, indexing: InputIndexing| ValueBinding {
+        allocation_id,
+        byte_offset: 0,
+        source: source as i32,
+        indexing: indexing as i32,
+        value_offset: 0,
+        padding: 0,
+        core_parameter_index: 0,
+        embedding_table_id: 0,
+    };
+
+    let serving = ServingContract {
+        model_id: "org/direct-uma-emb-80mib".to_string(),
+        identity: "direct-uma-emb-80mib-v1".to_string(),
+        execution_abi: 6,
+        model_contract_version: 3,
+        payload_format_version: SUPPORTED_PAYLOAD_FORMAT_VERSION,
+        vocab: Some(VocabContract {
+            vocabulary: 256,
+            input_vocabulary: 256,
+            eos_token_ids: vec![0],
+            rejected_tokens: vec![],
+        }),
+        sampling_defaults: Some(DefaultSamplingParameters {
+            seed: Some(1),
+            temperature: 1.0,
+            top_k: 0,
+            top_p: 1.0,
+            min_p: 0.0,
+            repetition_penalty: 1.0,
+            presence_penalty: 0.0,
+            frequency_penalty: 0.0,
+            ranges: None,
+        }),
+        vision: Some(VisionCapacity::text_only()),
+        frontend: None,
+        cache_geometry: Some(CacheGeometry {
+            page_tokens: 64,
+            planes: vec![PagePlane {
+                name: "kv.layer0.k".to_string(),
+                unit_bytes: 4096,
+            }],
+            row_plane_name: "continuation.rows".to_string(),
+            row_bytes: 256,
+        }),
+        continuation: Some(ContinuationLayout {
+            row_bytes: 256,
+            regions: vec![],
+            state_rows_per_request: 1,
+        }),
+        max_active: 1,
+        max_sequence_tokens: 8192,
+        prefill_chunk_size: 8192,
+        page_tokens: 64,
+        completion_token_capacity: 8,
+        reserve_bytes: Some(64 * 1024 * 1024),
+        embedding_tables: vec![EmbeddingTableDesc {
+            id: 0,
+            name: "emb_big".to_string(),
+            rows: ROWS as u64,
+            embedding_width: (ROW_BYTES / 2) as u32,
+            scale_block: 0,
+            row_bytes: ROW_BYTES as u32,
+            scale_row_bytes: 0,
+            ngram_max_order: 1,
+            hash_multipliers: vec![],
+            head_vocab_sizes: vec![],
+            head_offsets: vec![],
+            canonical_map_asset: String::new(),
+            shard_filename: "emb_big.ple".to_string(),
+            shard_sha256: hdr.sha256.to_vec(),
+        }],
+        graphs: vec![GraphContract {
+            name: "terminal_prefill_8192".to_string(),
+            kind: ProgramKind::TerminalPrefill as i32,
+            batch_capacity: 1,
+            token_capacity: NUM_TOKENS as u64,
+            prefill_capacity: NUM_TOKENS as u64,
+            draft_tokens: None,
+            verify_tokens: None,
+            packed_token_capacity: NUM_TOKENS as u64,
+            state_rows_per_request: 1,
+            inputs: vec![
+                vb(1, ValueSource::FrameIndex, InputIndexing::Scalar),
+                vb(2, ValueSource::SubmissionSequence, InputIndexing::Scalar),
+                vb(3, ValueSource::RequestSlot, InputIndexing::SubmissionRow),
+                vb(4, ValueSource::RequestGeneration, InputIndexing::SubmissionRow),
+                vb(5, ValueSource::EmbeddingRows, InputIndexing::PackedToken),
+            ],
+            state: vec![],
+            draft_cursor: None,
+            embedding_tables: vec![0],
+            tuned_bindings: vec![],
+            arg_bindings: vec![],
+        }],
+        startup_tuning: vec![],
+        tensors: vec![],
+        core_parameters: vec![],
+        speculative: None,
+    };
+
+    let make_ret = |id: u32, name: &str, nbytes: u64| Allocation {
+        id,
+        name: name.to_string(),
+        storage_class: StorageClass::RetainedStorage as i32,
+        nbytes,
+        alignment: 256,
+        sizing: None,
+        relocations: vec![],
+    };
+    let allocations = vec![
+        make_ret(1, ALLOC_FRAME_INDEX, 256),
+        make_ret(2, ALLOC_SUBMISSION_SEQUENCE, 256),
+        make_ret(3, "abi.request_slots", 256),
+        make_ret(4, "abi.request_gens", 256),
+        make_ret(5, "abi.emb_rows", TOTAL_EMB_BYTES as u64),
+        make_ret(6, ALLOC_COMPLETION_RECORDS, 4096),
+        Allocation {
+            id: 7,
+            name: "continuation.rows".to_string(),
+            storage_class: StorageClass::RetainedStorage as i32,
+            nbytes: 0,
+            alignment: 256,
+            sizing: Some(DynamicSizing {
+                group: DynamicCapacityGroup::StateRows as i32,
+                unit_bytes: 256,
+                maximum: 8,
+            }),
+            relocations: vec![],
+        },
+        Allocation {
+            id: 8,
+            name: "kv.layer0.k".to_string(),
+            storage_class: StorageClass::RetainedStorage as i32,
+            nbytes: 0,
+            alignment: 16_384,
+            sizing: Some(DynamicSizing {
+                group: DynamicCapacityGroup::KvPages as i32,
+                unit_bytes: 4096,
+                maximum: 256,
+            }),
+            relocations: vec![],
+        },
+    ];
+
+    let rank_body = RankBody {
+        rank: 0,
+        deployment_id: "apple10-tp1".to_string(),
+        allocations,
+        initializers: vec![],
+        payloads: vec![
+            PayloadDescriptor {
+                id: enc_archive.payload_id.to_vec(),
+                nbytes: enc_archive.compressed_bytes.len() as u64,
+            },
+            PayloadDescriptor {
+                id: enc_prog.payload_id.to_vec(),
+                nbytes: enc_prog.compressed_bytes.len() as u64,
+            },
+        ],
+        resources: vec![enc_archive.resource, enc_prog.resource],
+    };
+    let dep_body = DeploymentBody {
+        deployment_id: "apple10-tp1".to_string(),
+        tensor_parallel: 1,
+        contract: Some(serving),
+        payloads: vec![],
+        ranks: vec![],
+    };
+    let namespace = "superalloy-test".to_string();
+    let core_body = CoreBody {
+        format_version: SUPPORTED_PAYLOAD_FORMAT_VERSION,
+        core_id: vec![0x92; 32],
+        model_identity: "direct-uma-emb-80mib-v1".to_string(),
+        hardware_identity: "apple10".to_string(),
+        publisher: Some(PublisherMetadata {
+            namespace: namespace.clone(),
+            official_source: "https://example.invalid/superalloy-test/direct-uma-emb".to_string(),
+            development: true,
+            license_name: "Apache-2.0".to_string(),
+            license_link: "https://www.apache.org/licenses/LICENSE-2.0".to_string(),
+            ranks: 1,
+        }),
+        payloads: vec![],
+        assets: vec![],
+        deployments: vec![],
+    };
+    let key = SigningKey::from_bytes(&[0x6Eu8; 32]);
+    let protected =
+        sign_protected_core(&key, core_body, vec![(dep_body, vec![rank_body])]).expect("sign");
+
+    let ingot_path = dir.join("direct_uma_emb.safetensors");
+    write_packed_ingot(
+        &ingot_path,
+        &protected,
+        vec!["apple10-tp1".to_string()],
+        &[
+            NamedPayload {
+                payload_id: enc_archive.payload_id,
+                directory_rel_path: String::new(),
+                packed_tensor_name: "exec.archive".to_string(),
+                bytes: &enc_archive.compressed_bytes,
+            },
+            NamedPayload {
+                payload_id: enc_prog.payload_id,
+                directory_rel_path: String::new(),
+                packed_tensor_name: "exec.program".to_string(),
+                bytes: &enc_prog.compressed_bytes,
+            },
+        ],
+    )
+    .expect("write packed ingot");
+
+    let mut trust = PublisherTrustStore::new();
+    trust
+        .add_profile(PublisherProfile {
+            name: "Local Test".to_string(),
+            namespace: namespace.clone(),
+            public_key: key.verifying_key().to_bytes(),
+            development: true,
+        })
+        .expect("add profile");
+
+    let verified = VerifiedCore::open(&ingot_path, &trust).expect("verify core");
+    let authorized = verified.authorize(&namespace, true).expect("authorize core");
+    let load_cfg = ModelLoadConfig {
+        cache_dir: dir.join("verified_cache"),
+        min_cached_tokens_per_active: 64,
+        state_rows_override: Some(4),
+        kv_pages_override: Some(130),
+        embedding_shard_dir: Some(dir.clone()),
+        embedding_table_config: EmbeddingTableRuntimeConfig {
+            storage: EmbeddingTableStorage::Disk,
+            cache_size_bytes: 0,
+            resident_scales: false,
+            worker_threads: 1,
+        },
+        ..ModelLoadConfig::default()
+    };
+
+    // 1. Verify ProgramExecutor stays at 1 MiB staging (does NOT pre-allocate 2x 80 MiB staging)
+    //    and direct UMA write keeps staging_cursor == 0.
+    {
+        let mut model_check = NativeModel::load(&authorized, load_cfg.clone()).expect("load check");
+        let zeros = vec![0u8; 4096];
+        model_check
+            .write_allocation_bytes(5, 0, &zeros)
+            .expect("direct write_allocation_bytes");
+        let poison = PoisonState::new();
+        let constrained = std::sync::Arc::new(AtomicU64::new(0));
+        let exec = ProgramExecutor::new(model_check, poison, constrained).expect("executor");
+        assert_eq!(exec.frame_staging_capacity(), 1024 * 1024);
+        assert_eq!(exec.staging_cursor(), 0);
+        assert!(exec.shutdown_drain(Duration::from_secs(5)));
+    }
+
+    // 2. Full EngineHandle E2E: 8,192-token TerminalPrefill gathers 80 MiB directly into UMA
+    //    `abi.emb_rows` with zero staging overflow and GPU verifies both ends of the 80 MiB buffer!
+    let model = NativeModel::load(&authorized, load_cfg).expect("load engine model");
+    let tok = NativeTokenizer::byte_fallback(256, vec![0]);
+    let tmpl = ChatTemplate::from_authorized_core(&authorized).unwrap();
+    let engine = EngineHandle::start(model, tok, tmpl, None, EngineConfig::default())
+        .expect("EngineHandle::start");
+
+    let mut prompt = vec![2u32; NUM_TOKENS];
+    prompt[0] = 1; // row 1 -> 0x10001111
+    prompt[NUM_TOKENS - 1] = 3; // row 3 -> 0x20006666
+    let sampling = engine
+        .resolve_sampling(None, None, None, None, None, None, None)
+        .unwrap();
+    let (_id, mut rx) = engine
+        .submit(InferenceRequest {
+            prompt_tokens: prompt,
+            message_cuts: Vec::new(),
+            initial_start: superalloy_forge::OutputStart::Content,
+            max_output_tokens: 1,
+            sampling,
+            core_parameters: Vec::new(),
+            cache_salt: None,
+            skip_prefix_cache_write: true,
+            thinking_token_budget: None,
+            disable_tool_parsing: true,
+            registered_tool_names: Vec::new(),
+            initial_recipient: None,
+            seed: 1,
+            verbatim: true,
+            stops: superalloy_forge::StopConfig::default(),
+            grammar: None,
+            image_tensor_bytes: None,
+            vision_grid_thw: None,
+        })
+        .expect("submit 80mib prefill");
+
+    let mut out = String::new();
+    while let Some(ev) = rx.recv().await {
+        match ev {
+            superalloy_forge::StreamEvent::Delta { content, .. } => out.push_str(&content),
+            superalloy_forge::StreamEvent::Done { .. } => break,
+            superalloy_forge::StreamEvent::Error { message, .. } => {
+                panic!("80 MiB direct UMA embedding prefill failed: {message}");
+            }
+        }
+    }
+    assert_eq!(out, "O", "GPU must verify exact 80 MiB direct-UMA embedding bytes");
+    assert!(!engine.is_poisoned());
+    engine.shutdown_drain();
+}
+
+#[tokio::test]
+async fn layer_pipelined_shared_event_multi_table_gather_matches_sync_and_guards_errors() {
+    use superalloy_forge::ple_store::MultiTableGatherRequest;
+    use superalloy_forge::runtime::InferenceRequest;
+    use superalloy_forge::{
+        write_ple_shard, EmbeddingTableRuntimeConfig, EmbeddingTableStage, EmbeddingTableStorage,
+    };
+
+    let dir = temp_dir("layer_pipelined_4t");
+    let _cleanup = TempCleanup(dir.clone());
+
+    // 4 tables * 1024 tokens = 4096 total rows (>= LAYER_PIPELINED_MIN_TOTAL_ROWS = 4096).
+    const NUM_TABLES: usize = 4;
+    const NUM_TOKENS: usize = 1024;
+    const TABLE_ROWS: usize = 256;
+    const ROW_BYTES: usize = 256; // 64 u32 words per row
+    const TABLE_BUF_BYTES: usize = NUM_TOKENS * ROW_BYTES; // 256 KiB per table
+
+    // Real MSL 4.1 5-op pipeline:
+    //   op 0 (pre-table Layer 0): seeds `accum[0..256]` from prompt tokens (runs BEFORE Table 0!)
+    //   op 1 (Table 0): hashes Table 0's `EmbeddingRows` into `accum`
+    //   op 2 (Table 1): hashes Table 1's `EmbeddingRows` into `accum`
+    //   op 3 (Table 2): hashes Table 2's `EmbeddingRows` into `accum`
+    //   op 4 (Table 3 + finalize): hashes Table 3 into `accum`, folds final u64 checksum, and
+    //                              writes ABI 6 completion record!
+    let msl = r#"
+#include <metal_stdlib>
+using namespace metal;
+
+kernel void layer0_seed(
+    device const int* prompt_tokens [[buffer(0)]],
+    device uint* accum [[buffer(1)]],
+    uint tid [[thread_position_in_grid]])
+{
+    if (tid >= 256u) return;
+    // Mix 4 prompt tokens per thread so Layer 0 does real work before Table 0 arrives.
+    uint h = 0x811c9dc5u ^ (tid * 2654435761u);
+    for (uint k = 0u; k < 4u; ++k) {
+        uint tok = uint(prompt_tokens[tid * 4u + k]);
+        h = (h ^ tok) * 16777619u;
+    }
+    accum[tid] = h;
+}
+
+kernel void accum_table_stage(
+    device const uint* emb_words [[buffer(0)]],
+    device uint* accum [[buffer(1)]],
+    uint tid [[thread_position_in_grid]])
+{
+    if (tid >= 256u) return;
+    // Each thread folds 4 tokens * 64 u32 words = 256 u32 words from this table.
+    uint h = accum[tid];
+    uint base = tid * 256u;
+    for (uint i = 0u; i < 256u; ++i) {
+        h = ((h << 5u) | (h >> 27u)) ^ emb_words[base + i];
+        h = h * 2654435761u + 0x9e3779b9u;
+    }
+    accum[tid] = h;
+}
+
+kernel void finalize_stage_and_complete(
+    device const uint* emb_words [[buffer(0)]],
+    device uint* accum [[buffer(1)]],
+    device uint* out_checksum [[buffer(2)]],
+    device const int* frame_index_buf [[buffer(3)]],
+    device const long* submission_seq_buf [[buffer(4)]],
+    device const int* request_slots [[buffer(5)]],
+    device const long* request_gens [[buffer(6)]],
+    device long* completion_records [[buffer(7)]],
+    uint tid [[thread_position_in_grid]])
+{
+    if (tid != 0u) return;
+    // Fold Table 3 + all 256 accum lanes into a deterministic 32-bit checksum.
+    uint final_h = 0x12345678u;
+    for (uint i = 0u; i < 256u; ++i) {
+        uint h = accum[i];
+        uint base = i * 256u;
+        for (uint j = 0u; j < 256u; ++j) {
+            h = ((h << 5u) | (h >> 27u)) ^ emb_words[base + j];
+            h = h * 2654435761u + 0x9e3779b9u;
+        }
+        accum[i] = h;
+        final_h = ((final_h << 7u) | (final_h >> 25u)) ^ h;
+    }
+    out_checksum[0] = final_h;
+
+    const uint C = 2u;
+    const uint T = 8u;
+    const uint STRIDE = 16u + T;
+    int frame = frame_index_buf[0] & 1;
+    long seq = submission_seq_buf[0];
+
+    for (uint lane = 0u; lane < C; ++lane) {
+        uint base = (uint(frame) * C + lane) * STRIDE;
+        for (uint i = 0u; i < STRIDE; ++i) {
+            completion_records[base + i] = 0;
+        }
+        int slot = request_slots[lane];
+        if (slot <= 0) {
+            completion_records[base + 5] = 0;
+            completion_records[base + 12] = -1;
+            completion_records[base + 13] = -1;
+            continue;
+        }
+        long tok = long('P');
+        completion_records[base + 0] = request_gens[lane];
+        completion_records[base + 1] = seq;
+        completion_records[base + 2] = 1024;
+        completion_records[base + 3] = 1;
+        completion_records[base + 4] = tok;
+        completion_records[base + 5] = 2; // StoppedEos
+        completion_records[base + 8] = 1;
+        completion_records[base + 12] = -1;
+        completion_records[base + 13] = -1;
+        completion_records[base + 15] = 1;
+        completion_records[base + 16] = tok;
+        for (uint k = 1u; k < T; ++k) {
+            completion_records[base + 16u + k] = -1;
+        }
+    }
+}
+"#;
+
+    let dev = Device::open(0).expect("Metal 4 device");
+    let comp = dev.create_compiler(true).expect("compiler");
+    let lib = comp.compile_library(msl, None).expect("compile MSL");
+    let _p0 = comp
+        .build_pipeline(&lib, "layer0_seed", "layer0_seed", 0, false)
+        .unwrap();
+    let _p1 = comp
+        .build_pipeline(&lib, "accum_table_stage", "accum_table_stage", 0, false)
+        .unwrap();
+    let _p2 = comp
+        .build_pipeline(
+            &lib,
+            "finalize_stage_and_complete",
+            "finalize_stage_and_complete",
+            0,
+            false,
+        )
+        .unwrap();
+    let archive_tmp = dir.join("pipelined_4t.mtl4archive");
+    comp.flush_archive(&archive_tmp).unwrap();
+    let archive_bytes = fs::read(&archive_tmp).unwrap();
+
+    // Write 4 distinct `.ple` shards with distinct deterministic u32 patterns per table/row.
+    let mut table_descs = Vec::with_capacity(NUM_TABLES);
+    for t in 0..NUM_TABLES {
+        let mut table_data = vec![0u8; TABLE_ROWS * ROW_BYTES];
+        for r in 0..TABLE_ROWS {
+            for w in 0..(ROW_BYTES / 4) {
+                let val = ((t as u32 + 1) << 24)
+                    ^ ((r as u32) << 12)
+                    ^ ((w as u32).wrapping_mul(0x9E37_79B9));
+                let off = r * ROW_BYTES + w * 4;
+                table_data[off..off + 4].copy_from_slice(&val.to_le_bytes());
+            }
+        }
+        let shard_name = format!("pipe_emb_t{t}.ple");
+        let hdr = write_ple_shard(
+            &dir.join(&shard_name),
+            TABLE_ROWS as u64,
+            ROW_BYTES,
+            &table_data,
+        )
+        .unwrap();
+        table_descs.push(EmbeddingTableDesc {
+            id: t as u32,
+            name: format!("pipe_emb_t{t}"),
+            rows: TABLE_ROWS as u64,
+            embedding_width: 128,
+            row_bytes: ROW_BYTES as u32,
+            shard_filename: shard_name,
+            shard_sha256: hdr.sha256.to_vec(),
+            ..EmbeddingTableDesc::default()
+        });
+    }
+
+    // Allocations:
+    // 1: frame_index, 2: submission_seq, 3: request_slots, 4: request_gens, 5: prompt_tokens
+    // 6: completion_records, 7: accum (1024 B), 8: out_checksum (256 B)
+    // 10..=13: emb_rows for tables 0..=3 (256 KiB each)
+    // 20: continuation.rows, 21: kv.layer0.k
+    let sym_bundle = SerializedProgramBundle {
+        version: PROGRAM_BUNDLE_VERSION,
+        pipelines: vec![
+            PipelineSpec {
+                fn_name: "layer0_seed".to_string(),
+                archive_label: "layer0_seed".to_string(),
+                req_threads_x: 0,
+                support_icb: false,
+            },
+            PipelineSpec {
+                fn_name: "accum_table_stage".to_string(),
+                archive_label: "accum_table_stage".to_string(),
+                req_threads_x: 0,
+                support_icb: false,
+            },
+            PipelineSpec {
+                fn_name: "finalize_stage_and_complete".to_string(),
+                archive_label: "finalize_stage_and_complete".to_string(),
+                req_threads_x: 0,
+                support_icb: false,
+            },
+        ],
+        programs: vec![SerializedProgram {
+            name: "terminal_prefill_1024".to_string(),
+            ops: vec![
+                // op 0: Layer 0 (no embedding table!)
+                SymbolicOp::ComputeDispatch {
+                    pipeline_idx: 0,
+                    grid: [4, 1, 1],
+                    tg: [64, 1, 1],
+                    tg_mem_bytes: 0,
+                    barrier_before: 0,
+                    bindings: vec![
+                        SymbolicArg::BufferOffset {
+                            slot: 0,
+                            allocation_id: 5,
+                            byte_offset: 0,
+                        },
+                        SymbolicArg::BufferOffset {
+                            slot: 1,
+                            allocation_id: 7,
+                            byte_offset: 0,
+                        },
+                    ],
+                },
+                // op 1: Table 0
+                SymbolicOp::ComputeDispatch {
+                    pipeline_idx: 1,
+                    grid: [4, 1, 1],
+                    tg: [64, 1, 1],
+                    tg_mem_bytes: 0,
+                    barrier_before: 2,
+                    bindings: vec![
+                        SymbolicArg::BufferOffset {
+                            slot: 0,
+                            allocation_id: 10,
+                            byte_offset: 0,
+                        },
+                        SymbolicArg::BufferOffset {
+                            slot: 1,
+                            allocation_id: 7,
+                            byte_offset: 0,
+                        },
+                    ],
+                },
+                // op 2: Table 1
+                SymbolicOp::ComputeDispatch {
+                    pipeline_idx: 1,
+                    grid: [4, 1, 1],
+                    tg: [64, 1, 1],
+                    tg_mem_bytes: 0,
+                    barrier_before: 2,
+                    bindings: vec![
+                        SymbolicArg::BufferOffset {
+                            slot: 0,
+                            allocation_id: 11,
+                            byte_offset: 0,
+                        },
+                        SymbolicArg::BufferOffset {
+                            slot: 1,
+                            allocation_id: 7,
+                            byte_offset: 0,
+                        },
+                    ],
+                },
+                // op 3: Table 2
+                SymbolicOp::ComputeDispatch {
+                    pipeline_idx: 1,
+                    grid: [4, 1, 1],
+                    tg: [64, 1, 1],
+                    tg_mem_bytes: 0,
+                    barrier_before: 2,
+                    bindings: vec![
+                        SymbolicArg::BufferOffset {
+                            slot: 0,
+                            allocation_id: 12,
+                            byte_offset: 0,
+                        },
+                        SymbolicArg::BufferOffset {
+                            slot: 1,
+                            allocation_id: 7,
+                            byte_offset: 0,
+                        },
+                    ],
+                },
+                // op 4: Table 3 + finalize checksum + ABI 6 completion
+                SymbolicOp::ComputeDispatch {
+                    pipeline_idx: 2,
+                    grid: [1, 1, 1],
+                    tg: [1, 1, 1],
+                    tg_mem_bytes: 0,
+                    barrier_before: 2,
+                    bindings: vec![
+                        SymbolicArg::BufferOffset {
+                            slot: 0,
+                            allocation_id: 13,
+                            byte_offset: 0,
+                        },
+                        SymbolicArg::BufferOffset {
+                            slot: 1,
+                            allocation_id: 7,
+                            byte_offset: 0,
+                        },
+                        SymbolicArg::BufferOffset {
+                            slot: 2,
+                            allocation_id: 8,
+                            byte_offset: 0,
+                        },
+                        SymbolicArg::BufferOffset {
+                            slot: 3,
+                            allocation_id: 1,
+                            byte_offset: 0,
+                        },
+                        SymbolicArg::BufferOffset {
+                            slot: 4,
+                            allocation_id: 2,
+                            byte_offset: 0,
+                        },
+                        SymbolicArg::BufferOffset {
+                            slot: 5,
+                            allocation_id: 3,
+                            byte_offset: 0,
+                        },
+                        SymbolicArg::BufferOffset {
+                            slot: 6,
+                            allocation_id: 4,
+                            byte_offset: 0,
+                        },
+                        SymbolicArg::BufferOffset {
+                            slot: 7,
+                            allocation_id: 6,
+                            byte_offset: 0,
+                        },
+                    ],
+                },
+            ],
+        }],
+    };
+    let prog_bytes = sym_bundle.to_bytes().unwrap();
+
+    let enc_archive =
+        encode_executable(1, ExecutableKind::Mtl4Archive, &archive_bytes).unwrap();
+    let enc_prog = encode_executable(2, ExecutableKind::Program, &prog_bytes).unwrap();
+
+    let mut graph_inputs = vec![
+        ValueBinding {
+            source: ValueSource::FrameIndex as i32,
+            indexing: InputIndexing::Scalar as i32,
+            allocation_id: 1,
+            ..ValueBinding::default()
+        },
+        ValueBinding {
+            source: ValueSource::SubmissionSequence as i32,
+            indexing: InputIndexing::Scalar as i32,
+            allocation_id: 2,
+            ..ValueBinding::default()
+        },
+        ValueBinding {
+            source: ValueSource::RequestSlot as i32,
+            indexing: InputIndexing::SubmissionRow as i32,
+            allocation_id: 3,
+            ..ValueBinding::default()
+        },
+        ValueBinding {
+            source: ValueSource::RequestGeneration as i32,
+            indexing: InputIndexing::SubmissionRow as i32,
+            allocation_id: 4,
+            ..ValueBinding::default()
+        },
+        ValueBinding {
+            source: ValueSource::PromptToken as i32,
+            indexing: InputIndexing::PackedToken as i32,
+            allocation_id: 5,
+            ..ValueBinding::default()
+        },
+    ];
+    for t in 0..NUM_TABLES {
+        graph_inputs.push(ValueBinding {
+            source: ValueSource::EmbeddingRows as i32,
+            indexing: InputIndexing::PackedToken as i32,
+            allocation_id: 10 + t as u32,
+            embedding_table_id: t as u32,
+            ..ValueBinding::default()
+        });
+    }
+
+    let graph = GraphContract {
+        name: "terminal_prefill_1024".to_string(),
+        kind: ProgramKind::TerminalPrefill as i32,
+        batch_capacity: 1,
+        token_capacity: NUM_TOKENS as u64,
+        prefill_capacity: NUM_TOKENS as u64,
+        packed_token_capacity: NUM_TOKENS as u64,
+        state_rows_per_request: 1,
+        inputs: graph_inputs,
+        embedding_tables: (0..NUM_TABLES as u32).collect(),
+        ..GraphContract::default()
+    };
+
+    let serving = ServingContract {
+        model_id: "superalloy-test/layer-pipelined-4t".to_string(),
+        identity: "layer-pipelined-4t-v1".to_string(),
+        execution_abi: 6,
+        model_contract_version: 3,
+        payload_format_version: SUPPORTED_PAYLOAD_FORMAT_VERSION,
+        vocab: Some(VocabContract {
+            vocabulary: 256,
+            input_vocabulary: 256,
+            eos_token_ids: vec![0],
+            rejected_tokens: vec![],
+        }),
+        sampling_defaults: Some(DefaultSamplingParameters {
+            seed: Some(1),
+            temperature: 0.7,
+            top_k: 40,
+            top_p: 0.95,
+            min_p: 0.0,
+            repetition_penalty: 1.0,
+            presence_penalty: 0.0,
+            frequency_penalty: 0.0,
+            ranges: None,
+        }),
+        vision: Some(VisionCapacity::text_only()),
+        cache_geometry: Some(CacheGeometry {
+            page_tokens: 64,
+            planes: vec![PagePlane {
+                name: "kv.layer0.k".to_string(),
+                unit_bytes: 4096,
+            }],
+            row_plane_name: "continuation.rows".to_string(),
+            row_bytes: 256,
+        }),
+        continuation: Some(ContinuationLayout {
+            row_bytes: 256,
+            state_rows_per_request: 1,
+            regions: vec![],
+        }),
+        max_active: 2,
+        max_sequence_tokens: 2048,
+        prefill_chunk_size: NUM_TOKENS as u64,
+        page_tokens: 64,
+        completion_token_capacity: 8,
+        reserve_bytes: Some(64 * 1024 * 1024),
+        embedding_tables: table_descs,
+        graphs: vec![graph],
+        ..ServingContract::default()
+    };
+
+    let make_ret = |id: u32, name: &str, nbytes: u64| Allocation {
+        id,
+        name: name.to_string(),
+        storage_class: StorageClass::RetainedStorage as i32,
+        nbytes,
+        alignment: 256,
+        sizing: None,
+        relocations: vec![],
+    };
+    let mut allocations = vec![
+        make_ret(1, ALLOC_FRAME_INDEX, 256),
+        make_ret(2, ALLOC_SUBMISSION_SEQUENCE, 256),
+        make_ret(3, "abi.request_slots", 256),
+        make_ret(4, "abi.request_gens", 256),
+        make_ret(5, "abi.prompt_tokens", (NUM_TOKENS * 4) as u64),
+        make_ret(6, ALLOC_COMPLETION_RECORDS, 4096),
+        make_ret(7, "state.accum", 1024),
+        make_ret(8, "state.out_checksum", 256),
+    ];
+    for t in 0..NUM_TABLES {
+        allocations.push(make_ret(
+            10 + t as u32,
+            &format!("abi.emb_t{t}"),
+            TABLE_BUF_BYTES as u64,
+        ));
+    }
+    allocations.push(Allocation {
+        id: 20,
+        name: "continuation.rows".to_string(),
+        storage_class: StorageClass::RetainedStorage as i32,
+        nbytes: 0,
+        alignment: 256,
+        sizing: Some(DynamicSizing {
+            group: DynamicCapacityGroup::StateRows as i32,
+            unit_bytes: 256,
+            maximum: 8,
+        }),
+        relocations: vec![],
+    });
+    allocations.push(Allocation {
+        id: 21,
+        name: "kv.layer0.k".to_string(),
+        storage_class: StorageClass::RetainedStorage as i32,
+        nbytes: 0,
+        alignment: 16_384,
+        sizing: Some(DynamicSizing {
+            group: DynamicCapacityGroup::KvPages as i32,
+            unit_bytes: 4096,
+            maximum: 64,
+        }),
+        relocations: vec![],
+    });
+
+    let rank_body = RankBody {
+        rank: 0,
+        deployment_id: "apple10-tp1".to_string(),
+        allocations,
+        initializers: vec![],
+        payloads: vec![
+            PayloadDescriptor {
+                id: enc_archive.payload_id.to_vec(),
+                nbytes: enc_archive.compressed_bytes.len() as u64,
+            },
+            PayloadDescriptor {
+                id: enc_prog.payload_id.to_vec(),
+                nbytes: enc_prog.compressed_bytes.len() as u64,
+            },
+        ],
+        resources: vec![enc_archive.resource, enc_prog.resource],
+    };
+    let dep_body = DeploymentBody {
+        deployment_id: "apple10-tp1".to_string(),
+        tensor_parallel: 1,
+        contract: Some(serving),
+        payloads: vec![],
+        ranks: vec![],
+    };
+    let namespace = "superalloy-test".to_string();
+    let core_body = CoreBody {
+        format_version: SUPPORTED_PAYLOAD_FORMAT_VERSION,
+        core_id: vec![0x93; 32],
+        model_identity: "layer-pipelined-4t-v1".to_string(),
+        hardware_identity: "apple10".to_string(),
+        publisher: Some(PublisherMetadata {
+            namespace: namespace.clone(),
+            official_source: "https://example.invalid/superalloy-test/layer-pipelined-4t"
+                .to_string(),
+            development: true,
+            license_name: "Apache-2.0".to_string(),
+            license_link: "https://www.apache.org/licenses/LICENSE-2.0".to_string(),
+            ranks: 1,
+        }),
+        payloads: vec![],
+        assets: vec![],
+        deployments: vec![],
+    };
+    let key = SigningKey::from_bytes(&[0x71u8; 32]);
+    let protected =
+        sign_protected_core(&key, core_body, vec![(dep_body, vec![rank_body])]).unwrap();
+    let ingot_path = dir.join("layer_pipelined_4t.safetensors");
+    write_packed_ingot(
+        &ingot_path,
+        &protected,
+        vec!["apple10-tp1".to_string()],
+        &[
+            NamedPayload {
+                payload_id: enc_archive.payload_id,
+                directory_rel_path: String::new(),
+                packed_tensor_name: "exec.archive".to_string(),
+                bytes: &enc_archive.compressed_bytes,
+            },
+            NamedPayload {
+                payload_id: enc_prog.payload_id,
+                directory_rel_path: String::new(),
+                packed_tensor_name: "exec.program".to_string(),
+                bytes: &enc_prog.compressed_bytes,
+            },
+        ],
+    )
+    .unwrap();
+
+    let mut trust = PublisherTrustStore::new();
+    trust
+        .add_profile(PublisherProfile {
+            name: "Local Test".to_string(),
+            namespace: namespace.clone(),
+            public_key: key.verifying_key().to_bytes(),
+            development: true,
+        })
+        .unwrap();
+
+    let verified = VerifiedCore::open(&ingot_path, &trust).unwrap();
+    let authorized = verified.authorize(&namespace, true).unwrap();
+    let load_cfg = ModelLoadConfig {
+        cache_dir: dir.join("verified_cache"),
+        min_cached_tokens_per_active: 64,
+        state_rows_override: Some(4),
+        kv_pages_override: Some(64),
+        embedding_shard_dir: Some(dir.clone()),
+        embedding_table_config: EmbeddingTableRuntimeConfig {
+            storage: EmbeddingTableStorage::Disk,
+            cache_size_bytes: 0,
+            resident_scales: false,
+            worker_threads: 8,
+        },
+        ..ModelLoadConfig::default()
+    };
+
+    let prompt_tokens: Vec<u32> = (0..NUM_TOKENS)
+        .map(|i| ((i * 37 + 13) % TABLE_ROWS) as u32)
+        .collect();
+    let prompt_bytes: Vec<u8> = prompt_tokens
+        .iter()
+        .flat_map(|&t| (t as i32).to_le_bytes())
+        .collect();
+    let row_ids: Vec<u64> = prompt_tokens.iter().map(|&t| u64::from(t)).collect();
+
+    // 1. Direct Executor test: compare Synchronous Direct-UMA Gather vs Layer-Pipelined
+    //    `MTLSharedEvent` Gather (bit-exact GPU checksum!) + verify EventStageGuard on error!
+    {
+        let model = NativeModel::load(&authorized, load_cfg.clone()).expect("load model");
+        // Recipe-free inspection discovered exact strictly-increasing stages [(0,1),(1,2),(2,3),(3,4)]!
+        assert_eq!(
+            model.programs()[0].embedding_pipeline_stages,
+            vec![
+                EmbeddingTableStage {
+                    table_id: 0,
+                    first_use_op: 1,
+                },
+                EmbeddingTableStage {
+                    table_id: 1,
+                    first_use_op: 2,
+                },
+                EmbeddingTableStage {
+                    table_id: 2,
+                    first_use_op: 3,
+                },
+                EmbeddingTableStage {
+                    table_id: 3,
+                    first_use_op: 4,
+                },
+            ]
+        );
+
+        let poison = PoisonState::new();
+        let constrained = std::sync::Arc::new(AtomicU64::new(0));
+        let mut exec = ProgramExecutor::new(model, poison, constrained).expect("executor");
+
+        let slot_bytes = [1i32, 0i32]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect::<Vec<_>>();
+        let gen_bytes = [10i64, 0i64]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect::<Vec<_>>();
+
+        // 1a. Synchronous direct-to-UMA baseline via `with_embedding_store_and_disjoint_alloc_slices_mut`.
+        exec.stage_input_write(3, 0, &slot_bytes).unwrap();
+        exec.stage_input_write(4, 0, &gen_bytes).unwrap();
+        exec.stage_input_write(5, 0, &prompt_bytes).unwrap();
+        let all_spans: Vec<(u32, u64, usize)> = (0..NUM_TABLES)
+            .map(|t| (10 + t as u32, 0, TABLE_BUF_BYTES))
+            .collect();
+        exec.model_mut()
+            .with_embedding_store_and_disjoint_alloc_slices_mut(&all_spans, |store, slices| {
+                let mut reqs: Vec<MultiTableGatherRequest<'_>> = slices
+                    .iter_mut()
+                    .enumerate()
+                    .map(|(t, dst)| MultiTableGatherRequest {
+                        table_id: t as u32,
+                        row_ids: &row_ids,
+                        is_scales: false,
+                        dst,
+                    })
+                    .collect();
+                store.gather_multi_into(&mut reqs)
+            })
+            .unwrap();
+        let sync_fence = exec.submit(0, PipeliningContext::default()).unwrap();
+        let sync_frame = exec
+            .wait_next_completion(5_000)
+            .unwrap()
+            .expect("sync frame");
+        assert_eq!(sync_frame.fence, sync_fence);
+        let sync_checksum = u32::from_le_bytes(
+            exec.model()
+                .read_allocation_bytes(8, 0, 4)
+                .unwrap()
+                .try_into()
+                .unwrap(),
+        );
+        assert_ne!(sync_checksum, 0);
+
+        // 1b. Poison all 4 UMA embedding buffers + checksum with 0xDD so any stale read fails!
+        let poison_fill = vec![0xDDu8; TABLE_BUF_BYTES];
+        for t in 0..NUM_TABLES {
+            exec.model_mut()
+                .write_allocation_bytes(10 + t as u32, 0, &poison_fill)
+                .unwrap();
+        }
+        exec.model_mut()
+            .write_allocation_bytes(8, 0, &[0xDD; 4])
+            .unwrap();
+
+        // Submit Layer-Pipelined `MTLSharedEvent` multi-table execution!
+        exec.stage_input_write(3, 0, &slot_bytes).unwrap();
+        exec.stage_input_write(4, 0, &gen_bytes).unwrap();
+        exec.stage_input_write(5, 0, &prompt_bytes).unwrap();
+        let split_ops = [1usize, 2, 3, 4];
+        let pipe_fence = exec
+            .submit_with_pipelined_embeddings(
+                0,
+                PipeliningContext::default(),
+                &split_ops,
+                |m, guard| {
+                    for t in 0..NUM_TABLES {
+                        let span = [(10 + t as u32, 0u64, TABLE_BUF_BYTES)];
+                        m.with_embedding_store_and_disjoint_alloc_slices_mut(
+                            &span,
+                            |store, slices| {
+                                store.gather_rows_into(t as u32, &row_ids, slices[0])?;
+                                Ok(())
+                            },
+                        )?;
+                        guard.signal_next()?;
+                    }
+                    Ok(())
+                },
+            )
+            .expect("pipelined submit");
+        assert_eq!(exec.pipelined_embed_signaled_value(), 4);
+        let pipe_frame = exec
+            .wait_next_completion(5_000)
+            .unwrap()
+            .expect("pipelined frame");
+        assert_eq!(pipe_frame.fence, pipe_fence);
+        let pipe_checksum = u32::from_le_bytes(
+            exec.model()
+                .read_allocation_bytes(8, 0, 4)
+                .unwrap()
+                .try_into()
+                .unwrap(),
+        );
+        assert_eq!(
+            pipe_checksum, sync_checksum,
+            "layer-pipelined MTLSharedEvent GPU checksum MUST match synchronous gather bit-for-bit"
+        );
+        assert_eq!(exec.frame_staging_capacity(), 1024 * 1024);
+
+        // 1c. Verify RAII EventStageGuard signals remaining stages on CPU gather error ->
+        //     ZERO Metal queue deadlock and clean GPU drain!
+        exec.stage_input_write(3, 0, &slot_bytes).unwrap();
+        exec.stage_input_write(4, 0, &gen_bytes).unwrap();
+        exec.stage_input_write(5, 0, &prompt_bytes).unwrap();
+        let err_t0 = std::time::Instant::now();
+        let err = exec
+            .submit_with_pipelined_embeddings(
+                0,
+                PipeliningContext::default(),
+                &split_ops,
+                |_m, guard| {
+                    // Signal Stage 0, then simulate an NVMe I/O error before Stage 1..3!
+                    guard.signal_next()?;
+                    assert_eq!(guard.remaining_stages(), 3);
+                    Err(superalloy_forge::ForgeError::Io(std::io::Error::other(
+                        "injected stage-1 NVMe error",
+                    )))
+                },
+            )
+            .expect_err("injected error must propagate");
+        assert!(err.to_string().contains("injected stage-1 NVMe error"));
+        assert!(
+            err_t0.elapsed() < Duration::from_secs(2),
+            "EventStageGuard must unblock Metal queue immediately without hanging"
+        );
+        // EventStageGuard::drop signaled final_stage (4 + 4 = 8)!
+        assert_eq!(exec.pipelined_embed_signaled_value(), 8);
+        assert!(exec.is_poisoned());
+        assert!(
+            exec.shutdown_drain(Duration::from_secs(5)),
+            "Metal queue must drain cleanly after EventStageGuard unblock"
+        );
+    }
+
+    // 2. Full EngineHandle E2E: runtime automatically activates Layer-Pipelined MTLSharedEvent
+    //    gather on 1024 tokens * 4 tables = 4096 rows and returns exact token!
+    let model = NativeModel::load(&authorized, load_cfg).unwrap();
+    let tok = NativeTokenizer::byte_fallback(256, vec![0]);
+    let tmpl = ChatTemplate::from_authorized_core(&authorized).unwrap();
+    let engine = EngineHandle::start(model, tok, tmpl, None, EngineConfig::default()).unwrap();
+    let sampling = engine
+        .resolve_sampling(None, None, None, None, None, None, None)
+        .unwrap();
+    let (_id, mut rx) = engine
+        .submit(InferenceRequest {
+            prompt_tokens,
+            message_cuts: Vec::new(),
+            initial_start: superalloy_forge::OutputStart::Content,
+            max_output_tokens: 1,
+            sampling,
+            core_parameters: Vec::new(),
+            cache_salt: None,
+            skip_prefix_cache_write: true,
+            thinking_token_budget: None,
+            disable_tool_parsing: true,
+            registered_tool_names: Vec::new(),
+            initial_recipient: None,
+            seed: 1,
+            verbatim: true,
+            stops: superalloy_forge::StopConfig::default(),
+            grammar: None,
+            image_tensor_bytes: None,
+            vision_grid_thw: None,
+        })
+        .unwrap();
+    let mut out = String::new();
+    while let Some(ev) = rx.recv().await {
+        match ev {
+            superalloy_forge::StreamEvent::Delta { content, .. } => out.push_str(&content),
+            superalloy_forge::StreamEvent::Done { .. } => break,
+            superalloy_forge::StreamEvent::Error { message, .. } => {
+                panic!("layer-pipelined EngineHandle prefill failed: {message}");
+            }
+        }
+    }
+    assert_eq!(out, "P");
+    assert!(!engine.is_poisoned());
+    engine.shutdown_drain();
 }

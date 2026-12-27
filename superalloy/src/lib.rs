@@ -544,13 +544,25 @@ mod tests {
             .expect("remote TLS pool must fail closed");
         assert!(err.to_string().contains("not yet implemented"));
 
-        // Non-default embedding table config must fail closed.
+        // Invalid embedding table config (e.g., 0 worker threads) must fail closed before opening ingot.
+        let mut cfg_emb_bad = SessionConfig::new(dir.join("missing.safetensors"), trust.clone(), dir.clone());
+        cfg_emb_bad.embedding_table_workers = Some(0);
+        assert!(
+            ServingSession::start(cfg_emb_bad).is_err(),
+            "zero embedding table workers must fail closed"
+        );
+
+        // Valid non-default embedding table storage is wired into the Metal 4 runtime and must
+        // pass config validation (failing only later when opening the missing ingot file).
         let mut cfg_emb = SessionConfig::new(dir.join("missing.safetensors"), trust, dir);
         cfg_emb.embedding_table_storage = Some(superalloy_forge::EmbeddingTableStorage::Ram);
         let err = ServingSession::start(cfg_emb)
             .err()
-            .expect("non-default embedding table storage must fail closed");
-        assert!(err.to_string().contains("not yet wired"));
+            .expect("missing ingot must fail after passing embedding config validation");
+        assert!(
+            !err.to_string().contains("not yet wired"),
+            "non-default embedding_table_storage is now wired; unexpected error: {err}"
+        );
     }
 
     // Deterministic throwaway test-only Ed25519 key fixtures (seed = [0x42; 32],

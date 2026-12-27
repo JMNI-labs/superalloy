@@ -54,6 +54,9 @@ message VisionCapacity {
   uint64 max_images = 3;
   uint64 patches_per_feature = 4;
   repeated uint64 patch_capacities = 5;
+  uint32 patch_size = 6;
+  uint32 image_token_id = 7;
+  uint32 image_newline_token_id = 8;
 }
 
 enum ToolParserKind {
@@ -101,6 +104,14 @@ message ToolParser {
   ToolParserKind kind = 1;
   uint32 wrapping_newlines = 2;
   string tag_separator = 3;
+  string call_open = 4;
+  string call_close = 5;
+  string block_open = 6;
+  string block_close = 7;
+  string key_open = 8;
+  string key_close = 9;
+  string value_open = 10;
+  string value_close = 11;
 }
 
 message ReasoningParser {
@@ -135,7 +146,8 @@ enum ProgramKind {
   PROGRAM_KIND_RESUME = 10;
   PROGRAM_KIND_VISION = 11;
   PROGRAM_KIND_STARTUP_TUNING = 12;
-  reserved 13, 14, 15;
+  PROGRAM_KIND_SPECULATIVE_DRAFT = 13;
+  reserved 14, 15;
   reserved "PROPOSAL", "VERIFICATION", "PACKED_SPECULATIVE";
 }
 
@@ -270,6 +282,10 @@ enum ValueSource {
   VALUE_SOURCE_SUBMISSION_SEQUENCE = 22;
   reserved 23 to 42;
   VALUE_SOURCE_CORE_PARAMETER = 43;
+  VALUE_SOURCE_EMBEDDING_ROWS = 44;
+  VALUE_SOURCE_EMBEDDING_SCALES = 45;
+  VALUE_SOURCE_DRAFT_TOKENS = 46;
+  VALUE_SOURCE_VISION_GRID_THW = 47;
 }
 
 enum InputIndexing {
@@ -289,6 +305,7 @@ message ValueBinding {
   sint64 value_offset = 5;
   sint64 padding = 6;
   uint32 core_parameter_index = 7;
+  uint32 embedding_table_id = 8;
 }
 
 enum StateAccessKind {
@@ -348,6 +365,15 @@ message EmbeddingTableDesc {
   uint64 rows = 3;
   uint32 embedding_width = 4;
   uint32 scale_block = 5;
+  uint32 row_bytes = 6;
+  uint32 scale_row_bytes = 7;
+  uint32 ngram_max_order = 8;
+  repeated uint64 hash_multipliers = 9;
+  repeated uint64 head_vocab_sizes = 10;
+  repeated uint64 head_offsets = 11;
+  string canonical_map_asset = 12;
+  string shard_filename = 13;
+  bytes shard_sha256 = 14;
 }
 
 message CoreParameterSpec {

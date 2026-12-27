@@ -17,12 +17,13 @@ pub mod server;
 
 pub use error::ForgeError;
 pub use executor::{
-    validate_completion_frame, CompletedFrame, CompletionRecord, CompletionStatus, FrameTiming,
-    PipeliningContext, PoisonState, ProgramExecutor, COMPLETION_FRAMES, COMPLETION_HEADER_WORDS,
-    MAX_FRAME_STAGING_BYTES,
+    validate_completion_frame, CompletedFrame, CompletionRecord, CompletionStatus, EventStageGuard,
+    FrameTiming, PipeliningContext, PoisonState, ProgramExecutor, COMPLETION_FRAMES,
+    COMPLETION_HEADER_WORDS, MAX_FRAME_STAGING_BYTES,
 };
 pub use frontend::{
     apply_exif_orientation, decode_image_bytes, detect_output_start, detect_recipient_start_name,
+    expand_vision_placeholder_tokens, expand_vision_placeholder_tokens_with_cuts,
     format_utc_strftime, is_recipient_headers_contract, is_tml_contract,
     lower_pydantic_decimal_pattern, normalize_atem_tool_name, pack_image_data_uris,
     parse_image_data_uri, parse_jpeg_exif_orientation, ChatMessage, ChatPrefixCache, ChatTemplate,
@@ -38,12 +39,12 @@ pub use limits::{
 pub use metrics::{AtomicHistogram, ForgeMetrics};
 pub use ple_store::{
     fast_range_index, write_ple_shard, EmbeddingTableRuntimeConfig, EmbeddingTableShard,
-    EmbeddingTableStore, PleHeader, RowCache, MAX_PLE_STAGING_BYTES, PLE_ALIGNMENT_BYTES,
-    PLE_MAGIC, ROW_CACHE_SET_WAYS,
+    EmbeddingTableStore, PleHeader, PleShardWriter, RowCache, StoreTables, MAX_PLE_STAGING_BYTES,
+    PLE_ALIGNMENT_BYTES, PLE_FORMAT_VERSION, PLE_MAGIC, ROW_CACHE_SET_WAYS,
 };
 pub use model::{
-    plan_dynamic_sizing, DynamicCacheSizing, LiveAllocation, ModelLoadConfig, NativeModel,
-    PreparedProgram, TransportLayout, ALLOC_COMPLETION_RECORDS, ALLOC_FRAME_INDEX,
+    plan_dynamic_sizing, DynamicCacheSizing, EmbeddingTableStage, LiveAllocation, ModelLoadConfig,
+    NativeModel, PreparedProgram, TransportLayout, ALLOC_COMPLETION_RECORDS, ALLOC_FRAME_INDEX,
     ALLOC_SUBMISSION_SEQUENCE, DEFAULT_MIN_CACHED_TOKENS_PER_ACTIVE, DEFAULT_OPS_PER_CB_SPLIT,
     METAL_DRIVER_MARGIN_BYTES, UMA_RUNTIME_HEADROOM_BYTES,
 };

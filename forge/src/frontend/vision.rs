@@ -16,6 +16,7 @@
 use superalloy_ingot::proto::{ImageLayoutKind, ImagePreprocessorKind, VisionCapacity};
 
 use crate::error::ForgeError;
+use crate::frontend::template::MessageCut;
 
 /// Maximum decoded raw byte size of a single input image payload (16 MiB).
 pub const MAX_RAW_IMAGE_BYTES: usize = 16 * 1024 * 1024;
@@ -1759,7 +1760,102 @@ pub fn pack_image_data_uris(
         let (_mime, raw) = parse_image_data_uri(url)?;
         raw_images.push(raw);
     }
-    pack_raw_images(&raw_images, capacity, preprocessor, layout, DEFAULT_PATCH_SIZE)
+    let patch_size = if capacity.patch_size > 0 {
+        capacity.patch_size
+    } else {
+        DEFAULT_PATCH_SIZE
+    };
+    pack_raw_images(&raw_images, capacity, preprocessor, layout, patch_size)
+}
+
+/// Expand single-token image placeholders (`capacity.image_token_id`) into the exact merged
+/// vision feature token sequence for each packed image, optionally appending
+/// `capacity.image_newline_token_id` at the end of every 2x2-merged spatial row.
+pub fn expand_vision_placeholder_tokens(
+    tokens: &[u32],
+    packed: &PackedVisionInput,
+    capacity: &VisionCapacity,
+) -> Result<Vec<u32>, ForgeError> {
+    Ok(expand_vision_placeholder_tokens_with_cuts(tokens, &[], packed, capacity)?.0)
+}
+
+/// Expand vision placeholder tokens and remap every [`MessageCut::token_offset`] so
+/// prefix-cache message boundaries remain aligned after expansion.
+pub fn expand_vision_placeholder_tokens_with_cuts(
+    tokens: &[u32],
+    cuts: &[MessageCut],
+    packed: &PackedVisionInput,
+    capacity: &VisionCapacity,
+) -> Result<(Vec<u32>, Vec<MessageCut>), ForgeError> {
+    if capacity.image_token_id == 0 || packed.image_count == 0 {
+        return Ok((tokens.to_vec(), cuts.to_vec()));
+    }
+    let img_tok = capacity.image_token_id;
+    let nl_tok = capacity.image_newline_token_id;
+    let ppf = (capacity.patches_per_feature as usize).max(1);
+    let image_limit = packed
+        .image_count
+        .min(packed.grid_thw.len())
+        .min(packed.patch_counts.len());
+
+    let mut out = Vec::with_capacity(tokens.len());
+    let mut pos_map = if cuts.is_empty() {
+        Vec::new()
+    } else {
+        Vec::with_capacity(tokens.len() + 1)
+    };
+    let mut img_idx = 0usize;
+
+    for &tok in tokens {
+        if !cuts.is_empty() {
+            pos_map.push(out.len());
+        }
+        if tok == img_tok && img_idx < image_limit {
+            let [t, gh, gw] = packed.grid_thw[img_idx];
+            if nl_tok > 0 && ppf == 4 {
+                if gh % 2 != 0 || gw % 2 != 0 {
+                    return Err(ForgeError::Contract(format!(
+                        "vision image {img_idx} grid_thw=[{t}, {gh}, {gw}] must have even height and width for 2x2 patch merge with newline tokens"
+                    )));
+                }
+                let frames = (t as usize).max(1);
+                let rows = (gh as usize) / 2;
+                let cols = (gw as usize) / 2;
+                for _ in 0..frames {
+                    for _ in 0..rows {
+                        for _ in 0..cols {
+                            out.push(img_tok);
+                        }
+                        out.push(nl_tok);
+                    }
+                }
+            } else {
+                let feat_count = packed.patch_counts[img_idx] / ppf;
+                for _ in 0..feat_count {
+                    out.push(img_tok);
+                }
+            }
+            img_idx += 1;
+        } else {
+            out.push(tok);
+        }
+    }
+    if !cuts.is_empty() {
+        pos_map.push(out.len());
+    }
+
+    let adjusted_cuts = if cuts.is_empty() {
+        Vec::new()
+    } else {
+        cuts.iter()
+            .map(|c| MessageCut {
+                token_offset: pos_map[c.token_offset.min(tokens.len())],
+                role: c.role,
+            })
+            .collect()
+    };
+
+    Ok((out, adjusted_cuts))
 }
 
 /// Decode raw JPEG/PNG/BMP image buffers, apply EXIF orientation, resize, and pack patches.
@@ -2189,6 +2285,9 @@ mod tests {
             max_images: 2,
             patches_per_feature: 4,
             patch_capacities: vec![4, 16],
+            patch_size: 0,
+            image_token_id: 0,
+            image_newline_token_id: 0,
         };
 
         // DynamicPatchGrid + PatchMerge packing of 28x28 (2x2 patches of 14x14 = 4 patches)
@@ -2267,5 +2366,152 @@ mod tests {
         let (mime, decoded_bytes) = parse_image_data_uri(&rfc_uri).expect("RFC 2397 data URI");
         assert_eq!(mime, "image/jpeg");
         assert_eq!(decoded_bytes, png);
+    }
+
+    #[test]
+    fn patch_size_16_packing_and_placeholder_token_expansion_with_and_without_newlines() {
+        use superalloy_temper::RetentionRole;
+
+        // 96x64 image (W=96, H=64) with patch_size=16 => gh=4, gw=6, patch_count=24.
+        let mut rgb = Vec::with_capacity(96 * 64 * 3);
+        for y in 0..64u32 {
+            for x in 0..96u32 {
+                rgb.push((x * 2) as u8);
+                rgb.push((y * 3) as u8);
+                rgb.push(((x + y) % 256) as u8);
+            }
+        }
+        let img = RgbImage::new(96, 64, rgb).unwrap();
+        let png = encode_test_png(&img);
+        let uri = format!("data:image/png;base64,{}", encode_base64(&png));
+
+        let cap_with_nl = VisionCapacity {
+            feature_slots: 64,
+            features_per_request: 64,
+            max_images: 2,
+            patches_per_feature: 4,
+            patch_capacities: vec![16, 64],
+            patch_size: 16,
+            image_token_id: 10,
+            image_newline_token_id: 12,
+        };
+
+        let packed = pack_image_data_uris(
+            &[uri.clone()],
+            &cap_with_nl,
+            ImagePreprocessorKind::PatchMerge,
+            ImageLayoutKind::MergedSpatial2x2,
+        )
+        .expect("pack patch_size=16 image");
+        assert_eq!(packed.image_count, 1);
+        assert_eq!(packed.grid_thw, vec![[1, 4, 6]]);
+        assert_eq!(packed.patch_counts, vec![24]);
+        assert_eq!(
+            packed.packed_bytes.len(),
+            24 * 16 * 16 * 3 * 4,
+            "patch_size=16 f32 byte count must match 24 * 16 * 16 * 3 * 4"
+        );
+
+        // 1. With image_newline_token_id=12 and ppf=4 (2x2 merge):
+        //    gh/2 = 2 rows, each with gw/2 = 3 copies of image_token_id (10) + 1 newline (12).
+        let prompt = vec![1, 2, 10, 3, 4];
+        let cuts = vec![
+            MessageCut {
+                token_offset: 2,
+                role: RetentionRole::Anchor,
+            },
+            MessageCut {
+                token_offset: 3,
+                role: RetentionRole::Message,
+            },
+            MessageCut {
+                token_offset: 5,
+                role: RetentionRole::Endpoint,
+            },
+        ];
+        let (expanded_nl, cuts_nl) =
+            expand_vision_placeholder_tokens_with_cuts(&prompt, &cuts, &packed, &cap_with_nl)
+                .expect("even grid expansion");
+        assert_eq!(
+            expanded_nl,
+            vec![1, 2, 10, 10, 10, 12, 10, 10, 10, 12, 3, 4]
+        );
+        assert_eq!(
+            expand_vision_placeholder_tokens(&prompt, &packed, &cap_with_nl)
+                .expect("even grid expansion"),
+            expanded_nl
+        );
+        assert_eq!(cuts_nl[0].token_offset, 2);
+        assert_eq!(cuts_nl[1].token_offset, 10);
+        assert_eq!(cuts_nl[2].token_offset, 12);
+
+        // 2. Without image_newline_token_id (0): emit patch_counts[k] / ppf = 24 / 4 = 6 copies of 10.
+        let mut cap_no_nl = cap_with_nl.clone();
+        cap_no_nl.image_newline_token_id = 0;
+        let (expanded_flat, cuts_flat) =
+            expand_vision_placeholder_tokens_with_cuts(&prompt, &cuts, &packed, &cap_no_nl)
+                .expect("flat expansion");
+        assert_eq!(expanded_flat, vec![1, 2, 10, 10, 10, 10, 10, 10, 3, 4]);
+        assert_eq!(cuts_flat[0].token_offset, 2);
+        assert_eq!(cuts_flat[1].token_offset, 8);
+        assert_eq!(cuts_flat[2].token_offset, 10);
+
+        // 3. When image_token_id == 0: returns tokens and cuts unchanged.
+        let mut cap_disabled = cap_with_nl.clone();
+        cap_disabled.image_token_id = 0;
+        let (unchanged, unchanged_cuts) =
+            expand_vision_placeholder_tokens_with_cuts(&prompt, &cuts, &packed, &cap_disabled)
+                .expect("disabled expansion");
+        assert_eq!(unchanged, prompt);
+        assert_eq!(unchanged_cuts, cuts);
+
+        // 4. Multi-image expansion with two different aspect ratios.
+        let img2 = RgbImage::new(32, 32, vec![128u8; 32 * 32 * 3]).unwrap();
+        let uri2 = format!("data:image/png;base64,{}", encode_base64(&encode_test_png(&img2)));
+        let packed_two = pack_image_data_uris(
+            &[uri, uri2],
+            &cap_with_nl,
+            ImagePreprocessorKind::PatchMerge,
+            ImageLayoutKind::MergedSpatial2x2,
+        )
+        .expect("pack 2 images");
+        assert_eq!(packed_two.grid_thw, vec![[1, 4, 6], [1, 2, 2]]);
+        assert_eq!(packed_two.patch_counts, vec![24, 4]);
+        let multi_prompt = vec![100, 10, 200, 10, 300];
+        let multi_exp = expand_vision_placeholder_tokens(&multi_prompt, &packed_two, &cap_with_nl)
+            .expect("multi-image expansion");
+        assert_eq!(
+            multi_exp,
+            vec![100, 10, 10, 10, 12, 10, 10, 10, 12, 200, 10, 12, 300]
+        );
+
+        // 5. Odd gh or odd gw with nl_tok > 0 and ppf == 4 must fail closed with ForgeError::Contract.
+        for bad_grid in [[1, 3, 4], [1, 4, 5], [1, 3, 5]] {
+            let bad_packed = PackedVisionInput {
+                image_count: 1,
+                patch_counts: vec![(bad_grid[1] * bad_grid[2]) as usize],
+                grid_thw: vec![bad_grid],
+                packed_bytes: Vec::new(),
+            };
+            assert!(
+                matches!(
+                    expand_vision_placeholder_tokens(&prompt, &bad_packed, &cap_with_nl),
+                    Err(ForgeError::Contract(_))
+                ),
+                "expected ForgeError::Contract for odd grid_thw {bad_grid:?}"
+            );
+            assert!(
+                matches!(
+                    expand_vision_placeholder_tokens_with_cuts(
+                        &prompt,
+                        &cuts,
+                        &bad_packed,
+                        &cap_with_nl
+                    ),
+                    Err(ForgeError::Contract(_))
+                ),
+                "expected ForgeError::Contract for odd grid_thw {bad_grid:?} with cuts"
+            );
+        }
     }
 }

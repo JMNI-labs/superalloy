@@ -517,6 +517,13 @@ pub struct StreamingOutputParser {
     tool_format: Option<ResolvedToolFormat>,
     tool_open: Option<String>,
     tool_close: Option<String>,
+    tool_block_open: Option<String>,
+    tool_block_close: Option<String>,
+    tool_key_open: Option<String>,
+    tool_key_close: Option<String>,
+    tool_value_open: Option<String>,
+    tool_value_close: Option<String>,
+    in_tool_block: bool,
     disable_tool_parsing: bool,
     // Thinking token budget (`#1264`)
     thinking_token_budget: Option<usize>,
@@ -577,6 +584,12 @@ impl StreamingOutputParser {
         let mut tool_format = None;
         let mut tool_open = None;
         let mut tool_close = None;
+        let mut tool_block_open = None;
+        let mut tool_block_close = None;
+        let mut tool_key_open = None;
+        let mut tool_key_close = None;
+        let mut tool_value_open = None;
+        let mut tool_value_close = None;
         let mut tml_control_tokens = Vec::new();
 
         let is_tml_start = matches!(
@@ -635,6 +648,13 @@ impl StreamingOutputParser {
                 tool_format: Some(ResolvedToolFormat::TmlJson),
                 tool_open: None,
                 tool_close: None,
+                tool_block_open: None,
+                tool_block_close: None,
+                tool_key_open: None,
+                tool_key_close: None,
+                tool_value_open: None,
+                tool_value_close: None,
+                in_tool_block: false,
                 disable_tool_parsing: false,
                 thinking_token_budget: None,
                 reasoning_tokens_emitted: 0,
@@ -756,6 +776,13 @@ impl StreamingOutputParser {
                 tool_format: rh_tool_format,
                 tool_open: None,
                 tool_close: None,
+                tool_block_open: None,
+                tool_block_close: None,
+                tool_key_open: None,
+                tool_key_close: None,
+                tool_value_open: None,
+                tool_value_close: None,
+                in_tool_block: false,
                 disable_tool_parsing: false,
                 thinking_token_budget: None,
                 reasoning_tokens_emitted: 0,
@@ -858,8 +885,28 @@ impl StreamingOutputParser {
                             }
                             _ => ("<tool_call>", Some("</tool_call>")),
                         };
-                        tool_open = Some(open.to_string());
-                        tool_close = close.map(str::to_string);
+                        tool_open = Some(if !t.call_open.is_empty() {
+                            t.call_open.clone()
+                        } else {
+                            open.to_string()
+                        });
+                        tool_close = if !t.call_close.is_empty() {
+                            Some(t.call_close.clone())
+                        } else {
+                            close.map(str::to_string)
+                        };
+                        if !t.block_open.is_empty() && !t.block_close.is_empty() {
+                            tool_block_open = Some(t.block_open.clone());
+                            tool_block_close = Some(t.block_close.clone());
+                        }
+                        if !t.key_open.is_empty() && !t.key_close.is_empty() {
+                            tool_key_open = Some(t.key_open.clone());
+                            tool_key_close = Some(t.key_close.clone());
+                        }
+                        if !t.value_open.is_empty() && !t.value_close.is_empty() {
+                            tool_value_open = Some(t.value_open.clone());
+                            tool_value_close = Some(t.value_close.clone());
+                        }
                     }
                 }
             }
@@ -886,6 +933,13 @@ impl StreamingOutputParser {
             tool_format,
             tool_open,
             tool_close,
+            tool_block_open,
+            tool_block_close,
+            tool_key_open,
+            tool_key_close,
+            tool_value_open,
+            tool_value_close,
+            in_tool_block: false,
             disable_tool_parsing: false,
             thinking_token_budget: None,
             reasoning_tokens_emitted: 0,
@@ -933,6 +987,13 @@ impl StreamingOutputParser {
             self.tool_format = None;
             self.tool_open = None;
             self.tool_close = None;
+            self.tool_block_open = None;
+            self.tool_block_close = None;
+            self.tool_key_open = None;
+            self.tool_key_close = None;
+            self.tool_value_open = None;
+            self.tool_value_close = None;
+            self.in_tool_block = false;
         }
         self
     }
@@ -2105,21 +2166,44 @@ impl StreamingOutputParser {
                     if self.text_pending.is_empty() {
                         break;
                     }
-                    // H7: compare earliest byte offset across mode markers AND string stops!
-                    let r_pos = if self.reasoning_open_id.is_none() {
-                        self.reasoning_open
-                            .as_deref()
-                            .and_then(|m| self.text_pending.find(m).map(|p| (p, m.len(), true)))
-                    } else {
-                        None
+                    // H7: compare earliest byte offset across mode markers, wrapper block tags, AND string stops!
+                    #[derive(Clone, Copy)]
+                    enum ContentMarkerKind {
+                        ReasoningOpen,
+                        ToolOpen,
+                        ToolBlockOpen,
+                        ToolBlockClose,
+                    }
+                    let mut earliest_marker: Option<(usize, usize, ContentMarkerKind)> = None;
+                    let mut consider_marker = |pos: usize, len: usize, kind: ContentMarkerKind| {
+                        let replace = match earliest_marker {
+                            None => true,
+                            Some((ep, el, _)) => pos < ep || (pos == ep && len > el),
+                        };
+                        if replace {
+                            earliest_marker = Some((pos, len, kind));
+                        }
                     };
-                    let t_pos = self.find_tool_open_in_pending().map(|(p, l)| (p, l, false));
-                    let earliest_marker = match (r_pos, t_pos) {
-                        (Some(a), Some(b)) => Some(if a.0 <= b.0 { a } else { b }),
-                        (Some(a), None) => Some(a),
-                        (None, Some(b)) => Some(b),
-                        (None, None) => None,
-                    };
+                    if self.reasoning_open_id.is_none() {
+                        if let Some(m) = self.reasoning_open.as_deref() {
+                            if let Some(p) = self.text_pending.find(m) {
+                                consider_marker(p, m.len(), ContentMarkerKind::ReasoningOpen);
+                            }
+                        }
+                    }
+                    if let Some((p, l)) = self.find_tool_open_in_pending() {
+                        consider_marker(p, l, ContentMarkerKind::ToolOpen);
+                    }
+                    if let Some(m) = self.tool_block_open.as_deref() {
+                        if let Some(p) = self.text_pending.find(m) {
+                            consider_marker(p, m.len(), ContentMarkerKind::ToolBlockOpen);
+                        }
+                    }
+                    if let Some(m) = self.tool_block_close.as_deref() {
+                        if let Some(p) = self.text_pending.find(m) {
+                            consider_marker(p, m.len(), ContentMarkerKind::ToolBlockClose);
+                        }
+                    }
                     let earliest_stop = self.find_earliest_string_stop();
 
                     if let Some((stop_pos, stop_len, stop_str)) = earliest_stop {
@@ -2137,29 +2221,55 @@ impl StreamingOutputParser {
                         }
                     }
 
-                    if let Some((pos, mlen, is_reasoning)) = earliest_marker {
+                    if let Some((pos, mlen, mkind)) = earliest_marker {
                         if pos > 0 {
                             let before: String = self.text_pending.drain(..pos).collect();
-                            delta.content.push_str(&before);
+                            let suppress_wrapper_ws = self.in_tool_block
+                                && matches!(
+                                    mkind,
+                                    ContentMarkerKind::ToolOpen | ContentMarkerKind::ToolBlockClose
+                                )
+                                && before.trim().is_empty();
+                            if !suppress_wrapper_ws {
+                                delta.content.push_str(&before);
+                            }
                         }
-                        if !is_reasoning && self.tool_format == Some(ResolvedToolFormat::Atem) {
-                            // Keep `<atem:invoke` / `<atem:call` tag prefix in `tool_buf` so the
-                            // ATEM extractor handles both single `<atem:invoke>` and `<atem:call>` wrappers.
-                            self.tool_buf.clear();
-                            self.atem_in_call_wrapper =
-                                starts_with_atem_wrapper_open(&self.text_pending);
-                            self.mode = ParserMode::Tool;
-                            continue;
+                        match mkind {
+                            ContentMarkerKind::ToolBlockOpen => {
+                                self.text_pending.drain(..mlen);
+                                self.in_tool_block = true;
+                                continue;
+                            }
+                            ContentMarkerKind::ToolBlockClose => {
+                                self.text_pending.drain(..mlen);
+                                self.in_tool_block = false;
+                                continue;
+                            }
+                            ContentMarkerKind::ToolOpen
+                                if self.tool_format == Some(ResolvedToolFormat::Atem) =>
+                            {
+                                // Keep `<atem:invoke` / `<atem:call` / `<atem:function_calls`
+                                // tag prefix in `tool_buf` so the ATEM extractor handles both
+                                // single `<atem:invoke>` and wrapper forms.
+                                self.tool_buf.clear();
+                                self.atem_in_call_wrapper =
+                                    starts_with_atem_wrapper_open(&self.text_pending);
+                                self.mode = ParserMode::Tool;
+                                continue;
+                            }
+                            ContentMarkerKind::ReasoningOpen => {
+                                self.text_pending.drain(..mlen);
+                                self.trim_leading_newlines = self.reasoning_wrapping_newlines;
+                                self.mode = ParserMode::Reasoning;
+                                continue;
+                            }
+                            ContentMarkerKind::ToolOpen => {
+                                self.text_pending.drain(..mlen);
+                                self.tool_buf.clear();
+                                self.mode = ParserMode::Tool;
+                                continue;
+                            }
                         }
-                        self.text_pending.drain(..mlen);
-                        self.mode = if is_reasoning {
-                            self.trim_leading_newlines = self.reasoning_wrapping_newlines;
-                            ParserMode::Reasoning
-                        } else {
-                            self.tool_buf.clear();
-                            ParserMode::Tool
-                        };
-                        continue;
                     }
 
                     // Hold back any suffix that is a partial prefix of a marker or string stop.
@@ -2182,14 +2292,28 @@ impl StreamingOutputParser {
                                 h = h.max(m.len());
                             }
                         }
+                        if let Some(m) = &self.tool_block_open {
+                            h = h.max(longest_partial_marker_suffix(&self.text_pending, m));
+                        }
+                        if let Some(m) = &self.tool_block_close {
+                            h = h.max(longest_partial_marker_suffix(&self.text_pending, m));
+                        }
                         h
                     };
                     let emit_len = self.text_pending.len().saturating_sub(hold);
                     if emit_len == 0 {
                         break;
                     }
+                    // Inside an outer tool block wrapper (e.g. `<tool_calls:...>`), hold back
+                    // pure inter-tag whitespace until either the next tag or non-whitespace arrives.
+                    if !eof && self.in_tool_block && self.text_pending[..emit_len].trim().is_empty()
+                    {
+                        break;
+                    }
                     let chunk: String = self.text_pending.drain(..emit_len).collect();
-                    delta.content.push_str(&chunk);
+                    if !(eof && self.in_tool_block && chunk.trim().is_empty()) {
+                        delta.content.push_str(&chunk);
+                    }
                     break;
                 }
                 ParserMode::Reasoning => {
@@ -2515,6 +2639,11 @@ impl StreamingOutputParser {
             Some((n, args))
         };
 
+        let key_open = self.tool_key_open.as_deref().unwrap_or("<arg_key>");
+        let key_close = self.tool_key_close.as_deref().unwrap_or("</arg_key>");
+        let val_open = self.tool_value_open.as_deref().unwrap_or("<arg_value>");
+        let val_close = self.tool_value_close.as_deref().unwrap_or("</arg_value>");
+
         let (name, arguments) = match self.tool_format {
             Some(ResolvedToolFormat::Dsml) => parse_dsml_invoke(&raw)
                 .or_else(|| parse_json(&raw))
@@ -2525,12 +2654,14 @@ impl StreamingOutputParser {
             Some(ResolvedToolFormat::XmlFunctionCall) => parse_xml_function_call(&raw)
                 .or_else(|| parse_json(&raw))
                 .unwrap_or_else(|| ("function".to_string(), raw)),
-            Some(ResolvedToolFormat::ArgumentTags) => parse_argument_tags(&raw)
-                .or_else(|| parse_json(&raw))
-                .unwrap_or_else(|| ("function".to_string(), raw)),
+            Some(ResolvedToolFormat::ArgumentTags) => {
+                parse_argument_tags(&raw, key_open, key_close, val_open, val_close)
+                    .or_else(|| parse_json(&raw))
+                    .unwrap_or_else(|| ("function".to_string(), raw))
+            }
             _ => parse_json(&raw)
                 .or_else(|| parse_xml_function_call(&raw))
-                .or_else(|| parse_argument_tags(&raw))
+                .or_else(|| parse_argument_tags(&raw, key_open, key_close, val_open, val_close))
                 .unwrap_or_else(|| ("function".to_string(), raw)),
         };
 
@@ -3144,29 +3275,44 @@ fn normalize_delimited_call_args(raw: &str) -> String {
     out
 }
 
-/// Parse argument-tag tool payload format:
-/// `NAME\n<arg_key>K</arg_key>\n<arg_value>V</arg_value>...`.
-fn parse_argument_tags(raw: &str) -> Option<(String, String)> {
+/// Parse argument-tag tool payload format with declarative key/value tag delimiters:
+/// `NAME\n{key_open}K{key_close}\n{val_open}V{val_close}...` (or bare `NAME` for zero-arg calls).
+fn parse_argument_tags(
+    raw: &str,
+    key_open: &str,
+    key_close: &str,
+    val_open: &str,
+    val_close: &str,
+) -> Option<(String, String)> {
     let trimmed = raw.trim();
-    let first_key = trimmed.find("<arg_key>")?;
+    let Some(first_key) = trimmed.find(key_open) else {
+        if !trimmed.is_empty()
+            && !trimmed.starts_with('{')
+            && !trimmed.starts_with('<')
+            && !trimmed.chars().any(char::is_whitespace)
+        {
+            return Some((trimmed.to_string(), "{}".to_string()));
+        }
+        return None;
+    };
     let name = trimmed[..first_key].trim().to_string();
     if name.is_empty() {
         return None;
     }
     let mut args = serde_json::Map::new();
     let mut cursor = &trimmed[first_key..];
-    while let Some(k_start) = cursor.find("<arg_key>") {
-        let after_k = &cursor[k_start + "<arg_key>".len()..];
-        let Some(k_end) = after_k.find("</arg_key>") else {
+    while let Some(k_start) = cursor.find(key_open) {
+        let after_k = &cursor[k_start + key_open.len()..];
+        let Some(k_end) = after_k.find(key_close) else {
             break;
         };
         let key = after_k[..k_end].trim().to_string();
-        let after_k_close = &after_k[k_end + "</arg_key>".len()..];
-        let Some(v_start) = after_k_close.find("<arg_value>") else {
+        let after_k_close = &after_k[k_end + key_close.len()..];
+        let Some(v_start) = after_k_close.find(val_open) else {
             break;
         };
-        let after_v = &after_k_close[v_start + "<arg_value>".len()..];
-        let Some(v_end) = after_v.find("</arg_value>") else {
+        let after_v = &after_k_close[v_start + val_open.len()..];
+        let Some(v_end) = after_v.find(val_close) else {
             break;
         };
         let val_str = after_v[..v_end].trim();
@@ -3175,7 +3321,7 @@ fn parse_argument_tags(raw: &str) -> Option<(String, String)> {
         if !key.is_empty() {
             args.insert(key, json_val);
         }
-        cursor = &after_v[v_end + "</arg_value>".len()..];
+        cursor = &after_v[v_end + val_close.len()..];
     }
     Some((name, serde_json::Value::Object(args).to_string()))
 }
@@ -3289,6 +3435,7 @@ mod tests {
                 kind: ToolParserKind::XmlFunctionCall as i32,
                 wrapping_newlines: 1,
                 tag_separator: "\n".to_string(),
+                ..ToolParser::default()
             }),
             reasoning: Some(ReasoningParser {
                 kind: ReasoningParserKind::ThinkTags as i32,
@@ -3311,6 +3458,7 @@ mod tests {
                 kind: ToolParserKind::TmlJson as i32,
                 wrapping_newlines: 1,
                 tag_separator: "\n".to_string(),
+                ..ToolParser::default()
             }),
             // Intentionally set legacy ThinkTags here to verify TmlJson alone activates TMLv0!
             reasoning: Some(ReasoningParser {
@@ -3493,6 +3641,7 @@ mod tests {
                 kind: kind as i32,
                 wrapping_newlines: 0,
                 tag_separator: String::new(),
+                ..ToolParser::default()
             }),
             reasoning: None,
             image_preprocessor: None,
@@ -3734,6 +3883,7 @@ mod tests {
                 kind: ToolParserKind::Atem as i32,
                 wrapping_newlines: 0,
                 tag_separator: String::new(),
+                ..ToolParser::default()
             }),
             reasoning: Some(ReasoningParser {
                 kind: ReasoningParserKind::RecipientHeaders as i32,
@@ -4067,6 +4217,7 @@ mod tests {
                 kind: ToolParserKind::Atem as i32,
                 wrapping_newlines: 0,
                 tag_separator: String::new(),
+                ..ToolParser::default()
             }),
             reasoning: None,
             image_preprocessor: None,
@@ -4146,6 +4297,7 @@ mod tests {
                 kind: ToolParserKind::Atem as i32,
                 wrapping_newlines: 0,
                 tag_separator: String::new(),
+                ..ToolParser::default()
             }),
             reasoning: None,
             image_preprocessor: None,
@@ -4499,6 +4651,7 @@ mod tests {
                 kind: ToolParserKind::DelimitedArgsJson as i32,
                 wrapping_newlines: 0,
                 tag_separator: String::new(),
+                ..ToolParser::default()
             }),
             image_preprocessor: None,
             image_layout: None,
@@ -4694,5 +4847,148 @@ mod tests {
             assert_eq!(ut_tools[0].name, "fn");
             assert_eq!(ut_tools[0].arguments, r#"{"x":1}"#);
         }
+    }
+
+    #[test]
+    fn declarative_custom_argument_tags_with_block_wrapper_and_custom_think_tags_streaming() {
+        let fc = FrontendContract {
+            reasoning: Some(ReasoningParser {
+                kind: ReasoningParserKind::ThinkTags as i32,
+                open: "<think:opensource>".to_string(),
+                close: "</think:opensource>".to_string(),
+                wrapping_newlines: 0,
+                terminal_markers: vec![],
+            }),
+            tools: Some(ToolParser {
+                kind: ToolParserKind::ArgumentTags as i32,
+                wrapping_newlines: 0,
+                tag_separator: String::new(),
+                call_open: "<tool_call:opensource>".to_string(),
+                call_close: "</tool_call:opensource>".to_string(),
+                block_open: "<tool_calls:opensource>".to_string(),
+                block_close: "</tool_calls:opensource>".to_string(),
+                key_open: "<arg_key:opensource>".to_string(),
+                key_close: "</arg_key:opensource>".to_string(),
+                value_open: "<arg_value:opensource>".to_string(),
+                value_close: "</arg_value:opensource>".to_string(),
+            }),
+            image_preprocessor: None,
+            image_layout: None,
+            position_dimensions: 1,
+            assistant_marker: "<|assistant|>".to_string(),
+            message_end_markers: vec!["<|end|>".to_string()],
+        };
+
+        // 1. Prompt-tail detection recognizes custom `<think:opensource>`.
+        let tok = NativeTokenizer::from_byte_table(
+            320,
+            &[
+                (300, b"<think:opensource>"),
+                (301, b"</think:opensource>"),
+            ],
+            vec![302],
+        );
+        let opened_prompt = "<|assistant|><think:opensource>";
+        let opened_toks = tok.encode(opened_prompt);
+        assert_eq!(
+            detect_output_start(Some(&fc), opened_prompt, &opened_toks, &tok),
+            OutputStart::Reasoning
+        );
+        let closed_prompt = "<|assistant|><think:opensource></think:opensource>";
+        let closed_toks = tok.encode(closed_prompt);
+        assert_eq!(
+            detect_output_start(Some(&fc), closed_prompt, &closed_toks, &tok),
+            OutputStart::Content
+        );
+
+        // 2. End-to-end streaming (both byte-by-byte AND split across `<tool_call` / `s:opensource>`
+        //    partial-marker boundaries) cleanly parses `<think:opensource>`, strips outer
+        //    `<tool_calls:opensource>...</tool_calls:opensource>`, and extracts multi-call + zero-arg tools!
+        let stream = concat!(
+            "<think:opensource>Checking forecast and clock.</think:opensource>",
+            "Calling tools:\n",
+            "<tool_calls:opensource>\n",
+            "<tool_call:opensource>get_weather\n",
+            "<arg_key:opensource>city</arg_key:opensource>\n",
+            "<arg_value:opensource>Tokyo</arg_value:opensource>\n",
+            "<arg_key:opensource>days</arg_key:opensource>\n",
+            "<arg_value:opensource>3</arg_value:opensource>\n",
+            "</tool_call:opensource>\n",
+            "<tool_call:opensource>get_time</tool_call:opensource>\n",
+            "</tool_calls:opensource>",
+            "Done."
+        );
+
+        // Byte-by-byte streaming (exercises partial-marker holdback at every single byte!).
+        let mut p_bytes = StreamingOutputParser::from_contract(
+            Some(&fc),
+            false,
+            StopConfig::default(),
+            OutputStart::Content,
+            None,
+        );
+        let mut reasoning = String::new();
+        let mut content = String::new();
+        let mut tools = Vec::new();
+        for &b in stream.as_bytes() {
+            let d = p_bytes.push_token(u32::from(b), &[b]).unwrap();
+            reasoning.push_str(&d.reasoning);
+            content.push_str(&d.content);
+            tools.extend(d.tool_calls);
+        }
+        let tail = p_bytes.finish().unwrap();
+        reasoning.push_str(&tail.reasoning);
+        content.push_str(&tail.content);
+        tools.extend(tail.tool_calls);
+
+        assert_eq!(reasoning, "Checking forecast and clock.");
+        assert_eq!(content, "Calling tools:\nDone.");
+        assert_eq!(tools.len(), 2);
+        assert_eq!(tools[0].name, "get_weather");
+        let args0: serde_json::Value = serde_json::from_str(&tools[0].arguments).unwrap();
+        assert_eq!(args0["city"], "Tokyo");
+        assert_eq!(args0["days"], 3);
+        assert_eq!(tools[1].name, "get_time");
+        assert_eq!(tools[1].arguments, "{}");
+
+        // Single-token think delimiters + chunked tool wrapper boundaries.
+        let mut p_tok = StreamingOutputParser::from_contract(
+            Some(&fc),
+            false,
+            StopConfig::default(),
+            OutputStart::Reasoning,
+            Some(&tok),
+        );
+        let mut r2 = String::new();
+        let mut c2 = String::new();
+        let mut t2 = Vec::new();
+        let chunks: &[(u32, &[u8])] = &[
+            (10, b"Plan."),
+            (301, b"</think:opensource>"),
+            (11, b"<tool_call"),
+            (12, b"s:opensource><tool_call"),
+            (13, b":opensource>lookup<arg_key:open"),
+            (14, b"source>q</arg_key:opensource><arg_value:open"),
+            (15, b"source>alpha</arg_value:opensource></tool_call:opensource>"),
+            (16, b"</tool_calls"),
+            (17, b":opensource>"),
+        ];
+        for &(id, bytes) in chunks {
+            let d = p_tok.push_token(id, bytes).unwrap();
+            r2.push_str(&d.reasoning);
+            c2.push_str(&d.content);
+            t2.extend(d.tool_calls);
+        }
+        let tail2 = p_tok.finish().unwrap();
+        r2.push_str(&tail2.reasoning);
+        c2.push_str(&tail2.content);
+        t2.extend(tail2.tool_calls);
+
+        assert_eq!(r2, "Plan.");
+        assert_eq!(c2, "");
+        assert_eq!(t2.len(), 1);
+        assert_eq!(t2[0].name, "lookup");
+        let args_t2: serde_json::Value = serde_json::from_str(&t2[0].arguments).unwrap();
+        assert_eq!(args_t2["q"], "alpha");
     }
 }

@@ -1373,6 +1373,9 @@ fn parse_vision(obj: &serde_json::Map<String, Value>) -> Result<VisionCapacity, 
             .unwrap_or(0),
         patches_per_feature: opt_u64(obj, "patches_per_feature")?.unwrap_or(0),
         patch_capacities: parse_u64_vec(obj, "patch_capacities")?,
+        patch_size: opt_u64(obj, "patch_size")?.unwrap_or(0) as u32,
+        image_token_id: opt_u64(obj, "image_token_id")?.unwrap_or(0) as u32,
+        image_newline_token_id: opt_u64(obj, "image_newline_token_id")?.unwrap_or(0) as u32,
     })
 }
 
@@ -1489,6 +1492,14 @@ fn parse_frontend(obj: &serde_json::Map<String, Value>) -> Result<FrontendContra
                 .unwrap_or(0),
             wrapping_newlines: opt_u64(t, "wrapping_newlines")?.unwrap_or(0) as u32,
             tag_separator: opt_str(t, "tag_separator").unwrap_or_default(),
+            call_open: opt_str(t, "call_open").unwrap_or_default(),
+            call_close: opt_str(t, "call_close").unwrap_or_default(),
+            block_open: opt_str(t, "block_open").unwrap_or_default(),
+            block_close: opt_str(t, "block_close").unwrap_or_default(),
+            key_open: opt_str(t, "key_open").unwrap_or_default(),
+            key_close: opt_str(t, "key_close").unwrap_or_default(),
+            value_open: opt_str(t, "value_open").unwrap_or_default(),
+            value_close: opt_str(t, "value_close").unwrap_or_default(),
         }),
         _ => None,
     };
@@ -1566,12 +1577,51 @@ fn parse_continuation(
 fn parse_embedding_table(
     obj: &serde_json::Map<String, Value>,
 ) -> Result<EmbeddingTableDesc, CrucibleError> {
+    let shard_sha256 = match obj.get("shard_sha256") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                Vec::new()
+            } else {
+                hex::decode(trimmed).map_err(|e| {
+                    CrucibleError::Contract(format!("invalid embedding table shard_sha256 hex: {e}"))
+                })?
+            }
+        }
+        Some(Value::Array(arr)) => arr
+            .iter()
+            .map(|v| {
+                v.as_u64()
+                    .and_then(|n| u8::try_from(n).ok())
+                    .ok_or_else(|| {
+                        CrucibleError::Contract(
+                            "shard_sha256 array elements must be bytes (0..=255)".to_string(),
+                        )
+                    })
+            })
+            .collect::<Result<Vec<u8>, _>>()?,
+        Some(_) => {
+            return Err(CrucibleError::Contract(
+                "embedding table shard_sha256 must be a hex string or byte array".to_string(),
+            ))
+        }
+    };
     Ok(EmbeddingTableDesc {
         id: req_u64(obj, "id")? as u32,
         name: req_str(obj, "name")?,
         rows: req_u64(obj, "rows")?,
         embedding_width: req_u64(obj, "embedding_width")? as u32,
         scale_block: opt_u64(obj, "scale_block")?.unwrap_or(0) as u32,
+        row_bytes: opt_u64(obj, "row_bytes")?.unwrap_or(0) as u32,
+        scale_row_bytes: opt_u64(obj, "scale_row_bytes")?.unwrap_or(0) as u32,
+        ngram_max_order: opt_u64(obj, "ngram_max_order")?.unwrap_or(0) as u32,
+        hash_multipliers: parse_u64_vec(obj, "hash_multipliers")?,
+        head_vocab_sizes: parse_u64_vec(obj, "head_vocab_sizes")?,
+        head_offsets: parse_u64_vec(obj, "head_offsets")?,
+        canonical_map_asset: opt_str(obj, "canonical_map_asset").unwrap_or_default(),
+        shard_filename: opt_str(obj, "shard_filename").unwrap_or_default(),
+        shard_sha256,
     })
 }
 
@@ -1593,6 +1643,7 @@ fn parse_program_kind(val: &Value) -> Result<i32, CrucibleError> {
             "resume" => ProgramKind::Resume,
             "vision" => ProgramKind::Vision,
             "startup_tuning" => ProgramKind::StartupTuning,
+            "speculative_draft" => ProgramKind::SpeculativeDraft,
             other => {
                 return Err(CrucibleError::Contract(format!(
                     "unknown ProgramKind `{other}`"
@@ -1655,7 +1706,11 @@ fn parse_value_source(val: &Value) -> Result<i32, CrucibleError> {
             "image_tensor" => ValueSource::ImageTensor,
             "frame_index" => ValueSource::FrameIndex,
             "submission_sequence" => ValueSource::SubmissionSequence,
+            "embedding_rows" => ValueSource::EmbeddingRows,
+            "embedding_scales" => ValueSource::EmbeddingScales,
             "core_parameter" => ValueSource::CoreParameter,
+            "draft_tokens" => ValueSource::DraftTokens,
+            "vision_grid_thw" => ValueSource::VisionGridThw,
             other => {
                 return Err(CrucibleError::Contract(format!(
                     "unknown ValueSource `{other}`"
@@ -1758,6 +1813,7 @@ fn parse_graph(obj: &serde_json::Map<String, Value>) -> Result<GraphContract, Cr
             value_offset: opt_i64(i, "value_offset")?.unwrap_or(0),
             padding: opt_i64(i, "padding")?.unwrap_or(0),
             core_parameter_index: opt_u64(i, "core_parameter_index")?.unwrap_or(0) as u32,
+            embedding_table_id: opt_u64(i, "embedding_table_id")?.unwrap_or(0) as u32,
         })
     })?;
 

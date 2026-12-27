@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import shutil
 import struct
 import tempfile
 import time
@@ -93,6 +94,7 @@ class PreparedBuildArtifacts:
     kernel_sources: Sequence[Mapping[str, Any]] = ()
     program_bundle: Mapping[str, Any] | None = None
     frontend_assets: Mapping[str, bytes] = field(default_factory=dict)
+    embedding_table_shards: Mapping[str, str | Path] = field(default_factory=dict)
     signing_key_hex: str | None = None
     publisher_id: str | None = None
 
@@ -534,6 +536,12 @@ class RuntimeCoreExporter:
                 used_crucible = True
                 contract_sha256 = str(export_meta["contract_sha256"])
                 if output_format is IngotOutputFormat.DIRECTORY:
+                    for rel_name, src_shard in artifacts.embedding_table_shards.items():
+                        src_path = Path(src_shard)
+                        dst_path = out_path / rel_name
+                        if src_path.resolve() != dst_path.resolve():
+                            dst_path.parent.mkdir(parents=True, exist_ok=True)
+                            shutil.copy2(src_path, dst_path)
                     emitted = sorted(
                         str(p.relative_to(out_path))
                         for p in out_path.rglob("*")
@@ -579,6 +587,14 @@ class RuntimeCoreExporter:
                             },
                         )
                         emitted.append("weights.safetensors")
+                    for rel_name, src_shard in artifacts.embedding_table_shards.items():
+                        src_path = Path(src_shard)
+                        dst_path = out_path / rel_name
+                        if src_path.resolve() != dst_path.resolve():
+                            dst_path.parent.mkdir(parents=True, exist_ok=True)
+                            shutil.copy2(src_path, dst_path)
+                        if rel_name not in emitted:
+                            emitted.append(rel_name)
                 else:
                     packed_file = (
                         out_path

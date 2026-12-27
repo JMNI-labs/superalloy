@@ -33,8 +33,8 @@ use serde_json::{json, Value};
 
 use crate::error::ForgeError;
 use crate::frontend::{
-    detect_output_start, detect_recipient_start_name, pack_image_data_uris, ChatMessage,
-    CompiledGrammar, OutputStart, ParsedToolCall, StopConfig,
+    detect_output_start, detect_recipient_start_name, expand_vision_placeholder_tokens_with_cuts,
+    pack_image_data_uris, ChatMessage, CompiledGrammar, OutputStart, ParsedToolCall, StopConfig,
 };
 use crate::runtime::{EngineHandle, InferenceRequest, StreamEvent};
 use crate::scheduler::FinishReason;
@@ -1017,7 +1017,7 @@ async fn chat_completions_handler(
         Ok(pair) => pair,
         Err(e) => return error_response(e),
     };
-    let image_tensor_bytes = if image_urls.is_empty() {
+    let packed_vision = if image_urls.is_empty() {
         None
     } else {
         let prep = engine
@@ -1035,7 +1035,7 @@ async fn chat_completions_handler(
             .and_then(|raw| ImageLayoutKind::try_from(raw).ok())
             .unwrap_or(ImageLayoutKind::Unspecified);
         match pack_image_data_uris(&image_urls, &engine.info.vision_capacity, prep, layout) {
-            Ok(packed) => Some(packed.packed_bytes),
+            Ok(packed) => Some(packed),
             Err(e) => return error_response(e),
         }
     };
@@ -1073,13 +1073,34 @@ async fn chat_completions_handler(
         Ok(r) => r,
         Err(e) => return error_response(e),
     };
+    let (prompt_tokens, message_cuts, image_tensor_bytes, vision_grid_thw) =
+        if let Some(packed) = packed_vision {
+            let (tokens, cuts) = match expand_vision_placeholder_tokens_with_cuts(
+                &rendered.tokens,
+                &rendered.message_cuts,
+                &packed,
+                &engine.info.vision_capacity,
+            ) {
+                Ok(v) => v,
+                Err(e) => return error_response(e),
+            };
+            let grid_thw: Vec<[u32; 4]> = packed
+                .grid_thw
+                .iter()
+                .zip(packed.patch_counts.iter())
+                .map(|(&[t, gh, gw], &pc)| [t, gh, gw, pc as u32])
+                .collect();
+            (tokens, cuts, Some(packed.packed_bytes), Some(grid_thw))
+        } else {
+            (rendered.tokens, rendered.message_cuts, None, None)
+        };
     let initial_start = if grammar.is_some() {
         OutputStart::Content
     } else {
         detect_output_start(
             engine.info.frontend_contract.as_ref(),
             &rendered.text,
-            &rendered.tokens,
+            &prompt_tokens,
             &engine.tokenizer,
         )
     };
@@ -1108,15 +1129,15 @@ async fn chat_completions_handler(
         detect_recipient_start_name(engine.info.frontend_contract.as_ref(), &rendered.text)
     };
     let registered_tool_names = extract_registered_tool_names(effective_tools.as_ref());
-    let prompt_token_count = rendered.tokens.len();
+    let prompt_token_count = prompt_tokens.len();
     let continuous_usage_stats = req
         .stream_options
         .as_ref()
         .map(|s| s.continuous_usage_stats)
         .unwrap_or(false);
     let infer = InferenceRequest {
-        prompt_tokens: rendered.tokens,
-        message_cuts: rendered.message_cuts,
+        prompt_tokens,
+        message_cuts,
         initial_start,
         max_output_tokens: max_output,
         sampling,
@@ -1132,6 +1153,7 @@ async fn chat_completions_handler(
         stops,
         grammar,
         image_tensor_bytes,
+        vision_grid_thw,
     };
 
     let (req_id, mut rx) = match engine.submit(infer) {
@@ -1575,6 +1597,7 @@ async fn completions_handler(
         stops,
         grammar: None,
         image_tensor_bytes: None,
+        vision_grid_thw: None,
     };
     let (req_id, mut rx) = match engine.submit(infer) {
         Ok(pair) => pair,
@@ -2014,6 +2037,7 @@ async fn responses_http_handler(
         stops: StopConfig::default(),
         grammar,
         image_tensor_bytes: None,
+        vision_grid_thw: None,
     };
 
     let (req_id, mut rx) = match engine.submit(infer) {
@@ -2414,6 +2438,7 @@ async fn handle_responses_websocket(mut socket: WebSocket, engine: EngineHandle)
             stops: StopConfig::default(),
             grammar: None,
             image_tensor_bytes: None,
+            vision_grid_thw: None,
         };
         let ws_model_name = match resolve_requested_model(
             &engine,
@@ -2803,6 +2828,7 @@ async fn messages_handler(
         stops,
         grammar: None,
         image_tensor_bytes: None,
+        vision_grid_thw: None,
     };
     let (req_id, mut rx) = match engine.submit(infer) {
         Ok(p) => p,
