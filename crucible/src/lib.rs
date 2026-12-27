@@ -1766,4 +1766,104 @@ mod tests {
             .expect("EmbeddingRows binding");
         assert_eq!(emb_inp.embedding_table_id, 0);
     }
+
+    #[test]
+    fn export_and_verify_vision_capacity_and_grid_thw_binding() {
+        let dir = temp_dir("vision_grid_thw");
+        let _cleanup = Cleanup(dir.clone());
+
+        let (sk_hex, pk_hex) = generate_ed25519_keypair_native().unwrap();
+        let mut val: Value = serde_json::from_str(&sample_contract_json()).unwrap();
+        let obj = val.as_object_mut().unwrap();
+        obj.insert(
+            "vision".to_string(),
+            serde_json::json!({
+                "feature_slots": 64,
+                "features_per_request": 64,
+                "max_images": 4,
+                "patches_per_feature": 4,
+                "patch_capacities": [16, 64, 256],
+                "patch_size": 16,
+                "image_token_id": 10,
+                "image_newline_token_id": 12
+            }),
+        );
+        if let Some(fe) = obj.get_mut("frontend").and_then(Value::as_object_mut) {
+            fe.insert(
+                "image_preprocessor".to_string(),
+                serde_json::json!("patch_merge"),
+            );
+            fe.insert(
+                "image_layout".to_string(),
+                serde_json::json!("merged_spatial_2x2"),
+            );
+        }
+        if let Some(graphs) = obj.get_mut("graphs").and_then(Value::as_array_mut) {
+            graphs.push(serde_json::json!({
+                "name": "vision_encode",
+                "kind": "vision",
+                "batch_capacity": 1,
+                "token_capacity": 64,
+                "prefill_capacity": 0,
+                "packed_token_capacity": 64,
+                "state_rows_per_request": 1,
+                "inputs": [
+                    {
+                        "allocation_id": 1,
+                        "byte_offset": 0,
+                        "source": "image_tensor",
+                        "indexing": "scalar"
+                    },
+                    {
+                        "allocation_id": 1,
+                        "byte_offset": 0,
+                        "source": "vision_grid_thw",
+                        "indexing": "scalar"
+                    }
+                ]
+            }));
+        }
+
+        let mut payloads = BTreeMap::new();
+        payloads.insert("w.scale".to_string(), vec![0x22u8; 16_384]);
+        let packed = dir.join("vision_grid.safetensors");
+        export_ingot_native(
+            &val.to_string(),
+            &payloads,
+            None,
+            &packed,
+            "packed",
+            Some(&sk_hex),
+            Some("superalloy-test"),
+            None,
+            None,
+        )
+        .expect("export vision contract with patch_size=16 and vision_grid_thw");
+
+        let mut trust = superalloy_ingot::PublisherTrustStore::new();
+        let pk_bytes: [u8; 32] = hex::decode(&pk_hex).unwrap().try_into().unwrap();
+        trust
+            .add_profile(superalloy_ingot::PublisherProfile {
+                name: "test".to_string(),
+                namespace: "superalloy-test".to_string(),
+                public_key: pk_bytes,
+                development: false,
+            })
+            .unwrap();
+        let verified = superalloy_ingot::VerifiedCore::open(&packed, &trust).unwrap();
+        let contract = verified.deployments[0].deployment.contract.as_ref().unwrap();
+        let vision = contract.vision.as_ref().unwrap();
+        assert_eq!(vision.patch_size, 16);
+        assert_eq!(vision.image_token_id, 10);
+        assert_eq!(vision.image_newline_token_id, 12);
+
+        let vgraph = contract
+            .graphs
+            .iter()
+            .find(|g| g.name == "vision_encode")
+            .expect("vision_encode graph");
+        assert!(vgraph.inputs.iter().any(|i| {
+            i.source == superalloy_ingot::proto::ValueSource::VisionGridThw as i32
+        }));
+    }
 }

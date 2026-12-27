@@ -744,6 +744,9 @@ class ServingContractSpec:
                 "max_images": self.vision.max_images_per_request,
                 "patches_per_feature": self.vision.patches_per_feature,
                 "patch_capacities": list(self.vision.patch_capacities),
+                "patch_size": self.vision.patch_size,
+                "image_token_id": self.vision.image_token_id,
+                "image_newline_token_id": self.vision.image_newline_token_id,
             },
             "frontend": self.frontend.to_dict(),
             "cache_geometry": self.cache_geometry.to_dict(),
@@ -891,6 +894,9 @@ def _encode_vision_pb(contract: ServingContractSpec) -> bytes:
     if v.patch_capacities:
         packed = b"".join(_pb_varint(x) for x in v.patch_capacities)
         buf += _pb_bytes(5, packed)
+    buf += _pb_uint(6, v.patch_size)
+    buf += _pb_uint(7, v.image_token_id)
+    buf += _pb_uint(8, v.image_newline_token_id)
     return bytes(buf)
 
 

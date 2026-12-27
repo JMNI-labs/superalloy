@@ -119,6 +119,9 @@ pub struct InferenceRequest {
     pub grammar: Option<CompiledGrammar>,
     /// Optional CPU-packed vision tensor bytes fed into `VALUE_SOURCE_IMAGE_TENSOR = 20`.
     pub image_tensor_bytes: Option<Vec<u8>>,
+    /// Optional per-image `[t, grid_h, grid_w, patch_count]` geometry fed into
+    /// `VALUE_SOURCE_VISION_GRID_THW = 47`.
+    pub vision_grid_thw: Option<Vec<[u32; 4]>>,
 }
 
 /// Streamed event pushed from the P-core worker back to the Tokio HTTP/SSE/WS handler.
@@ -207,6 +210,7 @@ struct ActiveStreamState {
     grammar: Option<CompiledGrammar>,
     sampling: ResolvedSamplingRequest,
     image_tensor_bytes: Option<Vec<u8>>,
+    vision_grid_thw: Option<Vec<[u32; 4]>>,
     vision_encoded: bool,
     tx: tokio_mpsc::UnboundedSender<StreamEvent>,
     prompt_tokens: usize,
@@ -926,6 +930,7 @@ fn run_worker_loop(
                             grammar: req.grammar,
                             sampling: req.sampling,
                             image_tensor_bytes: req.image_tensor_bytes,
+                            vision_grid_thw: req.vision_grid_thw,
                             vision_encoded,
                             tx,
                             prompt_tokens: prompt_len,
@@ -1104,6 +1109,7 @@ fn run_worker_loop(
                             if let Some(st) = streams.get_mut(&lane.request_id) {
                                 st.vision_encoded = true;
                                 st.image_tensor_bytes = None;
+                                st.vision_grid_thw = None;
                             }
                             executor.add_pending_auxiliary_timing(
                                 vis_gpu_ns,
@@ -2182,6 +2188,27 @@ fn encode_value_source_into(
             out.extend_from_slice(&first_img[..copy_len]);
             true
         }
+        ValueSource::VisionGridThw => {
+            if avail_bytes == 0 {
+                return false;
+            }
+            out.resize(avail_bytes, 0);
+            if let Some(grid) = plan.lanes.iter().find_map(|l| {
+                streams
+                    .get(&l.request_id)
+                    .and_then(|st| st.vision_grid_thw.as_ref())
+            }) {
+                let max_slots = avail_bytes / 16;
+                for (i, &[t, gh, gw, patch_count]) in grid.iter().take(max_slots).enumerate() {
+                    let base = i * 16;
+                    out[base..base + 4].copy_from_slice(&(t as i32).to_le_bytes());
+                    out[base + 4..base + 8].copy_from_slice(&(gh as i32).to_le_bytes());
+                    out[base + 8..base + 12].copy_from_slice(&(gw as i32).to_le_bytes());
+                    out[base + 12..base + 16].copy_from_slice(&(patch_count as i32).to_le_bytes());
+                }
+            }
+            true
+        }
         ValueSource::CoreParameter => {
             let n = lane_cap.min(avail_bytes / 4);
             if n == 0 {
@@ -3208,6 +3235,7 @@ mod tests {
                 grammar: None,
                 sampling,
                 image_tensor_bytes: None,
+                vision_grid_thw: None,
                 vision_encoded: true,
                 tx,
                 prompt_tokens: 5,
@@ -5723,6 +5751,7 @@ mod tests {
                     frequency_penalty: 0.0,
                 },
                 image_tensor_bytes: img,
+                vision_grid_thw: None,
                 vision_encoded,
                 tx,
                 prompt_tokens: 6,
@@ -5794,8 +5823,55 @@ mod tests {
         let st10 = streams.get_mut(&10).unwrap();
         st10.vision_encoded = true;
         st10.image_tensor_bytes = None;
+        st10.vision_grid_thw = None;
         let prefill_chunk2 =
-            ScheduledPlan::test_stub(ProgramKind::TerminalPrefill, 0, vec![lane_mm]);
+            ScheduledPlan::test_stub(ProgramKind::TerminalPrefill, 0, vec![lane_mm.clone()]);
         assert!(pending_vision_lanes_for_plan(&prefill_chunk2, &streams).is_empty());
+
+        // 3. `ValueSource::VisionGridThw` stages `[t, gh, gw, patch_count]` as little-endian i32s
+        //    zero-padded to `avail_bytes`, and zeroes the buffer when cleared.
+        let tok = NativeTokenizer::byte_fallback(300, vec![256]);
+        streams.get_mut(&10).unwrap().vision_grid_thw = Some(vec![[1, 4, 6, 24], [1, 2, 2, 4]]);
+        let grid_plan = ScheduledPlan::test_stub(ProgramKind::Prefill, 0, vec![lane_mm.clone()]);
+        let staged = encode_value_source_bytes(
+            ValueSource::VisionGridThw,
+            0,
+            64, // 4 image slots * 16 B
+            1,
+            &grid_plan,
+            &sched,
+            &streams,
+            &tok,
+        )
+        .expect("VisionGridThw bytes");
+        assert_eq!(staged.len(), 64);
+        let words: Vec<i32> = staged
+            .chunks_exact(4)
+            .map(|c| i32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        assert_eq!(
+            words,
+            vec![
+                1, 4, 6, 24, // image 0
+                1, 2, 2, 4, // image 1
+                0, 0, 0, 0, // padded slot 2
+                0, 0, 0, 0, // padded slot 3
+            ]
+        );
+
+        // Cleared `vision_grid_thw = None` zero-fills `avail_bytes`.
+        streams.get_mut(&10).unwrap().vision_grid_thw = None;
+        let cleared = encode_value_source_bytes(
+            ValueSource::VisionGridThw,
+            0,
+            64,
+            1,
+            &grid_plan,
+            &sched,
+            &streams,
+            &tok,
+        )
+        .expect("cleared VisionGridThw bytes");
+        assert_eq!(cleared, vec![0u8; 64]);
     }
 }

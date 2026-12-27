@@ -937,6 +937,9 @@ pub fn validate_vision_capacity(v: &VisionCapacity) -> Result<(), IngotError> {
             || v.features_per_request != 0
             || v.patches_per_feature != 0
             || !v.patch_capacities.is_empty()
+            || v.patch_size != 0
+            || v.image_token_id != 0
+            || v.image_newline_token_id != 0
         {
             return Err(IngotError::ContractValidation(
                 "text-only VisionCapacity must encode all zeros with empty patch_capacities"
@@ -944,6 +947,12 @@ pub fn validate_vision_capacity(v: &VisionCapacity) -> Result<(), IngotError> {
             ));
         }
         return Ok(());
+    }
+    if v.patch_size > 0 && !(8..=64).contains(&v.patch_size) {
+        return Err(IngotError::ContractValidation(format!(
+            "VisionCapacity.patch_size ({}) must be 0 (default 14) or in 8..=64",
+            v.patch_size
+        )));
     }
     if v.patches_per_feature == 0 {
         return Err(IngotError::ContractValidation(
@@ -2079,6 +2088,9 @@ mod tests {
                 max_images: 1,
                 patches_per_feature: 4,
                 patch_capacities: vec![4, 16, 64],
+                patch_size: 16,
+                image_token_id: 10,
+                image_newline_token_id: 12,
             }),
             frontend: Some(FrontendContract {
                 tools: None,
@@ -2242,9 +2254,55 @@ mod tests {
         ];
 
         assert!(!is_text_forward_program(ProgramKind::Vision));
-        let contract = PreparedContract::new(serving, allocations, vec![]);
+        let contract = PreparedContract::new(serving.clone(), allocations.clone(), vec![]);
         contract
             .validate()
             .expect("ProgramKind::Vision auxiliary graph must validate cleanly");
+
+        // Verify ValueSource::VisionGridThw (47) binds cleanly on ProgramKind::Vision.
+        let mut with_grid = serving.clone();
+        with_grid.graphs[0].inputs.push(ValueBinding {
+            allocation_id: 2,
+            byte_offset: 0,
+            source: ValueSource::VisionGridThw as i32,
+            indexing: InputIndexing::Scalar as i32,
+            value_offset: 0,
+            padding: 0,
+            core_parameter_index: 0,
+            embedding_table_id: 0,
+        });
+        PreparedContract::new(with_grid, allocations.clone(), vec![])
+            .validate()
+            .expect("ValueSource::VisionGridThw must validate cleanly");
+
+        // Verify VisionCapacity.patch_size validation: 0 (default 14), 8, 16, 64 allowed; 7 and 65 rejected.
+        for ok_ps in [0u32, 8, 14, 16, 64] {
+            let mut s = serving.clone();
+            s.vision.as_mut().unwrap().patch_size = ok_ps;
+            PreparedContract::new(s, allocations.clone(), vec![])
+                .validate()
+                .expect("valid patch_size must pass");
+        }
+        for bad_ps in [1u32, 7, 65, 128] {
+            let mut s = serving.clone();
+            s.vision.as_mut().unwrap().patch_size = bad_ps;
+            assert!(
+                PreparedContract::new(s, allocations.clone(), vec![])
+                    .validate()
+                    .is_err(),
+                "patch_size={bad_ps} must be rejected"
+            );
+        }
+
+        // Text-only VisionCapacity with non-zero patch_size / image_token_id / image_newline_token_id rejected.
+        for mutate in [
+            |v: &mut VisionCapacity| v.patch_size = 16,
+            |v: &mut VisionCapacity| v.image_token_id = 10,
+            |v: &mut VisionCapacity| v.image_newline_token_id = 12,
+        ] {
+            let mut v = VisionCapacity::text_only();
+            mutate(&mut v);
+            assert!(validate_vision_capacity(&v).is_err());
+        }
     }
 }

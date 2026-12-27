@@ -89,6 +89,12 @@ pub struct VisionCapacity {
     pub patches_per_feature: u64,
     #[prost(uint64, repeated, tag = "5")]
     pub patch_capacities: Vec<u64>,
+    #[prost(uint32, tag = "6")]
+    pub patch_size: u32,
+    #[prost(uint32, tag = "7")]
+    pub image_token_id: u32,
+    #[prost(uint32, tag = "8")]
+    pub image_newline_token_id: u32,
 }
 
 impl VisionCapacity {
@@ -100,6 +106,9 @@ impl VisionCapacity {
             max_images: 0,
             patches_per_feature: 0,
             patch_capacities: Vec::new(),
+            patch_size: 0,
+            image_token_id: 0,
+            image_newline_token_id: 0,
         }
     }
 
@@ -431,6 +440,7 @@ pub enum ValueSource {
     EmbeddingRows = 44,
     EmbeddingScales = 45,
     DraftTokens = 46,
+    VisionGridThw = 47,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Enumeration, Serialize)]

@@ -23,6 +23,7 @@ pub use executor::{
 };
 pub use frontend::{
     apply_exif_orientation, decode_image_bytes, detect_output_start, detect_recipient_start_name,
+    expand_vision_placeholder_tokens, expand_vision_placeholder_tokens_with_cuts,
     format_utc_strftime, is_recipient_headers_contract, is_tml_contract,
     lower_pydantic_decimal_pattern, normalize_atem_tool_name, pack_image_data_uris,
     parse_image_data_uri, parse_jpeg_exif_orientation, ChatMessage, ChatPrefixCache, ChatTemplate,

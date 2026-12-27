@@ -35,16 +35,35 @@ class VisionCapacity:
     max_images_per_request: int = 0
     patches_per_feature: int = 0
     patch_capacities: tuple[int, ...] = ()
+    patch_size: int = 0
+    image_token_id: int = 0
+    image_newline_token_id: int = 0
 
     def validate(self) -> None:
-        if self.max_images_per_request < 0 or self.patches_per_feature < 0:
+        if (
+            self.max_images_per_request < 0
+            or self.patches_per_feature < 0
+            or self.patch_size < 0
+            or self.image_token_id < 0
+            or self.image_newline_token_id < 0
+        ):
             raise ValueError("vision capacities must be non-negative")
         if self.max_images_per_request == 0:
-            if self.patches_per_feature != 0 or self.patch_capacities:
+            if (
+                self.patches_per_feature != 0
+                or self.patch_capacities
+                or self.patch_size != 0
+                or self.image_token_id != 0
+                or self.image_newline_token_id != 0
+            ):
                 raise ValueError(
                     "text-only VisionCapacity must encode all zeros with empty patch_capacities"
                 )
             return
+        if self.patch_size > 0 and not (8 <= self.patch_size <= 64):
+            raise ValueError(
+                f"patch_size ({self.patch_size}) must be 0 (default 14) or in 8..=64"
+            )
         if self.patches_per_feature <= 0:
             raise ValueError("patches_per_feature must be > 0 when vision is enabled")
         if not self.patch_capacities:

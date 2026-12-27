@@ -1260,9 +1260,12 @@ def test_vision_auxiliary_program_exempt_from_frame_sync_and_core_params() -> No
         vocab=VocabContract(vocabulary=1024, input_vocabulary=1024, eos_token_ids=(2,)),
         sampling_defaults=DefaultSamplingParameters(temperature=0.7),
         vision=VisionCapacity(
-            max_images_per_request=1,
+            max_images_per_request=2,
             patches_per_feature=4,
             patch_capacities=(4, 16, 64),
+            patch_size=16,
+            image_token_id=10,
+            image_newline_token_id=12,
         ),
         frontend=FrontendContract(
             image_preprocessor=ImagePreprocessorKind.PATCH_MERGE,
@@ -1303,4 +1306,140 @@ def test_vision_auxiliary_program_exempt_from_frame_sync_and_core_params() -> No
         ),
     )
     spec.validate(storage)
+    assert spec.to_dict()["vision"]["patch_size"] == 16
+    assert spec.to_dict()["vision"]["image_token_id"] == 10
+    assert spec.to_dict()["vision"]["image_newline_token_id"] == 12
+    assert len(spec.to_protobuf_bytes()) > 0
+
+
+def test_vision_capacity_patch_size_tokens_and_grid_thw_source() -> None:
+    """VisionCapacity patch_size/image_token_id/image_newline_token_id + ValueSourceKind.VISION_GRID_THW=47."""
+    from smelt.preparation.contract import ImageLayoutKind, ImagePreprocessorKind
+
+    assert int(ValueSourceKind.VISION_GRID_THW) == 47
+
+    # Default text-only VisionCapacity encodes all zeros.
+    text_only = VisionCapacity()
+    text_only.validate()
+    assert text_only.patch_size == 0
+    assert text_only.image_token_id == 0
+    assert text_only.image_newline_token_id == 0
+
+    # Non-zero new fields rejected on text-only VisionCapacity.
+    for kwargs in (
+        {"patch_size": 16},
+        {"image_token_id": 10},
+        {"image_newline_token_id": 12},
+    ):
+        with pytest.raises(ValueError, match="text-only VisionCapacity"):
+            VisionCapacity(**kwargs).validate()
+
+    # Valid patch_size (0 default, 8..=64) passes; out-of-range rejected.
+    for ok_ps in (0, 8, 14, 16, 64):
+        VisionCapacity(
+            max_images_per_request=2,
+            patches_per_feature=4,
+            patch_capacities=(16, 64),
+            patch_size=ok_ps,
+            image_token_id=10,
+            image_newline_token_id=12,
+        ).validate()
+
+    for bad_ps in (1, 7, 65, 128):
+        with pytest.raises(ValueError, match="patch_size"):
+            VisionCapacity(
+                max_images_per_request=2,
+                patches_per_feature=4,
+                patch_capacities=(16, 64),
+                patch_size=bad_ps,
+            ).validate()
+
+    # Bind ValueSourceKind.VISION_GRID_THW on ProgramKind.VISION and serialize to protobuf.
+    storage = CoreStorage()
+    img_buf = storage.allocate_retained("abi.image_tensor", 65_536)
+    grid_buf = storage.allocate_retained("abi.vision_grid_thw", 256)
+    feat_buf = storage.allocate_retained("retained.vision_features", 4096)
+
+    vrec = ProgramRecorder(
+        ProgramSignature(
+            name="vision_encode",
+            kind=ProgramKind.VISION,
+            batch_capacity=1,
+            token_capacity=64,
+            packed_token_capacity=64,
+        )
+    )
+    vrec.bind_input(img_buf.id, ValueSourceKind.IMAGE_TENSOR, indexing=InputIndexingKind.SCALAR)
+    vrec.bind_input(grid_buf.id, ValueSourceKind.VISION_GRID_THW, indexing=InputIndexingKind.SCALAR)
+    vrec.dispatch(
+        "vision_k",
+        "vision_entry",
+        (1, 1, 1),
+        (32, 1, 1),
+        [
+            SymbolicArgBinding.buffer(0, img_buf.id),
+            SymbolicArgBinding.buffer(1, grid_buf.id),
+            SymbolicArgBinding.buffer(2, feat_buf.id),
+        ],
+    )
+
+    cat = ProgramCatalog()
+    cat.add_program(vrec.finalize())
+    cat.validate(storage)
+
+    spec = ServingContractSpec(
+        model_id="test/vision-grid-thw",
+        identity="test-vision-grid-thw-v1",
+        vocab=VocabContract(vocabulary=1024, input_vocabulary=1024, eos_token_ids=(2,)),
+        sampling_defaults=DefaultSamplingParameters(temperature=0.7),
+        vision=VisionCapacity(
+            max_images_per_request=4,
+            patches_per_feature=4,
+            patch_capacities=(16, 64),
+            patch_size=16,
+            image_token_id=10,
+            image_newline_token_id=12,
+        ),
+        frontend=FrontendContract(
+            image_preprocessor=ImagePreprocessorKind.PATCH_MERGE,
+            image_layout=ImageLayoutKind.MERGED_SPATIAL_2X2,
+            position_dimensions=2,
+        ),
+        cache_geometry=CacheGeometryContract(
+            page_tokens=64,
+            planes=(PagePlaneContract("kv", 1024),),
+            row_bytes=256,
+        ),
+        continuation=ContinuationPoolLayout(
+            total_rows=4,
+            execution_rows=1,
+            regions=(StateRegion("r0", 0, 256),),
+            row_bytes=256,
+        ),
+        max_active=1,
+        max_sequence_tokens=8192,
+        prefill_chunk_size=256,
+        page_tokens=64,
+        catalog=cat,
+        rebuild_manifest=RebuildManifest(
+            reproduction_args=("--vision-grid-thw",),
+            recipe_name="synthetic",
+            arm_name="base",
+            model_id="test/vision-grid-thw",
+            hardware_identity="apple10",
+        ),
+    )
+    spec.validate(storage)
+    d = spec.to_dict()
+    assert d["vision"] == {
+        "feature_slots": 0,
+        "features_per_request": 0,
+        "max_images": 4,
+        "patches_per_feature": 4,
+        "patch_capacities": [16, 64],
+        "patch_size": 16,
+        "image_token_id": 10,
+        "image_newline_token_id": 12,
+    }
+    assert any(inp["source"] == 47 for inp in d["graphs"][0]["inputs"])
     assert len(spec.to_protobuf_bytes()) > 0

@@ -54,6 +54,9 @@ message VisionCapacity {
   uint64 max_images = 3;
   uint64 patches_per_feature = 4;
   repeated uint64 patch_capacities = 5;
+  uint32 patch_size = 6;
+  uint32 image_token_id = 7;
+  uint32 image_newline_token_id = 8;
 }
 
 enum ToolParserKind {
@@ -282,6 +285,7 @@ enum ValueSource {
   VALUE_SOURCE_EMBEDDING_ROWS = 44;
   VALUE_SOURCE_EMBEDDING_SCALES = 45;
   VALUE_SOURCE_DRAFT_TOKENS = 46;
+  VALUE_SOURCE_VISION_GRID_THW = 47;
 }
 
 enum InputIndexing {

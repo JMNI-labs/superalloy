@@ -84,6 +84,7 @@ class ValueSourceKind(IntEnum):
     EMBEDDING_ROWS = 44
     EMBEDDING_SCALES = 45
     DRAFT_TOKENS = 46
+    VISION_GRID_THW = 47
 
 
 class InputIndexingKind(IntEnum):

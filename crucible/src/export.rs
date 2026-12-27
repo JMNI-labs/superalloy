@@ -1373,6 +1373,9 @@ fn parse_vision(obj: &serde_json::Map<String, Value>) -> Result<VisionCapacity, 
             .unwrap_or(0),
         patches_per_feature: opt_u64(obj, "patches_per_feature")?.unwrap_or(0),
         patch_capacities: parse_u64_vec(obj, "patch_capacities")?,
+        patch_size: opt_u64(obj, "patch_size")?.unwrap_or(0) as u32,
+        image_token_id: opt_u64(obj, "image_token_id")?.unwrap_or(0) as u32,
+        image_newline_token_id: opt_u64(obj, "image_newline_token_id")?.unwrap_or(0) as u32,
     })
 }
 
@@ -1707,6 +1710,7 @@ fn parse_value_source(val: &Value) -> Result<i32, CrucibleError> {
             "embedding_scales" => ValueSource::EmbeddingScales,
             "core_parameter" => ValueSource::CoreParameter,
             "draft_tokens" => ValueSource::DraftTokens,
+            "vision_grid_thw" => ValueSource::VisionGridThw,
             other => {
                 return Err(CrucibleError::Contract(format!(
                     "unknown ValueSource `{other}`"

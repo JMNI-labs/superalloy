@@ -5477,9 +5477,10 @@ async fn e2e_vision_auxiliary_program_runs_once_before_prefill_and_frees_host_by
 #include <metal_stdlib>
 using namespace metal;
 
-// Auxiliary ProgramKind::Vision encoder: reads uploaded ImageTensor floats, RequestSlot,
-// RequestGeneration, and QueryLength, writes per-slot vision signature + generation into
-// retained GPU storage, and increments `vision_call_count[0]`.
+// Auxiliary ProgramKind::Vision encoder: reads uploaded ImageTensor floats, VisionGridThw
+// `[t, grid_h, grid_w, patch_count]` geometry, RequestSlot, RequestGeneration, and QueryLength,
+// writes per-slot vision signature + generation into retained GPU storage, and increments
+// `vision_call_count[0]`.
 kernel void vision_encode_step(
     device const float* image_tensor [[buffer(0)]],
     device const int* request_slots [[buffer(1)]],
@@ -5488,6 +5489,7 @@ kernel void vision_encode_step(
     device uint* vision_features [[buffer(4)]],
     device long* vision_feature_gens [[buffer(5)]],
     device uint* vision_call_count [[buffer(6)]],
+    device const int* vision_grid_thw [[buffer(7)]],
     uint tid [[thread_position_in_grid]])
 {
     if (tid == 0) {
@@ -5495,11 +5497,19 @@ kernel void vision_encode_step(
         long gen = request_gens[0];
         int qlen = query_lens[0];
         if (slot > 0 && qlen > 0) {
+            int t0 = vision_grid_thw[0];
+            int gh0 = vision_grid_thw[1];
+            int gw0 = vision_grid_thw[2];
+            int pc0 = vision_grid_thw[3];
+            // Slot 2 (unused in 1- and 2-image tests) must be zero-padded.
+            bool pad_zero = (vision_grid_thw[8] == 0) && (vision_grid_thw[9] == 0)
+                         && (vision_grid_thw[10] == 0) && (vision_grid_thw[11] == 0);
+            bool grid_ok = (t0 == 1) && (gh0 > 0) && (gw0 > 0) && (gh0 * gw0 == pc0) && pad_zero;
             uint sum = uint(image_tensor[0] * 100.0f + 0.5f)
                      + uint(image_tensor[1] * 100.0f + 0.5f)
                      + uint(image_tensor[2] * 100.0f + 0.5f)
                      + uint(image_tensor[3] * 100.0f + 0.5f);
-            vision_features[uint(slot)] = sum;
+            vision_features[uint(slot)] = grid_ok ? sum : 63u; // '?' on VisionGridThw mismatch
             vision_feature_gens[uint(slot)] = gen;
             vision_call_count[0] += 1u;
         }
@@ -5698,6 +5708,7 @@ kernel void vision_decode_step(
                         buf_arg(4, 7),  // vision_features
                         buf_arg(5, 8),  // vision_feature_gens
                         buf_arg(6, 9),  // vision_call_count
+                        buf_arg(7, 14), // vision_grid_thw
                     ],
                 }],
             },
@@ -5807,9 +5818,12 @@ kernel void vision_decode_step(
         vision: Some(VisionCapacity {
             feature_slots: 16,
             features_per_request: 16,
-            max_images: 1,
+            max_images: 2,
             patches_per_feature: 4,
-            patch_capacities: vec![4, 16],
+            patch_capacities: vec![4, 16, 64],
+            patch_size: 16,
+            image_token_id: 10,
+            image_newline_token_id: 12,
         }),
         frontend: Some(FrontendContract {
             tools: None,
@@ -5857,6 +5871,7 @@ kernel void vision_decode_step(
                     vb(4, ValueSource::RequestSlot, InputIndexing::SubmissionRow),
                     vb(5, ValueSource::RequestGeneration, InputIndexing::SubmissionRow),
                     vb(6, ValueSource::QueryLength, InputIndexing::SubmissionRow),
+                    vb(14, ValueSource::VisionGridThw, InputIndexing::Scalar),
                 ],
                 state: vec![],
                 draft_cursor: None,
@@ -5943,6 +5958,7 @@ kernel void vision_decode_step(
         make_ret(9, "retained.vision_call_count", 256),
         make_ret(10, ALLOC_COMPLETION_RECORDS, 4096),
         make_ret(11, "retained.decode_step_counters", 256),
+        make_ret(14, "abi.vision_grid_thw", 256),
         Allocation {
             id: 12,
             name: "continuation.rows".to_string(),
@@ -6073,7 +6089,7 @@ kernel void vision_decode_step(
     let engine = EngineHandle::start(model, tok, tmpl, None, EngineConfig::default())
         .expect("EngineHandle::start vision aux");
 
-    let run_req = |prompt: Vec<u32>, img: Option<Vec<u8>>| {
+    let run_req = |prompt: Vec<u32>, img: Option<Vec<u8>>, grid: Option<Vec<[u32; 4]>>| {
         let eng = engine.clone();
         async move {
             let sampling = eng
@@ -6098,6 +6114,7 @@ kernel void vision_decode_step(
                     stops: superalloy_forge::StopConfig::default(),
                     grammar: None,
                     image_tensor_bytes: img,
+                    vision_grid_thw: grid,
                 })
                 .expect("submit");
             let mut text = String::new();
@@ -6117,34 +6134,45 @@ kernel void vision_decode_step(
     };
 
     // 1. Multimodal request #1 (6-token prompt -> Chunk 1 Prefill(4) + Chunk 2 TerminalPrefill(2) + Decode):
-    //    image floats [0.50, 0.25, 0.10, 0.05] -> sum = 90 ('Z'), vision_call_count == 1 -> "Z1!".
+    //    image floats [0.50, 0.25, 0.10, 0.05] -> sum = 90 ('Z'), grid_thw=[1, 4, 6, 24],
+    //    vision_call_count == 1 -> "Z1!".
     let img1: Vec<u8> = [0.50f32, 0.25, 0.10, 0.05]
         .iter()
         .flat_map(|v| v.to_le_bytes())
         .collect();
-    let out1 = run_req(vec![10, 11, 12, 13, 14, 15], Some(img1)).await;
+    let out1 = run_req(
+        vec![10, 11, 12, 13, 14, 15],
+        Some(img1),
+        Some(vec![[1, 4, 6, 24]]),
+    )
+    .await;
     assert_eq!(
         out1, "Z1!",
-        "Vision must run exactly once before Chunk 1 Prefill (not re-run on Chunk 2 or Decode)"
+        "Vision must run exactly once before Chunk 1 Prefill with valid VisionGridThw"
     );
 
     // 2. Text-only request #2: Vision must NOT run -> fallback 'A' and call_count stays '1' -> "A1!".
-    let out2 = run_req(vec![20, 21, 22, 23, 24, 25], None).await;
+    let out2 = run_req(vec![20, 21, 22, 23, 24, 25], None, None).await;
     assert_eq!(
         out2, "A1!",
         "Text-only request must not invoke ProgramKind::Vision"
     );
 
     // 3. Multimodal request #3 with fresh image floats [0.40, 0.30, 0.15, 0.04] -> sum = 89 ('Y'),
-    //    call_count increments to 2 -> "Y2!".
+    //    two-image grid_thw=[[1, 2, 4, 8], [1, 4, 4, 16]], call_count increments to 2 -> "Y2!".
     let img3: Vec<u8> = [0.40f32, 0.30, 0.15, 0.04]
         .iter()
         .flat_map(|v| v.to_le_bytes())
         .collect();
-    let out3 = run_req(vec![30, 31, 32, 33, 34, 35], Some(img3)).await;
+    let out3 = run_req(
+        vec![30, 31, 32, 33, 34, 35],
+        Some(img3),
+        Some(vec![[1, 2, 4, 8], [1, 4, 4, 16]]),
+    )
+    .await;
     assert_eq!(
         out3, "Y2!",
-        "Second multimodal request must invoke Vision with fresh ImageTensor bytes"
+        "Second multimodal request must invoke Vision with fresh ImageTensor + VisionGridThw bytes"
     );
 
     assert!(!engine.is_poisoned());
@@ -6566,6 +6594,7 @@ kernel void verify_80mib_emb_step(
             stops: superalloy_forge::StopConfig::default(),
             grammar: None,
             image_tensor_bytes: None,
+            vision_grid_thw: None,
         })
         .expect("submit 80mib prefill");
 
