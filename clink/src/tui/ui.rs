@@ -12,6 +12,8 @@ use crate::tui::{App, InstanceViewState, Tab};
 const ACCENT: Color = Color::Rgb(245, 194, 66); // Molten gold / superalloy amber
 const CYAN: Color = Color::Rgb(56, 189, 248);
 const GREEN: Color = Color::Rgb(52, 211, 153);
+const VIOLET: Color = Color::Rgb(167, 139, 250);
+const AMBER: Color = Color::Rgb(251, 146, 60);
 const RED: Color = Color::Rgb(248, 113, 113);
 const MUTED: Color = Color::Rgb(148, 163, 184);
 
@@ -105,24 +107,38 @@ fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
 }
 
 fn render_overview(frame: &mut Frame, app: &App, area: Rect) {
-    let cols = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([Constraint::Percentage(45), Constraint::Percentage(55)])
+    let sections = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(3),
+            Constraint::Min(12),
+            Constraint::Length(9),
+        ])
         .split(area);
 
-    let left = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
-        .split(cols[0]);
+    render_live_status_strip(frame, app, sections[0]);
+    render_live_sparklines(frame, app, sections[1]);
 
-    // Endpoints list
+    // Bottom strip: endpoints table (left) + live activity log & cumulative counters (right)
+    let bottom = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Percentage(52), Constraint::Percentage(48)])
+        .split(sections[2]);
+
     let rows: Vec<Row> = app
         .instances
         .iter()
         .enumerate()
         .map(|(i, inst)| {
             let marker = if i == app.selected_idx { ">" } else { " " };
-            let health = if inst.healthy { "OK" } else { "DOWN" };
+            let view_opt = app.views.get(&inst.base_url);
+            let health = match view_opt {
+                Some(v) if v.live_metrics.as_ref().is_some_and(|m| m.executor_poisoned) => "POISON",
+                Some(v) if v.server_reachable => "OK",
+                Some(_) => "DOWN",
+                None if inst.healthy => "OK",
+                None => "DOWN",
+            };
             let model = inst
                 .model
                 .as_ref()
@@ -142,8 +158,8 @@ fn render_overview(frame: &mut Frame, app: &App, area: Rect) {
         rows,
         [
             Constraint::Length(2),
-            Constraint::Percentage(38),
-            Constraint::Percentage(30),
+            Constraint::Percentage(36),
+            Constraint::Percentage(32),
             Constraint::Length(6),
             Constraint::Percentage(22),
         ],
@@ -157,106 +173,323 @@ fn render_overview(frame: &mut Frame, app: &App, area: Rect) {
             .borders(Borders::ALL)
             .title("Discovered forge Endpoints ([ / ] to switch)"),
     );
-    frame.render_widget(srv_table, left[0]);
+    frame.render_widget(srv_table, bottom[0]);
 
-    // Live activity log
-    let logs: Vec<Line> = app
-        .current_view()
-        .map(|v| {
-            v.logs
-                .iter()
-                .rev()
-                .take(16)
-                .rev()
-                .map(|l| Line::from(l.as_str()))
-                .collect()
-        })
-        .unwrap_or_default();
-    let log_widget = Paragraph::new(logs)
-        .block(Block::default().borders(Borders::ALL).title("Live Log"))
-        .wrap(Wrap { trim: true });
-    frame.render_widget(log_widget, left[1]);
-
-    // Right side: live throughput sparkline + Apple Silicon hardware card
-    let right = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([Constraint::Length(9), Constraint::Min(6)])
-        .split(cols[1]);
-
-    let tok_hist: &[u64] = app
-        .current_view()
-        .map(|v| v.live_tok_history.as_slice())
-        .unwrap_or(&[]);
-    let live_title = app
-        .current_view()
-        .and_then(|v| v.live.as_ref())
-        .map(|l| {
-            format!(
-                "Live Decode {:.1} tok/s | Steps {:.1}/s | Alpha {} | Active {}",
-                l.live_tok_s,
-                l.live_steps_s,
-                l.live_alpha
-                    .map(|a| format!("{a:.2}"))
-                    .unwrap_or_else(|| "--".into()),
-                l.active_requests
-            )
-        })
-        .unwrap_or_else(|| "Live Decode Waveform (tok/s)".into());
-    let spark = Sparkline::default()
-        .block(Block::default().borders(Borders::ALL).title(live_title))
-        .data(tok_hist)
-        .style(Style::default().fg(GREEN));
-    frame.render_widget(spark, right[0]);
-
-    let hw_lines = build_hardware_lines(app.current_view());
-    let hw_box = Paragraph::new(hw_lines)
+    let mut log_lines = build_compact_counter_lines(app.current_view());
+    if let Some(v) = app.current_view() {
+        for l in v.logs.iter().rev().take(6).rev() {
+            log_lines.push(Line::from(Span::styled(
+                l.as_str(),
+                Style::default().fg(MUTED),
+            )));
+        }
+    }
+    let log_widget = Paragraph::new(log_lines)
         .block(
             Block::default()
                 .borders(Borders::ALL)
-                .title("Apple Silicon & forge Telemetry"),
+                .title("Live Activity & Cumulative Counters"),
         )
         .wrap(Wrap { trim: true });
-    frame.render_widget(hw_box, right[1]);
+    frame.render_widget(log_widget, bottom[1]);
 }
 
-fn build_hardware_lines(view: Option<&InstanceViewState>) -> Vec<Line<'static>> {
+fn render_live_status_strip(frame: &mut Frame, app: &App, area: Rect) {
+    let inst = app.selected_instance();
+    let view = app.current_view();
+    let latest = view.and_then(|v| v.telemetry_ring.latest());
+    let host = view.and_then(|v| v.latest_host.as_ref());
+
+    let model_name = inst
+        .and_then(|i| i.model.as_ref())
+        .map(|m| m.id.as_str())
+        .unwrap_or("<no model>");
+
+    let (health_label, health_style) = match (inst, view, latest) {
+        (_, _, Some(s)) if s.executor_poisoned => (
+            " POISONED ",
+            Style::default()
+                .fg(Color::White)
+                .bg(RED)
+                .add_modifier(Modifier::BOLD),
+        ),
+        (_, Some(v), _) if v.server_reachable => (
+            " HEALTHY ",
+            Style::default()
+                .fg(Color::Black)
+                .bg(GREEN)
+                .add_modifier(Modifier::BOLD),
+        ),
+        (Some(i), None, _) if i.healthy => (
+            " HEALTHY ",
+            Style::default()
+                .fg(Color::Black)
+                .bg(GREEN)
+                .add_modifier(Modifier::BOLD),
+        ),
+        _ => (
+            " OFFLINE ",
+            Style::default()
+                .fg(Color::White)
+                .bg(RED)
+                .add_modifier(Modifier::BOLD),
+        ),
+    };
+
+    let active = latest.map(|s| s.active_requests).unwrap_or(0);
+    let waiting = latest.map(|s| s.waiting_requests).unwrap_or(0);
+    let max_inflight = latest.map(|s| s.max_inflight).unwrap_or(0);
+    let kv_pct = latest.and_then(|s| s.kv_used_pct);
+    let kv_used = latest.map(|s| s.kv_pages_used).unwrap_or(0);
+    let kv_total = latest.map(|s| s.kv_pages_total).unwrap_or(0);
+
+    let kv_color = match kv_pct {
+        Some(p) if p >= 85.0 => RED,
+        Some(p) if p >= 65.0 => AMBER,
+        _ => GREEN,
+    };
+    let kv_str = match kv_pct {
+        Some(p) => format!("KV {p:.1}% ({kv_used}/{kv_total}p)"),
+        None => "KV --".into(),
+    };
+
+    let gpu_str = host
+        .and_then(|h| h.gpu_util_pct)
+        .map(|u| format!("GPU {u:.0}%"))
+        .unwrap_or_else(|| "GPU --".into());
+    let uma_str = match (
+        host.and_then(|h| h.uma_used_gib),
+        host.and_then(|h| h.uma_total_gib),
+    ) {
+        (Some(u), Some(t)) => format!("UMA {u:.1}/{t:.0}G"),
+        _ => "UMA --".into(),
+    };
+    let swap_str = host
+        .and_then(|h| h.swap_used_mib)
+        .map(|s| format!("Swap {s:.0}M"))
+        .unwrap_or_else(|| "Swap --".into());
+    let (therm_label, therm_color) = match host {
+        Some(h) if h.throttled => (h.thermal_state.as_str(), RED),
+        Some(h) => (h.thermal_state.as_str(), GREEN),
+        None => ("--", MUTED),
+    };
+
+    let mut spans = vec![
+        Span::raw(" "),
+        Span::styled(health_label, health_style),
+        Span::raw(" "),
+        Span::styled(
+            model_name,
+            Style::default().fg(CYAN).add_modifier(Modifier::BOLD),
+        ),
+        Span::raw(" | "),
+        Span::styled(
+            format!("req:{active} act/{waiting} q"),
+            Style::default().fg(if active > 0 { ACCENT } else { MUTED }),
+        ),
+        Span::raw(" | "),
+    ];
+
+    if max_inflight >= 2 {
+        spans.push(Span::styled(
+            format!(" {max_inflight}-FRAME "),
+            Style::default()
+                .fg(Color::Black)
+                .bg(ACCENT)
+                .add_modifier(Modifier::BOLD),
+        ));
+    } else {
+        spans.push(Span::styled(
+            format!("inflight:{max_inflight}"),
+            Style::default().fg(MUTED),
+        ));
+    }
+
+    spans.extend([
+        Span::raw(" | "),
+        Span::styled(kv_str, Style::default().fg(kv_color)),
+        Span::raw(" | "),
+        Span::styled(gpu_str, Style::default().fg(GREEN)),
+        Span::raw(" · "),
+        Span::styled(uma_str, Style::default().fg(CYAN)),
+        Span::raw(" · "),
+        Span::styled(
+            swap_str,
+            Style::default().fg(
+                if host.and_then(|h| h.swap_used_mib).unwrap_or(0.0) >= 64.0 {
+                    AMBER
+                } else {
+                    MUTED
+                },
+            ),
+        ),
+        Span::raw(" · "),
+        Span::styled(therm_label, Style::default().fg(therm_color)),
+    ]);
+
+    let strip = Paragraph::new(Line::from(spans)).block(
+        Block::default()
+            .borders(Borders::ALL)
+            .title("Live Telemetry Strip (500ms)"),
+    );
+    frame.render_widget(strip, area);
+}
+
+fn render_live_sparklines(frame: &mut Frame, app: &App, area: Rect) {
+    let rows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
+        .split(area);
+    let top_cols = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
+        .split(rows[0]);
+    let bot_cols = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
+        .split(rows[1]);
+
+    let view = app.current_view();
+    let ring = view.map(|v| &v.telemetry_ring);
+    let latest = ring.and_then(|r| r.latest());
+    let summary = ring.map(|r| r.summary()).unwrap_or_default();
+
+    // 1. Inst. Decode (tok/s) — Molten Gold
+    let dec_w = top_cols[0].width.saturating_sub(2) as usize;
+    let dec_data = ring
+        .map(|r| r.decode_sparkline(dec_w))
+        .unwrap_or_default();
+    let cur_dec = latest.map(|s| s.inst_decode_tok_s).unwrap_or(0.0);
+    let dec_title = format!(
+        "Inst. Decode {cur_dec:.1} tok/s · peak {:.1} · avg {:.1}",
+        summary.peak_decode_tok_s, summary.avg_decode_tok_s
+    );
+    let dec_spark = Sparkline::default()
+        .block(Block::default().borders(Borders::ALL).title(dec_title))
+        .data(&dec_data)
+        .style(Style::default().fg(ACCENT));
+    frame.render_widget(dec_spark, top_cols[0]);
+
+    // 2. Inst. Prefill (tok/s) — Electric Cyan
+    let pre_w = top_cols[1].width.saturating_sub(2) as usize;
+    let pre_data = ring
+        .map(|r| r.prefill_sparkline(pre_w))
+        .unwrap_or_default();
+    let cur_pre = latest.map(|s| s.inst_prefill_tok_s).unwrap_or(0.0);
+    let pfx_str = latest
+        .and_then(|s| s.prefix_cache_hit_pct)
+        .map(|p| format!("{p:.0}%"))
+        .unwrap_or_else(|| "--".into());
+    let pre_title = format!(
+        "Inst. Prefill {cur_pre:.0} tok/s · peak {:.0} · pfx-hit {pfx_str}",
+        summary.peak_prefill_tok_s
+    );
+    let pre_spark = Sparkline::default()
+        .block(Block::default().borders(Borders::ALL).title(pre_title))
+        .data(&pre_data)
+        .style(Style::default().fg(CYAN));
+    frame.render_widget(pre_spark, top_cols[1]);
+
+    // 3. Speculative alpha & Step Rate / Active Requests — Violet
+    let spec_w = bot_cols[0].width.saturating_sub(2) as usize;
+    let has_spec = summary.last_spec_alpha.is_some();
+    let spec_data = ring
+        .map(|r| {
+            if has_spec {
+                r.alpha_sparkline_x100(spec_w)
+            } else {
+                r.active_sparkline(spec_w)
+            }
+        })
+        .unwrap_or_default();
+    let cur_alpha = latest
+        .and_then(|s| s.inst_spec_alpha)
+        .or(summary.last_spec_alpha);
+    let alpha_str = cur_alpha
+        .map(|a| format!("{a:.2}"))
+        .unwrap_or_else(|| "--".into());
+    let pk_alpha_str = summary
+        .peak_spec_alpha
+        .map(|a| format!("{a:.2}"))
+        .unwrap_or_else(|| "--".into());
+    let cur_steps = latest.map(|s| s.inst_spec_steps_s).unwrap_or(0.0);
+    let cur_act = latest.map(|s| s.active_requests).unwrap_or(0);
+    let spec_title = format!(
+        "Spec α {alpha_str} (pk {pk_alpha_str}) · {cur_steps:.1} stp/s · active {cur_act} (pk {})",
+        summary.peak_active_requests
+    );
+    let spec_spark = Sparkline::default()
+        .block(Block::default().borders(Borders::ALL).title(spec_title))
+        .data(&spec_data)
+        .style(Style::default().fg(VIOLET));
+    frame.render_widget(spec_spark, bot_cols[0]);
+
+    // 4. GPU Util % & KV Cache % — Emerald / Amber
+    let gpu_w = bot_cols[1].width.saturating_sub(2) as usize;
+    let gpu_data = ring
+        .map(|r| r.gpu_util_sparkline(gpu_w))
+        .unwrap_or_default();
+    let cur_gpu = latest.and_then(|s| s.gpu_util_pct);
+    let cur_kv = latest.and_then(|s| s.kv_used_pct);
+    let cur_uma_pct = latest.and_then(|s| s.uma_used_pct);
+    let gpu_color = if cur_gpu.unwrap_or(0.0) >= 92.0 || cur_kv.unwrap_or(0.0) >= 85.0 {
+        AMBER
+    } else {
+        GREEN
+    };
+    let gpu_title = format!(
+        "GPU {} (pk {}) · KV {} · UMA {}",
+        cur_gpu
+            .map(|u| format!("{u:.0}%"))
+            .unwrap_or_else(|| "--".into()),
+        summary
+            .peak_gpu_util_pct
+            .map(|u| format!("{u:.0}%"))
+            .unwrap_or_else(|| "--".into()),
+        cur_kv
+            .map(|k| format!("{k:.1}%"))
+            .unwrap_or_else(|| "--".into()),
+        cur_uma_pct
+            .map(|u| format!("{u:.0}%"))
+            .unwrap_or_else(|| "--".into()),
+    );
+    let gpu_spark = Sparkline::default()
+        .block(Block::default().borders(Borders::ALL).title(gpu_title))
+        .data(&gpu_data)
+        .max(100)
+        .style(Style::default().fg(gpu_color));
+    frame.render_widget(gpu_spark, bot_cols[1]);
+}
+
+fn build_compact_counter_lines(view: Option<&InstanceViewState>) -> Vec<Line<'static>> {
     let Some(v) = view else {
         return vec![Line::from("No endpoint selected.")];
     };
     let mut lines = Vec::new();
-    lines.push(Line::from(format!("Status: {}", v.status_message)));
-    if let Some(ref topo) = v.live_topology {
-        for host in &topo.hosts {
-            for gpu in &host.gpus {
-                let tot_gb = gpu.memory_total_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
-                let free_gb = gpu.memory_free_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
-                lines.push(Line::from(format!(
-                    "{} ({}) · {} GPU cores · util {}% · UMA {:.1}/{:.1} GiB",
-                    gpu.name,
-                    gpu.hardware_model,
-                    gpu.gpu_core_count
-                        .map(|c| c.to_string())
-                        .unwrap_or_else(|| "?".into()),
-                    gpu.utilization_pct
-                        .map(|u| u.to_string())
-                        .unwrap_or_else(|| "--".into()),
-                    (tot_gb - free_gb).max(0.0),
-                    tot_gb
-                )));
-            }
-        }
-    }
     if let Some(ref m) = v.live_metrics {
-        lines.push(Line::from(format!(
-            "forge /metrics: prefill={} tok | decode={} tok | reused={} tok | active={} | kv_pages={}/{}",
-            m.prefill_tokens,
-            m.generated_tokens,
-            m.reused_tokens,
-            m.active,
-            m.kv_pages_used,
-            m.total_pages
-        )));
+        lines.push(Line::from(vec![
+            Span::styled("Totals: ", Style::default().fg(ACCENT)),
+            Span::raw(format!(
+                "prefill={} · decode={} · reused={} · done={} · fail={}",
+                m.prefill_tokens, m.generated_tokens, m.reused_tokens, m.completed, m.failed
+            )),
+        ]));
     }
+    if let Some(ref h) = v.latest_host {
+        lines.push(Line::from(vec![
+            Span::styled("Host:   ", Style::default().fg(CYAN)),
+            Span::raw(format!(
+                "{} ({}) · {}c · {}",
+                h.chip_name,
+                h.hardware_model,
+                h.gpu_core_count
+                    .map(|c| c.to_string())
+                    .unwrap_or_else(|| "?".into()),
+                h.thermal_state
+            )),
+        ]));
+    }
+    lines.push(Line::from(format!("Status: {}", v.status_message)));
     lines
 }
 
