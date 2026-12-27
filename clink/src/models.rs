@@ -14,6 +14,7 @@ pub const CORPUS_VERSION: &str = "clink-corpus-v1";
 #[serde(default)]
 pub struct ForgeMetrics {
     pub prefill_tokens: u64,
+    pub prompt_tokens_total: u64,
     pub generated_tokens: u64,
     pub draft_steps: u64,
     pub verify_steps: u64,
@@ -49,10 +50,22 @@ pub struct ForgeMetrics {
     pub host_bytes_in: u64,
     pub decode_weight_bytes: u64,
     pub residency_allocated_bytes: u64,
+    pub max_inflight: u64,
     pub constrained_max_inflight: u64,
+    pub pipelined_frames_total: u64,
     pub executor_poisoned: bool,
     pub learned_drafter: bool,
     pub scheduler_executions_total: u64,
+    pub ttft_seconds_sum: f64,
+    pub ttft_seconds_count: u64,
+    pub itl_seconds_sum: f64,
+    pub itl_seconds_count: u64,
+    pub tpot_seconds_sum: f64,
+    pub tpot_seconds_count: u64,
+    pub prefill_time_seconds_sum: f64,
+    pub prefill_time_seconds_count: u64,
+    pub decode_time_seconds_sum: f64,
+    pub decode_time_seconds_count: u64,
 }
 
 impl ForgeMetrics {
@@ -407,6 +420,8 @@ pub struct GpuTelemetry {
     pub memory_wired_bytes: Option<u64>,
     pub memory_active_bytes: Option<u64>,
     pub memory_compressed_bytes: Option<u64>,
+    pub swap_used_bytes: Option<u64>,
+    pub swap_total_bytes: Option<u64>,
     pub gpu_in_use_bytes: Option<u64>,
     pub gpu_alloc_bytes: Option<u64>,
     pub recommended_working_set_bytes: Option<u64>,

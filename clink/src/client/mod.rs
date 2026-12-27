@@ -754,6 +754,10 @@ impl ForgeClient {
 pub fn parse_prometheus_metrics(text: &str) -> ForgeMetrics {
     let mut m = ForgeMetrics::default();
     let mut saw_free_pages = false;
+    let mut saw_prefill_tokens = false;
+    let mut saw_decode_tokens = false;
+    let mut fallback_prompt_tokens = 0u64;
+    let mut fallback_generated_tokens = 0u64;
 
     for raw_line in text.lines() {
         let line = raw_line.trim();
@@ -782,11 +786,20 @@ pub fn parse_prometheus_metrics(text: &str) -> ForgeMetrics {
         let metric_name = head.split('{').next().unwrap_or(head).trim();
 
         match metric_name {
-            "superalloy_prefill_tokens_total" | "superalloy_tokens_prompt_total" => {
-                m.prefill_tokens = m.prefill_tokens.max(val_u);
+            "superalloy_prefill_tokens_total" => {
+                m.prefill_tokens = val_u;
+                saw_prefill_tokens = true;
             }
-            "superalloy_decode_tokens_total" | "superalloy_tokens_generated_total" => {
-                m.generated_tokens = m.generated_tokens.max(val_u);
+            "superalloy_tokens_prompt_total" => {
+                m.prompt_tokens_total = val_u;
+                fallback_prompt_tokens = fallback_prompt_tokens.max(val_u);
+            }
+            "superalloy_decode_tokens_total" => {
+                m.generated_tokens = val_u;
+                saw_decode_tokens = true;
+            }
+            "superalloy_tokens_generated_total" => {
+                fallback_generated_tokens = fallback_generated_tokens.max(val_u);
             }
             "superalloy_speculative_drafted_tokens"
             | "superalloy_speculative_drafted_tokens_total" => {
@@ -825,7 +838,9 @@ pub fn parse_prometheus_metrics(text: &str) -> ForgeMetrics {
             "superalloy_active_requests" | "superalloy_requests_active" => {
                 m.active = val_u;
             }
-            "superalloy_requests_queued" => {
+            "superalloy_requests_queued"
+            | "superalloy_waiting_requests"
+            | "superalloy_requests_waiting" => {
                 m.pending = val_u;
             }
             "superalloy_requests_completed_total" => {
@@ -856,8 +871,14 @@ pub fn parse_prometheus_metrics(text: &str) -> ForgeMetrics {
             "superalloy_kv_page_tokens" => {
                 m.page_tokens = val_u;
             }
+            "superalloy_max_inflight" => {
+                m.max_inflight = val_u;
+            }
             "superalloy_constrained_max_inflight" => {
                 m.constrained_max_inflight = val_u;
+            }
+            "superalloy_pipelined_frames_total" => {
+                m.pipelined_frames_total = val_u;
             }
             "superalloy_executor_poisoned" => {
                 m.executor_poisoned = val_u > 0;
@@ -871,10 +892,46 @@ pub fn parse_prometheus_metrics(text: &str) -> ForgeMetrics {
             "superalloy_scheduler_execution_nanoseconds_total" => {
                 m.replay_gpu_ns = m.replay_gpu_ns.saturating_add(val_u);
             }
+            "superalloy_time_to_first_token_seconds_sum" => {
+                m.ttft_seconds_sum = val_f;
+            }
+            "superalloy_time_to_first_token_seconds_count" => {
+                m.ttft_seconds_count = val_u;
+            }
+            "superalloy_inter_token_latency_seconds_sum" => {
+                m.itl_seconds_sum = val_f;
+            }
+            "superalloy_inter_token_latency_seconds_count" => {
+                m.itl_seconds_count = val_u;
+            }
+            "superalloy_time_per_output_token_seconds_sum" => {
+                m.tpot_seconds_sum = val_f;
+            }
+            "superalloy_time_per_output_token_seconds_count" => {
+                m.tpot_seconds_count = val_u;
+            }
+            "superalloy_request_prefill_time_seconds_sum" => {
+                m.prefill_time_seconds_sum = val_f;
+            }
+            "superalloy_request_prefill_time_seconds_count" => {
+                m.prefill_time_seconds_count = val_u;
+            }
+            "superalloy_request_decode_time_seconds_sum" => {
+                m.decode_time_seconds_sum = val_f;
+            }
+            "superalloy_request_decode_time_seconds_count" => {
+                m.decode_time_seconds_count = val_u;
+            }
             _ => {}
         }
     }
 
+    if !saw_prefill_tokens {
+        m.prefill_tokens = fallback_prompt_tokens;
+    }
+    if !saw_decode_tokens {
+        m.generated_tokens = fallback_generated_tokens;
+    }
     if !saw_free_pages && m.total_pages > 0 {
         m.free_pages = m.total_pages.saturating_sub(m.kv_pages_used);
     }
@@ -1435,6 +1492,88 @@ superalloy_scheduler_executions_total{reason=\"discovery\"} 3
         assert_eq!(m.active, 1);
         assert_eq!(m.kv_used_bytes, 4096);
         assert_eq!(m.scheduler_executions_total, 45);
+    }
+
+    #[test]
+    fn parses_full_forge_prometheus_metrics_including_pipelining_and_histograms() {
+        let full = "\
+superalloy_constrained_max_inflight 1
+superalloy_max_inflight 2
+superalloy_pipelined_frames_total 12450
+superalloy_kv_pages_used 32
+superalloy_kv_pages_total 256
+superalloy_kv_used_bytes 536870912
+superalloy_prefix_hits_total 14
+superalloy_prefix_misses_total 6
+superalloy_prefix_cache_reused_tokens_total 12000
+superalloy_temper_restores_total 2
+superalloy_temper_spills_total 5
+superalloy_executor_poisoned 1
+superalloy_active_requests 4
+superalloy_requests_active 4
+superalloy_requests_queued 3
+superalloy_requests_completed_total 99
+superalloy_requests_failed_total 1
+superalloy_tokens_prompt_total 20000
+superalloy_tokens_generated_total 8800
+superalloy_prefill_tokens_total 8000
+superalloy_decode_tokens_total 8800
+superalloy_speculative_steps_total 1000
+superalloy_speculative_drafted_tokens_total 3000
+superalloy_speculative_accepted_tokens_total 2750
+superalloy_residency_allocated_bytes 10737418240
+superalloy_scheduler_executions_total{reason=\"ordinary\"} 900
+superalloy_scheduler_executions_total{reason=\"discovery\"} 100
+superalloy_scheduler_execution_nanoseconds_total{reason=\"ordinary\"} 4500000000
+superalloy_time_to_first_token_seconds_sum 12.5
+superalloy_time_to_first_token_seconds_count 50
+superalloy_inter_token_latency_seconds_sum 4.25
+superalloy_inter_token_latency_seconds_count 1000
+superalloy_time_per_output_token_seconds_sum 2.0
+superalloy_time_per_output_token_seconds_count 400
+superalloy_request_prefill_time_seconds_sum 6.0
+superalloy_request_prefill_time_seconds_count 20
+superalloy_request_decode_time_seconds_sum 30.0
+superalloy_request_decode_time_seconds_count 20
+";
+        let m = parse_prometheus_metrics(full);
+        assert_eq!(m.constrained_max_inflight, 1);
+        assert_eq!(m.max_inflight, 2);
+        assert_eq!(m.pipelined_frames_total, 12450);
+        assert_eq!(m.kv_pages_used, 32);
+        assert_eq!(m.total_pages, 256);
+        assert_eq!(m.free_pages, 224);
+        assert_eq!(m.kv_used_bytes, 536_870_912);
+        assert_eq!(m.prefix_hits, 14);
+        assert_eq!(m.prefix_misses, 6);
+        assert_eq!(m.reused_tokens, 12000);
+        assert_eq!(m.temper_restores, 2);
+        assert_eq!(m.temper_spills, 5);
+        assert!(m.executor_poisoned);
+        assert_eq!(m.active, 4);
+        assert_eq!(m.pending, 3);
+        assert_eq!(m.completed, 99);
+        assert_eq!(m.failed, 1);
+        // Must preserve exact GPU prefill_tokens_total (8000) rather than overwritten by tokens_prompt_total (20000).
+        assert_eq!(m.prompt_tokens_total, 20000);
+        assert_eq!(m.prefill_tokens, 8000);
+        assert_eq!(m.generated_tokens, 8800);
+        assert_eq!(m.speculative_steps, 1000);
+        assert_eq!(m.speculative_drafted_tokens, 3000);
+        assert_eq!(m.speculative_accepted_tokens, 2750);
+        assert_eq!(m.residency_allocated_bytes, 10_737_418_240);
+        assert_eq!(m.scheduler_executions_total, 1000);
+        assert_eq!(m.replay_gpu_ns, 4_500_000_000);
+        assert!((m.ttft_seconds_sum - 12.5).abs() < 1e-9);
+        assert_eq!(m.ttft_seconds_count, 50);
+        assert!((m.itl_seconds_sum - 4.25).abs() < 1e-9);
+        assert_eq!(m.itl_seconds_count, 1000);
+        assert!((m.tpot_seconds_sum - 2.0).abs() < 1e-9);
+        assert_eq!(m.tpot_seconds_count, 400);
+        assert!((m.prefill_time_seconds_sum - 6.0).abs() < 1e-9);
+        assert_eq!(m.prefill_time_seconds_count, 20);
+        assert!((m.decode_time_seconds_sum - 30.0).abs() < 1e-9);
+        assert_eq!(m.decode_time_seconds_count, 20);
     }
 
     #[test]

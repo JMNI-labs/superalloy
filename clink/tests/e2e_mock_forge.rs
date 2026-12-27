@@ -715,3 +715,119 @@ async fn decode_agg_and_steps_remain_accurate_with_suppressed_deltas_and_spec_bu
 
     server.abort();
 }
+
+#[tokio::test]
+async fn live_web_dashboard_serves_html_and_computes_live_rates_against_mock_forge() {
+    use superalloy_clink::web::LiveApiPayload;
+
+    let state = Arc::new(MockForgeState::default());
+    let app = Router::new()
+        .route("/health", get(health))
+        .route("/metrics", get(metrics))
+        .route("/v1/models", get(models))
+        .with_state(Arc::clone(&state));
+
+    let forge_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let forge_addr = forge_listener.local_addr().unwrap();
+    let forge_url = format!("http://{forge_addr}");
+
+    let forge_server = tokio::spawn(async move {
+        axum::serve(forge_listener, app).await.unwrap();
+    });
+
+    // Advance mock forge counters steadily every 100ms (simulating active speculative decode + prefill)
+    let st_bg = Arc::clone(&state);
+    let ticker = tokio::spawn(async move {
+        let mut iv = tokio::time::interval(std::time::Duration::from_millis(100));
+        loop {
+            iv.tick().await;
+            st_bg.prefill_tokens.fetch_add(200, Ordering::Relaxed);
+            st_bg.decode_tokens.fetch_add(25, Ordering::Relaxed);
+            st_bg.spec_steps.fetch_add(10, Ordering::Relaxed);
+            st_bg.spec_drafted.fetch_add(30, Ordering::Relaxed);
+            st_bg.spec_accepted.fetch_add(28, Ordering::Relaxed);
+        }
+    });
+
+    // Pick a free local port for `clink web`
+    let web_port = {
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        probe.local_addr().unwrap().port()
+    };
+    let web_bind = format!("127.0.0.1:{web_port}");
+
+    let clink_bin = env!("CARGO_BIN_EXE_clink");
+    let mut child = Command::new(clink_bin)
+        .args([
+            "web",
+            "--url",
+            &forge_url,
+            "--bind",
+            &web_bind,
+            "--poll-ms",
+            "150",
+            "--no-ssh-telemetry",
+        ])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("spawn clink web");
+
+    let http = reqwest::Client::new();
+    let mut last_payload: Option<LiveApiPayload> = None;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(6);
+    while std::time::Instant::now() < deadline {
+        if let Ok(resp) = http
+            .get(format!("http://{web_bind}/api/live"))
+            .send()
+            .await
+            && resp.status().is_success()
+            && let Ok(p) = resp.json::<LiveApiPayload>().await
+        {
+            let ready = p.samples.len() >= 3
+                && p.latest
+                    .as_ref()
+                    .is_some_and(|s| s.inst_decode_tok_s > 10.0 && s.inst_spec_alpha.is_some());
+            last_payload = Some(p);
+            if ready {
+                break;
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+    }
+
+    let html_resp = http
+        .get(format!("http://{web_bind}/"))
+        .send()
+        .await
+        .expect("GET / on clink web");
+    assert_eq!(html_resp.status(), 200);
+    let html = html_resp.text().await.unwrap();
+    assert!(html.contains("Superalloy Observatory"));
+
+    let _ = child.kill().await;
+    let _ = child.wait().await;
+    ticker.abort();
+    forge_server.abort();
+
+    let payload = last_payload.expect("received /api/live payload from clink web");
+    assert_eq!(payload.status, "HEALTHY");
+    assert_eq!(payload.model.as_ref().map(|m| m.id.as_str()), Some("Qwen4-35B-A3B-mock"));
+    let latest = payload.latest.expect("latest live sample");
+    assert!(
+        latest.inst_decode_tok_s > 10.0,
+        "expected live inst_decode_tok_s > 10, got {}",
+        latest.inst_decode_tok_s
+    );
+    assert!(
+        latest.inst_prefill_tok_s > 50.0,
+        "expected live inst_prefill_tok_s > 50, got {}",
+        latest.inst_prefill_tok_s
+    );
+    let alpha = latest.inst_spec_alpha.expect("live speculative alpha");
+    assert!(
+        (2.5..=3.1).contains(&alpha),
+        "expected live spec alpha ~2.8, got {alpha}"
+    );
+    assert!((latest.kv_used_pct.unwrap() - (4.0 / 128.0 * 100.0)).abs() < 0.1);
+}

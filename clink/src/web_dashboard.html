@@ -1,0 +1,999 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Superalloy Observatory — clink live</title>
+<style>
+  :root {
+    --bg: #0b0e14;
+    --bg-elev: #111622;
+    --bg-card: #131926;
+    --border: #1f293b;
+    --border-bright: #2c3a54;
+    --text: #e6edf7;
+    --muted: #8b9ab5;
+    --dim: #5d6c86;
+    --gold: #f5c242;
+    --cyan: #38bdf8;
+    --emerald: #34d399;
+    --violet: #a78bfa;
+    --amber: #fb923c;
+    --red: #f87171;
+    --mono: ui-monospace, "SF Mono", "JetBrains Mono", Menlo, Monaco, Consolas, monospace;
+    --sans: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Roboto, sans-serif;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body {
+    background: radial-gradient(1200px 600px at 15% -10%, rgba(245, 194, 66, 0.06), transparent 60%),
+                radial-gradient(900px 500px at 85% -15%, rgba(56, 189, 248, 0.06), transparent 60%),
+                var(--bg);
+    color: var(--text);
+    font-family: var(--sans);
+    min-height: 100vh;
+    -webkit-font-smoothing: antialiased;
+  }
+  .shell {
+    max-width: 1520px;
+    margin: 0 auto;
+    padding: 16px 20px 28px;
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+  }
+  /* Header */
+  .header {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    background: var(--bg-elev);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 12px 16px;
+  }
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 11px;
+  }
+  .brand-title {
+    font-size: 15px;
+    font-weight: 700;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    color: var(--gold);
+  }
+  .brand-sub {
+    font-family: var(--mono);
+    font-size: 11px;
+    color: var(--muted);
+    margin-top: 1px;
+  }
+  .header-meta {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+  }
+  .pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-family: var(--mono);
+    font-size: 12px;
+    font-weight: 600;
+    padding: 4px 10px;
+    border-radius: 999px;
+    border: 1px solid var(--border-bright);
+    background: rgba(19, 25, 38, 0.85);
+    color: var(--text);
+    font-variant-numeric: tabular-nums;
+  }
+  .pill-dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: var(--muted);
+  }
+  .pill.healthy { border-color: rgba(52, 211, 153, 0.45); color: var(--emerald); background: rgba(52, 211, 153, 0.08); }
+  .pill.healthy .pill-dot { background: var(--emerald); box-shadow: 0 0 8px var(--emerald); animation: pulse 1.8s infinite; }
+  .pill.poisoned { border-color: rgba(248, 113, 113, 0.55); color: var(--red); background: rgba(248, 113, 113, 0.14); }
+  .pill.poisoned .pill-dot { background: var(--red); box-shadow: 0 0 8px var(--red); }
+  .pill.disconnected { border-color: rgba(251, 146, 60, 0.5); color: var(--amber); background: rgba(251, 146, 60, 0.1); }
+  .pill.disconnected .pill-dot { background: var(--amber); }
+  .pill.gold { border-color: rgba(245, 194, 66, 0.45); color: var(--gold); background: rgba(245, 194, 66, 0.09); }
+  .pill.cyan { border-color: rgba(56, 189, 248, 0.35); color: var(--cyan); }
+  .pill.muted { color: var(--muted); font-weight: 500; }
+  .btn {
+    font-family: var(--mono);
+    font-size: 12px;
+    font-weight: 600;
+    padding: 5px 11px;
+    border-radius: 8px;
+    border: 1px solid var(--border-bright);
+    background: #172033;
+    color: var(--text);
+    cursor: pointer;
+    transition: border-color 0.15s, background 0.15s;
+  }
+  .btn:hover { border-color: var(--gold); background: #1c273e; }
+  .btn.paused { border-color: var(--amber); color: var(--amber); }
+  @keyframes pulse {
+    0%, 100% { opacity: 1; transform: scale(1); }
+    50% { opacity: 0.45; transform: scale(0.85); }
+  }
+
+  /* KPI Cards */
+  .kpi-grid {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 12px;
+  }
+  @media (max-width: 1120px) { .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+  @media (max-width: 600px) { .kpi-grid { grid-template-columns: 1fr; } }
+  .kpi {
+    background: var(--bg-card);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 12px 14px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    position: relative;
+    overflow: hidden;
+  }
+  .kpi::before {
+    content: "";
+    position: absolute;
+    top: 0; left: 0; right: 0;
+    height: 2px;
+    background: var(--kpi-accent, var(--border));
+    opacity: 0.85;
+  }
+  .kpi-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 11px;
+    font-weight: 600;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+    color: var(--muted);
+  }
+  .kpi-val {
+    font-family: var(--mono);
+    font-size: 26px;
+    font-weight: 700;
+    line-height: 1.1;
+    font-variant-numeric: tabular-nums;
+    color: var(--text);
+  }
+  .kpi-unit {
+    font-size: 13px;
+    font-weight: 500;
+    color: var(--muted);
+    margin-left: 4px;
+  }
+  .kpi-sub {
+    font-family: var(--mono);
+    font-size: 11.5px;
+    color: var(--muted);
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    font-variant-numeric: tabular-nums;
+  }
+  .kpi-sub b { color: var(--text); font-weight: 600; }
+  .bar-track {
+    width: 100%;
+    height: 5px;
+    border-radius: 999px;
+    background: #1c2435;
+    overflow: hidden;
+    margin-top: 2px;
+  }
+  .bar-fill {
+    height: 100%;
+    width: 0%;
+    border-radius: 999px;
+    transition: width 0.25s ease;
+  }
+
+  /* Charts */
+  .chart-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 12px;
+  }
+  @media (max-width: 960px) { .chart-grid { grid-template-columns: 1fr; } }
+  .chart-card {
+    background: var(--bg-card);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 12px 14px 10px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .chart-head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 8px;
+  }
+  .chart-title {
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--text);
+    letter-spacing: 0.02em;
+  }
+  .chart-legend {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 12px;
+    font-family: var(--mono);
+    font-size: 11.5px;
+    color: var(--muted);
+    font-variant-numeric: tabular-nums;
+  }
+  .leg-item { display: inline-flex; align-items: center; gap: 5px; }
+  .leg-swatch { width: 9px; height: 9px; border-radius: 2px; display: inline-block; }
+  .canvas-wrap {
+    position: relative;
+    width: 100%;
+    height: 210px;
+  }
+  canvas {
+    width: 100%;
+    height: 100%;
+    display: block;
+    cursor: crosshair;
+  }
+  .tooltip {
+    position: fixed;
+    pointer-events: none;
+    z-index: 50;
+    background: rgba(11, 14, 20, 0.96);
+    border: 1px solid var(--border-bright);
+    border-radius: 8px;
+    padding: 8px 10px;
+    font-family: var(--mono);
+    font-size: 11.5px;
+    color: var(--text);
+    box-shadow: 0 10px 28px rgba(0, 0, 0, 0.55);
+    display: none;
+    min-width: 170px;
+    font-variant-numeric: tabular-nums;
+  }
+  .tooltip-t { color: var(--muted); margin-bottom: 4px; font-size: 11px; }
+  .tooltip-row { display: flex; justify-content: space-between; gap: 14px; line-height: 1.5; }
+
+  /* Footer */
+  .footer {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    gap: 8px;
+    font-family: var(--mono);
+    font-size: 11.5px;
+    color: var(--dim);
+    padding: 4px 4px 0;
+    font-variant-numeric: tabular-nums;
+  }
+  .footer span b { color: var(--muted); font-weight: 500; }
+</style>
+</head>
+<body>
+<div class="shell">
+  <header class="header">
+    <div class="brand">
+      <svg width="28" height="28" viewBox="0 0 28 28" fill="none" aria-hidden="true">
+        <polygon points="14,2 26,9 26,19 14,26 2,19 2,9" stroke="#f5c242" stroke-width="1.8" fill="rgba(245,194,66,0.1)"/>
+        <polygon points="14,7 21,14 14,21 7,14" fill="#f5c242" opacity="0.9"/>
+      </svg>
+      <div>
+        <div class="brand-title">Superalloy Observatory</div>
+        <div class="brand-sub" id="target-subtitle">connecting…</div>
+      </div>
+    </div>
+    <div class="header-meta">
+      <span class="pill disconnected" id="status-pill"><span class="pill-dot"></span><span id="status-text">CONNECTING</span></span>
+      <span class="pill cyan" id="model-pill">model: —</span>
+      <span class="pill gold" id="pipeline-pill" style="display:none">2-FRAME PIPELINE</span>
+      <span class="pill muted" id="host-pill">host: —</span>
+      <span class="pill muted" id="uptime-pill">up 0s</span>
+      <button class="btn" id="pause-btn" type="button" title="Space to pause/resume">Pause</button>
+    </div>
+  </header>
+
+  <section class="kpi-grid">
+    <div class="kpi" style="--kpi-accent: var(--gold)">
+      <div class="kpi-head"><span>Inst. Decode</span><span id="dec-total">0 tok</span></div>
+      <div class="kpi-val" style="color:var(--gold)"><span id="dec-val">0.0</span><span class="kpi-unit">tok/s</span></div>
+      <div class="kpi-sub"><span>peak <b id="dec-peak">0.0</b></span><span>10s avg <b id="dec-avg">0.0</b></span></div>
+    </div>
+
+    <div class="kpi" style="--kpi-accent: var(--cyan)">
+      <div class="kpi-head"><span>Inst. Prefill</span><span id="pre-total">0 tok</span></div>
+      <div class="kpi-val" style="color:var(--cyan)"><span id="pre-val">0</span><span class="kpi-unit">tok/s</span></div>
+      <div class="kpi-sub"><span>peak <b id="pre-peak">0</b></span><span>10s avg <b id="pre-avg">0</b></span></div>
+    </div>
+
+    <div class="kpi" style="--kpi-accent: var(--violet)">
+      <div class="kpi-head"><span>Speculative α</span><span id="spec-rate">0.0 stp/s</span></div>
+      <div class="kpi-val" style="color:var(--violet)"><span id="alpha-val">—</span><span class="kpi-unit">tok/stp</span></div>
+      <div class="kpi-sub"><span>draft acc <b id="spec-acc">—</b></span><span>peak <b id="alpha-peak">—</b></span></div>
+    </div>
+
+    <div class="kpi" style="--kpi-accent: var(--amber)">
+      <div class="kpi-head"><span>Concurrency</span><span id="inflight-tag">inflight —</span></div>
+      <div class="kpi-val"><span id="act-val">0</span><span class="kpi-unit">act / <span id="wait-val">0</span> q</span></div>
+      <div class="kpi-sub"><span>peak <b id="act-peak">0</b></span><span>done <b id="done-cnt">0</b></span><span>fail <b id="fail-cnt">0</b></span></div>
+    </div>
+
+    <div class="kpi" style="--kpi-accent: var(--emerald)">
+      <div class="kpi-head"><span>KV Cache</span><span id="kv-bytes">—</span></div>
+      <div class="kpi-val" style="color:var(--emerald)"><span id="kv-val">—</span><span class="kpi-unit">%</span></div>
+      <div class="bar-track"><div class="bar-fill" id="kv-bar" style="background:var(--emerald)"></div></div>
+      <div class="kpi-sub"><span>pages <b id="kv-pages">0 / 0</b></span><span>peak <b id="kv-peak">—</b></span></div>
+    </div>
+
+    <div class="kpi" style="--kpi-accent: var(--cyan)">
+      <div class="kpi-head"><span>Prefix Cache Reuse</span><span id="reused-total">0 tok</span></div>
+      <div class="kpi-val" style="color:var(--cyan)"><span id="pfx-val">—</span><span class="kpi-unit">%</span></div>
+      <div class="kpi-sub"><span>reuse <b id="reused-rate">0</b> tok/s</span><span>ttft <b id="ttft-val">—</b></span></div>
+    </div>
+
+    <div class="kpi" style="--kpi-accent: var(--gold)">
+      <div class="kpi-head"><span>UMA &amp; Swap</span><span id="uma-pct-tag">—</span></div>
+      <div class="kpi-val"><span id="uma-val">—</span><span class="kpi-unit">GiB</span></div>
+      <div class="bar-track"><div class="bar-fill" id="uma-bar" style="background:var(--cyan)"></div></div>
+      <div class="kpi-sub"><span>swap <b id="swap-val">—</b></span><span>gpu mem <b id="gpumem-val">—</b></span></div>
+    </div>
+
+    <div class="kpi" style="--kpi-accent: var(--emerald)">
+      <div class="kpi-head"><span>GPU &amp; Thermal</span><span id="therm-badge">NOMINAL</span></div>
+      <div class="kpi-val" style="color:var(--emerald)"><span id="gpu-val">—</span><span class="kpi-unit">%</span></div>
+      <div class="bar-track"><div class="bar-fill" id="gpu-bar" style="background:var(--emerald)"></div></div>
+      <div class="kpi-sub"><span>peak <b id="gpu-peak">—</b></span><span>itl <b id="itl-val">—</b></span></div>
+    </div>
+  </section>
+
+  <section class="chart-grid">
+    <div class="chart-card">
+      <div class="chart-head">
+        <div class="chart-title">Instantaneous Decode Throughput (tok/s)</div>
+        <div class="chart-legend">
+          <span class="leg-item"><span class="leg-swatch" style="background:var(--gold)"></span>Decode <b id="leg-dec">0.0</b></span>
+          <span class="leg-item"><span class="leg-swatch" style="background:rgba(245,194,66,0.4)"></span>Peak <b id="leg-dec-pk">0.0</b></span>
+        </div>
+      </div>
+      <div class="canvas-wrap"><canvas id="c-decode"></canvas></div>
+    </div>
+
+    <div class="chart-card">
+      <div class="chart-head">
+        <div class="chart-title">Instantaneous Prefill &amp; Prefix Reuse (tok/s)</div>
+        <div class="chart-legend">
+          <span class="leg-item"><span class="leg-swatch" style="background:var(--cyan)"></span>Prefill <b id="leg-pre">0</b></span>
+          <span class="leg-item"><span class="leg-swatch" style="background:var(--emerald)"></span>Reused <b id="leg-reu">0</b></span>
+        </div>
+      </div>
+      <div class="canvas-wrap"><canvas id="c-prefill"></canvas></div>
+    </div>
+
+    <div class="chart-card">
+      <div class="chart-head">
+        <div class="chart-title">Speculative Acceptance (α) &amp; Active Requests</div>
+        <div class="chart-legend">
+          <span class="leg-item"><span class="leg-swatch" style="background:var(--violet)"></span>Spec α <b id="leg-alpha">—</b></span>
+          <span class="leg-item"><span class="leg-swatch" style="background:var(--amber)"></span>Active <b id="leg-act">0</b></span>
+        </div>
+      </div>
+      <div class="canvas-wrap"><canvas id="c-spec"></canvas></div>
+    </div>
+
+    <div class="chart-card">
+      <div class="chart-head">
+        <div class="chart-title">Apple Silicon GPU % / UMA % / KV Cache %</div>
+        <div class="chart-legend">
+          <span class="leg-item"><span class="leg-swatch" style="background:var(--emerald)"></span>GPU <b id="leg-gpu">—</b></span>
+          <span class="leg-item"><span class="leg-swatch" style="background:var(--cyan)"></span>UMA <b id="leg-uma">—</b></span>
+          <span class="leg-item"><span class="leg-swatch" style="background:var(--gold)"></span>KV <b id="leg-kv">—</b></span>
+        </div>
+      </div>
+      <div class="canvas-wrap"><canvas id="c-hw"></canvas></div>
+    </div>
+  </section>
+
+  <footer class="footer">
+    <span>clink <b id="foot-ver">—</b> · target <b id="foot-target">—</b> · cadence <b id="foot-poll">500ms</b></span>
+    <span>buffer <b id="foot-buf">0/180</b> · resets <b id="foot-resets">0</b> · press <b>Space</b> to pause</span>
+  </footer>
+</div>
+<div class="tooltip" id="tooltip"></div>
+
+<script>
+(() => {
+  const $ = (id) => document.getElementById(id);
+  const tooltip = $("tooltip");
+  let paused = false;
+  let pollMs = 500;
+  let lastData = null;
+  const hoverState = { chartId: null, idx: -1, clientX: 0, clientY: 0 };
+
+  $("pause-btn").addEventListener("click", togglePause);
+  window.addEventListener("keydown", (e) => {
+    if (e.code === "Space" && e.target === document.body) {
+      e.preventDefault();
+      togglePause();
+    }
+  });
+  function togglePause() {
+    paused = !paused;
+    const btn = $("pause-btn");
+    btn.textContent = paused ? "Resume" : "Pause";
+    btn.classList.toggle("paused", paused);
+  }
+
+  function fmtNum(v, dec = 1) {
+    if (v === null || v === undefined || !Number.isFinite(v)) return "—";
+    return v.toFixed(dec);
+  }
+  function fmtCompact(n) {
+    if (n === null || n === undefined || !Number.isFinite(n)) return "—";
+    if (n >= 1e9) return (n / 1e9).toFixed(2) + "B";
+    if (n >= 1e6) return (n / 1e6).toFixed(2) + "M";
+    if (n >= 1e3) return (n / 1e3).toFixed(1) + "k";
+    return String(Math.round(n));
+  }
+  function fmtBytes(b) {
+    if (!b || b <= 0) return "0 B";
+    if (b >= 1024 ** 3) return (b / (1024 ** 3)).toFixed(2) + " GiB";
+    if (b >= 1024 ** 2) return (b / (1024 ** 2)).toFixed(1) + " MiB";
+    return (b / 1024).toFixed(0) + " KiB";
+  }
+  function fmtUptime(s) {
+    s = Math.max(0, Math.floor(s || 0));
+    const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), sec = s % 60;
+    if (h > 0) return `${h}h ${m}m ${sec}s`;
+    if (m > 0) return `${m}m ${sec}s`;
+    return `${sec}s`;
+  }
+  function niceCeil(maxVal, minFloor = 1) {
+    const v = Math.max(maxVal || 0, minFloor);
+    const exp = Math.pow(10, Math.floor(Math.log10(v)));
+    const f = v / exp;
+    let nice = 10;
+    if (f <= 1.2) nice = 1.2;
+    else if (f <= 1.5) nice = 1.5;
+    else if (f <= 2) nice = 2;
+    else if (f <= 2.5) nice = 2.5;
+    else if (f <= 3) nice = 3;
+    else if (f <= 4) nice = 4;
+    else if (f <= 5) nice = 5;
+    else if (f <= 6) nice = 6;
+    else if (f <= 8) nice = 8;
+    return nice * exp;
+  }
+
+  function updateDom(data) {
+    const latest = data.latest || {};
+    const sum = data.summary || {};
+    const host = data.host || null;
+
+    $("target-subtitle").textContent = `${data.target_url}  ·  ${data.poll_ms}ms live scrape`;
+    $("foot-ver").textContent = `v${data.version}`;
+    $("foot-target").textContent = data.target_url;
+    $("foot-poll").textContent = `${data.poll_ms}ms`;
+    $("foot-buf").textContent = `${sum.sample_count || 0}/${sum.capacity || 180}`;
+    $("foot-resets").textContent = String(sum.counter_resets || 0);
+    $("uptime-pill").textContent = `up ${fmtUptime(data.uptime_s)}`;
+
+    const pill = $("status-pill");
+    const st = (data.status || "DISCONNECTED").toUpperCase();
+    pill.className = "pill " + (st === "HEALTHY" ? "healthy" : st === "POISONED" ? "poisoned" : "disconnected");
+    $("status-text").textContent = st;
+
+    $("model-pill").textContent = data.model && data.model.id ? data.model.id : "model: —";
+
+    const pipePill = $("pipeline-pill");
+    if ((latest.max_inflight || 0) >= 2) {
+      pipePill.style.display = "inline-flex";
+      pipePill.textContent = `${latest.max_inflight}-FRAME PIPELINE`;
+    } else {
+      pipePill.style.display = "none";
+    }
+
+    if (host) {
+      const cores = host.gpu_core_count ? ` · ${host.gpu_core_count}c` : "";
+      const uma = host.uma_total_gib ? ` · ${host.uma_total_gib.toFixed(0)}G UMA` : "";
+      $("host-pill").textContent = `${host.chip_name || host.host}${cores}${uma}`;
+    } else {
+      $("host-pill").textContent = "host: remote HTTP";
+    }
+
+    // KPI 1: Decode
+    $("dec-val").textContent = fmtNum(latest.inst_decode_tok_s || 0, 1);
+    $("dec-peak").textContent = fmtNum(sum.peak_decode_tok_s || 0, 1);
+    $("dec-avg").textContent = fmtNum(sum.rolling_decode_tok_s || 0, 1);
+    $("dec-total").textContent = `${fmtCompact(latest.total_decode_tokens || 0)} tok`;
+    $("leg-dec").textContent = fmtNum(latest.inst_decode_tok_s || 0, 1);
+    $("leg-dec-pk").textContent = fmtNum(sum.peak_decode_tok_s || 0, 1);
+
+    // KPI 2: Prefill
+    $("pre-val").textContent = fmtNum(latest.inst_prefill_tok_s || 0, 0);
+    $("pre-peak").textContent = fmtNum(sum.peak_prefill_tok_s || 0, 0);
+    $("pre-avg").textContent = fmtNum(sum.rolling_prefill_tok_s || 0, 0);
+    $("pre-total").textContent = `${fmtCompact(latest.total_prefill_tokens || 0)} tok`;
+    $("leg-pre").textContent = fmtNum(latest.inst_prefill_tok_s || 0, 0);
+    $("leg-reu").textContent = fmtNum(latest.inst_reused_tok_s || 0, 0);
+
+    // KPI 3: Speculative alpha
+    const curAlpha = latest.inst_spec_alpha ?? sum.last_spec_alpha ?? null;
+    $("alpha-val").textContent = curAlpha !== null ? fmtNum(curAlpha, 2) : "—";
+    $("spec-rate").textContent = `${fmtNum(latest.inst_spec_steps_s || 0, 1)} stp/s`;
+    $("spec-acc").textContent = latest.spec_accept_pct !== null && latest.spec_accept_pct !== undefined
+      ? `${fmtNum(latest.spec_accept_pct, 1)}%` : "—";
+    $("alpha-peak").textContent = sum.peak_spec_alpha !== null && sum.peak_spec_alpha !== undefined
+      ? fmtNum(sum.peak_spec_alpha, 2) : "—";
+    $("leg-alpha").textContent = curAlpha !== null ? fmtNum(curAlpha, 2) : "—";
+
+    // KPI 4: Concurrency
+    $("act-val").textContent = String(latest.active_requests || 0);
+    $("wait-val").textContent = String(latest.waiting_requests || 0);
+    $("act-peak").textContent = String(sum.peak_active_requests || 0);
+    $("done-cnt").textContent = fmtCompact(latest.total_completed_requests || 0);
+    $("fail-cnt").textContent = String(latest.total_failed_requests || 0);
+    $("inflight-tag").textContent = `inflight ${latest.max_inflight || 0}`;
+    $("leg-act").textContent = String(latest.active_requests || 0);
+
+    // KPI 5: KV Cache
+    const kvPct = latest.kv_used_pct;
+    $("kv-val").textContent = kvPct !== null && kvPct !== undefined ? fmtNum(kvPct, 1) : "—";
+    $("kv-pages").textContent = `${latest.kv_pages_used || 0} / ${latest.kv_pages_total || 0}`;
+    $("kv-bytes").textContent = fmtBytes(latest.kv_used_bytes || 0);
+    $("kv-peak").textContent = sum.peak_kv_used_pct !== null && sum.peak_kv_used_pct !== undefined
+      ? `${fmtNum(sum.peak_kv_used_pct, 1)}%` : "—";
+    const kvColor = (kvPct || 0) >= 85 ? "var(--red)" : (kvPct || 0) >= 65 ? "var(--amber)" : "var(--emerald)";
+    $("kv-val").parentElement.style.color = kvColor;
+    $("kv-bar").style.width = `${Math.min(100, Math.max(0, kvPct || 0))}%`;
+    $("kv-bar").style.background = kvColor;
+    $("leg-kv").textContent = kvPct !== null && kvPct !== undefined ? `${fmtNum(kvPct, 1)}%` : "—";
+
+    // KPI 6: Prefix Cache Reuse
+    const pfx = latest.prefix_cache_hit_pct;
+    $("pfx-val").textContent = pfx !== null && pfx !== undefined ? fmtNum(pfx, 1) : "—";
+    $("reused-rate").textContent = fmtNum(latest.inst_reused_tok_s || 0, 0);
+    $("reused-total").textContent = `${fmtCompact(latest.total_reused_tokens || 0)} tok`;
+    $("ttft-val").textContent = latest.inst_ttft_ms !== null && latest.inst_ttft_ms !== undefined
+      ? `${fmtNum(latest.inst_ttft_ms, 0)}ms` : "—";
+
+    // KPI 7: UMA & Swap
+    const umaUsed = latest.uma_used_gib;
+    const umaTot = latest.uma_total_gib;
+    const umaPct = latest.uma_used_pct;
+    $("uma-val").textContent = (umaUsed !== null && umaUsed !== undefined && umaTot)
+      ? `${umaUsed.toFixed(1)}/${umaTot.toFixed(0)}` : "—";
+    $("uma-pct-tag").textContent = umaPct !== null && umaPct !== undefined ? `${fmtNum(umaPct, 0)}%` : "—";
+    $("uma-bar").style.width = `${Math.min(100, Math.max(0, umaPct || 0))}%`;
+    const swap = latest.swap_used_mib;
+    $("swap-val").textContent = swap !== null && swap !== undefined ? `${swap.toFixed(1)} MiB` : "—";
+    $("swap-val").style.color = (swap || 0) >= 64 ? "var(--amber)" : "var(--text)";
+    $("gpumem-val").textContent = host && host.gpu_in_use_gib !== null && host.gpu_in_use_gib !== undefined
+      ? `${host.gpu_in_use_gib.toFixed(1)} GiB` : "—";
+    $("leg-uma").textContent = umaPct !== null && umaPct !== undefined ? `${fmtNum(umaPct, 0)}%` : "—";
+
+    // KPI 8: GPU & Thermal
+    const gpuPct = latest.gpu_util_pct;
+    $("gpu-val").textContent = gpuPct !== null && gpuPct !== undefined ? fmtNum(gpuPct, 0) : "—";
+    $("gpu-peak").textContent = sum.peak_gpu_util_pct !== null && sum.peak_gpu_util_pct !== undefined
+      ? `${fmtNum(sum.peak_gpu_util_pct, 0)}%` : "—";
+    $("gpu-bar").style.width = `${Math.min(100, Math.max(0, gpuPct || 0))}%`;
+    const therm = latest.thermal_state || "UNKNOWN";
+    $("therm-badge").textContent = therm;
+    $("therm-badge").style.color = latest.throttled ? "var(--red)" : therm === "NOMINAL" ? "var(--emerald)" : "var(--muted)";
+    $("itl-val").textContent = latest.inst_itl_ms !== null && latest.inst_itl_ms !== undefined
+      ? `${fmtNum(latest.inst_itl_ms, 1)}ms` : "—";
+    $("leg-gpu").textContent = gpuPct !== null && gpuPct !== undefined ? `${fmtNum(gpuPct, 0)}%` : "—";
+  }
+
+  function setupCanvas(canvas) {
+    const rect = canvas.getBoundingClientRect();
+    const dpr = Math.max(1, window.devicePixelRatio || 1);
+    const w = Math.max(1, Math.floor(rect.width));
+    const h = Math.max(1, Math.floor(rect.height));
+    if (canvas.width !== Math.floor(w * dpr) || canvas.height !== Math.floor(h * dpr)) {
+      canvas.width = Math.floor(w * dpr);
+      canvas.height = Math.floor(h * dpr);
+    }
+    const ctx = canvas.getContext("2d");
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    return { ctx, w, h };
+  }
+
+  function drawChart(canvasId, samples, cfg) {
+    const canvas = $(canvasId);
+    if (!canvas) return;
+    const { ctx, w, h } = setupCanvas(canvas);
+    ctx.clearRect(0, 0, w, h);
+
+    const pad = { top: 10, right: cfg.rightAxis ? 42 : 12, bottom: 22, left: 46 };
+    const pw = Math.max(10, w - pad.left - pad.right);
+    const ph = Math.max(10, h - pad.top - pad.bottom);
+
+    // Compute Y scale (left axis)
+    let yMax = cfg.fixedMax ?? 0;
+    if (!cfg.fixedMax) {
+      for (const s of cfg.series) {
+        if (s.rightAxis) continue;
+        for (const v of s.values) {
+          if (v !== null && Number.isFinite(v) && v > yMax) yMax = v;
+        }
+      }
+      if (cfg.refLine && cfg.refLine.value > yMax) yMax = cfg.refLine.value;
+      yMax = niceCeil(yMax * 1.12, cfg.minMax || 10);
+    }
+
+    // Compute optional right Y scale
+    let rMax = 0;
+    if (cfg.rightAxis) {
+      for (const s of cfg.series) {
+        if (!s.rightAxis) continue;
+        for (const v of s.values) {
+          if (v !== null && Number.isFinite(v) && v > rMax) rMax = v;
+        }
+      }
+      rMax = Math.max(1, Math.ceil(rMax * 1.25));
+    }
+
+    // Gridlines & Y labels
+    const ticks = 4;
+    ctx.font = '11px ui-monospace, "SF Mono", Menlo, monospace';
+    ctx.textBaseline = "middle";
+    for (let i = 0; i <= ticks; i++) {
+      const frac = i / ticks;
+      const y = pad.top + ph * (1 - frac);
+      ctx.strokeStyle = i === 0 ? "rgba(148,163,184,0.22)" : "rgba(148,163,184,0.10)";
+      ctx.lineWidth = 1;
+      ctx.setLineDash(i === 0 ? [] : [3, 4]);
+      ctx.beginPath();
+      ctx.moveTo(pad.left, y);
+      ctx.lineTo(pad.left + pw, y);
+      ctx.stroke();
+
+      ctx.fillStyle = "#6c7b96";
+      ctx.textAlign = "right";
+      const val = yMax * frac;
+      ctx.fillText(cfg.yFmt ? cfg.yFmt(val) : String(Math.round(val)), pad.left - 7, y);
+
+      if (cfg.rightAxis) {
+        ctx.textAlign = "left";
+        ctx.fillStyle = "rgba(251,146,60,0.75)";
+        ctx.fillText(String(Math.round(rMax * frac)), pad.left + pw + 7, y);
+      }
+    }
+    ctx.setLineDash([]);
+
+    const n = samples.length;
+    if (n === 0) {
+      ctx.fillStyle = "#5d6c86";
+      ctx.textAlign = "center";
+      ctx.fillText("Waiting for telemetry samples…", pad.left + pw / 2, pad.top + ph / 2);
+      return;
+    }
+
+    const xOf = (i) => n <= 1 ? pad.left + pw : pad.left + (i / (n - 1)) * pw;
+    const yLeft = (v) => pad.top + ph * (1 - Math.min(1, Math.max(0, v / yMax)));
+    const yRight = (v) => pad.top + ph * (1 - Math.min(1, Math.max(0, v / rMax)));
+
+    // X-axis relative time labels
+    const latestTs = samples[n - 1].ts_ms;
+    ctx.fillStyle = "#5d6c86";
+    ctx.textAlign = "center";
+    ctx.textBaseline = "top";
+    const xMarks = [0, Math.floor((n - 1) / 2), n - 1];
+    for (const idx of xMarks) {
+      const dtSec = Math.round((latestTs - samples[idx].ts_ms) / 1000);
+      const label = dtSec <= 0 ? "now" : `-${dtSec}s`;
+      const x = xOf(idx);
+      ctx.textAlign = idx === 0 ? "left" : idx === n - 1 ? "right" : "center";
+      ctx.fillText(label, x, pad.top + ph + 6);
+    }
+
+    // Optional peak reference line
+    if (cfg.refLine && cfg.refLine.value > 0) {
+      const ry = yLeft(cfg.refLine.value);
+      ctx.save();
+      ctx.strokeStyle = cfg.refLine.color;
+      ctx.lineWidth = 1;
+      ctx.setLineDash([5, 5]);
+      ctx.beginPath();
+      ctx.moveTo(pad.left, ry);
+      ctx.lineTo(pad.left + pw, ry);
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    // Draw each series
+    for (const s of cfg.series) {
+      const yFn = s.rightAxis ? yRight : yLeft;
+
+      if (s.style === "bars") {
+        const bw = Math.max(2, Math.min(10, pw / Math.max(n, 24) * 0.72));
+        ctx.fillStyle = s.fill || s.color;
+        for (let i = 0; i < n; i++) {
+          const v = s.values[i];
+          if (v === null || v === undefined || v <= 0) continue;
+          const x = xOf(i) - bw / 2;
+          const y = yFn(v);
+          ctx.fillRect(x, y, bw, Math.max(1, pad.top + ph - y));
+        }
+        continue;
+      }
+
+      // Line + optional area fill (split into contiguous non-null segments)
+      let seg = [];
+      const flushSeg = () => {
+        if (seg.length === 0) return;
+        if (s.area && seg.length >= 2) {
+          const grad = ctx.createLinearGradient(0, pad.top, 0, pad.top + ph);
+          grad.addColorStop(0, s.areaTop);
+          grad.addColorStop(1, "rgba(11,14,20,0.0)");
+          ctx.beginPath();
+          ctx.moveTo(seg[0][0], pad.top + ph);
+          for (const [px, py] of seg) ctx.lineTo(px, py);
+          ctx.lineTo(seg[seg.length - 1][0], pad.top + ph);
+          ctx.closePath();
+          ctx.fillStyle = grad;
+          ctx.fill();
+        }
+        ctx.save();
+        ctx.strokeStyle = s.color;
+        ctx.lineWidth = s.width || 2;
+        ctx.lineJoin = "round";
+        ctx.lineCap = "round";
+        if (s.dash) ctx.setLineDash(s.dash);
+        ctx.beginPath();
+        seg.forEach(([px, py], k) => { if (k === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py); });
+        ctx.stroke();
+        ctx.restore();
+        seg = [];
+      };
+
+      for (let i = 0; i < n; i++) {
+        const v = s.values[i];
+        if (v === null || v === undefined || !Number.isFinite(v)) {
+          flushSeg();
+        } else {
+          seg.push([xOf(i), yFn(v)]);
+        }
+      }
+      flushSeg();
+    }
+
+    // Hover crosshair & dots
+    if (hoverState.chartId === canvasId && hoverState.idx >= 0 && hoverState.idx < n) {
+      const idx = hoverState.idx;
+      const hx = xOf(idx);
+      ctx.save();
+      ctx.strokeStyle = "rgba(230,237,247,0.35)";
+      ctx.lineWidth = 1;
+      ctx.setLineDash([3, 3]);
+      ctx.beginPath();
+      ctx.moveTo(hx, pad.top);
+      ctx.lineTo(hx, pad.top + ph);
+      ctx.stroke();
+      ctx.restore();
+
+      for (const s of cfg.series) {
+        const v = s.values[idx];
+        if (v === null || v === undefined || !Number.isFinite(v)) continue;
+        const yFn = s.rightAxis ? yRight : yLeft;
+        ctx.beginPath();
+        ctx.arc(hx, yFn(v), 3.5, 0, Math.PI * 2);
+        ctx.fillStyle = s.color;
+        ctx.fill();
+        ctx.strokeStyle = "#0b0e14";
+        ctx.lineWidth = 1.5;
+        ctx.stroke();
+      }
+    }
+  }
+
+  function renderAllCharts(data) {
+    const samples = (data && data.samples) || [];
+    const sum = (data && data.summary) || {};
+
+    drawChart("c-decode", samples, {
+      minMax: 20,
+      yFmt: (v) => v >= 1000 ? (v / 1000).toFixed(1) + "k" : v.toFixed(0),
+      refLine: { value: sum.peak_decode_tok_s || 0, color: "rgba(245,194,66,0.35)" },
+      series: [{
+        label: "Decode",
+        unit: "tok/s",
+        color: "#f5c242",
+        area: true,
+        areaTop: "rgba(245,194,66,0.24)",
+        values: samples.map((s) => s.inst_decode_tok_s || 0),
+      }],
+    });
+
+    drawChart("c-prefill", samples, {
+      minMax: 100,
+      yFmt: (v) => v >= 1000 ? (v / 1000).toFixed(1) + "k" : v.toFixed(0),
+      series: [
+        {
+          label: "Prefill",
+          unit: "tok/s",
+          color: "#38bdf8",
+          area: true,
+          areaTop: "rgba(56,189,248,0.22)",
+          values: samples.map((s) => s.inst_prefill_tok_s || 0),
+        },
+        {
+          label: "Reused",
+          unit: "tok/s",
+          color: "#34d399",
+          dash: [4, 3],
+          width: 1.6,
+          values: samples.map((s) => s.inst_reused_tok_s || 0),
+        },
+      ],
+    });
+
+    drawChart("c-spec", samples, {
+      minMax: 4,
+      rightAxis: true,
+      yFmt: (v) => v.toFixed(1) + "x",
+      series: [
+        {
+          label: "Active",
+          unit: "req",
+          color: "#fb923c",
+          fill: "rgba(251,146,60,0.26)",
+          style: "bars",
+          rightAxis: true,
+          values: samples.map((s) => s.active_requests || 0),
+        },
+        {
+          label: "Spec α",
+          unit: "tok/stp",
+          color: "#a78bfa",
+          area: true,
+          areaTop: "rgba(167,139,250,0.22)",
+          values: samples.map((s) => s.inst_spec_alpha),
+        },
+      ],
+    });
+
+    drawChart("c-hw", samples, {
+      fixedMax: 100,
+      yFmt: (v) => `${Math.round(v)}%`,
+      series: [
+        {
+          label: "GPU",
+          unit: "%",
+          color: "#34d399",
+          area: true,
+          areaTop: "rgba(52,211,153,0.16)",
+          values: samples.map((s) => s.gpu_util_pct),
+        },
+        {
+          label: "UMA",
+          unit: "%",
+          color: "#38bdf8",
+          width: 1.8,
+          values: samples.map((s) => s.uma_used_pct),
+        },
+        {
+          label: "KV Cache",
+          unit: "%",
+          color: "#f5c242",
+          width: 1.8,
+          values: samples.map((s) => s.kv_used_pct),
+        },
+      ],
+    });
+  }
+
+  function updateTooltip() {
+    if (!lastData || !lastData.samples || !lastData.samples.length || !hoverState.chartId || hoverState.idx < 0) {
+      tooltip.style.display = "none";
+      return;
+    }
+    const s = lastData.samples[hoverState.idx];
+    if (!s) { tooltip.style.display = "none"; return; }
+    const dtSec = Math.max(0, ((lastData.samples[lastData.samples.length - 1].ts_ms - s.ts_ms) / 1000)).toFixed(1);
+    let rows = "";
+    if (hoverState.chartId === "c-decode") {
+      rows = `
+        <div class="tooltip-row"><span style="color:var(--gold)">Decode</span><b>${fmtNum(s.inst_decode_tok_s, 1)} tok/s</b></div>
+        <div class="tooltip-row"><span style="color:var(--muted)">GPU Steps</span><b>${fmtNum(s.inst_gpu_steps_s, 1)} /s</b></div>
+        <div class="tooltip-row"><span style="color:var(--muted)">Active</span><b>${s.active_requests}</b></div>`;
+    } else if (hoverState.chartId === "c-prefill") {
+      rows = `
+        <div class="tooltip-row"><span style="color:var(--cyan)">Prefill</span><b>${fmtNum(s.inst_prefill_tok_s, 0)} tok/s</b></div>
+        <div class="tooltip-row"><span style="color:var(--emerald)">Reused</span><b>${fmtNum(s.inst_reused_tok_s, 0)} tok/s</b></div>
+        <div class="tooltip-row"><span style="color:var(--muted)">Pfx Hit</span><b>${s.prefix_cache_hit_pct != null ? fmtNum(s.prefix_cache_hit_pct, 1) + "%" : "—"}</b></div>`;
+    } else if (hoverState.chartId === "c-spec") {
+      rows = `
+        <div class="tooltip-row"><span style="color:var(--violet)">Spec α</span><b>${s.inst_spec_alpha != null ? fmtNum(s.inst_spec_alpha, 2) : "—"}</b></div>
+        <div class="tooltip-row"><span style="color:var(--muted)">Spec Steps</span><b>${fmtNum(s.inst_spec_steps_s, 1)} /s</b></div>
+        <div class="tooltip-row"><span style="color:var(--amber)">Active / Q</span><b>${s.active_requests} / ${s.waiting_requests}</b></div>`;
+    } else {
+      rows = `
+        <div class="tooltip-row"><span style="color:var(--emerald)">GPU</span><b>${s.gpu_util_pct != null ? fmtNum(s.gpu_util_pct, 0) + "%" : "—"}</b></div>
+        <div class="tooltip-row"><span style="color:var(--cyan)">UMA</span><b>${s.uma_used_pct != null ? fmtNum(s.uma_used_pct, 1) + "%" : "—"}</b></div>
+        <div class="tooltip-row"><span style="color:var(--gold)">KV Cache</span><b>${s.kv_used_pct != null ? fmtNum(s.kv_used_pct, 1) + "%" : "—"}</b></div>`;
+    }
+    tooltip.innerHTML = `<div class="tooltip-t">${dtSec === "0.0" ? "now" : "-" + dtSec + "s"} · ${new Date(s.ts_ms).toLocaleTimeString()}</div>${rows}`;
+    tooltip.style.display = "block";
+    const x = Math.min(window.innerWidth - 210, hoverState.clientX + 14);
+    const y = Math.max(12, hoverState.clientY - 24);
+    tooltip.style.left = x + "px";
+    tooltip.style.top = y + "px";
+  }
+
+  for (const id of ["c-decode", "c-prefill", "c-spec", "c-hw"]) {
+    const canvas = $(id);
+    canvas.addEventListener("mousemove", (e) => {
+      if (!lastData || !lastData.samples || !lastData.samples.length) return;
+      const rect = canvas.getBoundingClientRect();
+      const padLeft = 46;
+      const padRight = id === "c-spec" ? 42 : 12;
+      const pw = Math.max(10, rect.width - padLeft - padRight);
+      const rel = (e.clientX - rect.left - padLeft) / pw;
+      const n = lastData.samples.length;
+      const idx = Math.max(0, Math.min(n - 1, Math.round(rel * Math.max(1, n - 1))));
+      hoverState.chartId = id;
+      hoverState.idx = idx;
+      hoverState.clientX = e.clientX;
+      hoverState.clientY = e.clientY;
+      renderAllCharts(lastData);
+      updateTooltip();
+    });
+    canvas.addEventListener("mouseleave", () => {
+      if (hoverState.chartId === id) {
+        hoverState.chartId = null;
+        hoverState.idx = -1;
+        tooltip.style.display = "none";
+        if (lastData) renderAllCharts(lastData);
+      }
+    });
+  }
+
+  window.addEventListener("resize", () => {
+    if (lastData) renderAllCharts(lastData);
+  });
+
+  async function pollOnce() {
+    if (!paused) {
+      try {
+        const res = await fetch("/api/live", { cache: "no-store" });
+        if (res.ok) {
+          const data = await res.json();
+          lastData = data;
+          if (data.poll_ms && data.poll_ms >= 100 && data.poll_ms <= 10000) {
+            pollMs = data.poll_ms;
+          }
+          updateDom(data);
+          renderAllCharts(data);
+          updateTooltip();
+        }
+      } catch (_) {
+        const pill = $("status-pill");
+        pill.className = "pill disconnected";
+        $("status-text").textContent = "OFFLINE";
+      }
+    }
+    setTimeout(pollOnce, pollMs);
+  }
+  pollOnce();
+})();
+</script>
+</body>
+</html>

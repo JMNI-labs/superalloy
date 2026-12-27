@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::io;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
@@ -23,6 +24,7 @@ use crate::client::ForgeClient;
 use crate::compare;
 use crate::discord;
 use crate::discovery::{DiscoveryOptions, discover_instances};
+use crate::live::{HostTelemetry, LiveTelemetryRing};
 use crate::models::{
     ClinkReport, ClusterTopology, DecodeCellResult, DeepContextDecodePoint, DiscoveredInstance,
     EvalProfileResult, ForgeMetrics, LiveSnapshot, MixedSuiteResult, PrefillPointResult,
@@ -94,6 +96,9 @@ pub struct InstanceViewState {
     pub speed_bench_result: Option<SpeedBenchResult>,
     pub live_topology: Option<ClusterTopology>,
     pub live_metrics: Option<ForgeMetrics>,
+    pub latest_host: Option<HostTelemetry>,
+    pub telemetry_ring: LiveTelemetryRing,
+    pub server_reachable: bool,
     pub last_report: Option<ClinkReport>,
     pub last_saved_path: Option<String>,
     pub logs: Vec<String>,
@@ -110,10 +115,18 @@ impl InstanceViewState {
             .as_ref()
             .map(|m| m.id.as_str())
             .unwrap_or("<unknown>");
+        let latest_host = HostTelemetry::from_topology(&inst.topology);
+        let mut telemetry_ring = LiveTelemetryRing::default();
+        if inst.initial_metrics.is_some() || latest_host.is_some() {
+            telemetry_ring.push_now(inst.initial_metrics.as_ref(), latest_host.as_ref());
+        }
         Self {
             status_message: format!("Ready on {} ({model})", inst.base_url),
             live_topology: Some(inst.topology.clone()),
             live_metrics: inst.initial_metrics.clone(),
+            latest_host,
+            telemetry_ring,
+            server_reachable: inst.healthy || inst.initial_metrics.is_some(),
             ..Default::default()
         }
     }
@@ -129,7 +142,8 @@ impl InstanceViewState {
 enum BgMessage {
     Discovered(Vec<DiscoveredInstance>),
     Suite(String, SuiteEvent),
-    LivePoll(String, Option<ForgeMetrics>, Option<ClusterTopology>),
+    LiveMetrics(String, Option<ForgeMetrics>),
+    LiveTopology(String, ClusterTopology),
 }
 
 pub struct App {
@@ -227,27 +241,58 @@ async fn run_event_loop(
     let (tx, mut rx) = mpsc::unbounded_channel::<BgMessage>();
 
     spawn_discovery(&app.cli, tx.clone());
-    let mut last_poll = Instant::now();
+    let mut last_metrics_poll = Instant::now() - Duration::from_secs(1);
+    let mut last_topo_poll = Instant::now() - Duration::from_secs(2);
+    let metrics_inflight = Arc::new(AtomicBool::new(false));
+    let topo_inflight = Arc::new(AtomicBool::new(false));
 
     while !app.should_quit {
         while let Ok(msg) = rx.try_recv() {
             handle_bg_message(&mut app, msg);
         }
 
-        if last_poll.elapsed() >= Duration::from_secs(2) {
-            last_poll = Instant::now();
+        // Fast 500ms `/metrics` scrape for live instantaneous tok/s, spec alpha, and KV cache
+        if last_metrics_poll.elapsed() >= Duration::from_millis(500)
+            && !metrics_inflight.swap(true, Ordering::AcqRel)
+        {
+            last_metrics_poll = Instant::now();
             if let Some(inst) = app.selected_instance().cloned() {
                 let api_key = app.cli.api_key.clone();
-                let sa_bin = app.cli.superalloy_bin.clone();
                 let tx_p = tx.clone();
+                let inflight = Arc::clone(&metrics_inflight);
                 tokio::spawn(async move {
-                    let metrics = ForgeClient::new(&inst.base_url, api_key)
-                        .ok()
-                        .map(|c| async move { c.fetch_metrics().await.ok() });
-                    let m = match metrics {
-                        Some(f) => f.await,
-                        None => None,
+                    let m = match ForgeClient::new(&inst.base_url, api_key) {
+                        Ok(c) => c.fetch_metrics().await.ok(),
+                        Err(_) => None,
                     };
+                    let _ = tx_p.send(BgMessage::LiveMetrics(inst.base_url, m));
+                    inflight.store(false, Ordering::Release);
+                });
+            } else {
+                metrics_inflight.store(false, Ordering::Release);
+            }
+        }
+
+        // Decoupled 1s local / 2s SSH Apple Silicon hardware telemetry refresh
+        let topo_interval = app
+            .selected_instance()
+            .map(|inst| {
+                if inst.topology.mode == "ssh-macos" {
+                    Duration::from_secs(2)
+                } else {
+                    Duration::from_secs(1)
+                }
+            })
+            .unwrap_or(Duration::from_secs(1));
+        if last_topo_poll.elapsed() >= topo_interval
+            && !topo_inflight.swap(true, Ordering::AcqRel)
+        {
+            last_topo_poll = Instant::now();
+            if let Some(inst) = app.selected_instance().cloned() {
+                let sa_bin = app.cli.superalloy_bin.clone();
+                let tx_t = tx.clone();
+                let inflight = Arc::clone(&topo_inflight);
+                tokio::spawn(async move {
                     let topo = if inst.topology.mode == "apple-silicon" {
                         let host = crate::discovery::read_hostname();
                         tokio::task::spawn_blocking(move || {
@@ -272,11 +317,25 @@ async fn run_event_loop(
                         .await
                         .ok()
                         .flatten()
+                    } else if inst.topology.mode == "ssh-macos"
+                        && let Some(target) = inst.ssh_target.clone()
+                    {
+                        tokio::task::spawn_blocking(move || {
+                            crate::discovery::ssh::sample_remote_macos_ssh(&target).ok()
+                        })
+                        .await
+                        .ok()
+                        .flatten()
                     } else {
                         None
                     };
-                    let _ = tx_p.send(BgMessage::LivePoll(inst.base_url, m, topo));
+                    if let Some(t) = topo {
+                        let _ = tx_t.send(BgMessage::LiveTopology(inst.base_url, t));
+                    }
+                    inflight.store(false, Ordering::Release);
                 });
+            } else {
+                topo_inflight.store(false, Ordering::Release);
             }
         }
 
@@ -336,14 +395,20 @@ fn handle_bg_message(app: &mut App, msg: BgMessage) {
                 format!("Discovered {count} forge endpoint(s).")
             };
         }
-        BgMessage::LivePoll(url, m, topo) => {
+        BgMessage::LiveMetrics(url, m) => {
             if let Some(v) = app.views.get_mut(&url) {
-                if let Some(metrics) = m {
-                    v.live_metrics = Some(metrics);
+                v.server_reachable = m.is_some();
+                if let Some(ref metrics) = m {
+                    v.live_metrics = Some(metrics.clone());
                 }
-                if let Some(t) = topo {
-                    v.live_topology = Some(t);
-                }
+                let host = v.latest_host.clone();
+                v.telemetry_ring.push_now(m.as_ref(), host.as_ref());
+            }
+        }
+        BgMessage::LiveTopology(url, topo) => {
+            if let Some(v) = app.views.get_mut(&url) {
+                v.latest_host = HostTelemetry::from_topology(&topo);
+                v.live_topology = Some(topo);
             }
         }
         BgMessage::Suite(url, ev) => {
@@ -379,7 +444,10 @@ fn handle_bg_message(app: &mut App, msg: BgMessage) {
                 SuiteEvent::EvalFinished(e) => v.eval_results.push(*e),
                 SuiteEvent::ToolEvalFinished(t) => v.tool_eval_result = Some(*t),
                 SuiteEvent::SpeedBenchFinished(sb) => v.speed_bench_result = Some(*sb),
-                SuiteEvent::TopologySample(t) => v.live_topology = Some(t),
+                SuiteEvent::TopologySample(t) => {
+                    v.latest_host = HostTelemetry::from_topology(&t);
+                    v.live_topology = Some(t);
+                }
                 SuiteEvent::Finished(report) => {
                     v.status_message = "Run completed.".into();
                     v.last_report = Some(*report);
@@ -583,4 +651,84 @@ fn launch_suites(app: &mut App, suites: Vec<SuiteKind>, tx: &mpsc::UnboundedSend
         )
         .await;
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+    use ratatui::backend::TestBackend;
+
+    use crate::models::{DiscoverySource, ModelInfo};
+
+    #[test]
+    fn overview_tab_renders_live_status_strip_and_four_sparklines() {
+        let cli = Cli::try_parse_from(["clink"]).unwrap();
+        let mut app = App::new(cli, None);
+        let inst = DiscoveredInstance {
+            base_url: "http://127.0.0.1:8000".into(),
+            sources: vec![DiscoverySource::Manual],
+            healthy: true,
+            auth_required: false,
+            local_pid: None,
+            local_cmdline: None,
+            ssh_target: None,
+            mdns: None,
+            model: Some(ModelInfo {
+                id: "TestModel-35B".into(),
+                ..Default::default()
+            }),
+            initial_metrics: Some(ForgeMetrics {
+                prefill_tokens: 1000,
+                generated_tokens: 200,
+                speculative_steps: 50,
+                speculative_accepted_tokens: 140,
+                kv_pages_used: 16,
+                total_pages: 128,
+                active: 2,
+                pending: 1,
+                max_inflight: 2,
+                ..Default::default()
+            }),
+            topology: ClusterTopology::default(),
+        };
+        let mut view = InstanceViewState::for_instance(&inst);
+        let m2 = ForgeMetrics {
+            prefill_tokens: 4000,
+            generated_tokens: 380,
+            speculative_steps: 110,
+            speculative_accepted_tokens: 308,
+            kv_pages_used: 24,
+            total_pages: 128,
+            active: 2,
+            pending: 0,
+            max_inflight: 2,
+            ..Default::default()
+        };
+        view.telemetry_ring.push_at(10_000, inst.initial_metrics.as_ref(), None);
+        view.telemetry_ring.push_at(11_000, Some(&m2), None);
+        app.views.insert(inst.base_url.clone(), view);
+        app.instances.push(inst);
+
+        let backend = TestBackend::new(140, 40);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| ui::render(f, &app)).unwrap();
+
+        let buf = terminal.backend().buffer();
+        let rendered: String = (0..40)
+            .map(|y| {
+                (0..140)
+                    .map(|x| buf[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(rendered.contains("HEALTHY"));
+        assert!(rendered.contains("TestModel-35B"));
+        assert!(rendered.contains("2-FRAME"));
+        assert!(rendered.contains("Inst. Decode"));
+        assert!(rendered.contains("Inst. Prefill"));
+        assert!(rendered.contains("Spec α"));
+        assert!(rendered.contains("KV 18.8%"));
+    }
 }
