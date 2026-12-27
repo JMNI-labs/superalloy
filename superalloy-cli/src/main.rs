@@ -87,7 +87,10 @@ fn parse_embedding_workers(value: &str) -> Result<usize, String> {
         "2" => Ok(2),
         "4" => Ok(4),
         "8" => Ok(8),
-        _ => Err("embedding table workers must be 1, 2, 4, or 8".into()),
+        "16" => Ok(16),
+        "32" => Ok(32),
+        "64" => Ok(64),
+        _ => Err("embedding table workers must be 1, 2, 4, 8, 16, 32, or 64".into()),
     }
 }
 
@@ -395,7 +398,7 @@ struct RunArgs {
     )]
     no_embedding_table_resident_scales: bool,
 
-    /// Disk gather workers per embedding table (`1`, `2`, `4`, or `8`).
+    /// Disk gather workers per embedding table (`1`, `2`, `4`, `8`, `16`, `32`, or `64`).
     #[arg(
         long,
         value_name = "N",
@@ -1022,9 +1025,23 @@ async fn dispatch(cli: Cli) -> Result<(), SuperalloyError> {
                         if !fe.embedding_tables.is_empty() {
                             println!("    Embedding tables ({}):", fe.embedding_tables.len());
                             for et in &fe.embedding_tables {
+                                let shard = if et.shard_filename.is_empty() {
+                                    "-"
+                                } else {
+                                    et.shard_filename.as_str()
+                                };
                                 println!(
-                                    "      [id={}] {} rows={} width={} scale_block={}",
-                                    et.id, et.name, et.rows, et.embedding_width, et.scale_block
+                                    "      [id={}] {} rows={} width={} row_bytes={} scale_row_bytes={} scale_block={} ngram_order={} heads={} shard={}",
+                                    et.id,
+                                    et.name,
+                                    et.rows,
+                                    et.embedding_width,
+                                    et.row_bytes,
+                                    et.scale_row_bytes,
+                                    et.scale_block,
+                                    et.ngram_max_order,
+                                    et.head_vocab_sizes.len(),
+                                    shard
                                 );
                             }
                         }
@@ -1436,6 +1453,43 @@ mod tests {
         assert_eq!(run.embedding_table_cache_size, Some(2 << 30));
         assert!(run.embedding_table_resident_scales);
         assert_eq!(run.embedding_table_workers, Some(4));
+
+        // Verify `--embedding-table-workers 16`, `32`, and `64` are accepted and invalid counts fail closed.
+        let cli_w16 = Cli::try_parse_from([
+            "superalloy",
+            "run",
+            "/tmp/core.safetensors",
+            "--embedding-table-workers",
+            "16",
+            "--embedding-table-cache-size",
+            "256M",
+        ])
+        .expect("parse 16 embedding table workers");
+        let Command::Run(run_w16) = cli_w16.command else {
+            panic!("expected Run");
+        };
+        assert_eq!(run_w16.embedding_table_workers, Some(16));
+        assert_eq!(run_w16.embedding_table_cache_size, Some(256 << 20));
+        let cli_w64 = Cli::try_parse_from([
+            "superalloy",
+            "run",
+            "/tmp/core.safetensors",
+            "--embedding-table-workers",
+            "64",
+        ])
+        .expect("parse 64 embedding table workers");
+        let Command::Run(run_w64) = cli_w64.command else {
+            panic!("expected Run");
+        };
+        assert_eq!(run_w64.embedding_table_workers, Some(64));
+        assert!(Cli::try_parse_from([
+            "superalloy",
+            "run",
+            "/tmp/core.safetensors",
+            "--embedding-table-workers",
+            "128",
+        ])
+        .is_err());
         assert_eq!(run.hosts, vec!["mac1", "mac2"]);
         assert!(run.stage_only);
         assert_eq!(

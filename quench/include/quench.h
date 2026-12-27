@@ -198,6 +198,9 @@ QuenchStatus quench_shared_event_create(
     uint64_t initial_value,
     QuenchSharedEvent** out);
 uint64_t     quench_shared_event_signaled_value(const QuenchSharedEvent* ev);
+QuenchStatus quench_shared_event_signal(
+    QuenchSharedEvent* ev,
+    uint64_t value);
 QuenchStatus quench_shared_event_wait(
     const QuenchSharedEvent* ev,
     uint64_t value,
@@ -328,6 +331,28 @@ QuenchStatus quench_submit_program(
     QuenchCounterHeap* timestamps,
     uint32_t ts_start_idx,
     uint64_t resolve_buf_gpu_addr,
+    QuenchSharedEvent* fence_event,
+    uint64_t signal_value,
+    QuenchCommitCallback on_error_cb,
+    void* cb_ctx);
+
+QuenchStatus quench_submit_program_segment(
+    QuenchQueue* q,
+    QuenchAllocator* frame_alloc,
+    QuenchCmdBuf* const* cbs,
+    size_t n_cbs,
+    uint32_t ops_per_cb_split,
+    QuenchPipeline* const* pipelines,
+    size_t n_pipelines,
+    const QuenchOpDesc* ops,
+    size_t n_ops,
+    const QuenchArgBinding* bindings,
+    size_t n_bindings,
+    QuenchCounterHeap* timestamps,
+    uint32_t ts_start_idx,
+    uint64_t resolve_buf_gpu_addr,
+    uint32_t ts_flags,
+    bool force_leading_device_barrier,
     QuenchSharedEvent* fence_event,
     uint64_t signal_value,
     QuenchCommitCallback on_error_cb,

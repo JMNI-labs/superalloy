@@ -92,6 +92,7 @@ pub struct PendingUmaSnapshot {
 pub struct ActiveRequestStageRef<'a> {
     pub prompt_tokens: &'a [u32],
     pub consumed_tokens: usize,
+    pub generated_tokens: &'a [u32],
     pub generated_len: usize,
     pub last_token: Option<u32>,
     /// Total decode token width currently in-flight on GPU for this request generation.
@@ -105,6 +106,93 @@ pub struct ActiveRequestStageRef<'a> {
     pub seed: u64,
     /// Pre-resolved per-request core parameter values indexed by `CoreParameterSpec.parameter_index`.
     pub core_parameters: &'a [f32],
+    /// Maximum n-gram order declared by the core (`max_ngram_order - 1` trailing tokens needed).
+    pub max_ngram_order: usize,
+}
+
+impl<'a> ActiveRequestStageRef<'a> {
+    /// Populate `out` with up to `max_ngram_order - 1` tokens strictly preceding the current
+    /// step's input token(s) for host-side multi-head n-gram embedding indexing.
+    #[inline]
+    pub fn fill_trailing_tokens(&self, out: &mut Vec<u32>) {
+        collect_trailing_tokens(
+            self.prompt_tokens,
+            self.consumed_tokens,
+            self.generated_tokens,
+            self.max_ngram_order,
+            out,
+        );
+    }
+
+    /// Populate `out` with up to `min(max_ngram_order - 1, out.len())` tokens strictly preceding
+    /// the current step's input token(s) without heap allocation, returning the count written.
+    #[inline]
+    pub fn fill_trailing_tokens_slice(&self, out: &mut [u32]) -> usize {
+        let need = self.max_ngram_order.saturating_sub(1).min(out.len());
+        if need == 0 {
+            return 0;
+        }
+        if !self.generated_tokens.is_empty() {
+            let prev_gen_len = self.generated_tokens.len().saturating_sub(1);
+            let take_gen = prev_gen_len.min(need);
+            let take_prompt = (need - take_gen).min(self.prompt_tokens.len());
+            let mut written = 0usize;
+            if take_prompt > 0 {
+                let src = &self.prompt_tokens[self.prompt_tokens.len() - take_prompt..];
+                out[..take_prompt].copy_from_slice(src);
+                written = take_prompt;
+            }
+            if take_gen > 0 {
+                let src = &self.generated_tokens[prev_gen_len - take_gen..prev_gen_len];
+                out[written..written + take_gen].copy_from_slice(src);
+                written += take_gen;
+            }
+            written
+        } else {
+            let start = self.consumed_tokens.saturating_sub(need);
+            let end = self.consumed_tokens.min(self.prompt_tokens.len());
+            let written = end.saturating_sub(start).min(out.len());
+            if written > 0 {
+                out[..written].copy_from_slice(&self.prompt_tokens[start..start + written]);
+            }
+            written
+        }
+    }
+}
+
+fn collect_trailing_tokens(
+    prompt_tokens: &[u32],
+    consumed_tokens: usize,
+    generated_tokens: &[u32],
+    max_ngram_order: usize,
+    out: &mut Vec<u32>,
+) {
+    out.clear();
+    let need = max_ngram_order.saturating_sub(1);
+    if need == 0 {
+        return;
+    }
+    if !generated_tokens.is_empty() {
+        // Decode / speculative step: current pending token is `generated_tokens.last()`.
+        // Collect up to `need` tokens strictly preceding it without cloning all prompt_tokens.
+        let prev_gen_len = generated_tokens.len().saturating_sub(1);
+        let take_gen = prev_gen_len.min(need);
+        let take_prompt = (need - take_gen).min(prompt_tokens.len());
+        out.reserve(take_prompt + take_gen);
+        if take_prompt > 0 {
+            out.extend_from_slice(&prompt_tokens[prompt_tokens.len() - take_prompt..]);
+        }
+        if take_gen > 0 {
+            out.extend_from_slice(&generated_tokens[prev_gen_len - take_gen..prev_gen_len]);
+        }
+    } else {
+        // Prefill step starting at `consumed_tokens`.
+        let start = consumed_tokens.saturating_sub(need);
+        let end = consumed_tokens.min(prompt_tokens.len());
+        if start < end {
+            out.extend_from_slice(&prompt_tokens[start..end]);
+        }
+    }
 }
 
 /// Read-only owned snapshot of an active resident request used by host-to-GPU input staging & tests.
@@ -125,6 +213,9 @@ pub struct ActiveRequestStageView {
     pub seed: u64,
     /// Resolved per-request core parameter values indexed by `CoreParameterSpec.parameter_index`.
     pub core_parameters: Vec<f32>,
+    /// Up to `max_ngram_order - 1` tokens immediately preceding the current step's input token(s)
+    /// for host-side multi-head n-gram embedding indexing (empty when `max_ngram_order <= 1`).
+    pub trailing_tokens: Vec<u32>,
 }
 
 /// Per-request completed token burst emitted by [`UsefulWorkScheduler::complete`].
@@ -236,6 +327,7 @@ pub struct UsefulWorkScheduler {
     offload_identity: OffloadIdentity,
     core_parameter_specs: Vec<CoreParameterSpec>,
     eos_token_ids: Vec<u32>,
+    max_ngram_order: usize,
     catalog: Vec<CatalogProgram>,
     max_active: usize,
     max_sequence_tokens: usize,
@@ -349,6 +441,7 @@ impl UsefulWorkScheduler {
             offload_identity,
             core_parameter_specs: Vec::new(),
             eos_token_ids: Vec::new(),
+            max_ngram_order: 1,
             catalog,
             max_active,
             max_sequence_tokens,
@@ -448,6 +541,13 @@ impl UsefulWorkScheduler {
     /// bursts trim any tokens at/after the first EOS cleanly.
     pub fn with_eos_token_ids(mut self, eos_token_ids: Vec<u32>) -> Self {
         self.eos_token_ids = eos_token_ids;
+        self
+    }
+
+    /// Configure the maximum n-gram order (`max_ngram_order - 1` trailing tokens carried on
+    /// [`ActiveRequestStageView::trailing_tokens`] and checkpoint nodes).
+    pub fn with_max_ngram_order(mut self, max_ngram_order: usize) -> Self {
+        self.max_ngram_order = max_ngram_order.max(1);
         self
     }
 
@@ -1976,6 +2076,7 @@ impl UsefulWorkScheduler {
         Some(ActiveRequestStageRef {
             prompt_tokens: &r.prompt_tokens,
             consumed_tokens: staged_consumed,
+            generated_tokens: &r.generated_tokens,
             generated_len: r.generated_tokens.len(),
             last_token,
             inflight_decode_tokens,
@@ -1987,6 +2088,7 @@ impl UsefulWorkScheduler {
             top_k,
             seed: r.seed,
             core_parameters: &r.core_parameters_staged,
+            max_ngram_order: self.max_ngram_order,
         })
     }
 
@@ -2027,6 +2129,14 @@ impl UsefulWorkScheduler {
             .sampling
             .map(|s| (s.temperature, s.top_p, s.top_k.max(0) as u32))
             .unwrap_or((1.0, 1.0, 0));
+        let mut trailing_tokens = Vec::new();
+        collect_trailing_tokens(
+            &r.prompt_tokens,
+            staged_consumed,
+            &r.generated_tokens,
+            self.max_ngram_order,
+            &mut trailing_tokens,
+        );
         Some(ActiveRequestStageView {
             prompt_tokens: r.prompt_tokens.clone(),
             consumed_tokens: staged_consumed,
@@ -2039,6 +2149,7 @@ impl UsefulWorkScheduler {
             top_k,
             seed: r.seed,
             core_parameters: r.core_parameters_staged.clone(),
+            trailing_tokens,
         })
     }
 
@@ -2286,6 +2397,13 @@ impl UsefulWorkScheduler {
             Fence(fence),
         ) {
             Ok(new_cid) => {
+                if self.max_ngram_order > 1 {
+                    let keep = self.max_ngram_order - 1;
+                    let start = tokens_prefix.len().saturating_sub(keep);
+                    let _ = self
+                        .prefix_tree
+                        .set_trailing_tokens(new_cid, tokens_prefix[start..].to_vec());
+                }
                 self.prefix_tree.pin(new_cid)?;
                 if let Some(old_cid) = old_pinned {
                     let _ = self.prefix_tree.unpin(old_cid);

@@ -229,6 +229,80 @@ fn pycompat_unknown_method(
                 }
                 Ok(Value::from(parts.join(s)))
             }
+            "format" => {
+                let (pos_args, kwargs): (&[Value], Kwargs) = from_args(args)?;
+                let mut out = String::with_capacity(s.len());
+                let mut chars = s.chars().peekable();
+                let mut auto_idx = 0usize;
+                while let Some(ch) = chars.next() {
+                    if ch == '{' {
+                        if chars.peek() == Some(&'{') {
+                            chars.next();
+                            out.push('{');
+                            continue;
+                        }
+                        let mut key = String::new();
+                        let mut closed = false;
+                        for next in chars.by_ref() {
+                            if next == '}' {
+                                closed = true;
+                                break;
+                            }
+                            key.push(next);
+                        }
+                        if !closed {
+                            return Err(Error::new(
+                                ErrorKind::InvalidOperation,
+                                "unmatched '{' in str.format()",
+                            ));
+                        }
+                        let (field, spec) = match key.split_once(':') {
+                            Some((f, s)) => (f, s),
+                            None => (key.as_str(), ""),
+                        };
+                        if !spec.is_empty() {
+                            return Err(Error::new(
+                                ErrorKind::InvalidOperation,
+                                format!("unsupported format specification ':{spec}' in str.format()"),
+                            ));
+                        }
+                        if field.is_empty() {
+                            let val = pos_args.get(auto_idx).ok_or_else(|| {
+                                Error::new(
+                                    ErrorKind::InvalidOperation,
+                                    "replacement index out of range in str.format()",
+                                )
+                            })?;
+                            auto_idx += 1;
+                            out.push_str(&val.to_string());
+                        } else if let Ok(idx) = field.parse::<usize>() {
+                            let val = pos_args.get(idx).ok_or_else(|| {
+                                Error::new(
+                                    ErrorKind::InvalidOperation,
+                                    "replacement index out of range in str.format()",
+                                )
+                            })?;
+                            out.push_str(&val.to_string());
+                        } else {
+                            let val: Value = kwargs.get(field)?;
+                            out.push_str(&val.to_string());
+                        }
+                    } else if ch == '}' {
+                        if chars.peek() == Some(&'}') {
+                            chars.next();
+                            out.push('}');
+                        } else {
+                            return Err(Error::new(
+                                ErrorKind::InvalidOperation,
+                                "single '}' encountered in str.format()",
+                            ));
+                        }
+                    } else {
+                        out.push(ch);
+                    }
+                }
+                Ok(Value::from(out))
+            }
             _ => Err(Error::from(ErrorKind::UnknownMethod)),
         };
     }
@@ -2493,5 +2567,41 @@ TOOLS={{ tools | tojson(sort_keys=true, separators=(",", ":")) }}
             r_turn2_cached.text
         );
         assert_eq!(r_turn2_cached.text.matches("[MODEL_SETTINGS]").count(), 1);
+    }
+
+    #[test]
+    fn str_format_rejects_non_empty_format_spec_and_allows_empty_spec() {
+        let msgs = vec![ChatMessage {
+            role: "user".into(),
+            content: "ok".into(),
+            content_parts: None,
+            reasoning_content: None,
+            name: None,
+            tool_call_id: None,
+            tool_calls: None,
+        }];
+
+        // Empty format specs (`{}`, `{0}`, `{name}`, `{:}`, `{0:}`, `{name:}`) succeed.
+        let ok_tmpl = ChatTemplate::new(
+            "{{ '{} {} {:} {0:} {k:}'.format('a', 'b', 'c', k='d') }}".to_string(),
+        )
+        .unwrap();
+        assert_eq!(ok_tmpl.render(&msgs, None, false).unwrap(), "a b c a d");
+
+        // Non-empty format specifications must fail closed with InvalidOperation rather than silently ignoring them.
+        for bad_src in [
+            "{{ '{:.2f}'.format(3.14159) }}",
+            "{{ '{0:>5}'.format('hi') }}",
+            "{{ '{n:04d}'.format(n=7) }}",
+        ] {
+            let bad_tmpl = ChatTemplate::new(bad_src.to_string()).unwrap();
+            let err = bad_tmpl
+                .render(&msgs, None, false)
+                .expect_err("non-empty format spec must fail");
+            assert!(
+                err.to_string().contains("unsupported format specification"),
+                "unexpected error for {bad_src}: {err}"
+            );
+        }
     }
 }

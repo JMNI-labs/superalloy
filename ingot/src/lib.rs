@@ -8,6 +8,7 @@ pub mod contract;
 pub mod error;
 pub mod executable;
 pub mod inspect;
+pub mod ple;
 pub mod proto;
 pub mod safetensors;
 pub mod signing;
@@ -15,11 +16,12 @@ pub mod signing;
 pub use cache::{CachedIngotEntry, VerifiedBlobCache, VERIFIED_MARKER_FILENAME};
 pub use contract::{
     cache_geometry_fingerprint, cache_geometry_fingerprint_for_ranks,
-    resolve_completion_token_capacity, validate_core_parameters, validate_frontend_contract,
-    validate_sampling_defaults, validate_speculative_contract, validate_vision_capacity,
-    PreparedContract, ResolvedSamplingRequest, DEFAULT_COMPLETION_TOKEN_CAPACITY,
-    MAX_MODEL_CONTRACT_VERSION, METAL_ARG_TABLE_MAX_SLOT, MIN_MODEL_CONTRACT_VERSION,
-    STATE_ALIGNMENT_BYTES, SUPPORTED_PAYLOAD_FORMAT_VERSION, TENSOR_STRIDE_ALIGN_BYTES,
+    resolve_completion_token_capacity, validate_core_parameters, validate_embedding_tables,
+    validate_frontend_contract, validate_sampling_defaults, validate_speculative_contract,
+    validate_vision_capacity, PreparedContract, ResolvedSamplingRequest,
+    DEFAULT_COMPLETION_TOKEN_CAPACITY, MAX_MODEL_CONTRACT_VERSION, METAL_ARG_TABLE_MAX_SLOT,
+    MIN_MODEL_CONTRACT_VERSION, STATE_ALIGNMENT_BYTES, SUPPORTED_PAYLOAD_FORMAT_VERSION,
+    TENSOR_STRIDE_ALIGN_BYTES,
 };
 pub use error::IngotError;
 pub use executable::{
@@ -30,6 +32,9 @@ pub use inspect::{
     build_inspect_report, build_inspect_report_with_options, inspect_json,
     inspect_json_with_options, AllocationInspect, DeploymentInspect, FrontendInspect,
     GraphInspect, InspectOptions, InspectReport, RankInspect, SpeculativeInspect, TensorInspect,
+};
+pub use ple::{
+    write_ple_shard, PleHeader, PleShardWriter, PLE_ALIGNMENT_BYTES, PLE_FORMAT_VERSION, PLE_MAGIC,
 };
 pub use safetensors::{
     materialize_allocation, materialize_allocation_into, write_aligned_safetensors,
@@ -127,6 +132,7 @@ mod tests {
                     kind: ToolParserKind::XmlFunctionCall as i32,
                     wrapping_newlines: 1,
                     tag_separator: "\n".to_string(),
+                    ..ToolParser::default()
                 }),
                 reasoning: Some(ReasoningParser {
                     kind: ReasoningParserKind::ThinkTags as i32,
@@ -198,6 +204,7 @@ mod tests {
                         value_offset: 0,
                         padding: 0,
                         core_parameter_index: 0,
+                        embedding_table_id: 0,
                     }],
                     state: vec![StateAccess {
                         allocation_id: 4,
@@ -511,6 +518,9 @@ mod tests {
             max_images: 0,
             patches_per_feature: 0,
             patch_capacities: vec![],
+            patch_size: 0,
+            image_token_id: 0,
+            image_newline_token_id: 0,
         });
         assert!(PreparedContract::new(s, base_allocs.clone(), vec![]).validate().is_err());
 
@@ -913,6 +923,9 @@ mod tests {
             max_images: 2,
             patches_per_feature: 4,
             patch_capacities: vec![64, 128, 256],
+            patch_size: 0,
+            image_token_id: 0,
+            image_newline_token_id: 0,
         });
         // Missing image_preprocessor/image_layout fails.
         assert!(PreparedContract::new(s.clone(), sample_allocations(), vec![])
@@ -1011,6 +1024,7 @@ mod tests {
                 value_offset: 0,
                 padding: 0,
                 core_parameter_index: 0,
+                embedding_table_id: 0,
             });
             graph.inputs.push(ValueBinding {
                 allocation_id: 2,
@@ -1020,6 +1034,7 @@ mod tests {
                 value_offset: 0,
                 padding: 0,
                 core_parameter_index: 1,
+                embedding_table_id: 0,
             });
         }
 
@@ -1136,6 +1151,7 @@ mod tests {
             value_offset: 0,
             padding: 0,
             core_parameter_index: 0,
+            embedding_table_id: 0,
         };
         for graph in &mut s.graphs {
             graph.inputs.push(cp_binding.clone());
@@ -1744,5 +1760,145 @@ mod tests {
         let verified = VerifiedCore::open(&packed, &loaded_trust)
             .expect("array publisher.json must verify signed ingot");
         assert!(verified.authorize("superalloy-official", true).is_ok());
+    }
+
+    #[test]
+    fn embedding_table_extended_contract_and_tool_parser_tags_roundtrip_and_validation() {
+        use prost::Message;
+
+        let mut s = sample_serving_contract();
+        s.speculative = None; // EmbeddingRows must validate WITHOUT SpeculativeContract enabled!
+        s.embedding_tables = vec![
+            EmbeddingTableDesc {
+                id: 0,
+                name: "ngram.layer1".to_string(),
+                rows: 4096,
+                embedding_width: 96,
+                scale_block: 0,
+                row_bytes: 192,
+                scale_row_bytes: 0,
+                ngram_max_order: 3,
+                hash_multipliers: vec![101, 211, 307],
+                head_vocab_sizes: vec![1000, 1000, 1000, 1000],
+                head_offsets: vec![0, 1000, 2000, 3000],
+                canonical_map_asset: "canonical_tokens.i32".to_string(),
+                shard_filename: "embeddings/ngram.layer1.ple".to_string(),
+                shard_sha256: vec![0xAB; 32],
+            },
+            EmbeddingTableDesc {
+                id: 1,
+                name: "ple.layer2".to_string(),
+                rows: 2048,
+                embedding_width: 256,
+                scale_block: 32,
+                row_bytes: 160,
+                scale_row_bytes: 32,
+                ngram_max_order: 1,
+                hash_multipliers: vec![],
+                head_vocab_sizes: vec![],
+                head_offsets: vec![],
+                canonical_map_asset: String::new(),
+                shard_filename: "embeddings/ple.layer2.ple".to_string(),
+                shard_sha256: vec![],
+            },
+        ];
+        s.graphs[0].embedding_tables = vec![0, 1];
+        s.graphs[0].inputs.push(ValueBinding {
+            allocation_id: 2,
+            byte_offset: 64,
+            source: ValueSource::EmbeddingRows as i32,
+            indexing: InputIndexing::PackedToken as i32,
+            value_offset: 0,
+            padding: 0,
+            core_parameter_index: 0,
+            embedding_table_id: 0,
+        });
+        s.graphs[0].inputs.push(ValueBinding {
+            allocation_id: 2,
+            byte_offset: 256,
+            source: ValueSource::EmbeddingScales as i32,
+            indexing: InputIndexing::PackedToken as i32,
+            value_offset: 0,
+            padding: 0,
+            core_parameter_index: 0,
+            embedding_table_id: 1,
+        });
+        s.frontend.as_mut().unwrap().tools = Some(ToolParser {
+            kind: ToolParserKind::ArgumentTags as i32,
+            wrapping_newlines: 0,
+            tag_separator: String::new(),
+            call_open: "<tool_call:custom>".to_string(),
+            call_close: "</tool_call:custom>".to_string(),
+            block_open: "<tool_calls:custom>".to_string(),
+            block_close: "</tool_calls:custom>".to_string(),
+            key_open: "<arg_key:custom>".to_string(),
+            key_close: "</arg_key:custom>".to_string(),
+            value_open: "<arg_value:custom>".to_string(),
+            value_close: "</arg_value:custom>".to_string(),
+        });
+
+        let prepared =
+            PreparedContract::from_serving_contract(s.clone(), sample_allocations(), vec![])
+                .expect("valid extended embedding & tool-tag contract must pass");
+        let bytes = prepared.serving.encode_to_vec();
+        let decoded = ServingContract::decode(bytes.as_slice()).expect("decode proto3");
+        assert_eq!(decoded.embedding_tables, s.embedding_tables);
+        assert_eq!(decoded.frontend, s.frontend);
+        assert_eq!(decoded.graphs[0].inputs[1].source, 44);
+        assert_eq!(decoded.graphs[0].inputs[1].embedding_table_id, 0);
+        assert_eq!(decoded.graphs[0].inputs[2].source, 45);
+        assert_eq!(decoded.graphs[0].inputs[2].embedding_table_id, 1);
+
+        // Positional id != index rejected.
+        let mut bad_id = s.clone();
+        bad_id.embedding_tables[1].id = 2;
+        assert!(
+            PreparedContract::from_serving_contract(bad_id, sample_allocations(), vec![]).is_err()
+        );
+
+        // Head span exceeding rows rejected.
+        let mut bad_head = s.clone();
+        bad_head.embedding_tables[0].head_offsets[3] = 3500;
+        assert!(
+            PreparedContract::from_serving_contract(bad_head, sample_allocations(), vec![]).is_err()
+        );
+
+        // Bad shard_sha256 length rejected.
+        let mut bad_sha = s.clone();
+        bad_sha.embedding_tables[0].shard_sha256 = vec![0xAA; 16];
+        assert!(
+            PreparedContract::from_serving_contract(bad_sha, sample_allocations(), vec![]).is_err()
+        );
+
+        // Traversal shard_filename rejected.
+        let mut bad_file = s.clone();
+        bad_file.embedding_tables[0].shard_filename = "../escape.ple".to_string();
+        assert!(
+            PreparedContract::from_serving_contract(bad_file, sample_allocations(), vec![]).is_err()
+        );
+
+        // EmbeddingScales against table with scale_row_bytes == 0 rejected.
+        let mut bad_scale_bind = s.clone();
+        bad_scale_bind.graphs[0].inputs[2].embedding_table_id = 0;
+        assert!(
+            PreparedContract::from_serving_contract(bad_scale_bind, sample_allocations(), vec![])
+                .is_err()
+        );
+
+        // Unpaired ToolParser tag override rejected.
+        let mut bad_tool_tag = s.clone();
+        bad_tool_tag
+            .frontend
+            .as_mut()
+            .unwrap()
+            .tools
+            .as_mut()
+            .unwrap()
+            .block_close
+            .clear();
+        assert!(
+            PreparedContract::from_serving_contract(bad_tool_tag, sample_allocations(), vec![])
+                .is_err()
+        );
     }
 }

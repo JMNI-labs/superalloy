@@ -5,22 +5,25 @@ use superalloy_ingot::proto::{GraphContract, ProgramKind, ValueSource};
 /// Returns `true` when a `Decode` or `Speculative` program requires host-staged per-step inputs
 /// whose values depend on the previous GPU frame's unknown output and therefore cannot safely
 /// overlap two frames (`inflight == 2`):
-/// - For `Decode` (`width == 1`): binding `PromptToken` or `PendingToken` requires reading the
-///   in-flight frame's sampled token on CPU before staging the next step. (`PromptPosition` and
-///   `ConsumedTokens` advance deterministically by `+1` per `Decode` frame and are projected in
-///   `ActiveRequestStageView`.)
+/// - For `Decode` (`width == 1`): binding `PromptToken`, `PendingToken`, `EmbeddingRows`, or
+///   `EmbeddingScales` requires reading the in-flight frame's sampled token on CPU before staging
+///   the next step. (`PromptPosition` and `ConsumedTokens` advance deterministically by `+1` per
+///   `Decode` frame and are projected in `ActiveRequestStageView`.)
 /// - For `Speculative` (`width >= 1`, variable `emit_n in 1..=K+1`): binding `PromptToken`,
-///   `PendingToken`, `PromptPosition`, or `ConsumedTokens` depends on the in-flight frame's
-///   stochastic accepted count and sampled anchor token. (`SpeculativePrefixLimit` is a
-///   deterministic host budget upper bound capped to projected `remaining_output_budget` and
-///   does NOT require host sync.)
+///   `PendingToken`, `PromptPosition`, `ConsumedTokens`, `EmbeddingRows`, or `EmbeddingScales`
+///   depends on the in-flight frame's stochastic accepted count and sampled anchor token.
+///   (`SpeculativePrefixLimit` is a deterministic host budget upper bound capped to projected
+///   `remaining_output_budget` and does NOT require host sync.)
 pub fn program_binds_host_decode_sync(contract: &GraphContract) -> bool {
     let kind = ProgramKind::try_from(contract.kind).unwrap_or(ProgramKind::Unspecified);
     match kind {
         ProgramKind::Decode => contract.inputs.iter().any(|b| {
             matches!(
                 ValueSource::try_from(b.source).unwrap_or(ValueSource::Unspecified),
-                ValueSource::PromptToken | ValueSource::PendingToken
+                ValueSource::PromptToken
+                    | ValueSource::PendingToken
+                    | ValueSource::EmbeddingRows
+                    | ValueSource::EmbeddingScales
             )
         }),
         ProgramKind::Speculative => contract.inputs.iter().any(|b| {
@@ -30,6 +33,8 @@ pub fn program_binds_host_decode_sync(contract: &GraphContract) -> bool {
                     | ValueSource::PendingToken
                     | ValueSource::PromptPosition
                     | ValueSource::ConsumedTokens
+                    | ValueSource::EmbeddingRows
+                    | ValueSource::EmbeddingScales
             )
         }),
         _ => false,
@@ -1236,7 +1241,10 @@ pub fn select_plan(
                     padding,
                 ));
             }
-            ProgramKind::Vision | ProgramKind::StartupTuning | ProgramKind::Unspecified => {}
+            ProgramKind::Vision
+            | ProgramKind::StartupTuning
+            | ProgramKind::SpeculativeDraft
+            | ProgramKind::Unspecified => {}
         }
     }
 
@@ -2261,6 +2269,7 @@ mod tests {
             value_offset: 0,
             padding: 0,
             core_parameter_index: 0,
+            embedding_table_id: 0,
         };
 
         // 1. Decode with PromptPosition + ConsumedTokens (GPU-propagated next token): pipelineable!
@@ -2272,14 +2281,26 @@ mod tests {
         ];
         assert!(!program_binds_host_decode_sync(&dec_gpu_tok.contract));
 
-        // 2. Decode with PendingToken or PromptToken: requires host sync (inflight == 1)!
+        // 2. Decode with PendingToken, PromptToken, EmbeddingRows, or EmbeddingScales: requires host sync!
         let mut dec_host_pending = dec_gpu_tok.clone();
-        dec_host_pending.contract.inputs.push(binding(ValueSource::PendingToken));
+        dec_host_pending
+            .contract
+            .inputs
+            .push(binding(ValueSource::PendingToken));
         assert!(program_binds_host_decode_sync(&dec_host_pending.contract));
 
-        let mut dec_host_prompt = dec_gpu_tok.clone();
-        dec_host_prompt.contract.inputs.push(binding(ValueSource::PromptToken));
-        assert!(program_binds_host_decode_sync(&dec_host_prompt.contract));
+        for src in [
+            ValueSource::PromptToken,
+            ValueSource::EmbeddingRows,
+            ValueSource::EmbeddingScales,
+        ] {
+            let mut dec_host = dec_gpu_tok.clone();
+            dec_host.contract.inputs.push(binding(src));
+            assert!(
+                program_binds_host_decode_sync(&dec_host.contract),
+                "Decode binding {src:?} must force inflight == 1"
+            );
+        }
 
         // 3. Speculative with SpeculativePrefixLimit only (GPU-propagated token+pos): pipelineable!
         let mut spec_gpu = make_prog(1, "spec_d3", ProgramKind::Speculative, Some(3), Some(4));
@@ -2289,12 +2310,14 @@ mod tests {
         ];
         assert!(!program_binds_host_decode_sync(&spec_gpu.contract));
 
-        // 4. Speculative with PendingToken, PromptPosition, or ConsumedTokens: requires host sync!
+        // 4. Speculative with PendingToken, PromptPosition, ConsumedTokens, or Embedding*: requires host sync!
         for src in [
             ValueSource::PendingToken,
             ValueSource::PromptToken,
             ValueSource::PromptPosition,
             ValueSource::ConsumedTokens,
+            ValueSource::EmbeddingRows,
+            ValueSource::EmbeddingScales,
         ] {
             let mut spec_host = spec_gpu.clone();
             spec_host.contract.inputs.push(binding(src));

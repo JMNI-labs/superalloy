@@ -6,7 +6,6 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::ptr;
 
 use superalloy_flux::{align_up, PAGE_SIZE_BYTES};
 use superalloy_ingot::proto::{
@@ -23,7 +22,9 @@ use superalloy_quench::{
 };
 
 use crate::error::ForgeError;
+use crate::frontend::tokenizer::read_verified_asset;
 use crate::limits::{KvCacheLimit, MemoryLimit};
+use crate::ple_store::{EmbeddingTableRuntimeConfig, EmbeddingTableStore, MAX_PLE_STAGING_BYTES};
 use crate::program_format::{SerializedProgram, SerializedProgramBundle, SymbolicArg, SymbolicOp};
 
 /// Metal driver safety margin preserved when sizing dynamic `STATE_ROWS` and `KV_PAGES` (64 MiB).
@@ -69,6 +70,12 @@ pub struct ModelLoadConfig {
     pub ops_per_cb_split: u32,
     /// When true, `ProgramExecutor` fills all `ScratchArena` buffers with `0x7FC0_DEAD` before every step.
     pub poison_scratch: bool,
+    /// Tier 2 runtime configuration for auxiliary embedding tables (storage mode, row cache,
+    /// resident scales, worker threads).
+    pub embedding_table_config: EmbeddingTableRuntimeConfig,
+    /// Optional directory containing `.ple` / `.safetensors` embedding table sidecar shards
+    /// (defaults to the ingot container's root directory when omitted).
+    pub embedding_shard_dir: Option<PathBuf>,
 }
 
 impl Default for ModelLoadConfig {
@@ -89,6 +96,8 @@ impl Default for ModelLoadConfig {
             state_rows_override: None,
             ops_per_cb_split: DEFAULT_OPS_PER_CB_SPLIT,
             poison_scratch: false,
+            embedding_table_config: EmbeddingTableRuntimeConfig::default(),
+            embedding_shard_dir: None,
         }
     }
 }
@@ -105,11 +114,24 @@ pub struct LiveAllocation {
     pub buffer: Buffer,
 }
 
+/// One recipe-free layer-pipelined embedding table stage discovered by inspecting a prepared
+/// program's op list (`first_use_op` = earliest op index referencing any `EmbeddingRows` or
+/// companion `EmbeddingScales` allocation for `table_id`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EmbeddingTableStage {
+    pub table_id: u32,
+    pub first_use_op: usize,
+}
+
 /// Rebased, zero-allocation prepared serving program ready for direct replay on `MTL4CommandQueue`.
 pub struct PreparedProgram {
     pub contract: GraphContract,
     pub kind: ProgramKind,
     pub quench_program: Program,
+    /// Strictly ascending `(table_id, first_use_op)` stages for recipe-free layer-pipelined
+    /// `MTLSharedEvent` multi-table SSD gather (empty unless `>= 2` distinct embedding tables
+    /// have strictly increasing `first_use_op`s).
+    pub embedding_pipeline_stages: Vec<EmbeddingTableStage>,
 }
 
 /// Resolved dynamic cache capacities sized once at `NativeModel::load`.
@@ -176,8 +198,14 @@ pub struct NativeModel {
     /// Rebased serving programs indexed by `GraphContract.name`.
     programs: Vec<PreparedProgram>,
     program_index_by_name: HashMap<String, usize>,
+    /// Precomputed `Speculative` -> paired `SpeculativeDraft` (`<name>__draft`) program index map.
+    speculative_draft_pair: Vec<Option<usize>>,
+    /// Precomputed index of the first `ProgramKind::Vision` auxiliary program, if declared.
+    vision_program_index: Option<usize>,
     /// Fallback executor-owned completion buffer if the core did not declare one in allocations.
     fallback_completion_buf: Option<Buffer>,
+    /// Optional `F_NOCACHE` / RAM auxiliary embedding table store (PLE / n-gram lookup tables).
+    embedding_store: Option<EmbeddingTableStore>,
     /// Snapshot of `device.info().current_allocated_bytes` & `residency_set.allocated_bytes()`
     /// captured immediately after load completes (proves 0 B steady-state drift).
     pub post_load_residency_bytes: u64,
@@ -333,13 +361,28 @@ impl NativeModel {
             allocations.insert(alloc.id, live);
         }
 
+        // 4b. Open auxiliary EmbeddingTableStore (PLE / n-gram tables) BEFORE dynamic KV sizing so
+        //     its exact committed host RAM (row_cache + resident_scales + staging + Ram tables) is
+        //     subtracted inside `plan_dynamic_sizing()` and KV cache never over-commits UMA!
+        let embedding_store = open_embedding_store_if_configured(
+            &serving,
+            &allocations,
+            authorized,
+            &config,
+        )?;
+        let embedding_host_ram_bytes = embedding_store
+            .as_ref()
+            .map(EmbeddingTableStore::host_ram_bytes)
+            .unwrap_or(0);
+
         // 5. Compute dynamic STATE_ROWS & KV_PAGES sizing respecting `--memory-limit`,
-        //    `--kv-cache-limit`, `--max-concurrency`, and Apple Silicon UMA headroom.
+        //    `--kv-cache-limit`, `--max-concurrency`, auxiliary embedding host RAM, and Apple Silicon UMA headroom.
         let mut sizing = plan_dynamic_sizing(
             &serving,
             &dynamic_specs,
             &device_info,
             fixed_bytes,
+            embedding_host_ram_bytes,
             &config,
         )?;
 
@@ -502,21 +545,30 @@ impl NativeModel {
                     graph.name, graph.kind
                 ))
             })?;
-            let quench_program = if let Some(sym_prog) = serialized_by_name.get(graph.name.as_str()) {
-                rebase_symbolic_program(sym_prog, &allocations, &tensors, pipelines.len())?
-            } else {
-                // Rebase any graph-level symbolic arg bindings (validated contract metadata).
-                validate_graph_arg_bindings(graph, &allocations, &tensors)?;
-                Program::new()
-            };
+            let (quench_program, embedding_pipeline_stages) =
+                if let Some(sym_prog) = serialized_by_name.get(graph.name.as_str()) {
+                    let qp =
+                        rebase_symbolic_program(sym_prog, &allocations, &tensors, pipelines.len())?;
+                    let stages =
+                        compute_embedding_pipeline_stages(graph, sym_prog, &serving.tensors);
+                    (qp, stages)
+                } else {
+                    // Rebase any graph-level symbolic arg bindings (validated contract metadata).
+                    validate_graph_arg_bindings(graph, &allocations, &tensors)?;
+                    (Program::new(), Vec::new())
+                };
             let idx = programs.len();
             program_index_by_name.insert(graph.name.clone(), idx);
             programs.push(PreparedProgram {
                 contract: graph.clone(),
                 kind,
                 quench_program,
+                embedding_pipeline_stages,
             });
         }
+        let speculative_draft_pair =
+            pair_speculative_draft_programs(&programs, &program_index_by_name)?;
+        let vision_program_index = programs.iter().position(|p| p.kind == ProgramKind::Vision);
 
         let mut draft_kv_ring_state_rows: u32 = sizing.total_state_rows;
         for alloc in &dynamic_specs {
@@ -592,12 +644,45 @@ impl NativeModel {
             residency_set,
             programs,
             program_index_by_name,
+            speculative_draft_pair,
+            vision_program_index,
             fallback_completion_buf,
+            embedding_store,
             post_load_residency_bytes,
             post_load_device_allocated_bytes,
             fallback_cache_warning,
             sleeping: false,
         })
+    }
+
+    pub fn embedding_store(&self) -> Option<&EmbeddingTableStore> {
+        self.embedding_store.as_ref()
+    }
+
+    pub fn embedding_store_mut(&mut self) -> Option<&mut EmbeddingTableStore> {
+        self.embedding_store.as_mut()
+    }
+
+    pub fn embedding_host_ram_bytes(&self) -> u64 {
+        self.embedding_store
+            .as_ref()
+            .map(EmbeddingTableStore::host_ram_bytes)
+            .unwrap_or(0)
+    }
+
+    pub fn max_ngram_order(&self) -> usize {
+        self.embedding_store
+            .as_ref()
+            .map(EmbeddingTableStore::max_ngram_order)
+            .unwrap_or_else(|| {
+                self.contract
+                    .serving
+                    .embedding_tables
+                    .iter()
+                    .map(|t| t.ngram_max_order.max(1) as usize)
+                    .max()
+                    .unwrap_or(1)
+            })
     }
 
     pub fn contract(&self) -> &PreparedContract {
@@ -624,6 +709,187 @@ impl NativeModel {
 
     pub fn program_index(&self, name: &str) -> Option<usize> {
         self.program_index_by_name.get(name).copied()
+    }
+
+    /// Return the paired `ProgramKind::SpeculativeDraft` (`<name>__draft`) program index
+    /// for a `ProgramKind::Speculative` verify program, if one is declared in this core.
+    #[inline]
+    pub fn speculative_draft_program(&self, verify_program_index: usize) -> Option<usize> {
+        self.speculative_draft_pair
+            .get(verify_program_index)
+            .copied()
+            .flatten()
+    }
+
+    /// Return the index of the first declared `ProgramKind::Vision` auxiliary program, if any.
+    #[inline]
+    pub fn vision_program_index(&self) -> Option<usize> {
+        self.vision_program_index
+    }
+
+    /// Borrow `&EmbeddingTableStore` together with pairwise-disjoint writable UMA byte slices
+    /// into live `MTLBuffer` allocations (zero intermediate staging buffer growth or double-copy).
+    ///
+    /// Validates every `(allocation_id, byte_offset, len)` span for existence, bounds, and
+    /// strict pairwise non-overlap before invoking `f`. Caller must guarantee no GPU work is
+    /// concurrently reading or writing the targeted spans.
+    pub fn with_embedding_store_and_disjoint_alloc_slices_mut<F, R>(
+        &mut self,
+        spans: &[(u32, u64, usize)],
+        f: F,
+    ) -> Result<R, ForgeError>
+    where
+        F: FnOnce(&EmbeddingTableStore, &mut [&mut [u8]]) -> Result<R, ForgeError>,
+    {
+        let store = self.embedding_store.as_ref().ok_or_else(|| {
+            ForgeError::Contract("EmbeddingTableStore is not open on NativeModel".to_string())
+        })?;
+
+        // Validate every span and collect resolved `(alloc_id, start, end, raw_ptr)` entries.
+        let mut resolved: Vec<(u32, usize, usize, *mut u8)> = Vec::with_capacity(spans.len());
+        for &(alloc_id, byte_offset, len) in spans {
+            if len == 0 {
+                resolved.push((alloc_id, 0, 0, std::ptr::NonNull::dangling().as_ptr()));
+                continue;
+            }
+            let alloc = self.allocations.get(&alloc_id).ok_or_else(|| {
+                ForgeError::Contract(format!("allocation {alloc_id} not found"))
+            })?;
+            let start = usize::try_from(byte_offset).map_err(|_| {
+                ForgeError::Capacity(format!(
+                    "allocation `{}` (id={alloc_id}) byte_offset {byte_offset} overflow",
+                    alloc.name
+                ))
+            })?;
+            let end = start.checked_add(len).ok_or_else(|| {
+                ForgeError::Capacity(format!(
+                    "allocation `{}` (id={alloc_id}) write range overflow",
+                    alloc.name
+                ))
+            })?;
+            if end > alloc.buffer.len() {
+                return Err(ForgeError::Contract(format!(
+                    "direct UMA span [{start}, {end}) exceeds allocation `{}` length {}",
+                    alloc.name,
+                    alloc.buffer.len()
+                )));
+            }
+            // Verify strict pairwise disjointness against all prior non-empty spans on same alloc.
+            for &(prev_id, prev_start, prev_end, _) in &resolved {
+                if prev_id == alloc_id && prev_start < prev_end && start < prev_end && prev_start < end
+                {
+                    return Err(ForgeError::Contract(format!(
+                        "overlapping direct UMA embedding spans on allocation {alloc_id}: [{prev_start}..{prev_end}) vs [{start}..{end})"
+                    )));
+                }
+            }
+            let base = alloc.buffer.contents_ptr();
+            if base.is_null() {
+                return Err(ForgeError::Contract(format!(
+                    "allocation `{}` (id={alloc_id}) has null UMA contents pointer",
+                    alloc.name
+                )));
+            }
+            // SAFETY: `start < end <= alloc.buffer.len()`, so `base.add(start)` is in-bounds.
+            let ptr = unsafe { base.add(start) };
+            resolved.push((alloc_id, start, end, ptr));
+        }
+
+        // SAFETY: `&mut self` grants exclusive access to `self.allocations` (disjoint from
+        // `&self.embedding_store`), every span is verified in-bounds and pairwise non-overlapping,
+        // and the mutable slices live strictly inside this call.
+        let mut slices: Vec<&mut [u8]> = resolved
+            .iter()
+            .map(|&(_id, start, end, ptr)| {
+                let len = end - start;
+                if len == 0 {
+                    &mut [][..]
+                } else {
+                    unsafe { std::slice::from_raw_parts_mut(ptr, len) }
+                }
+            })
+            .collect();
+        f(store, &mut slices)
+    }
+
+    /// Copy `src` directly into a live shared UMA allocation at `byte_offset` (zero staging copy).
+    pub fn write_allocation_bytes(
+        &mut self,
+        allocation_id: u32,
+        byte_offset: u64,
+        src: &[u8],
+    ) -> Result<(), ForgeError> {
+        let alloc = self.allocations.get_mut(&allocation_id).ok_or_else(|| {
+            ForgeError::Contract(format!("allocation {allocation_id} not found"))
+        })?;
+        let start = usize::try_from(byte_offset).map_err(|_| {
+            ForgeError::Capacity(format!(
+                "allocation `{}` (id={allocation_id}) byte_offset {byte_offset} overflow",
+                alloc.name
+            ))
+        })?;
+        let end = start.checked_add(src.len()).ok_or_else(|| {
+            ForgeError::Capacity(format!(
+                "allocation `{}` (id={allocation_id}) write range overflow",
+                alloc.name
+            ))
+        })?;
+        let dst = alloc.buffer.as_bytes_mut();
+        if end > dst.len() {
+            return Err(ForgeError::Contract(format!(
+                "write [{start}, {end}) exceeds allocation `{}` length {}",
+                alloc.name,
+                dst.len()
+            )));
+        }
+        dst[start..end].copy_from_slice(src);
+        Ok(())
+    }
+
+    /// Copy `dst.len()` bytes from a live UMA allocation at `byte_offset` into `dst` (zero heap alloc).
+    pub fn read_allocation_into(
+        &self,
+        allocation_id: u32,
+        byte_offset: u64,
+        dst: &mut [u8],
+    ) -> Result<(), ForgeError> {
+        let alloc = self.allocations.get(&allocation_id).ok_or_else(|| {
+            ForgeError::Contract(format!("allocation {allocation_id} missing"))
+        })?;
+        let start = usize::try_from(byte_offset).map_err(|_| {
+            ForgeError::Capacity(format!(
+                "allocation `{}` (id={allocation_id}) byte_offset {byte_offset} overflow",
+                alloc.name
+            ))
+        })?;
+        let end = start.checked_add(dst.len()).ok_or_else(|| {
+            ForgeError::Capacity(format!(
+                "allocation `{}` (id={allocation_id}) read range overflow",
+                alloc.name
+            ))
+        })?;
+        let bytes = alloc.buffer.as_bytes();
+        if end > bytes.len() {
+            return Err(ForgeError::Capacity(format!(
+                "allocation `{}` (id={allocation_id}) read [{start}..{end}) exceeds len {}",
+                alloc.name,
+                bytes.len()
+            )));
+        }
+        dst.copy_from_slice(&bytes[start..end]);
+        Ok(())
+    }
+
+    /// Read `len` bytes from a live UMA allocation at `byte_offset`.
+    pub fn read_allocation_bytes(
+        &self,
+        allocation_id: u32,
+        byte_offset: u64,
+        len: usize,
+    ) -> Result<Vec<u8>, ForgeError> {
+        let mut out = vec![0u8; len];
+        self.read_allocation_into(allocation_id, byte_offset, &mut out)?;
+        Ok(out)
     }
 
     pub fn pipeline_ptrs(&self) -> &[*mut superalloy_quench::ffi::QuenchPipeline] {
@@ -1176,13 +1442,17 @@ fn verify_all_payload_hashes(authorized: &AuthorizedCore) -> Result<(), ForgeErr
 }
 
 /// Plan dynamic `STATE_ROWS` and `KV_PAGES` capacities under Apple Silicon UMA working-set
-/// limits, `--memory-limit`, `--kv-cache-limit`, and `--max-concurrency`.
+/// limits, `--memory-limit`, `--kv-cache-limit`, `--max-concurrency`, and auxiliary embedding
+/// table host RAM (`embedding_host_ram_bytes`).
 ///
 /// On Apple Silicon UMA, `total_uma = device_info.recommended_max_working_set_bytes`:
+/// - `embedding_host_ram_bytes` (committed `RowCache` + `resident_scales` + `Ram` tables + staging)
+///   shares unified physical memory with Metal buffers and is subtracted upfront alongside
+///   `fixed_bytes` so KV cache never over-commits UMA.
 /// - `MemoryLimit::Reserve(r)` leaves `r + 1 GiB` runtime headroom below `total_uma`.
-/// - `MemoryLimit::Bytes(b)` and `MemoryLimit::Fraction(f)` cap total occupied Metal memory
-///   (fixed weights + scratch + runtime headroom + state + KV) at `cap`, returning
-///   [`ForgeError::Capacity`] if fixed resources + headroom alone exceed `cap`.
+/// - `MemoryLimit::Bytes(b)` and `MemoryLimit::Fraction(f)` cap total occupied memory
+///   (fixed weights + embedding host RAM + scratch + runtime headroom + state + KV) at `cap`,
+///   returning [`ForgeError::Capacity`] if fixed resources + embedding RAM + headroom alone exceed `cap`.
 /// - `DynamicSizing.maximum == 0` is treated as uncapped (`u64::MAX`), never `0` pages.
 /// - `effective_max_context` shrinks to `min(requested_max_context, total_kv_pages * page_tokens)`
 ///   when KV planes are present so `/v1/models` `max_model_len` and admission reflect live KV capacity.
@@ -1191,11 +1461,20 @@ pub fn plan_dynamic_sizing(
     dynamic_specs: &[&Allocation],
     device_info: &DeviceInfo,
     fixed_bytes: u64,
+    embedding_host_ram_bytes: u64,
     config: &ModelLoadConfig,
 ) -> Result<DynamicCacheSizing, ForgeError> {
     if let Some(limit) = config.memory_limit {
         limit.validate().map_err(ForgeError::Capacity)?;
     }
+
+    let total_fixed_bytes = fixed_bytes
+        .checked_add(embedding_host_ram_bytes)
+        .ok_or_else(|| {
+            ForgeError::Capacity(
+                "fixed model bytes + embedding host RAM overflows u64".to_string(),
+            )
+        })?;
 
     let continuation = serving
         .continuation
@@ -1258,23 +1537,23 @@ pub fn plan_dynamic_sizing(
                 ForgeError::Capacity("memory reserve overflows the device budget".to_string())
             })?;
             total_uma
-                .saturating_sub(fixed_bytes)
+                .saturating_sub(total_fixed_bytes)
                 .saturating_sub(reserve_plus_headroom)
         }
         Some(limit @ (MemoryLimit::Bytes(_) | MemoryLimit::Fraction(_))) => {
             let cap = limit
                 .occupied_bytes(total_uma)
                 .expect("Bytes/Fraction always yields an occupied cap");
-            let required = fixed_bytes.checked_add(headroom).ok_or_else(|| {
+            let required = total_fixed_bytes.checked_add(headroom).ok_or_else(|| {
                 ForgeError::Capacity("loaded memory footprint overflows the device budget".to_string())
             })?;
             let cap_remaining = cap.checked_sub(required).ok_or_else(|| {
                 ForgeError::Capacity(format!(
-                    "memory limit is {cap} bytes, but loaded model resources ({fixed_bytes} B) and UMA runtime headroom ({headroom} B) require {required} bytes"
+                    "memory limit is {cap} bytes, but loaded model resources ({fixed_bytes} B), embedding host RAM ({embedding_host_ram_bytes} B), and UMA runtime headroom ({headroom} B) require {required} bytes"
                 ))
             })?;
             let working_set_remaining = total_uma
-                .saturating_sub(fixed_bytes)
+                .saturating_sub(total_fixed_bytes)
                 .saturating_sub(headroom);
             working_set_remaining.min(cap_remaining)
         }
@@ -1285,7 +1564,7 @@ pub fn plan_dynamic_sizing(
                 .unwrap_or(0);
             let total_reserve = default_reserve.saturating_add(headroom);
             total_uma
-                .saturating_sub(fixed_bytes)
+                .saturating_sub(total_fixed_bytes)
                 .saturating_sub(total_reserve)
         }
     };
@@ -1415,6 +1694,85 @@ pub fn plan_dynamic_sizing(
         effective_max_context,
         kv_cache_limit: config.kv_cache_limit,
     })
+}
+
+fn open_embedding_store_if_configured(
+    serving: &ServingContract,
+    allocations: &HashMap<u32, LiveAllocation>,
+    authorized: &AuthorizedCore,
+    config: &ModelLoadConfig,
+) -> Result<Option<EmbeddingTableStore>, ForgeError> {
+    if serving.embedding_tables.is_empty() {
+        return Ok(None);
+    }
+    let graph_binds_embedding = serving.graphs.iter().any(|g| {
+        g.inputs.iter().any(|b| {
+            matches!(
+                ValueSource::try_from(b.source).unwrap_or(ValueSource::Unspecified),
+                ValueSource::EmbeddingRows | ValueSource::EmbeddingScales
+            )
+        })
+    });
+    let explicit_dir = config.embedding_shard_dir.clone();
+    let shard_dir = explicit_dir
+        .clone()
+        .unwrap_or_else(|| authorized.container().root_dir().to_path_buf());
+
+    // Size per-gather staging upfront to cover the largest declared EmbeddingRows/EmbeddingScales
+    // binding (clamped to [64 KiB, MAX_PLE_STAGING_BYTES]).
+    let mut staging_bytes = 64 * 1024usize;
+    for g in &serving.graphs {
+        for b in &g.inputs {
+            if matches!(
+                ValueSource::try_from(b.source).unwrap_or(ValueSource::Unspecified),
+                ValueSource::EmbeddingRows | ValueSource::EmbeddingScales
+            ) {
+                if let Some(alloc) = allocations.get(&b.allocation_id) {
+                    let avail = alloc.buffer.len().saturating_sub(b.byte_offset as usize);
+                    staging_bytes = staging_bytes.max(avail);
+                }
+            }
+        }
+    }
+    staging_bytes = align_up(staging_bytes, PAGE_SIZE_BYTES).min(MAX_PLE_STAGING_BYTES);
+
+    let store_res = EmbeddingTableStore::open_from_dir(
+        &serving.embedding_tables,
+        &shard_dir,
+        staging_bytes,
+        config.verify_weights,
+    );
+    let mut store = match store_res {
+        Ok(s) => s.with_runtime_config(config.embedding_table_config)?,
+        Err(e) => {
+            if explicit_dir.is_some() || graph_binds_embedding {
+                return Err(e);
+            }
+            return Ok(None);
+        }
+    };
+
+    // Load any signed `canonical_map_asset` blobs declared on embedding tables.
+    for desc in &serving.embedding_tables {
+        if desc.canonical_map_asset.is_empty() {
+            continue;
+        }
+        let asset = authorized
+            .core_body()
+            .assets
+            .iter()
+            .find(|a| a.name == desc.canonical_map_asset)
+            .ok_or_else(|| {
+                ForgeError::Contract(format!(
+                    "embedding table `{}` references missing FrontendAsset `{}`",
+                    desc.name, desc.canonical_map_asset
+                ))
+            })?;
+        let bytes = read_verified_asset(authorized, asset)?;
+        store.set_canonical_lut_from_bytes(desc.id, &bytes)?;
+    }
+
+    Ok(Some(store))
 }
 
 fn map_tensor_dtype(dtype: TensorDType) -> Result<TensorDataType, ForgeError> {
@@ -1809,6 +2167,146 @@ fn rebase_symbolic_program(
     Ok(prog)
 }
 
+/// Recipe-free inspection of a serialized program to find the earliest op index `first_use_op`
+/// consuming each distinct `EmbeddingRows` / companion `EmbeddingScales` table.
+///
+/// Returns stages sorted by strictly increasing `first_use_op` ONLY when:
+/// - the graph binds `>= 2` distinct embedding `table_id`s,
+/// - every bound table has a valid `first_use_op < sym_prog.ops.len()`, and
+/// - all `first_use_op`s are strictly increasing (no two tables share the same first-use op).
+pub(crate) fn compute_embedding_pipeline_stages(
+    graph: &GraphContract,
+    sym_prog: &SerializedProgram,
+    serving_tensors: &[TensorDescriptor],
+) -> Vec<EmbeddingTableStage> {
+    if sym_prog.ops.is_empty() {
+        return Vec::new();
+    }
+    let mut table_allocs: HashMap<u32, Vec<u32>> = HashMap::new();
+    for inp in &graph.inputs {
+        let src = ValueSource::try_from(inp.source).unwrap_or(ValueSource::Unspecified);
+        if matches!(src, ValueSource::EmbeddingRows | ValueSource::EmbeddingScales) {
+            let entry = table_allocs.entry(inp.embedding_table_id).or_default();
+            if !entry.contains(&inp.allocation_id) {
+                entry.push(inp.allocation_id);
+            }
+        }
+    }
+    if table_allocs.len() < 2 {
+        return Vec::new();
+    }
+
+    let tensor_allocs: HashMap<u32, (u32, Option<u32>)> = serving_tensors
+        .iter()
+        .map(|t| {
+            (
+                t.id,
+                (
+                    t.data_allocation_id,
+                    t.scale_plane.as_ref().map(|sp| sp.scale_allocation_id),
+                ),
+            )
+        })
+        .collect();
+
+    // Reverse map `allocation_id -> Vec<table_id>` for O(1) lookup per op binding.
+    let mut alloc_to_tables: HashMap<u32, Vec<u32>> = HashMap::new();
+    for (&tid, allocs) in &table_allocs {
+        for &aid in allocs {
+            alloc_to_tables.entry(aid).or_default().push(tid);
+        }
+    }
+
+    let mut first_use: HashMap<u32, usize> = HashMap::with_capacity(table_allocs.len());
+    let record_alloc = |first_use: &mut HashMap<u32, usize>, alloc_id: u32, op_idx: usize| {
+        if let Some(tids) = alloc_to_tables.get(&alloc_id) {
+            for &tid in tids {
+                first_use.entry(tid).or_insert(op_idx);
+            }
+        }
+    };
+
+    for (op_idx, op) in sym_prog.ops.iter().enumerate() {
+        if first_use.len() == table_allocs.len() {
+            break;
+        }
+        match op {
+            SymbolicOp::ComputeDispatch { bindings, .. } => {
+                for b in bindings {
+                    match *b {
+                        SymbolicArg::BufferOffset { allocation_id, .. } => {
+                            record_alloc(&mut first_use, allocation_id, op_idx);
+                        }
+                        SymbolicArg::TensorDesc { tensor_desc_id, .. } => {
+                            if let Some(&(data_aid, scale_aid)) = tensor_allocs.get(&tensor_desc_id)
+                            {
+                                record_alloc(&mut first_use, data_aid, op_idx);
+                                if let Some(said) = scale_aid {
+                                    record_alloc(&mut first_use, said, op_idx);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            SymbolicOp::ComputeDispatchIndirect {
+                indirect_allocation_id,
+                bindings,
+                ..
+            } => {
+                record_alloc(&mut first_use, *indirect_allocation_id, op_idx);
+                for b in bindings {
+                    match *b {
+                        SymbolicArg::BufferOffset { allocation_id, .. } => {
+                            record_alloc(&mut first_use, allocation_id, op_idx);
+                        }
+                        SymbolicArg::TensorDesc { tensor_desc_id, .. } => {
+                            if let Some(&(data_aid, scale_aid)) = tensor_allocs.get(&tensor_desc_id)
+                            {
+                                record_alloc(&mut first_use, data_aid, op_idx);
+                                if let Some(said) = scale_aid {
+                                    record_alloc(&mut first_use, said, op_idx);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            SymbolicOp::BufferCopy {
+                src_allocation_id,
+                dst_allocation_id,
+                ..
+            } => {
+                record_alloc(&mut first_use, *src_allocation_id, op_idx);
+                record_alloc(&mut first_use, *dst_allocation_id, op_idx);
+            }
+            SymbolicOp::BufferFill {
+                dst_allocation_id, ..
+            } => {
+                record_alloc(&mut first_use, *dst_allocation_id, op_idx);
+            }
+        }
+    }
+
+    if first_use.len() != table_allocs.len() {
+        return Vec::new();
+    }
+
+    let mut stages: Vec<EmbeddingTableStage> = first_use
+        .into_iter()
+        .map(|(table_id, first_use_op)| EmbeddingTableStage {
+            table_id,
+            first_use_op,
+        })
+        .collect();
+    stages.sort_unstable_by_key(|s| (s.first_use_op, s.table_id));
+
+    if stages.windows(2).any(|w| w[1].first_use_op <= w[0].first_use_op) {
+        return Vec::new();
+    }
+    stages
+}
+
 fn validate_graph_arg_bindings(
     graph: &GraphContract,
     allocations: &HashMap<u32, LiveAllocation>,
@@ -1837,6 +2335,78 @@ fn validate_graph_arg_bindings(
         }
     }
     Ok(())
+}
+
+fn pair_speculative_draft_programs(
+    programs: &[PreparedProgram],
+    index_by_name: &HashMap<String, usize>,
+) -> Result<Vec<Option<usize>>, ForgeError> {
+    let mut pairs = Vec::with_capacity(programs.len());
+    for prog in programs {
+        if prog.kind != ProgramKind::Speculative {
+            pairs.push(None);
+            continue;
+        }
+        let draft_name = format!("{}__draft", prog.contract.name);
+        let paired = index_by_name
+            .get(&draft_name)
+            .copied()
+            .filter(|&d_idx| programs[d_idx].kind == ProgramKind::SpeculativeDraft);
+        if paired.is_some() {
+            match prog.contract.verify_tokens {
+                Some(vt) if vt > 1 => {}
+                other => {
+                    return Err(ForgeError::Contract(format!(
+                        "SpeculativeDraft-paired verify program `{}` must declare verify_tokens > 1 (got {:?})",
+                        prog.contract.name, other
+                    )));
+                }
+            }
+        }
+        pairs.push(paired);
+    }
+    Ok(pairs)
+}
+
+/// Pure contract-level helper matching each `ProgramKind::Speculative` graph `N` to its
+/// paired `ProgramKind::SpeculativeDraft` graph `N__draft` (if present), rejecting any paired
+/// verify graph whose `verify_tokens` is unset or `<= 1`.
+#[cfg(test)]
+pub(crate) fn pair_speculative_draft_contracts(
+    graphs: &[GraphContract],
+) -> Result<Vec<Option<usize>>, ForgeError> {
+    let index_by_name: HashMap<&str, usize> = graphs
+        .iter()
+        .enumerate()
+        .map(|(i, g)| (g.name.as_str(), i))
+        .collect();
+    let mut pairs = Vec::with_capacity(graphs.len());
+    for g in graphs {
+        if ProgramKind::try_from(g.kind) != Ok(ProgramKind::Speculative) {
+            pairs.push(None);
+            continue;
+        }
+        let draft_name = format!("{}__draft", g.name);
+        let paired = index_by_name
+            .get(draft_name.as_str())
+            .copied()
+            .filter(|&d_idx| {
+                ProgramKind::try_from(graphs[d_idx].kind) == Ok(ProgramKind::SpeculativeDraft)
+            });
+        if paired.is_some() {
+            match g.verify_tokens {
+                Some(vt) if vt > 1 => {}
+                other => {
+                    return Err(ForgeError::Contract(format!(
+                        "SpeculativeDraft-paired verify program `{}` must declare verify_tokens > 1 (got {:?})",
+                        g.name, other
+                    )));
+                }
+            }
+        }
+        pairs.push(paired);
+    }
+    Ok(pairs)
 }
 
 fn resolve_transport_layout(
@@ -1892,31 +2462,14 @@ fn resolve_transport_layout(
     }
 }
 
-/// Write a little-endian scalar into a live allocation at `byte_offset`.
+/// Write a little-endian scalar or byte slice into a live allocation at `byte_offset`.
 pub fn write_allocation_bytes(
     model: &mut NativeModel,
     allocation_id: u32,
     byte_offset: u64,
     src: &[u8],
 ) -> Result<(), ForgeError> {
-    let alloc = model.allocation_mut(allocation_id).ok_or_else(|| {
-        ForgeError::Contract(format!("allocation {allocation_id} not found"))
-    })?;
-    let off = byte_offset as usize;
-    let dst = alloc.buffer.as_bytes_mut();
-    if off + src.len() > dst.len() {
-        return Err(ForgeError::Contract(format!(
-            "write [{off}, {}) exceeds allocation `{}` length {}",
-            off + src.len(),
-            alloc.name,
-            dst.len()
-        )));
-    }
-    // SAFETY: bounds checked above; shared UMA buffer is CPU-writable.
-    unsafe {
-        ptr::copy_nonoverlapping(src.as_ptr(), dst.as_mut_ptr().add(off), src.len());
-    }
-    Ok(())
+    model.write_allocation_bytes(allocation_id, byte_offset, src)
 }
 
 #[cfg(test)]
@@ -1996,12 +2549,34 @@ mod tests {
         let fixed_bytes = 32 << 30; // 32 GiB weights
 
         // 1. Default Memory mode: maximum == 0 MUST be uncapped (NOT 0 pages!).
-        let s_default =
-            plan_dynamic_sizing(&serving, &specs, &dev, fixed_bytes, &ModelLoadConfig::default())
-                .expect("default sizing");
+        let s_default = plan_dynamic_sizing(
+            &serving,
+            &specs,
+            &dev,
+            fixed_bytes,
+            0,
+            &ModelLoadConfig::default(),
+        )
+        .expect("default sizing");
         assert!(s_default.total_kv_pages > 4000);
         assert_eq!(s_default.effective_max_context, 131_072);
         assert_eq!(s_default.effective_max_active, 4);
+
+        // 1b. Subtracting 2 GiB of embedding host RAM reduces KV pages by ~512 (2 GiB / 4 MiB)
+        //     so KV cache never over-commits UMA!
+        let s_with_emb = plan_dynamic_sizing(
+            &serving,
+            &specs,
+            &dev,
+            fixed_bytes,
+            2 << 30,
+            &ModelLoadConfig::default(),
+        )
+        .expect("sizing with 2 GiB embedding host RAM");
+        assert_eq!(
+            s_default.total_kv_pages.saturating_sub(s_with_emb.total_kv_pages),
+            512
+        );
 
         // 2. Tight Bytes limit (35 GiB = 32 GiB weights + 1 GiB headroom + 2 GiB remaining)
         //    shrinks total_kv_pages and effective_max_context automatically!
@@ -2009,7 +2584,7 @@ mod tests {
             memory_limit: Some(MemoryLimit::Bytes(35 << 30)),
             ..ModelLoadConfig::default()
         };
-        let s_bytes = plan_dynamic_sizing(&serving, &specs, &dev, fixed_bytes, &cfg_bytes)
+        let s_bytes = plan_dynamic_sizing(&serving, &specs, &dev, fixed_bytes, 0, &cfg_bytes)
             .expect("tight bytes sizing");
         // ~2 GiB - 36 MiB state rows => ~503 pages; H5 reserves 1 output page => 502 * 64 = 32,128
         assert!(s_bytes.total_kv_pages > 450 && s_bytes.total_kv_pages <= 512);
@@ -2019,13 +2594,19 @@ mod tests {
         );
         assert!(s_bytes.effective_max_context < 131_072);
 
+        // 2b. Bytes limit fails cleanly when fixed_bytes + embedding_host_ram_bytes + headroom > cap.
+        assert!(matches!(
+            plan_dynamic_sizing(&serving, &specs, &dev, fixed_bytes, 3 << 30, &cfg_bytes),
+            Err(ForgeError::Capacity(_))
+        ));
+
         // 3. Bytes limit below fixed weights + headroom fails with Capacity error.
         let cfg_too_small = ModelLoadConfig {
             memory_limit: Some(MemoryLimit::Bytes(32 << 30)),
             ..ModelLoadConfig::default()
         };
         assert!(matches!(
-            plan_dynamic_sizing(&serving, &specs, &dev, fixed_bytes, &cfg_too_small),
+            plan_dynamic_sizing(&serving, &specs, &dev, fixed_bytes, 0, &cfg_too_small),
             Err(ForgeError::Capacity(_))
         ));
 
@@ -2034,7 +2615,7 @@ mod tests {
             memory_limit: Some(MemoryLimit::Reserve(16 << 30)),
             ..ModelLoadConfig::default()
         };
-        let s_res = plan_dynamic_sizing(&serving, &specs, &dev, fixed_bytes, &cfg_res)
+        let s_res = plan_dynamic_sizing(&serving, &specs, &dev, fixed_bytes, 0, &cfg_res)
             .expect("reserve sizing");
         assert!(s_res.total_kv_pages > s_bytes.total_kv_pages);
         assert!(s_res.total_kv_pages < s_default.total_kv_pages);
@@ -2044,7 +2625,7 @@ mod tests {
             memory_limit: Some(MemoryLimit::Fraction(0.75)),
             ..ModelLoadConfig::default()
         };
-        let s_frac = plan_dynamic_sizing(&serving, &specs, &dev, fixed_bytes, &cfg_frac)
+        let s_frac = plan_dynamic_sizing(&serving, &specs, &dev, fixed_bytes, 0, &cfg_frac)
             .expect("fraction sizing");
         assert!(s_frac.total_kv_pages > 1400 && s_frac.total_kv_pages <= 1536);
 
@@ -2055,7 +2636,7 @@ mod tests {
             max_context_override: Some(16_384),
             ..ModelLoadConfig::default()
         };
-        let s_ctx = plan_dynamic_sizing(&serving, &specs, &dev, fixed_bytes, &cfg_ctx)
+        let s_ctx = plan_dynamic_sizing(&serving, &specs, &dev, fixed_bytes, 0, &cfg_ctx)
             .expect("context mode sizing");
         assert_eq!(s_ctx.total_kv_pages, 257);
         assert_eq!(s_ctx.effective_max_context, 16_384);
@@ -2067,7 +2648,7 @@ mod tests {
             max_concurrency_override: Some(2),
             ..ModelLoadConfig::default()
         };
-        let s_conc = plan_dynamic_sizing(&serving, &specs, &dev, fixed_bytes, &cfg_conc)
+        let s_conc = plan_dynamic_sizing(&serving, &specs, &dev, fixed_bytes, 0, &cfg_conc)
             .expect("concurrency mode sizing");
         assert_eq!(s_conc.effective_max_active, 2);
         assert_eq!(s_conc.total_kv_pages, 514);
@@ -2079,7 +2660,7 @@ mod tests {
             ..ModelLoadConfig::default()
         };
         assert!(matches!(
-            plan_dynamic_sizing(&serving, &specs, &dev, fixed_bytes, &cfg_bad0),
+            plan_dynamic_sizing(&serving, &specs, &dev, fixed_bytes, 0, &cfg_bad0),
             Err(ForgeError::Capacity(_))
         ));
         let cfg_bad5 = ModelLoadConfig {
@@ -2087,7 +2668,7 @@ mod tests {
             ..ModelLoadConfig::default()
         };
         assert!(matches!(
-            plan_dynamic_sizing(&serving, &specs, &dev, fixed_bytes, &cfg_bad5),
+            plan_dynamic_sizing(&serving, &specs, &dev, fixed_bytes, 0, &cfg_bad5),
             Err(ForgeError::Capacity(_))
         ));
     }
@@ -2108,6 +2689,7 @@ mod tests {
             &[&kv_alloc, &st_alloc, &draft_k, &draft_v],
             &dev,
             1 << 30,
+            0,
             &ModelLoadConfig::default(),
         )
         .expect("sizing with draft_kv_ring");
@@ -2257,5 +2839,164 @@ mod tests {
         let encoded_addr = (rebased.ops()[0].grid[0] as u64)
             | ((rebased.ops()[0].grid[1] as u64) << 32);
         assert_eq!(encoded_addr, expected_addr);
+    }
+
+    #[test]
+    fn pair_speculative_draft_contracts_rejects_missing_or_unit_verify_tokens() {
+        for bad_verify_tokens in [None, Some(0), Some(1)] {
+            let graphs = vec![
+                GraphContract {
+                    name: "spec_b1_d3".to_string(),
+                    kind: ProgramKind::Speculative as i32,
+                    batch_capacity: 1,
+                    token_capacity: 4,
+                    verify_tokens: bad_verify_tokens,
+                    ..GraphContract::default()
+                },
+                GraphContract {
+                    name: "spec_b1_d3__draft".to_string(),
+                    kind: ProgramKind::SpeculativeDraft as i32,
+                    batch_capacity: 1,
+                    token_capacity: 3,
+                    draft_tokens: Some(3),
+                    ..GraphContract::default()
+                },
+            ];
+            assert!(
+                matches!(
+                    pair_speculative_draft_contracts(&graphs),
+                    Err(ForgeError::Contract(_))
+                ),
+                "paired Speculative verify_tokens={bad_verify_tokens:?} must fail with Contract error"
+            );
+        }
+
+        // Valid paired verify_tokens=4 succeeds.
+        let ok_graphs = vec![
+            GraphContract {
+                name: "spec_b1_d3".to_string(),
+                kind: ProgramKind::Speculative as i32,
+                batch_capacity: 1,
+                token_capacity: 4,
+                verify_tokens: Some(4),
+                ..GraphContract::default()
+            },
+            GraphContract {
+                name: "spec_b1_d3__draft".to_string(),
+                kind: ProgramKind::SpeculativeDraft as i32,
+                batch_capacity: 1,
+                token_capacity: 3,
+                draft_tokens: Some(3),
+                ..GraphContract::default()
+            },
+        ];
+        assert_eq!(
+            pair_speculative_draft_contracts(&ok_graphs).unwrap(),
+            vec![Some(1), None]
+        );
+    }
+
+    #[test]
+    fn compute_embedding_pipeline_stages_discovers_strictly_increasing_first_use_ops() {
+        use superalloy_ingot::proto::{InputIndexing, ValueBinding};
+
+        let make_binding = |alloc_id: u32, table_id: u32, src: ValueSource| ValueBinding {
+            source: src as i32,
+            allocation_id: alloc_id,
+            byte_offset: 0,
+            indexing: InputIndexing::Unspecified as i32,
+            value_offset: 0,
+            padding: 0,
+            core_parameter_index: 0,
+            embedding_table_id: table_id,
+        };
+        let make_dispatch = |allocs: &[u32]| SymbolicOp::ComputeDispatch {
+            pipeline_idx: 0,
+            grid: [1, 1, 1],
+            tg: [1, 1, 1],
+            tg_mem_bytes: 0,
+            barrier_before: 0,
+            bindings: allocs
+                .iter()
+                .enumerate()
+                .map(|(s, &aid)| SymbolicArg::BufferOffset {
+                    slot: s as u8,
+                    allocation_id: aid,
+                    byte_offset: 0,
+                })
+                .collect(),
+        };
+
+        // 4 tables declared out of order in contract.inputs, with Table 1 having companion
+        // scales used earlier (op 5) than its rows (op 6) -> first_use_op must take min = 5!
+        let graph = GraphContract {
+            name: "prefill_4096".to_string(),
+            kind: ProgramKind::Prefill as i32,
+            inputs: vec![
+                make_binding(30, 3, ValueSource::EmbeddingRows),
+                make_binding(10, 0, ValueSource::EmbeddingRows),
+                make_binding(20, 1, ValueSource::EmbeddingRows),
+                make_binding(21, 1, ValueSource::EmbeddingScales),
+                make_binding(25, 2, ValueSource::EmbeddingRows),
+            ],
+            ..GraphContract::default()
+        };
+        let sym = SerializedProgram {
+            name: "prefill_4096".to_string(),
+            ops: vec![
+                make_dispatch(&[1]),     // op 0: Layer 0 (no embedding table)
+                make_dispatch(&[1, 10]), // op 1: Table 0 rows
+                make_dispatch(&[1]),     // op 2
+                make_dispatch(&[1]),     // op 3
+                make_dispatch(&[1]),     // op 4
+                make_dispatch(&[1, 21]), // op 5: Table 1 companion scales (min!)
+                make_dispatch(&[1, 20]), // op 6: Table 1 rows
+                make_dispatch(&[1, 25]), // op 7: Table 2 rows
+                make_dispatch(&[1, 30]), // op 8: Table 3 rows
+            ],
+        };
+        let stages = compute_embedding_pipeline_stages(&graph, &sym, &[]);
+        assert_eq!(
+            stages,
+            vec![
+                EmbeddingTableStage {
+                    table_id: 0,
+                    first_use_op: 1,
+                },
+                EmbeddingTableStage {
+                    table_id: 1,
+                    first_use_op: 5,
+                },
+                EmbeddingTableStage {
+                    table_id: 2,
+                    first_use_op: 7,
+                },
+                EmbeddingTableStage {
+                    table_id: 3,
+                    first_use_op: 8,
+                },
+            ]
+        );
+
+        // Tied first_use_op (tables 0 and 1 both first consumed in op 1) -> returns empty!
+        let sym_tied = SerializedProgram {
+            name: "prefill_tied".to_string(),
+            ops: vec![
+                make_dispatch(&[1]),
+                make_dispatch(&[10, 20]),
+                make_dispatch(&[25]),
+                make_dispatch(&[30]),
+            ],
+        };
+        assert!(compute_embedding_pipeline_stages(&graph, &sym_tied, &[]).is_empty());
+
+        // Single table -> returns empty!
+        let graph_single = GraphContract {
+            name: "prefill_1t".to_string(),
+            kind: ProgramKind::Prefill as i32,
+            inputs: vec![make_binding(10, 0, ValueSource::EmbeddingRows)],
+            ..GraphContract::default()
+        };
+        assert!(compute_embedding_pipeline_stages(&graph_single, &sym, &[]).is_empty());
     }
 }

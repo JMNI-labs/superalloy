@@ -154,20 +154,8 @@ pub struct ServingSession {
 impl ServingSession {
     /// Open, cryptographically verify, load zero-JIT onto Metal 4, and start the P-core worker.
     pub fn start(cfg: SessionConfig) -> Result<Self, SuperalloyError> {
-        // Validate Tier 2 embedding table runtime configuration upfront and fail closed
-        // on non-default overrides until wired into the Metal 4 runtime.
+        // Resolve & validate Tier 2 embedding table runtime configuration upfront.
         let embedding_cfg = cfg.embedding_table_config()?;
-        let default_emb = EmbeddingTableRuntimeConfig::default();
-        if embedding_cfg.storage != default_emb.storage
-            || embedding_cfg.cache_size_bytes != default_emb.cache_size_bytes
-            || embedding_cfg.resident_scales != default_emb.resident_scales
-            || embedding_cfg.worker_threads != default_emb.worker_threads
-        {
-            return Err(SuperalloyError::Config(
-                "non-default --embedding-table-* options (storage/cache-size/resident-scales/workers) are not yet wired into the Metal 4 runtime"
-                    .to_string(),
-            ));
-        }
 
         // Validate prefix-cache pool address (and probe local Unix broker socket when `unix:PATH`).
         if let Some(ref pool_addr) = cfg.prefix_cache_pool {
@@ -256,6 +244,11 @@ impl ServingSession {
         // `cfg.verify_weights == true` (even if `.verified` cache already exists).
         let authorized = verified.authorize(&claimed_ns, false)?;
 
+        let embedding_shard_dir = if cfg.ingot_path.is_dir() {
+            Some(cfg.ingot_path.clone())
+        } else {
+            cfg.ingot_path.parent().map(Path::to_path_buf)
+        };
         let load_cfg = ModelLoadConfig {
             device_ordinal: cfg.device_ordinal,
             deployment_id: None,
@@ -272,6 +265,8 @@ impl ServingSession {
             state_rows_override: None,
             ops_per_cb_split: cfg.ops_per_cb_split,
             poison_scratch: cfg.poison_scratch,
+            embedding_table_config: embedding_cfg,
+            embedding_shard_dir,
         };
         let model = NativeModel::load(&authorized, load_cfg)?;
         if let Some(warn) = &model.fallback_cache_warning {

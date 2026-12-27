@@ -1092,6 +1092,20 @@ extern "C" uint64_t quench_shared_event_signaled_value(const QuenchSharedEvent* 
     return ev->event.signaledValue;
 }
 
+extern "C" QuenchStatus quench_shared_event_signal(
+    QuenchSharedEvent* ev,
+    uint64_t value) {
+    @autoreleasepool {
+        clear_last_error();
+        if (!ev) {
+            set_last_error("quench_shared_event_signal: null event");
+            return QUENCH_ERR_INVALID_ARG;
+        }
+        ev->event.signaledValue = value;
+        return QUENCH_OK;
+    }
+}
+
 extern "C" QuenchStatus quench_shared_event_wait(
     const QuenchSharedEvent* ev,
     uint64_t value,
@@ -1799,7 +1813,7 @@ extern "C" void quench_pipeline_destroy(QuenchPipeline* pso) {
 // Batched Zero-Overhead Step Encoding & Submission
 // ============================================================================
 
-extern "C" QuenchStatus quench_submit_program(
+extern "C" QuenchStatus quench_submit_program_segment(
     QuenchQueue* q,
     QuenchAllocator* frame_alloc,
     QuenchCmdBuf* const* cbs,
@@ -1814,6 +1828,8 @@ extern "C" QuenchStatus quench_submit_program(
     QuenchCounterHeap* timestamps,
     uint32_t ts_start_idx,
     uint64_t resolve_buf_gpu_addr,
+    uint32_t ts_flags,
+    bool force_leading_device_barrier,
     QuenchSharedEvent* fence_event,
     uint64_t signal_value,
     QuenchCommitCallback on_error_cb,
@@ -1838,6 +1854,9 @@ extern "C" QuenchStatus quench_submit_program(
             return QUENCH_ERR_INVALID_ARG;
         }
 
+        const bool write_ts_start = (timestamps != nullptr) && ((ts_flags & 1u) != 0u);
+        const bool write_ts_end = (timestamps != nullptr) && ((ts_flags & 2u) != 0u);
+
         id<MTL4ArgumentTable> arg_table = frame_alloc->arg_table;
         const MTLStages all_compute_stages = MTLStageDispatch | MTLStageBlit;
 
@@ -1861,7 +1880,7 @@ extern "C" QuenchStatus quench_submit_program(
 
             [cb beginCommandBufferWithAllocator:frame_alloc->allocator];
 
-            if (timestamps && cb_idx == 0) {
+            if (write_ts_start && cb_idx == 0) {
                 [cb writeTimestampIntoHeap:timestamps->heap atIndex:ts_start_idx];
             }
 
@@ -1882,10 +1901,12 @@ extern "C" QuenchStatus quench_submit_program(
             for (size_t op_i = op_begin; op_i < op_end; ++op_i) {
                 const QuenchOpDesc& op = ops[op_i];
 
-                if (op_i == op_begin && (cb_idx > 0 || op.barrier_before != QUENCH_BARRIER_NONE)) {
-                    // Cross-CB / pipelined submission barrier: ensure writes from prior CBs or prior
-                    // committed frames are visible before the first op in this encoder executes.
-                    const MTL4VisibilityOptions vis = (cb_idx > 0)
+                if (op_i == op_begin &&
+                    (cb_idx > 0 || force_leading_device_barrier || op.barrier_before != QUENCH_BARRIER_NONE)) {
+                    // Cross-CB / pipelined / event-gated submission barrier: ensure writes from
+                    // prior CBs, prior committed frames, or CPU UMA writes signaled via
+                    // MTLSharedEvent are visible before the first op in this encoder executes.
+                    const MTL4VisibilityOptions vis = (cb_idx > 0 || force_leading_device_barrier)
                         ? MTL4VisibilityOptionDevice
                         : map_barrier_visibility(op.barrier_before);
                     [enc barrierAfterQueueStages:all_compute_stages
@@ -2024,7 +2045,7 @@ extern "C" QuenchStatus quench_submit_program(
 
             [enc endEncoding];
 
-            if (timestamps && cb_idx + 1 == used_cbs) {
+            if (write_ts_end && cb_idx + 1 == used_cbs) {
                 [cb writeTimestampIntoHeap:timestamps->heap atIndex:(ts_start_idx + 1)];
                 if (resolve_buf_gpu_addr != 0) {
                     const uint64_t resolve_bytes = static_cast<uint64_t>(q->timestamp_entry_size) * 2ULL;
@@ -2067,6 +2088,48 @@ extern "C" QuenchStatus quench_submit_program(
 
         return QUENCH_OK;
     }
+}
+
+extern "C" QuenchStatus quench_submit_program(
+    QuenchQueue* q,
+    QuenchAllocator* frame_alloc,
+    QuenchCmdBuf* const* cbs,
+    size_t n_cbs,
+    uint32_t ops_per_cb_split,
+    QuenchPipeline* const* pipelines,
+    size_t n_pipelines,
+    const QuenchOpDesc* ops,
+    size_t n_ops,
+    const QuenchArgBinding* bindings,
+    size_t n_bindings,
+    QuenchCounterHeap* timestamps,
+    uint32_t ts_start_idx,
+    uint64_t resolve_buf_gpu_addr,
+    QuenchSharedEvent* fence_event,
+    uint64_t signal_value,
+    QuenchCommitCallback on_error_cb,
+    void* cb_ctx) {
+    return quench_submit_program_segment(
+        q,
+        frame_alloc,
+        cbs,
+        n_cbs,
+        ops_per_cb_split,
+        pipelines,
+        n_pipelines,
+        ops,
+        n_ops,
+        bindings,
+        n_bindings,
+        timestamps,
+        ts_start_idx,
+        resolve_buf_gpu_addr,
+        timestamps ? 3u : 0u,
+        false,
+        fence_event,
+        signal_value,
+        on_error_cb,
+        cb_ctx);
 }
 
 // ============================================================================

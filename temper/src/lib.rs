@@ -27,8 +27,9 @@ pub use hash::{
 };
 pub use record::{
     blake2b_128, read_compact_catalog, read_record_header, read_record_verified,
-    write_compact_catalog, write_record_atomic, CatalogEntry, CheckpointPayload, CopyDescriptor,
-    RecordHeader, CATALOG_FILENAME, CATALOG_MAGIC, RECORD_ALIGNMENT, RECORD_MAGIC, RECORD_VERSION,
+    write_compact_catalog, write_record_atomic, write_record_atomic_with_trailing_tokens,
+    CatalogEntry, CheckpointPayload, CopyDescriptor, RecordHeader, CATALOG_FILENAME, CATALOG_MAGIC,
+    FLAG_HAS_TRAILING_TOKENS, MAX_TRAILING_TOKENS, RECORD_ALIGNMENT, RECORD_MAGIC, RECORD_VERSION,
 };
 pub use store::{
     HostHit, HostStore, HostStoreBuilder, StoreConfig, StoreEvent, StoreOffer, StoreOutcome,
@@ -834,5 +835,65 @@ mod tests {
         assert!(store.lookup(&hist, 0).is_none());
         assert_eq!(store.stats().committed_records, 0);
         store.close_with_drain(Duration::from_secs(2)).unwrap();
+    }
+
+    #[test]
+    fn record_header_trailing_tokens_flag_and_backward_compatibility() {
+        let dir = temp_dir("trailing_tokens");
+        let _cleanup = TempCleanup(dir.clone());
+
+        let id = OffloadIdentity::derive("org/ngram-model", StateMode::Ordinary);
+        let geo = sample_geometry(64);
+        let tokens: Vec<u32> = (100..228).collect();
+        let hist = PrefixHistory::new(id, &tokens);
+        let k64 = hist.key_at(64).unwrap();
+        let b64 = hist.bucket_digest_at(64).unwrap();
+        let payload = CheckpointPayload {
+            pages: vec![vec![0x12u8; geo.total_page_bytes() as usize]],
+            row: Some(vec![0x34u8; geo.total_row_bytes() as usize]),
+        };
+
+        // 1. Legacy record without trailing_tokens: flags == 0 and decodes empty trailing_tokens.
+        let ns_legacy = dir.join("legacy");
+        fs::create_dir_all(&ns_legacy).unwrap();
+        let (hdr_legacy, _, path_legacy) =
+            write_record_atomic(&ns_legacy, id, &geo, k64, None, b64, &payload).unwrap();
+        assert_eq!(hdr_legacy.flags & FLAG_HAS_TRAILING_TOKENS, 0);
+        assert!(hdr_legacy.trailing_tokens.is_empty());
+        let (dec_legacy, _, _) = read_record_header(&path_legacy).unwrap();
+        assert_eq!(dec_legacy.flags & FLAG_HAS_TRAILING_TOKENS, 0);
+        assert!(dec_legacy.trailing_tokens.is_empty());
+
+        // 2. Record with FLAG_HAS_TRAILING_TOKENS round-trips exact trailing token IDs.
+        let ns_ngram = dir.join("ngram");
+        fs::create_dir_all(&ns_ngram).unwrap();
+        let trailing = vec![162u32, 163u32];
+        let (hdr_ngram, _, path_ngram) = write_record_atomic_with_trailing_tokens(
+            &ns_ngram,
+            id,
+            &geo,
+            k64,
+            None,
+            b64,
+            &payload,
+            &trailing,
+        )
+        .unwrap();
+        assert_ne!(hdr_ngram.flags & FLAG_HAS_TRAILING_TOKENS, 0);
+        assert_eq!(hdr_ngram.trailing_tokens, trailing);
+        let (dec_ngram, _, _) = read_record_header(&path_ngram).unwrap();
+        assert_ne!(dec_ngram.flags & FLAG_HAS_TRAILING_TOKENS, 0);
+        assert_eq!(dec_ngram.trailing_tokens, trailing);
+
+        // 3. CheckpointNode / CheckpointMatch propagate trailing_tokens.
+        let mut tree = PrefixCheckpointTree::new(64, 16_384, 1024, 16, 1, 4).unwrap();
+        let pages = tree.pages.alloc(1).unwrap();
+        let snap = tree.snapshots.alloc().unwrap();
+        let cid = tree
+            .publish(None, k64, b64, pages, snap, RetentionRole::Message, Fence(0))
+            .unwrap();
+        tree.set_trailing_tokens(cid, trailing.clone()).unwrap();
+        let m = tree.lookup(&hist).expect("checkpoint match");
+        assert_eq!(m.trailing_tokens, trailing);
     }
 }

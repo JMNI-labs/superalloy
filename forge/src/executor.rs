@@ -342,6 +342,8 @@ struct InflightFrame {
     was_isolated: bool,
     was_constrained: bool,
     was_exclusive: bool,
+    extra_gpu_ns: u64,
+    extra_wall_ns: u64,
 }
 
 /// Staged host-to-GPU copy queued into a frame's command buffer so 2-frame pipelining
@@ -355,8 +357,71 @@ struct StagedCopy {
 }
 
 const FRAME_STAGING_BYTES: usize = 1024 * 1024;
-/// Hard ceiling on dynamic frame staging growth (64 MiB) for large multimodal inputs (C5).
-pub const MAX_FRAME_STAGING_BYTES: usize = 64 * 1024 * 1024;
+/// Hard ceiling on dynamic frame staging growth (128 MiB) for large multimodal / pipelined inputs (C5).
+pub const MAX_FRAME_STAGING_BYTES: usize = 128 * 1024 * 1024;
+
+/// Handle for an in-flight synchronous auxiliary GPU submission (e.g. `ProgramKind::SpeculativeDraft`
+/// or `ProgramKind::Vision`) allowing CPU work (such as anchor-token SSD embedding prefetch)
+/// to overlap with auxiliary GPU execution before calling [`ProgramExecutor::wait_auxiliary_program`].
+#[derive(Debug, Clone, Copy)]
+pub struct AuxiliarySubmission {
+    frame_index: usize,
+    aux_fence: u64,
+    started_at: Instant,
+    ran_gpu_ops: bool,
+}
+
+/// RAII guard guaranteeing every pending CPU->GPU `MTLSharedEvent` stage value is signaled
+/// even if an error or panic interrupts host-side embedding gathering, preventing Metal
+/// command-queue deadlock.
+pub struct EventStageGuard<'a> {
+    event: &'a SharedEvent,
+    next_stage: u64,
+    final_stage: u64,
+}
+
+impl<'a> EventStageGuard<'a> {
+    fn new(event: &'a SharedEvent, first_stage: u64, final_stage: u64) -> Self {
+        Self {
+            event,
+            next_stage: first_stage,
+            final_stage,
+        }
+    }
+
+    /// Issue an ARM64 Release memory barrier so prior CPU UMA writes are globally visible before
+    /// signaling the next stage on `MTLSharedEvent` to unblock the queued GPU segment.
+    pub fn signal_next(&mut self) -> Result<(), ForgeError> {
+        if self.next_stage <= self.final_stage {
+            std::sync::atomic::fence(Ordering::Release);
+            let val = self.next_stage;
+            self.next_stage += 1;
+            self.event.signal(val)?;
+        }
+        Ok(())
+    }
+
+    #[inline]
+    pub fn remaining_stages(&self) -> u64 {
+        if self.next_stage <= self.final_stage {
+            self.final_stage - self.next_stage + 1
+        } else {
+            0
+        }
+    }
+}
+
+impl Drop for EventStageGuard<'_> {
+    fn drop(&mut self) {
+        if self.next_stage <= self.final_stage {
+            std::sync::atomic::fence(Ordering::Release);
+            // Signaling `final_stage` unblocks every queued `[queue waitForEvent:ev value:v]`
+            // for `v <= final_stage`, guaranteeing the Metal queue can never hang on error/panic.
+            let _ = self.event.signal(self.final_stage);
+            self.next_stage = self.final_stage + 1;
+        }
+    }
+}
 
 /// Double-buffered Metal 4 program replay executor owning `NativeModel` and all Metal 4 sync objects.
 pub struct ProgramExecutor {
@@ -375,6 +440,10 @@ pub struct ProgramExecutor {
     /// submission (eliminates per-step `Program` / per-op `Vec` allocations).
     staged_program: Program,
     shared_event: SharedEvent,
+    /// Dedicated CPU->GPU `MTLSharedEvent` for recipe-free layer-pipelined multi-table embedding
+    /// gather (orthogonal to GPU-signaled frame completion `shared_event`).
+    pipelined_embed_event: SharedEvent,
+    pipelined_embed_seq: u64,
     counter_heap: CounterHeap,
     timestamp_buf: Buffer,
     next_fence: u64,
@@ -392,6 +461,12 @@ pub struct ProgramExecutor {
     /// Count of frames submitted while another frame was already in flight (`inflight == 2`).
     pipelined_frames_total: Arc<AtomicU64>,
     last_program_kind: Option<ProgramKind>,
+    /// Accumulated auxiliary GPU/wall time (e.g. Phase 1 split-speculative draft + Phase 1.5 host gather)
+    /// to attach to the next submitted frame so cost accounting reflects the true full step time.
+    pending_aux_gpu_ns: u64,
+    pending_aux_wall_ns: u64,
+    /// True while an auxiliary GPU submission from `submit_auxiliary_program` is awaiting completion.
+    aux_inflight: bool,
 }
 
 struct AsyncErrorContext {
@@ -444,11 +519,21 @@ impl ProgramExecutor {
             .unwrap_or(1)
             .max(1);
         let split = model.config.ops_per_cb_split;
-        let cbs_per_frame = if split == 0 {
-            1
-        } else {
-            max_ops.div_ceil(split as usize).clamp(1, 128)
-        };
+        let cbs_per_frame = model
+            .programs()
+            .iter()
+            .map(|p| {
+                let n_ops = p.quench_program.len().max(1);
+                let stage_extra = p.embedding_pipeline_stages.len() + 1;
+                if split == 0 {
+                    stage_extra
+                } else {
+                    n_ops.div_ceil(split as usize).saturating_add(stage_extra)
+                }
+            })
+            .max()
+            .unwrap_or(1)
+            .clamp(1, 256);
 
         let mut cbs0 = Vec::with_capacity(cbs_per_frame);
         let mut cbs1 = Vec::with_capacity(cbs_per_frame);
@@ -470,6 +555,7 @@ impl ProgramExecutor {
             cbs1.iter().map(CommandBuffer::raw_ptr).collect();
 
         let shared_event = model.device.create_shared_event(0)?;
+        let pipelined_embed_event = model.device.create_shared_event(0)?;
         // 4 timestamp slots: [0, 1] for frame 0 start/end, [2, 3] for frame 1 start/end.
         let counter_heap = model
             .device
@@ -477,6 +563,11 @@ impl ProgramExecutor {
         let mut timestamp_buf = model.device.alloc_buffer(64)?;
         timestamp_buf.as_bytes_mut().fill(0);
 
+        // Keep per-frame staging lean at `FRAME_STAGING_BYTES` (1 MiB): `EmbeddingRows` and
+        // `EmbeddingScales` write directly into their target shared UMA `MTLBuffer` whenever
+        // `inflight_count() == 0`, avoiding up to 256 MiB of duplicate staging allocation and
+        // GPU blit traffic. Dynamic growth up to `MAX_FRAME_STAGING_BYTES` (128 MiB) remains
+        // available for large multimodal / pipelined fallback writes.
         let mut staging0 = model.device.alloc_buffer(FRAME_STAGING_BYTES)?;
         staging0.as_bytes_mut().fill(0);
         let mut staging1 = model.device.alloc_buffer(FRAME_STAGING_BYTES)?;
@@ -506,6 +597,8 @@ impl ProgramExecutor {
             staging_cursor: 0,
             staged_program: Program::with_capacity(max_ops + 32, max_bindings + 64),
             shared_event,
+            pipelined_embed_event,
+            pipelined_embed_seq: 0,
             counter_heap,
             timestamp_buf,
             next_fence: 0,
@@ -518,6 +611,9 @@ impl ProgramExecutor {
             max_inflight_observed: Arc::new(AtomicU64::new(0)),
             pipelined_frames_total: Arc::new(AtomicU64::new(0)),
             last_program_kind: None,
+            pending_aux_gpu_ns: 0,
+            pending_aux_wall_ns: 0,
+            aux_inflight: false,
         })
     }
 
@@ -540,6 +636,16 @@ impl ProgramExecutor {
         self.model.as_mut().expect("NativeModel present while active")
     }
 
+    #[inline]
+    pub fn frame_staging_capacity(&self) -> usize {
+        self.staging_bufs[0].len()
+    }
+
+    #[inline]
+    pub fn staging_cursor(&self) -> usize {
+        self.staging_cursor
+    }
+
     pub fn poison_state(&self) -> &Arc<PoisonState> {
         &self.poison
     }
@@ -557,6 +663,19 @@ impl ProgramExecutor {
     #[inline]
     pub fn inflight_count(&self) -> usize {
         self.inflight.len()
+    }
+
+    /// True when the GPU pipeline has zero in-flight main or auxiliary frames and every prior
+    /// fence has completed (safe for zero-copy direct-UMA embedding writes and layer-pipelined
+    /// `MTLSharedEvent` multi-table gathers).
+    #[inline]
+    pub fn is_strictly_idle(&self) -> bool {
+        self.inflight.is_empty() && !self.aux_inflight && self.completed_fence == self.next_fence
+    }
+
+    #[inline]
+    pub fn pipelined_embed_signaled_value(&self) -> u64 {
+        self.pipelined_embed_event.signaled_value()
     }
 
     #[inline]
@@ -684,6 +803,572 @@ impl ProgramExecutor {
         Ok(())
     }
 
+    /// Accumulate auxiliary GPU and wall-clock time (such as Phase 1 split-speculative GPU draft
+    /// + Phase 1.5 host embedding gather) to attach to the next submitted frame's [`FrameTiming`].
+    #[inline]
+    pub fn add_pending_auxiliary_timing(&mut self, extra_gpu_ns: u64, extra_wall_ns: u64) {
+        self.pending_aux_gpu_ns = self.pending_aux_gpu_ns.saturating_add(extra_gpu_ns);
+        self.pending_aux_wall_ns = self.pending_aux_wall_ns.saturating_add(extra_wall_ns);
+    }
+
+    /// Flush `self.pending_copies` directly from `self.staging_bufs[frame_index]` into their
+    /// shared UMA destination allocations on CPU while the GPU pipeline is strictly idle
+    /// (`inflight.is_empty() && completed_fence == next_fence`).
+    ///
+    /// Eliminates per-step `build_staged_program_into` op-list cloning, GPU `BufferCopy` blits,
+    /// and the leading `DeviceFlush` barrier on isolated decode/speculative/auxiliary steps while
+    /// preserving identical bounds validation and `--poison-scratch` ordering.
+    fn flush_pending_copies_direct_uma(&mut self, frame_index: usize) -> Result<(), ForgeError> {
+        if self.pending_copies.is_empty() {
+            return Ok(());
+        }
+        let staging_bytes = self.staging_bufs[frame_index].as_bytes();
+        let model = self.model.as_mut().expect("NativeModel present");
+        for c in &self.pending_copies {
+            let src_start = usize::try_from(c.src_offset).map_err(|_| {
+                ForgeError::Capacity(format!("staged copy src_offset {} overflow", c.src_offset))
+            })?;
+            let size = usize::try_from(c.size).map_err(|_| {
+                ForgeError::Capacity(format!("staged copy size {} overflow", c.size))
+            })?;
+            let src_end = src_start.checked_add(size).ok_or_else(|| {
+                ForgeError::Capacity("staged copy src offset overflow".to_string())
+            })?;
+            if src_end > staging_bytes.len() {
+                return Err(ForgeError::Capacity(format!(
+                    "staged copy src [{src_start}..{src_end}) exceeds staging buffer len {}",
+                    staging_bytes.len()
+                )));
+            }
+            let dst_alloc = model.allocation_mut(c.dst_alloc_id).ok_or_else(|| {
+                ForgeError::Contract(format!(
+                    "staged copy target allocation {} missing",
+                    c.dst_alloc_id
+                ))
+            })?;
+            let dst_start = usize::try_from(c.dst_offset).map_err(|_| {
+                ForgeError::Capacity(format!("staged copy dst_offset {} overflow", c.dst_offset))
+            })?;
+            let dst_end = dst_start.checked_add(size).ok_or_else(|| {
+                ForgeError::Capacity("staged copy dst offset overflow".to_string())
+            })?;
+            let dst_bytes = dst_alloc.buffer.as_bytes_mut();
+            if dst_end > dst_bytes.len() {
+                return Err(ForgeError::Capacity(format!(
+                    "staged copy dst [{dst_start}..{dst_end}) exceeds allocation `{}` len {}",
+                    dst_alloc.name,
+                    dst_bytes.len()
+                )));
+            }
+            dst_bytes[dst_start..dst_end].copy_from_slice(&staging_bytes[src_start..src_end]);
+        }
+        self.pending_copies.clear();
+        Ok(())
+    }
+
+    /// Submit an auxiliary GPU program (such as `ProgramKind::SpeculativeDraft` or
+    /// `ProgramKind::Vision`) while the main pipeline is idle (`inflight.is_empty()`), returning
+    /// an [`AuxiliarySubmission`] handle to wait on via [`Self::wait_auxiliary_program`].
+    ///
+    /// Stages ABI 6 `frame_index` and `submission_sequence` identically to `submit()`, flushes
+    /// pending host inputs directly into shared UMA buffers on the idle GPU, and submits without
+    /// advancing `next_frame`, touching `inflight`, or modifying `last_program_kind`.
+    pub fn submit_auxiliary_program(
+        &mut self,
+        program_index: usize,
+    ) -> Result<AuxiliarySubmission, ForgeError> {
+        self.check_not_poisoned()?;
+        if !self.inflight.is_empty() || self.aux_inflight {
+            self.pending_copies.clear();
+            self.staging_cursor = 0;
+            return Err(ForgeError::Contract(format!(
+                "execute_auxiliary_program requires empty inflight window (currently {} in flight, aux_inflight={})",
+                self.inflight.len(),
+                self.aux_inflight
+            )));
+        }
+        if program_index >= self.model().programs().len() {
+            self.pending_copies.clear();
+            self.staging_cursor = 0;
+            return Err(ForgeError::Contract(format!(
+                "invalid auxiliary program_index {program_index}"
+            )));
+        }
+
+        let frame_index = self.next_frame;
+        if let Err(e) = self.allocators[frame_index].reset() {
+            self.pending_copies.clear();
+            self.staging_cursor = 0;
+            self.poison
+                .poison(format!("auxiliary allocator reset failed: {e}"));
+            return Err(ForgeError::Poisoned(e.to_string()));
+        }
+
+        let aux_fence = self.next_fence + 1;
+        let (frame_alloc, seq_alloc, poison_scratch) = {
+            let m = self.model();
+            (
+                m.transport.frame_index_alloc,
+                m.transport.submission_seq_alloc,
+                m.config.poison_scratch,
+            )
+        };
+        if let Some((alloc_id, off)) = frame_alloc {
+            if let Err(e) =
+                self.stage_input_write(alloc_id, off, &(frame_index as i32).to_le_bytes())
+            {
+                self.pending_copies.clear();
+                self.staging_cursor = 0;
+                return Err(e);
+            }
+        }
+        if let Some((alloc_id, off)) = seq_alloc {
+            if let Err(e) =
+                self.stage_input_write(alloc_id, off, &(aux_fence as i64).to_le_bytes())
+            {
+                self.pending_copies.clear();
+                self.staging_cursor = 0;
+                return Err(e);
+            }
+        }
+
+        if poison_scratch {
+            self.model_mut().poison_scratch_arenas();
+        }
+
+        // GPU pipeline is strictly idle: flush staged inputs directly into shared UMA buffers
+        // after scratch poisoning to avoid cloning `base_prog` and issuing GPU copy/barrier ops.
+        if self.completed_fence == self.next_fence {
+            if let Err(e) = self.flush_pending_copies_direct_uma(frame_index) {
+                self.pending_copies.clear();
+                self.staging_cursor = 0;
+                return Err(e);
+            }
+        }
+
+        self.staging_cursor = 0;
+
+        let ts_start_idx = (frame_index as u32) * 2;
+        let ts_resolve_addr = self.timestamp_buf.gpu_address() + (frame_index as u64) * 16;
+        let err_ctx_ptr = (&*self.async_err_ctx as *const AsyncErrorContext) as *mut c_void;
+        let started_at = Instant::now();
+        let ran_gpu_ops = !self.model().programs()[program_index]
+            .quench_program
+            .is_empty();
+
+        let submit_res = {
+            let model = self.model.as_ref().unwrap();
+            let base_prog = &model.programs()[program_index].quench_program;
+            if base_prog.is_empty() {
+                model.queue.signal_event(&self.shared_event, aux_fence)
+            } else if self.pending_copies.is_empty() {
+                model.queue.submit_program_raw(
+                    &self.allocators[frame_index],
+                    &self.cmd_buf_ptrs[frame_index],
+                    0,
+                    model.pipeline_ptrs(),
+                    base_prog,
+                    Some((&self.counter_heap, ts_start_idx, ts_resolve_addr)),
+                    Some((&self.shared_event, aux_fence)),
+                    Some((metal_commit_error_cb, err_ctx_ptr)),
+                )
+            } else {
+                if let Err(e) = build_staged_program_into(
+                    &mut self.staged_program,
+                    &self.staging_bufs[frame_index],
+                    &self.pending_copies,
+                    model,
+                    base_prog,
+                ) {
+                    self.pending_copies.clear();
+                    return Err(e);
+                }
+                model.queue.submit_program_raw(
+                    &self.allocators[frame_index],
+                    &self.cmd_buf_ptrs[frame_index],
+                    0,
+                    model.pipeline_ptrs(),
+                    &self.staged_program,
+                    Some((&self.counter_heap, ts_start_idx, ts_resolve_addr)),
+                    Some((&self.shared_event, aux_fence)),
+                    Some((metal_commit_error_cb, err_ctx_ptr)),
+                )
+            }
+        };
+        self.pending_copies.clear();
+
+        if let Err(e) = submit_res {
+            self.poison
+                .poison(format!("Metal 4 auxiliary submit failed: {e}"));
+            return Err(ForgeError::Poisoned(e.to_string()));
+        }
+        self.next_fence = aux_fence;
+        self.aux_inflight = true;
+
+        Ok(AuxiliarySubmission {
+            frame_index,
+            aux_fence,
+            started_at,
+            ran_gpu_ops,
+        })
+    }
+
+    /// Wait for a previously submitted [`AuxiliarySubmission`] to complete on GPU, resolve its
+    /// GPU timestamp duration in nanoseconds, and verify null-row immutability under
+    /// `--poison-scratch`.
+    pub fn wait_auxiliary_program(
+        &mut self,
+        submission: AuxiliarySubmission,
+        timeout_ms: u64,
+    ) -> Result<u64, ForgeError> {
+        self.aux_inflight = false;
+        if let Err(e) = self.shared_event.wait(submission.aux_fence, timeout_ms) {
+            self.poison.poison(format!(
+                "GPU auxiliary fence {} wait failed: {e}",
+                submission.aux_fence
+            ));
+            return Err(ForgeError::Poisoned(e.to_string()));
+        }
+
+        // Check if Metal async commit feedback handler observed a GPU error.
+        self.check_not_poisoned()?;
+        self.completed_fence = self.completed_fence.max(submission.aux_fence);
+
+        if self.model().config.poison_scratch {
+            if let Err(e) = self.model().verify_null_state_row_zero() {
+                self.poison.poison(e.to_string());
+                return Err(e);
+            }
+        }
+
+        let wall_ns = submission.started_at.elapsed().as_nanos() as u64;
+        let ts_start_idx = (submission.frame_index as u32) * 2;
+        let gpu_duration_ns = if submission.ran_gpu_ops {
+            let freq_hz = self.model().device_info.timestamp_frequency_hz;
+            match self.counter_heap.resolve_cpu(ts_start_idx, 2) {
+                Ok(ts) if ts.len() == 2 && ts[1] > ts[0] => {
+                    let us = ticks_to_us(ts[1] - ts[0], freq_hz);
+                    let ns = (us * 1_000.0) as u64;
+                    if ns > 0 {
+                        ns
+                    } else {
+                        wall_ns.max(1)
+                    }
+                }
+                _ => wall_ns.max(1),
+            }
+        } else {
+            wall_ns.max(1)
+        };
+        Ok(gpu_duration_ns)
+    }
+
+    /// Execute an auxiliary GPU program (such as `ProgramKind::SpeculativeDraft` or
+    /// `ProgramKind::Vision`) synchronously while the main pipeline is idle (`inflight.is_empty()`).
+    ///
+    /// Reuses the current idle frame's allocator, command buffers, staging buffer, shared event,
+    /// and timestamp counter heap WITHOUT advancing `next_frame`, touching `inflight`, modifying
+    /// `last_program_kind`, or reading ABI 6 completion records. Returns the measured GPU duration
+    /// in nanoseconds; poisons the executor on timeout or Metal error identically to `submit`.
+    pub fn execute_auxiliary_program(
+        &mut self,
+        program_index: usize,
+        timeout_ms: u64,
+    ) -> Result<u64, ForgeError> {
+        let sub = self.submit_auxiliary_program(program_index)?;
+        self.wait_auxiliary_program(sub, timeout_ms)
+    }
+
+    /// Submit one prepared `Program` split into non-blocking `MTLSharedEvent`-gated sub-command
+    /// buffers right before each embedding table's `first_use_op`, then invoke `gather_stages` on
+    /// CPU while GPU immediately begins executing earlier segments (e.g. Layer 0)!
+    ///
+    /// Guarantees:
+    /// - Strictly requires an idle GPU window (`self.is_strictly_idle()`);
+    /// - Preserves per-segment `ops_per_cb_split` watchdog splitting and exact completion fencing;
+    /// - Installs an RAII [`EventStageGuard`] before queuing any `wait_event` so every pending
+    ///   stage is signaled even on error or panic (zero possibility of Metal queue deadlock!).
+    pub fn submit_with_pipelined_embeddings<F>(
+        &mut self,
+        program_index: usize,
+        mut ctx: PipeliningContext,
+        stage_split_ops: &[usize],
+        gather_stages: F,
+    ) -> Result<u64, ForgeError>
+    where
+        F: FnOnce(&mut NativeModel, &mut EventStageGuard<'_>) -> Result<(), ForgeError>,
+    {
+        let extra_gpu_ns = std::mem::take(&mut self.pending_aux_gpu_ns);
+        let extra_wall_ns = std::mem::take(&mut self.pending_aux_wall_ns);
+        self.check_not_poisoned()?;
+        if !self.is_strictly_idle() {
+            self.pending_copies.clear();
+            self.staging_cursor = 0;
+            return Err(ForgeError::Contract(format!(
+                "submit_with_pipelined_embeddings requires idle GPU (inflight={}, aux_inflight={}, completed={}, next={})",
+                self.inflight.len(),
+                self.aux_inflight,
+                self.completed_fence,
+                self.next_fence
+            )));
+        }
+        if stage_split_ops.len() < 2
+            || stage_split_ops.windows(2).any(|w| w[1] <= w[0])
+        {
+            self.pending_copies.clear();
+            self.staging_cursor = 0;
+            return Err(ForgeError::Contract(
+                "submit_with_pipelined_embeddings requires >= 2 strictly increasing stage_split_ops"
+                    .to_string(),
+            ));
+        }
+
+        let (kind, total_ops) = {
+            let prog = self.model().programs().get(program_index).ok_or_else(|| {
+                ForgeError::Contract(format!("invalid program_index {program_index}"))
+            })?;
+            (prog.kind, prog.quench_program.len())
+        };
+        if total_ops == 0 || *stage_split_ops.last().unwrap() >= total_ops {
+            self.pending_copies.clear();
+            self.staging_cursor = 0;
+            return Err(ForgeError::Contract(format!(
+                "invalid stage_split_ops {:?} for program len {total_ops}",
+                stage_split_ops
+            )));
+        }
+
+        ctx.program_kind = Some(kind);
+        if let Some(prev) = self.last_program_kind {
+            if prev != kind {
+                ctx.is_phase_transition = true;
+            }
+        }
+        let was_constrained = ctx.has_active_grammar || ctx.has_host_stops;
+        let mut intrinsic_ctx = ctx;
+        intrinsic_ctx.is_phase_transition = false;
+        let was_exclusive = intrinsic_ctx.max_inflight() == 1;
+
+        let frame_index = self.next_frame;
+        if let Err(e) = self.allocators[frame_index].reset() {
+            self.pending_copies.clear();
+            self.staging_cursor = 0;
+            self.poison.poison(format!("allocator reset failed: {e}"));
+            return Err(ForgeError::Poisoned(e.to_string()));
+        }
+
+        let fence = self.next_fence + 1;
+        let (frame_alloc, seq_alloc, poison_scratch, ops_split) = {
+            let m = self.model();
+            let raw_split = m.config.ops_per_cb_split;
+            let effective_split = if matches!(kind, ProgramKind::Decode | ProgramKind::Speculative)
+            {
+                0
+            } else {
+                raw_split
+            };
+            (
+                m.transport.frame_index_alloc,
+                m.transport.submission_seq_alloc,
+                m.config.poison_scratch,
+                effective_split,
+            )
+        };
+        if let Some((alloc_id, off)) = frame_alloc {
+            if let Err(e) =
+                self.stage_input_write(alloc_id, off, &(frame_index as i32).to_le_bytes())
+            {
+                self.pending_copies.clear();
+                self.staging_cursor = 0;
+                return Err(e);
+            }
+        }
+        if let Some((alloc_id, off)) = seq_alloc {
+            if let Err(e) = self.stage_input_write(alloc_id, off, &(fence as i64).to_le_bytes()) {
+                self.pending_copies.clear();
+                self.staging_cursor = 0;
+                return Err(e);
+            }
+        }
+
+        if poison_scratch {
+            self.model_mut().poison_scratch_arenas();
+        }
+        // Flush all non-embedding inputs directly into UMA while GPU is strictly idle.
+        if let Err(e) = self.flush_pending_copies_direct_uma(frame_index) {
+            self.pending_copies.clear();
+            self.staging_cursor = 0;
+            return Err(e);
+        }
+        self.staging_cursor = 0;
+
+        // Build contiguous op segments: optional pre-segment `[0..split[0])` (runs immediately
+        // without waiting!), followed by one event-gated segment per embedding table stage.
+        let base_stage = self.pipelined_embed_seq;
+        let num_stages = stage_split_ops.len();
+        let final_stage = base_stage + num_stages as u64;
+        self.pipelined_embed_seq = final_stage;
+
+        struct PipeSegment {
+            start: usize,
+            end: usize,
+            wait_stage: Option<u64>,
+            cbs_needed: usize,
+        }
+        let mut segments: Vec<PipeSegment> = Vec::with_capacity(num_stages + 1);
+        let cbs_for = |len: usize| -> usize {
+            if ops_split == 0 {
+                1
+            } else {
+                len.div_ceil(ops_split as usize).max(1)
+            }
+        };
+        if stage_split_ops[0] > 0 {
+            let end = stage_split_ops[0];
+            segments.push(PipeSegment {
+                start: 0,
+                end,
+                wait_stage: None,
+                cbs_needed: cbs_for(end),
+            });
+        }
+        for k in 0..num_stages {
+            let start = stage_split_ops[k];
+            let end = if k + 1 < num_stages {
+                stage_split_ops[k + 1]
+            } else {
+                total_ops
+            };
+            segments.push(PipeSegment {
+                start,
+                end,
+                wait_stage: Some(base_stage + (k as u64) + 1),
+                cbs_needed: cbs_for(end - start),
+            });
+        }
+
+        let total_cbs_needed: usize = segments.iter().map(|s| s.cbs_needed).sum();
+        if total_cbs_needed > self.cmd_bufs[frame_index].len() {
+            let cur = self.cmd_bufs[frame_index].len();
+            let model_ref = self.model.as_ref().unwrap();
+            for i in cur..total_cbs_needed {
+                let cb = model_ref
+                    .device
+                    .create_command_buffer(&format!("superalloy.forge.cb.f{frame_index}.{i}"))?;
+                self.cmd_buf_ptrs[frame_index].push(cb.raw_ptr());
+                self.cmd_bufs[frame_index].push(cb);
+            }
+        }
+
+        let ts_start_idx = (frame_index as u32) * 2;
+        let ts_resolve_addr = self.timestamp_buf.gpu_address() + (frame_index as u64) * 16;
+        let err_ctx_ptr = (&*self.async_err_ctx as *const AsyncErrorContext) as *mut c_void;
+        let submitted_at = Instant::now();
+
+        // Install RAII EventStageGuard BEFORE queuing any `wait_event` so error or panic can
+        // NEVER leave the Metal command queue deadlocked waiting on an unsignaled stage.
+        let mut stage_guard =
+            EventStageGuard::new(&self.pipelined_embed_event, base_stage + 1, final_stage);
+
+        let submit_res: Result<(), superalloy_quench::QuenchError> = {
+            let model = self.model.as_ref().unwrap();
+            let base_prog = &model.programs()[program_index].quench_program;
+            let mut cb_cursor = 0usize;
+            let mut res = Ok(());
+            for (seg_idx, seg) in segments.iter().enumerate() {
+                if let Some(wait_val) = seg.wait_stage {
+                    if let Err(e) = model.queue.wait_event(&self.pipelined_embed_event, wait_val) {
+                        res = Err(e);
+                        break;
+                    }
+                }
+                let is_first = seg_idx == 0;
+                let is_last = seg_idx + 1 == segments.len();
+                let ts_flags = (u32::from(is_first)) | (u32::from(is_last) << 1);
+                let force_leading_device_barrier = !is_first || seg.wait_stage.is_some();
+                let seg_cb_ptrs =
+                    &self.cmd_buf_ptrs[frame_index][cb_cursor..cb_cursor + seg.cbs_needed];
+                cb_cursor += seg.cbs_needed;
+                let seg_fence = if is_last {
+                    Some((&self.shared_event, fence))
+                } else {
+                    None
+                };
+                if let Err(e) = model.queue.submit_program_segment_raw(
+                    &self.allocators[frame_index],
+                    seg_cb_ptrs,
+                    ops_split,
+                    model.pipeline_ptrs(),
+                    base_prog,
+                    seg.start..seg.end,
+                    Some((&self.counter_heap, ts_start_idx, ts_resolve_addr)),
+                    ts_flags,
+                    force_leading_device_barrier,
+                    seg_fence,
+                    Some((metal_commit_error_cb, err_ctx_ptr)),
+                ) {
+                    res = Err(e);
+                    break;
+                }
+            }
+            res
+        };
+
+        if let Err(e) = submit_res {
+            drop(stage_guard);
+            self.poison
+                .poison(format!("Metal 4 pipelined embedding submit failed: {e}"));
+            return Err(ForgeError::Poisoned(e.to_string()));
+        }
+
+        // All GPU sub-CBs are now committed non-blockingly! Run CPU embedding gathers per table
+        // stage, signaling each stage immediately upon completion while GPU executes concurrently.
+        let gather_res = {
+            let model = self.model.as_mut().expect("NativeModel present");
+            gather_stages(model, &mut stage_guard)
+        };
+        // Ensure all stages are signaled (no-op if gather_stages signaled every stage; unblocks
+        // GPU immediately if gather_stages returned an error).
+        drop(stage_guard);
+
+        self.next_fence = fence;
+        if let Err(e) = gather_res {
+            // Drain the now-unblocked GPU submission before returning so no GPU work outlives error.
+            let _ = self.shared_event.wait(fence, 5_000);
+            self.completed_fence = self
+                .completed_fence
+                .max(self.shared_event.signaled_value());
+            self.poison
+                .poison(format!("pipelined embedding gather failed: {e}"));
+            return Err(e);
+        }
+
+        self.next_frame = (frame_index + 1) % COMPLETION_FRAMES;
+        self.last_program_kind = Some(kind);
+        self.inflight.push_back(InflightFrame {
+            frame_index,
+            fence,
+            program_index,
+            submitted_at,
+            was_isolated: true,
+            was_constrained,
+            was_exclusive,
+            extra_gpu_ns,
+            extra_wall_ns,
+        });
+
+        let depth = self.inflight.len() as u64;
+        self.max_inflight_observed
+            .fetch_max(depth, Ordering::AcqRel);
+        if was_constrained {
+            debug_assert!(depth <= 1, "constrained inflight depth exceeded 1");
+            self.constrained_max_inflight
+                .fetch_max(depth, Ordering::AcqRel);
+        }
+
+        Ok(fence)
+    }
+
     /// Submit one prepared `Program` by index, enforcing two-frame pipelining rules,
     /// `--poison-scratch`, ABI 6 `frame_index`/`submission_sequence` binding, and Metal 4 fencing.
     ///
@@ -693,7 +1378,16 @@ impl ProgramExecutor {
         program_index: usize,
         mut ctx: PipeliningContext,
     ) -> Result<u64, ForgeError> {
+        let extra_gpu_ns = std::mem::take(&mut self.pending_aux_gpu_ns);
+        let extra_wall_ns = std::mem::take(&mut self.pending_aux_wall_ns);
         self.check_not_poisoned()?;
+        if self.aux_inflight {
+            self.pending_copies.clear();
+            self.staging_cursor = 0;
+            return Err(ForgeError::Contract(
+                "pipelining violation: auxiliary submission is still in flight".to_string(),
+            ));
+        }
 
         let kind = self
             .model()
@@ -794,8 +1488,6 @@ impl ProgramExecutor {
                 return Err(e);
             }
         }
-        self.next_fence = fence;
-        self.next_frame = (frame_index + 1) % COMPLETION_FRAMES;
 
         // Gate G4: overwrite every byte of every ScratchArena buffer with 0x7FC0_DEAD before replay
         // (wait for GPU idle first if an earlier frame is still in flight so CPU fill never races).
@@ -808,6 +1500,19 @@ impl ProgramExecutor {
                 }
             }
             self.model_mut().poison_scratch_arenas();
+        }
+
+        // When the GPU pipeline is strictly idle (`was_isolated`), flush staged host inputs
+        // directly into shared UMA allocations on CPU (after any scratch poison fill) so `submit`
+        // dispatches `&base_prog` directly with zero op-list copy, zero GPU blits, and zero
+        // leading `DeviceFlush` barrier! When pipelined (`!was_isolated`), keep `pending_copies`
+        // so GPU blits execute strictly after `queue.wait_event(prev_fence)`.
+        if was_isolated && self.completed_fence == prev_fence {
+            if let Err(e) = self.flush_pending_copies_direct_uma(frame_index) {
+                self.pending_copies.clear();
+                self.staging_cursor = 0;
+                return Err(e);
+            }
         }
 
         // Order pipelined GPU frames strictly via SharedEvent wait on the queue (zero CPU stall!).
@@ -887,6 +1592,8 @@ impl ProgramExecutor {
             return Err(ForgeError::Poisoned(e.to_string()));
         }
 
+        self.next_fence = fence;
+        self.next_frame = (frame_index + 1) % COMPLETION_FRAMES;
         self.last_program_kind = Some(kind);
         self.inflight.push_back(InflightFrame {
             frame_index,
@@ -896,6 +1603,8 @@ impl ProgramExecutor {
             was_isolated,
             was_constrained,
             was_exclusive,
+            extra_gpu_ns,
+            extra_wall_ns,
         });
 
         let depth = self.inflight.len() as u64;
@@ -933,24 +1642,26 @@ impl ProgramExecutor {
         self.check_not_poisoned()?;
         self.completed_fence = self.completed_fence.max(entry.fence);
 
-        let wall_duration_ns = entry.submitted_at.elapsed().as_nanos() as u64;
+        let verify_wall_ns = entry.submitted_at.elapsed().as_nanos() as u64;
+        let wall_duration_ns = verify_wall_ns.saturating_add(entry.extra_wall_ns);
 
         // Resolve GPU duration from counter heap / timestamp buffer, falling back to
-        // `wall_duration_ns.max(1)` when counters return 0/Err so programs never stick in Discovery (M3).
+        // `verify_wall_ns.max(1)` when counters return 0/Err so programs never stick in Discovery (M3).
         let freq_hz = self.model().device_info.timestamp_frequency_hz;
         let ts_start_idx = (entry.frame_index as u32) * 2;
-        let gpu_duration_ns = match self.counter_heap.resolve_cpu(ts_start_idx, 2) {
+        let verify_gpu_ns = match self.counter_heap.resolve_cpu(ts_start_idx, 2) {
             Ok(ts) if ts.len() == 2 && ts[1] > ts[0] => {
                 let us = ticks_to_us(ts[1] - ts[0], freq_hz);
                 let ns = (us * 1_000.0) as u64;
                 if ns > 0 {
                     ns
                 } else {
-                    wall_duration_ns.max(1)
+                    verify_wall_ns.max(1)
                 }
             }
-            _ => wall_duration_ns.max(1),
+            _ => verify_wall_ns.max(1),
         };
+        let gpu_duration_ns = verify_gpu_ns.saturating_add(entry.extra_gpu_ns);
 
         // Gate G4: verify ContinuationPool null row 0 is still all zeros.
         if self.model().config.poison_scratch {

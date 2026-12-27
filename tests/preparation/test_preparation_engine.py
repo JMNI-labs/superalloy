@@ -266,8 +266,8 @@ def test_programs_recorder_catalog_validation_and_banned_kinds() -> None:
         with pytest.raises(ValueError, match="Banned program kind"):
             validate_program_kind(banned)
 
-    # All 11 serving kinds + StartupTuning validate cleanly.
-    assert len(list(ProgramKind)) == 12
+    # All 11 serving kinds + StartupTuning + SpeculativeDraft validate cleanly.
+    assert len(list(ProgramKind)) == 13
     for kind in ProgramKind:
         assert validate_program_kind(kind.value) is kind
 
@@ -1034,3 +1034,412 @@ def test_compute_dispatch_indirect_record_serialize_and_validate() -> None:
     ok_cat = ProgramCatalog()
     ok_cat.add_program(ref_prog)
     ok_cat.validate(storage)
+
+
+def test_speculative_draft_and_draft_tokens_contract() -> None:
+    """2-Phase split-speculative ProgramKind.SPECULATIVE_DRAFT (13) + ValueSourceKind.DRAFT_TOKENS (46)."""
+    from smelt.preparation.contract import EmbeddingTableDesc
+
+    assert ProgramKind.SPECULATIVE_DRAFT.value == "speculative_draft"
+    assert int(ValueSourceKind.DRAFT_TOKENS) == 46
+
+    storage = CoreStorage()
+    buf_a = storage.allocate_retained("buf_a", 4096)
+    frame_a = storage.allocate_retained("frame_idx", 256)
+    seq_a = storage.allocate_retained("sub_seq", 256)
+    draft_tok_buf = storage.allocate_retained("abi.draft_tokens", 64)
+    emb_rows_buf = storage.allocate_retained("abi.emb_rows", 4096)
+
+    def _build_contract(
+        *,
+        draft_name: str = "spec_b1_d3__draft",
+        draft_batch: int = 1,
+        bind_draft_tokens: bool = True,
+        draft_tok_offset: int = 0,
+        bind_emb_on_draft: bool = False,
+    ) -> ServingContractSpec:
+        verify_rec = ProgramRecorder(
+            ProgramSignature(
+                name="spec_b1_d3",
+                kind=ProgramKind.SPECULATIVE,
+                batch_capacity=1,
+                token_capacity=4,
+                draft_tokens=3,
+                verify_tokens=4,
+                packed_token_capacity=4,
+            )
+        )
+        verify_rec.bind_input(frame_a.id, ValueSourceKind.FRAME_INDEX)
+        verify_rec.bind_input(seq_a.id, ValueSourceKind.SUBMISSION_SEQUENCE)
+        verify_rec.bind_input(
+            emb_rows_buf.id,
+            ValueSourceKind.EMBEDDING_ROWS,
+            indexing=InputIndexingKind.PACKED_TOKEN,
+            embedding_table_id=0,
+        )
+        verify_rec.add_embedding_table(0)
+        verify_rec.dispatch(
+            "verify_k",
+            "verify_entry",
+            (1, 1, 1),
+            (32, 1, 1),
+            [SymbolicArgBinding.buffer(0, buf_a.id)],
+        )
+
+        draft_rec = ProgramRecorder(
+            ProgramSignature(
+                name=draft_name,
+                kind=ProgramKind.SPECULATIVE_DRAFT,
+                batch_capacity=draft_batch,
+                token_capacity=3,
+                draft_tokens=3,
+                packed_token_capacity=draft_batch * 3,
+            )
+        )
+        if bind_draft_tokens:
+            draft_rec.bind_input(
+                draft_tok_buf.id,
+                ValueSourceKind.DRAFT_TOKENS,
+                byte_offset=draft_tok_offset,
+                indexing=InputIndexingKind.SUBMISSION_ROW,
+            )
+        if bind_emb_on_draft:
+            draft_rec.bind_input(
+                emb_rows_buf.id,
+                ValueSourceKind.EMBEDDING_ROWS,
+                indexing=InputIndexingKind.PACKED_TOKEN,
+                embedding_table_id=0,
+            )
+        draft_rec.dispatch(
+            "draft_k",
+            "draft_entry",
+            (1, 1, 1),
+            (32, 1, 1),
+            [SymbolicArgBinding.buffer(0, draft_tok_buf.id)],
+        )
+
+        cat = ProgramCatalog()
+        cat.add_program(verify_rec.finalize())
+        cat.add_program(draft_rec.finalize())
+        return ServingContractSpec(
+            model_id="test/split-spec",
+            identity="test-split-spec-v1",
+            vocab=VocabContract(vocabulary=1024, input_vocabulary=1024, eos_token_ids=(2,)),
+            sampling_defaults=DefaultSamplingParameters(temperature=0.7),
+            vision=VisionCapacity(),
+            frontend=FrontendContract(),
+            cache_geometry=CacheGeometryContract(
+                page_tokens=64,
+                planes=(PagePlaneContract("kv", 1024),),
+                row_bytes=256,
+            ),
+            continuation=ContinuationPoolLayout(
+                total_rows=4,
+                execution_rows=1,
+                regions=(StateRegion("r0", 0, 256),),
+                row_bytes=256,
+            ),
+            max_active=1,
+            max_sequence_tokens=8192,
+            prefill_chunk_size=256,
+            page_tokens=64,
+            catalog=cat,
+            embedding_tables=(
+                EmbeddingTableDesc(
+                    id=0,
+                    name="emb0",
+                    rows=1024,
+                    embedding_width=64,
+                    row_bytes=128,
+                    scale_row_bytes=16,
+                    ngram_max_order=1,
+                ),
+            ),
+            rebuild_manifest=RebuildManifest(
+                reproduction_args=("--split-spec",),
+                recipe_name="synthetic",
+                arm_name="base",
+                model_id="test/split-spec",
+                hardware_identity="apple10",
+            ),
+        )
+
+    valid_contract = _build_contract()
+    valid_contract.validate(storage)
+    pb_bytes = valid_contract.to_protobuf_bytes()
+    assert len(pb_bytes) > 0
+
+    with pytest.raises(ValueError, match="no matching SPECULATIVE"):
+        _build_contract(draft_name="other__draft").validate(storage)
+
+    with pytest.raises(ValueError, match="batch_capacity"):
+        _build_contract(draft_batch=2).validate(storage)
+
+    with pytest.raises(ValueError, match="EMBEDDING_ROWS"):
+        _build_contract(bind_emb_on_draft=True).validate(storage)
+
+    with pytest.raises(ValueError, match="DRAFT_TOKENS"):
+        _build_contract(bind_draft_tokens=False).validate(storage)
+
+    with pytest.raises(ValueError, match="available bytes"):
+        _build_contract(draft_tok_offset=60).validate(storage)
+
+
+def test_vision_auxiliary_program_exempt_from_frame_sync_and_core_params() -> None:
+    """Auxiliary ProgramKind.VISION (11) validates cleanly without FRAME_INDEX/SUBMISSION_SEQUENCE or CORE_PARAMETER."""
+    from smelt.preparation.contract import (
+        CoreParameterSpec,
+        ImageLayoutKind,
+        ImagePreprocessorKind,
+    )
+
+    storage = CoreStorage()
+    img_buf = storage.allocate_retained("abi.image_tensor", 65_536)
+    slot_buf = storage.allocate_retained("abi.request_slots", 256)
+    qlen_buf = storage.allocate_retained("abi.query_lengths", 256)
+    feat_buf = storage.allocate_retained("retained.vision_features", 4096)
+    frame_buf = storage.allocate_retained("executor.frame_index", 256)
+    seq_buf = storage.allocate_retained("executor.submission_sequence", 256)
+    param_buf = storage.allocate_retained("abi.core_param0", 256)
+
+    vision_rec = ProgramRecorder(
+        ProgramSignature(
+            name="vision_encode",
+            kind=ProgramKind.VISION,
+            batch_capacity=1,
+            token_capacity=64,
+            packed_token_capacity=64,
+        )
+    )
+    vision_rec.bind_input(img_buf.id, ValueSourceKind.IMAGE_TENSOR, indexing=InputIndexingKind.SCALAR)
+    vision_rec.bind_input(slot_buf.id, ValueSourceKind.REQUEST_SLOT, indexing=InputIndexingKind.SUBMISSION_ROW)
+    vision_rec.bind_input(qlen_buf.id, ValueSourceKind.QUERY_LENGTH, indexing=InputIndexingKind.SUBMISSION_ROW)
+    vision_rec.dispatch(
+        "vision_k",
+        "vision_entry",
+        (1, 1, 1),
+        (32, 1, 1),
+        [
+            SymbolicArgBinding.buffer(0, img_buf.id),
+            SymbolicArgBinding.buffer(1, feat_buf.id),
+        ],
+    )
+
+    decode_rec = ProgramRecorder(
+        ProgramSignature(
+            name="decode_b1",
+            kind=ProgramKind.DECODE,
+            batch_capacity=1,
+            token_capacity=1,
+        )
+    )
+    decode_rec.bind_input(frame_buf.id, ValueSourceKind.FRAME_INDEX)
+    decode_rec.bind_input(seq_buf.id, ValueSourceKind.SUBMISSION_SEQUENCE)
+    decode_rec.bind_input(
+        param_buf.id,
+        ValueSourceKind.CORE_PARAMETER,
+        indexing=InputIndexingKind.SUBMISSION_ROW,
+        core_parameter_index=0,
+    )
+    decode_rec.dispatch(
+        "decode_k",
+        "decode_entry",
+        (1, 1, 1),
+        (32, 1, 1),
+        [SymbolicArgBinding.buffer(0, feat_buf.id)],
+    )
+
+    cat = ProgramCatalog()
+    cat.add_program(vision_rec.finalize())
+    cat.add_program(decode_rec.finalize())
+    cat.validate(storage)
+
+    spec = ServingContractSpec(
+        model_id="test/vision-aux",
+        identity="test-vision-aux-v1",
+        vocab=VocabContract(vocabulary=1024, input_vocabulary=1024, eos_token_ids=(2,)),
+        sampling_defaults=DefaultSamplingParameters(temperature=0.7),
+        vision=VisionCapacity(
+            max_images_per_request=2,
+            patches_per_feature=4,
+            patch_capacities=(4, 16, 64),
+            patch_size=16,
+            image_token_id=10,
+            image_newline_token_id=12,
+        ),
+        frontend=FrontendContract(
+            image_preprocessor=ImagePreprocessorKind.PATCH_MERGE,
+            image_layout=ImageLayoutKind.MERGED_SPATIAL_2X2,
+            position_dimensions=2,
+        ),
+        cache_geometry=CacheGeometryContract(
+            page_tokens=64,
+            planes=(PagePlaneContract("kv", 1024),),
+            row_bytes=256,
+        ),
+        continuation=ContinuationPoolLayout(
+            total_rows=4,
+            execution_rows=1,
+            regions=(StateRegion("r0", 0, 256),),
+            row_bytes=256,
+        ),
+        max_active=1,
+        max_sequence_tokens=8192,
+        prefill_chunk_size=256,
+        page_tokens=64,
+        catalog=cat,
+        core_parameters=(
+            CoreParameterSpec(
+                name="steer_scale",
+                parameter_index=0,
+                default_value=0.0,
+                min_value=-1.0,
+                max_value=1.0,
+            ),
+        ),
+        rebuild_manifest=RebuildManifest(
+            reproduction_args=("--vision-aux",),
+            recipe_name="synthetic",
+            arm_name="base",
+            model_id="test/vision-aux",
+            hardware_identity="apple10",
+        ),
+    )
+    spec.validate(storage)
+    assert spec.to_dict()["vision"]["patch_size"] == 16
+    assert spec.to_dict()["vision"]["image_token_id"] == 10
+    assert spec.to_dict()["vision"]["image_newline_token_id"] == 12
+    assert len(spec.to_protobuf_bytes()) > 0
+
+
+def test_vision_capacity_patch_size_tokens_and_grid_thw_source() -> None:
+    """VisionCapacity patch_size/image_token_id/image_newline_token_id + ValueSourceKind.VISION_GRID_THW=47."""
+    from smelt.preparation.contract import ImageLayoutKind, ImagePreprocessorKind
+
+    assert int(ValueSourceKind.VISION_GRID_THW) == 47
+
+    # Default text-only VisionCapacity encodes all zeros.
+    text_only = VisionCapacity()
+    text_only.validate()
+    assert text_only.patch_size == 0
+    assert text_only.image_token_id == 0
+    assert text_only.image_newline_token_id == 0
+
+    # Non-zero new fields rejected on text-only VisionCapacity.
+    for kwargs in (
+        {"patch_size": 16},
+        {"image_token_id": 10},
+        {"image_newline_token_id": 12},
+    ):
+        with pytest.raises(ValueError, match="text-only VisionCapacity"):
+            VisionCapacity(**kwargs).validate()
+
+    # Valid patch_size (0 default, 8..=64) passes; out-of-range rejected.
+    for ok_ps in (0, 8, 14, 16, 64):
+        VisionCapacity(
+            max_images_per_request=2,
+            patches_per_feature=4,
+            patch_capacities=(16, 64),
+            patch_size=ok_ps,
+            image_token_id=10,
+            image_newline_token_id=12,
+        ).validate()
+
+    for bad_ps in (1, 7, 65, 128):
+        with pytest.raises(ValueError, match="patch_size"):
+            VisionCapacity(
+                max_images_per_request=2,
+                patches_per_feature=4,
+                patch_capacities=(16, 64),
+                patch_size=bad_ps,
+            ).validate()
+
+    # Bind ValueSourceKind.VISION_GRID_THW on ProgramKind.VISION and serialize to protobuf.
+    storage = CoreStorage()
+    img_buf = storage.allocate_retained("abi.image_tensor", 65_536)
+    grid_buf = storage.allocate_retained("abi.vision_grid_thw", 256)
+    feat_buf = storage.allocate_retained("retained.vision_features", 4096)
+
+    vrec = ProgramRecorder(
+        ProgramSignature(
+            name="vision_encode",
+            kind=ProgramKind.VISION,
+            batch_capacity=1,
+            token_capacity=64,
+            packed_token_capacity=64,
+        )
+    )
+    vrec.bind_input(img_buf.id, ValueSourceKind.IMAGE_TENSOR, indexing=InputIndexingKind.SCALAR)
+    vrec.bind_input(grid_buf.id, ValueSourceKind.VISION_GRID_THW, indexing=InputIndexingKind.SCALAR)
+    vrec.dispatch(
+        "vision_k",
+        "vision_entry",
+        (1, 1, 1),
+        (32, 1, 1),
+        [
+            SymbolicArgBinding.buffer(0, img_buf.id),
+            SymbolicArgBinding.buffer(1, grid_buf.id),
+            SymbolicArgBinding.buffer(2, feat_buf.id),
+        ],
+    )
+
+    cat = ProgramCatalog()
+    cat.add_program(vrec.finalize())
+    cat.validate(storage)
+
+    spec = ServingContractSpec(
+        model_id="test/vision-grid-thw",
+        identity="test-vision-grid-thw-v1",
+        vocab=VocabContract(vocabulary=1024, input_vocabulary=1024, eos_token_ids=(2,)),
+        sampling_defaults=DefaultSamplingParameters(temperature=0.7),
+        vision=VisionCapacity(
+            max_images_per_request=4,
+            patches_per_feature=4,
+            patch_capacities=(16, 64),
+            patch_size=16,
+            image_token_id=10,
+            image_newline_token_id=12,
+        ),
+        frontend=FrontendContract(
+            image_preprocessor=ImagePreprocessorKind.PATCH_MERGE,
+            image_layout=ImageLayoutKind.MERGED_SPATIAL_2X2,
+            position_dimensions=2,
+        ),
+        cache_geometry=CacheGeometryContract(
+            page_tokens=64,
+            planes=(PagePlaneContract("kv", 1024),),
+            row_bytes=256,
+        ),
+        continuation=ContinuationPoolLayout(
+            total_rows=4,
+            execution_rows=1,
+            regions=(StateRegion("r0", 0, 256),),
+            row_bytes=256,
+        ),
+        max_active=1,
+        max_sequence_tokens=8192,
+        prefill_chunk_size=256,
+        page_tokens=64,
+        catalog=cat,
+        rebuild_manifest=RebuildManifest(
+            reproduction_args=("--vision-grid-thw",),
+            recipe_name="synthetic",
+            arm_name="base",
+            model_id="test/vision-grid-thw",
+            hardware_identity="apple10",
+        ),
+    )
+    spec.validate(storage)
+    d = spec.to_dict()
+    assert d["vision"] == {
+        "feature_slots": 0,
+        "features_per_request": 0,
+        "max_images": 4,
+        "patches_per_feature": 4,
+        "patch_capacities": [16, 64],
+        "patch_size": 16,
+        "image_token_id": 10,
+        "image_newline_token_id": 12,
+    }
+    assert any(inp["source"] == 47 for inp in d["graphs"][0]["inputs"])
+    assert len(spec.to_protobuf_bytes()) > 0

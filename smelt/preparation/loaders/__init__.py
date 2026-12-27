@@ -18,6 +18,31 @@ from enum import Enum
 from pathlib import Path
 from typing import Any
 
+from smelt.preparation.loaders.compressed_tensors_int4 import (
+    COMPRESSED_TENSORS_QUANT_METHOD,
+    FP8_BLOCK128_SIZE,
+    INT4_SYM_G128_GROUP_SIZE,
+    INT4_SYM_G128_ZERO_POINT,
+    METAL4_INT4_K_ALIGN,
+    CompressedTensorsInt4Inventory,
+    CompressedTensorsInt4Loader,
+    Fp8Block128LayerMeta,
+    Fp8Block128ToW8A8Result,
+    Int4SymG128LayerMeta,
+    PackedInt4SymG128,
+    QuantParityMetrics,
+    convert_fp8_block128_to_w8a8_int8,
+    dequantize_fp8_block128_fp64,
+    dequantize_int4_sym_g128_fp64,
+    dequantize_int4_sym_g128_i32_fp64,
+    is_compressed_tensors_int4_checkpoint,
+    measure_quant_parity,
+    open_compressed_tensors_int4,
+    pack_u4_nibbles_to_i32,
+    repack_int4_sym_g128,
+    scan_compressed_tensors_int4_directory,
+    view_i32_packed_as_u4_bytes,
+)
 from smelt.preparation.loaders.fractional_q4 import (
     FP16_MIN_SUBNORMAL,
     FRACTIONAL_Q4_DEFAULT_GROUP_SIZE,
@@ -224,6 +249,7 @@ class CheckpointFormat(str, Enum):
     MXFP4_GPT_OSS = "mxfp4_gpt_oss"
     MXFP4_CSF = "mxfp4_csf"
     FRACTIONAL_Q4 = "fractional_q4"
+    COMPRESSED_TENSORS_INT4 = "compressed_tensors_int4"
     MISTRAL_CONSOLIDATED = "mistral_consolidated"
 
 
@@ -348,6 +374,8 @@ def _inspect_safetensors_path(path: Path) -> CheckpointInspection:
 
         if is_nvfp4_modelopt_checkpoint(loader.config, names):
             fmt = CheckpointFormat.NVFP4_MODELOPT
+        elif is_compressed_tensors_int4_checkpoint(loader.config, names, meta_map):
+            fmt = CheckpointFormat.COMPRESSED_TENSORS_INT4
         elif is_fractional_q4_checkpoint(loader.root, names):
             fmt = CheckpointFormat.FRACTIONAL_Q4
         else:
@@ -390,20 +418,26 @@ def _inspect_safetensors_path(path: Path) -> CheckpointInspection:
 
 __all__ = [
     "AUXILIARY_FILE_NAMES",
+    "COMPRESSED_TENSORS_QUANT_METHOD",
     "CONSOLIDATED_INDEX_FILENAME",
     "CONSOLIDATED_SINGLE_FILENAME",
     "CheckpointFormat",
     "CheckpointInspection",
     "CheckpointOverlayLoader",
     "CheckpointOverlaySpec",
+    "CompressedTensorsInt4Inventory",
+    "CompressedTensorsInt4Loader",
     "DEFAULT_NVFP4_OUTER_SCALE_DENOMINATOR",
     "FP16_MIN_SUBNORMAL",
     "FP4_E2M1_LUT",
     "FP4_E2M1_MAX",
+    "FP8_BLOCK128_SIZE",
     "FP8_E4M3_LUT",
     "FP8_E4M3_MAX",
     "FRACTIONAL_Q4_DEFAULT_GROUP_SIZE",
     "FRACTIONAL_Q4_KV_GROUP_SIZE",
+    "Fp8Block128LayerMeta",
+    "Fp8Block128ToW8A8Result",
     "FractionalQ4DirectoryInventory",
     "FractionalQ4LayerMeta",
     "GGUF_DEFAULT_ALIGNMENT",
@@ -418,9 +452,13 @@ __all__ = [
     "GgufTensorInfo",
     "GgufValueType",
     "HFSafetensorsLoader",
+    "INT4_SYM_G128_GROUP_SIZE",
+    "INT4_SYM_G128_ZERO_POINT",
     "Int4AffineLayerMeta",
+    "Int4SymG128LayerMeta",
     "Int8SymLayerMeta",
     "LoadedTensorMeta",
+    "METAL4_INT4_K_ALIGN",
     "MLX_LOSSLESS_BITS",
     "MLX_PROMOTABLE_BITS",
     "MLX_SUPPORTED_GROUP_SIZES",
@@ -453,6 +491,7 @@ __all__ = [
     "PackedBlockInt8",
     "PackedFractionalQ4",
     "PackedInt4AffineG32",
+    "PackedInt4SymG128",
     "PackedInt8SymmetricG32",
     "PackedMxfp4",
     "PackedMxfp4MoE",
@@ -462,6 +501,7 @@ __all__ = [
     "PackedQa8",
     "PackedW8A8",
     "QAT_QUANTIZATION_SPEC_FILENAME",
+    "QuantParityMetrics",
     "QuantizedInt8ActivationG256",
     "SAFETENSORS_DTYPE_ITEMSIZE",
     "SAFETENSORS_STANDARD_HEADER_CAP_BYTES",
@@ -474,11 +514,15 @@ __all__ = [
     "VISION_PTQ_GROUP_SIZE",
     "bf16_u16_to_f32",
     "compute_file_sha256",
+    "convert_fp8_block128_to_w8a8_int8",
     "convert_tekken_v15_to_hf_tokenizer",
     "dequantize_block_int8",
     "dequantize_fp4_e2m1",
+    "dequantize_fp8_block128_fp64",
     "dequantize_fractional_q4_fp64",
     "dequantize_int4_affine_g32_fp64",
+    "dequantize_int4_sym_g128_fp64",
+    "dequantize_int4_sym_g128_i32_fp64",
     "dequantize_int8_symmetric_g32_fp64",
     "dequantize_kv_fractional_q4_g32_fp64",
     "dequantize_mlx_affine_reference_fp64",
@@ -497,14 +541,17 @@ __all__ = [
     "f32_to_bf16_u16",
     "fq4_g32_bytes_per_head",
     "inspect_checkpoint",
+    "is_compressed_tensors_int4_checkpoint",
     "is_fractional_q4_checkpoint",
     "is_mistral_consolidated_checkpoint",
     "is_mlx_affine_config",
     "is_nvfp4_modelopt_checkpoint",
+    "measure_quant_parity",
     "mistral_consolidated",
     "mxfp4_quark",
     "nvfp4_modelopt",
     "open_checkpoint_overlay",
+    "open_compressed_tensors_int4",
     "open_gguf",
     "open_hf_safetensors",
     "open_mistral_consolidated",
@@ -519,6 +566,7 @@ __all__ = [
     "pack_pqa8",
     "pack_qa8_from_signed_nibbles",
     "pack_qa8_signed",
+    "pack_u4_nibbles_to_i32",
     "pack_w8a8_int8",
     "quantize_bf16_with_qscale_to_mxfp8",
     "quantize_fp4_e2m1",
@@ -536,9 +584,11 @@ __all__ = [
     "repack_gguf_q5_k",
     "repack_gguf_q8_0",
     "repack_int4_affine_g32_to_qa8",
+    "repack_int4_sym_g128",
     "repack_int8_symmetric_g32_to_block_int8",
     "repack_mxfp4_to_metal4",
     "repack_nvfp4_to_metal4",
+    "scan_compressed_tensors_int4_directory",
     "scan_fractional_q4_directory",
     "split_qa8_g128_to_g64",
     "ue8m0_to_fp64",
@@ -553,5 +603,6 @@ __all__ = [
     "unsigned_to_signed_qa8",
     "validate_safetensors_header",
     "validate_tekken_v15_special_tokens",
+    "view_i32_packed_as_u4_bytes",
     "w4a8_fractional_q4_matmul_fp64",
 ]
