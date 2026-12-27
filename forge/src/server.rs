@@ -1075,12 +1075,15 @@ async fn chat_completions_handler(
     };
     let (prompt_tokens, message_cuts, image_tensor_bytes, vision_grid_thw) =
         if let Some(packed) = packed_vision {
-            let (tokens, cuts) = expand_vision_placeholder_tokens_with_cuts(
+            let (tokens, cuts) = match expand_vision_placeholder_tokens_with_cuts(
                 &rendered.tokens,
                 &rendered.message_cuts,
                 &packed,
                 &engine.info.vision_capacity,
-            );
+            ) {
+                Ok(v) => v,
+                Err(e) => return error_response(e),
+            };
             let grid_thw: Vec<[u32; 4]> = packed
                 .grid_thw
                 .iter()

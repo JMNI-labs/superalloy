@@ -17,9 +17,9 @@ pub mod server;
 
 pub use error::ForgeError;
 pub use executor::{
-    validate_completion_frame, CompletedFrame, CompletionRecord, CompletionStatus, FrameTiming,
-    PipeliningContext, PoisonState, ProgramExecutor, COMPLETION_FRAMES, COMPLETION_HEADER_WORDS,
-    MAX_FRAME_STAGING_BYTES,
+    validate_completion_frame, CompletedFrame, CompletionRecord, CompletionStatus, EventStageGuard,
+    FrameTiming, PipeliningContext, PoisonState, ProgramExecutor, COMPLETION_FRAMES,
+    COMPLETION_HEADER_WORDS, MAX_FRAME_STAGING_BYTES,
 };
 pub use frontend::{
     apply_exif_orientation, decode_image_bytes, detect_output_start, detect_recipient_start_name,
@@ -43,8 +43,8 @@ pub use ple_store::{
     PLE_ALIGNMENT_BYTES, PLE_FORMAT_VERSION, PLE_MAGIC, ROW_CACHE_SET_WAYS,
 };
 pub use model::{
-    plan_dynamic_sizing, DynamicCacheSizing, LiveAllocation, ModelLoadConfig, NativeModel,
-    PreparedProgram, TransportLayout, ALLOC_COMPLETION_RECORDS, ALLOC_FRAME_INDEX,
+    plan_dynamic_sizing, DynamicCacheSizing, EmbeddingTableStage, LiveAllocation, ModelLoadConfig,
+    NativeModel, PreparedProgram, TransportLayout, ALLOC_COMPLETION_RECORDS, ALLOC_FRAME_INDEX,
     ALLOC_SUBMISSION_SEQUENCE, DEFAULT_MIN_CACHED_TOKENS_PER_ACTIVE, DEFAULT_OPS_PER_CB_SPLIT,
     METAL_DRIVER_MARGIN_BYTES, UMA_RUNTIME_HEADROOM_BYTES,
 };

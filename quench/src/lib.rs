@@ -514,6 +514,72 @@ impl Queue {
         QuenchError::from_status(st)
     }
 
+    /// Zero-allocation hot-path submission of a contiguous op slice `op_range` of `program`
+    /// with explicit timestamp flags (`1` = start, `2` = end+resolve, `3` = both) and optional
+    /// forced leading `MTL4VisibilityOptionDevice` barrier (required after queue `wait_event`
+    /// for CPU->GPU UMA visibility).
+    #[allow(clippy::too_many_arguments)]
+    pub fn submit_program_segment_raw(
+        &self,
+        frame_alloc: &CommandAllocator,
+        cb_ptrs: &[*mut QuenchCmdBuf],
+        ops_per_cb_split: u32,
+        pipeline_ptrs: &[*mut QuenchPipeline],
+        program: &Program,
+        op_range: std::ops::Range<usize>,
+        timestamps: Option<(&CounterHeap, u32, u64)>,
+        ts_flags: u32,
+        force_leading_device_barrier: bool,
+        fence_event: Option<(&SharedEvent, u64)>,
+        on_error: Option<(ffi::QuenchCommitCallback, *mut c_void)>,
+    ) -> Result<(), QuenchError> {
+        let ops_slice = program.ops().get(op_range.clone()).ok_or_else(|| {
+            QuenchError::InvalidArg(format!(
+                "submit_program_segment_raw: op_range {:?} out of bounds for len {}",
+                op_range,
+                program.len()
+            ))
+        })?;
+        let (ts_ptr, ts_idx, resolve_addr) = match timestamps {
+            Some((h, idx, addr)) => (h.raw.as_ptr(), idx, addr),
+            None => (ptr::null_mut(), 0, 0),
+        };
+        let (ev_ptr, sig_val) = match fence_event {
+            Some((ev, v)) => (ev.raw.as_ptr(), v),
+            None => (ptr::null_mut(), 0),
+        };
+        let (err_cb, err_ctx) = match on_error {
+            Some((cb, ctx)) => (Some(cb), ctx),
+            None => (None, ptr::null_mut()),
+        };
+
+        let st = unsafe {
+            ffi::quench_submit_program_segment(
+                self.raw.as_ptr(),
+                frame_alloc.raw.as_ptr(),
+                cb_ptrs.as_ptr(),
+                cb_ptrs.len(),
+                ops_per_cb_split,
+                pipeline_ptrs.as_ptr(),
+                pipeline_ptrs.len(),
+                ops_slice.as_ptr(),
+                ops_slice.len(),
+                program.bindings().as_ptr(),
+                program.bindings().len(),
+                ts_ptr,
+                ts_idx,
+                resolve_addr,
+                ts_flags,
+                force_leading_device_barrier,
+                ev_ptr,
+                sig_val,
+                err_cb,
+                err_ctx,
+            )
+        };
+        QuenchError::from_status(st)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn optimize_icb(
         &self,
@@ -900,6 +966,13 @@ impl SharedEvent {
     #[inline]
     pub fn signaled_value(&self) -> u64 {
         unsafe { ffi::quench_shared_event_signaled_value(self.raw.as_ptr()) }
+    }
+
+    /// Signal `value` from the CPU (host) side, unblocking any GPU queue waiting on `<= value`.
+    #[inline]
+    pub fn signal(&self, value: u64) -> Result<(), QuenchError> {
+        let st = unsafe { ffi::quench_shared_event_signal(self.raw.as_ptr(), value) };
+        QuenchError::from_status(st)
     }
 
     pub fn wait(&self, value: u64, timeout_ms: u64) -> Result<(), QuenchError> {

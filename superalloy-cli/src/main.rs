@@ -88,7 +88,9 @@ fn parse_embedding_workers(value: &str) -> Result<usize, String> {
         "4" => Ok(4),
         "8" => Ok(8),
         "16" => Ok(16),
-        _ => Err("embedding table workers must be 1, 2, 4, 8, or 16".into()),
+        "32" => Ok(32),
+        "64" => Ok(64),
+        _ => Err("embedding table workers must be 1, 2, 4, 8, 16, 32, or 64".into()),
     }
 }
 
@@ -396,7 +398,7 @@ struct RunArgs {
     )]
     no_embedding_table_resident_scales: bool,
 
-    /// Disk gather workers per embedding table (`1`, `2`, `4`, `8`, or `16`).
+    /// Disk gather workers per embedding table (`1`, `2`, `4`, `8`, `16`, `32`, or `64`).
     #[arg(
         long,
         value_name = "N",
@@ -1452,7 +1454,7 @@ mod tests {
         assert!(run.embedding_table_resident_scales);
         assert_eq!(run.embedding_table_workers, Some(4));
 
-        // Verify `--embedding-table-workers 16` is accepted and invalid counts fail closed.
+        // Verify `--embedding-table-workers 16`, `32`, and `64` are accepted and invalid counts fail closed.
         let cli_w16 = Cli::try_parse_from([
             "superalloy",
             "run",
@@ -1468,12 +1470,24 @@ mod tests {
         };
         assert_eq!(run_w16.embedding_table_workers, Some(16));
         assert_eq!(run_w16.embedding_table_cache_size, Some(256 << 20));
+        let cli_w64 = Cli::try_parse_from([
+            "superalloy",
+            "run",
+            "/tmp/core.safetensors",
+            "--embedding-table-workers",
+            "64",
+        ])
+        .expect("parse 64 embedding table workers");
+        let Command::Run(run_w64) = cli_w64.command else {
+            panic!("expected Run");
+        };
+        assert_eq!(run_w64.embedding_table_workers, Some(64));
         assert!(Cli::try_parse_from([
             "superalloy",
             "run",
             "/tmp/core.safetensors",
             "--embedding-table-workers",
-            "32",
+            "128",
         ])
         .is_err());
         assert_eq!(run.hosts, vec!["mac1", "mac2"]);

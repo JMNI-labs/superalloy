@@ -324,8 +324,8 @@ fn apply_kv(cfg: &mut SuperalloyConfig, key: &str, raw_val: &str) -> Result<(), 
         }
         "embedding_table.workers" | "embedding_table_workers" => {
             let v = parse_toml_u64(raw_val)? as usize;
-            if !matches!(v, 1 | 2 | 4 | 8 | 16) {
-                return Err("embedding_table.workers must be 1, 2, 4, 8, or 16".into());
+            if !matches!(v, 1 | 2 | 4 | 8 | 16 | 32 | 64) {
+                return Err("embedding_table.workers must be 1, 2, 4, 8, 16, 32, or 64".into());
             }
             cfg.embedding_table_workers = Some(v);
         }

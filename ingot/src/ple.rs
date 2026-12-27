@@ -9,7 +9,7 @@ use std::fs;
 use std::path::Path;
 
 use sha2::{Digest, Sha256};
-use superalloy_flux::{align_up, DirectFile, PAGE_SIZE_BYTES};
+use superalloy_flux::{DirectFile, PAGE_SIZE_BYTES};
 
 use crate::error::IngotError;
 
@@ -101,7 +101,6 @@ pub struct PleShardWriter {
     written_bytes: u64,
     data_offset: u64,
     hasher: Sha256,
-    finished: bool,
 }
 
 impl PleShardWriter {
@@ -137,7 +136,6 @@ impl PleShardWriter {
             written_bytes: 0,
             data_offset: PLE_ALIGNMENT_BYTES as u64,
             hasher: Sha256::new(),
-            finished: false,
         })
     }
 
@@ -163,11 +161,6 @@ impl PleShardWriter {
 
     /// Append a payload chunk directly to NVMe (`F_NOCACHE`) and update the incremental SHA-256.
     pub fn write_chunk(&mut self, bytes: &[u8]) -> Result<(), IngotError> {
-        if self.finished {
-            return Err(IngotError::ContractValidation(
-                "PleShardWriter already finished".to_string(),
-            ));
-        }
         if bytes.is_empty() {
             return Ok(());
         }
@@ -193,12 +186,7 @@ impl PleShardWriter {
     }
 
     /// Finalize tail 16 KiB padding, write the committed [`PleHeader`] page, and `sync_data()`.
-    pub fn finish(mut self) -> Result<PleHeader, IngotError> {
-        if self.finished {
-            return Err(IngotError::ContractValidation(
-                "PleShardWriter already finished".to_string(),
-            ));
-        }
+    pub fn finish(self) -> Result<PleHeader, IngotError> {
         if self.written_bytes != self.expected_bytes {
             return Err(IngotError::ContractValidation(format!(
                 "PLE shard incomplete: wrote {} bytes != expected {} bytes",
@@ -223,7 +211,6 @@ impl PleShardWriter {
         let header_page = header.encode_page();
         self.file.pwrite_exact(0, &header_page)?;
         self.file.sync_data()?;
-        self.finished = true;
         Ok(header)
     }
 }
@@ -246,12 +233,7 @@ pub fn write_ple_shard(
     }
     let mut writer = PleShardWriter::create(path, rows, row_bytes as u64)?;
     writer.write_chunk(payload)?;
-    let hdr = writer.finish()?;
-    debug_assert_eq!(
-        align_up(payload.len(), PLE_ALIGNMENT_BYTES) + PLE_ALIGNMENT_BYTES,
-        align_up(expected, PLE_ALIGNMENT_BYTES) + PLE_ALIGNMENT_BYTES
-    );
-    Ok(hdr)
+    writer.finish()
 }
 
 #[cfg(test)]

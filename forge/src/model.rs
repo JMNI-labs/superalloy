@@ -114,11 +114,24 @@ pub struct LiveAllocation {
     pub buffer: Buffer,
 }
 
+/// One recipe-free layer-pipelined embedding table stage discovered by inspecting a prepared
+/// program's op list (`first_use_op` = earliest op index referencing any `EmbeddingRows` or
+/// companion `EmbeddingScales` allocation for `table_id`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EmbeddingTableStage {
+    pub table_id: u32,
+    pub first_use_op: usize,
+}
+
 /// Rebased, zero-allocation prepared serving program ready for direct replay on `MTL4CommandQueue`.
 pub struct PreparedProgram {
     pub contract: GraphContract,
     pub kind: ProgramKind,
     pub quench_program: Program,
+    /// Strictly ascending `(table_id, first_use_op)` stages for recipe-free layer-pipelined
+    /// `MTLSharedEvent` multi-table SSD gather (empty unless `>= 2` distinct embedding tables
+    /// have strictly increasing `first_use_op`s).
+    pub embedding_pipeline_stages: Vec<EmbeddingTableStage>,
 }
 
 /// Resolved dynamic cache capacities sized once at `NativeModel::load`.
@@ -532,22 +545,29 @@ impl NativeModel {
                     graph.name, graph.kind
                 ))
             })?;
-            let quench_program = if let Some(sym_prog) = serialized_by_name.get(graph.name.as_str()) {
-                rebase_symbolic_program(sym_prog, &allocations, &tensors, pipelines.len())?
-            } else {
-                // Rebase any graph-level symbolic arg bindings (validated contract metadata).
-                validate_graph_arg_bindings(graph, &allocations, &tensors)?;
-                Program::new()
-            };
+            let (quench_program, embedding_pipeline_stages) =
+                if let Some(sym_prog) = serialized_by_name.get(graph.name.as_str()) {
+                    let qp =
+                        rebase_symbolic_program(sym_prog, &allocations, &tensors, pipelines.len())?;
+                    let stages =
+                        compute_embedding_pipeline_stages(graph, sym_prog, &serving.tensors);
+                    (qp, stages)
+                } else {
+                    // Rebase any graph-level symbolic arg bindings (validated contract metadata).
+                    validate_graph_arg_bindings(graph, &allocations, &tensors)?;
+                    (Program::new(), Vec::new())
+                };
             let idx = programs.len();
             program_index_by_name.insert(graph.name.clone(), idx);
             programs.push(PreparedProgram {
                 contract: graph.clone(),
                 kind,
                 quench_program,
+                embedding_pipeline_stages,
             });
         }
-        let speculative_draft_pair = pair_speculative_draft_programs(&programs, &program_index_by_name);
+        let speculative_draft_pair =
+            pair_speculative_draft_programs(&programs, &program_index_by_name)?;
         let vision_program_index = programs.iter().position(|p| p.kind == ProgramKind::Vision);
 
         let mut draft_kv_ring_state_rows: u32 = sizing.total_state_rows;
@@ -705,6 +725,91 @@ impl NativeModel {
     #[inline]
     pub fn vision_program_index(&self) -> Option<usize> {
         self.vision_program_index
+    }
+
+    /// Borrow `&EmbeddingTableStore` together with pairwise-disjoint writable UMA byte slices
+    /// into live `MTLBuffer` allocations (zero intermediate staging buffer growth or double-copy).
+    ///
+    /// Validates every `(allocation_id, byte_offset, len)` span for existence, bounds, and
+    /// strict pairwise non-overlap before invoking `f`. Caller must guarantee no GPU work is
+    /// concurrently reading or writing the targeted spans.
+    pub fn with_embedding_store_and_disjoint_alloc_slices_mut<F, R>(
+        &mut self,
+        spans: &[(u32, u64, usize)],
+        f: F,
+    ) -> Result<R, ForgeError>
+    where
+        F: FnOnce(&EmbeddingTableStore, &mut [&mut [u8]]) -> Result<R, ForgeError>,
+    {
+        let store = self.embedding_store.as_ref().ok_or_else(|| {
+            ForgeError::Contract("EmbeddingTableStore is not open on NativeModel".to_string())
+        })?;
+
+        // Validate every span and collect resolved `(alloc_id, start, end, raw_ptr)` entries.
+        let mut resolved: Vec<(u32, usize, usize, *mut u8)> = Vec::with_capacity(spans.len());
+        for &(alloc_id, byte_offset, len) in spans {
+            if len == 0 {
+                resolved.push((alloc_id, 0, 0, std::ptr::NonNull::dangling().as_ptr()));
+                continue;
+            }
+            let alloc = self.allocations.get(&alloc_id).ok_or_else(|| {
+                ForgeError::Contract(format!("allocation {alloc_id} not found"))
+            })?;
+            let start = usize::try_from(byte_offset).map_err(|_| {
+                ForgeError::Capacity(format!(
+                    "allocation `{}` (id={alloc_id}) byte_offset {byte_offset} overflow",
+                    alloc.name
+                ))
+            })?;
+            let end = start.checked_add(len).ok_or_else(|| {
+                ForgeError::Capacity(format!(
+                    "allocation `{}` (id={alloc_id}) write range overflow",
+                    alloc.name
+                ))
+            })?;
+            if end > alloc.buffer.len() {
+                return Err(ForgeError::Contract(format!(
+                    "direct UMA span [{start}, {end}) exceeds allocation `{}` length {}",
+                    alloc.name,
+                    alloc.buffer.len()
+                )));
+            }
+            // Verify strict pairwise disjointness against all prior non-empty spans on same alloc.
+            for &(prev_id, prev_start, prev_end, _) in &resolved {
+                if prev_id == alloc_id && prev_start < prev_end && start < prev_end && prev_start < end
+                {
+                    return Err(ForgeError::Contract(format!(
+                        "overlapping direct UMA embedding spans on allocation {alloc_id}: [{prev_start}..{prev_end}) vs [{start}..{end})"
+                    )));
+                }
+            }
+            let base = alloc.buffer.contents_ptr();
+            if base.is_null() {
+                return Err(ForgeError::Contract(format!(
+                    "allocation `{}` (id={alloc_id}) has null UMA contents pointer",
+                    alloc.name
+                )));
+            }
+            // SAFETY: `start < end <= alloc.buffer.len()`, so `base.add(start)` is in-bounds.
+            let ptr = unsafe { base.add(start) };
+            resolved.push((alloc_id, start, end, ptr));
+        }
+
+        // SAFETY: `&mut self` grants exclusive access to `self.allocations` (disjoint from
+        // `&self.embedding_store`), every span is verified in-bounds and pairwise non-overlapping,
+        // and the mutable slices live strictly inside this call.
+        let mut slices: Vec<&mut [u8]> = resolved
+            .iter()
+            .map(|&(_id, start, end, ptr)| {
+                let len = end - start;
+                if len == 0 {
+                    &mut [][..]
+                } else {
+                    unsafe { std::slice::from_raw_parts_mut(ptr, len) }
+                }
+            })
+            .collect();
+        f(store, &mut slices)
     }
 
     /// Copy `src` directly into a live shared UMA allocation at `byte_offset` (zero staging copy).
@@ -2062,6 +2167,146 @@ fn rebase_symbolic_program(
     Ok(prog)
 }
 
+/// Recipe-free inspection of a serialized program to find the earliest op index `first_use_op`
+/// consuming each distinct `EmbeddingRows` / companion `EmbeddingScales` table.
+///
+/// Returns stages sorted by strictly increasing `first_use_op` ONLY when:
+/// - the graph binds `>= 2` distinct embedding `table_id`s,
+/// - every bound table has a valid `first_use_op < sym_prog.ops.len()`, and
+/// - all `first_use_op`s are strictly increasing (no two tables share the same first-use op).
+pub(crate) fn compute_embedding_pipeline_stages(
+    graph: &GraphContract,
+    sym_prog: &SerializedProgram,
+    serving_tensors: &[TensorDescriptor],
+) -> Vec<EmbeddingTableStage> {
+    if sym_prog.ops.is_empty() {
+        return Vec::new();
+    }
+    let mut table_allocs: HashMap<u32, Vec<u32>> = HashMap::new();
+    for inp in &graph.inputs {
+        let src = ValueSource::try_from(inp.source).unwrap_or(ValueSource::Unspecified);
+        if matches!(src, ValueSource::EmbeddingRows | ValueSource::EmbeddingScales) {
+            let entry = table_allocs.entry(inp.embedding_table_id).or_default();
+            if !entry.contains(&inp.allocation_id) {
+                entry.push(inp.allocation_id);
+            }
+        }
+    }
+    if table_allocs.len() < 2 {
+        return Vec::new();
+    }
+
+    let tensor_allocs: HashMap<u32, (u32, Option<u32>)> = serving_tensors
+        .iter()
+        .map(|t| {
+            (
+                t.id,
+                (
+                    t.data_allocation_id,
+                    t.scale_plane.as_ref().map(|sp| sp.scale_allocation_id),
+                ),
+            )
+        })
+        .collect();
+
+    // Reverse map `allocation_id -> Vec<table_id>` for O(1) lookup per op binding.
+    let mut alloc_to_tables: HashMap<u32, Vec<u32>> = HashMap::new();
+    for (&tid, allocs) in &table_allocs {
+        for &aid in allocs {
+            alloc_to_tables.entry(aid).or_default().push(tid);
+        }
+    }
+
+    let mut first_use: HashMap<u32, usize> = HashMap::with_capacity(table_allocs.len());
+    let record_alloc = |first_use: &mut HashMap<u32, usize>, alloc_id: u32, op_idx: usize| {
+        if let Some(tids) = alloc_to_tables.get(&alloc_id) {
+            for &tid in tids {
+                first_use.entry(tid).or_insert(op_idx);
+            }
+        }
+    };
+
+    for (op_idx, op) in sym_prog.ops.iter().enumerate() {
+        if first_use.len() == table_allocs.len() {
+            break;
+        }
+        match op {
+            SymbolicOp::ComputeDispatch { bindings, .. } => {
+                for b in bindings {
+                    match *b {
+                        SymbolicArg::BufferOffset { allocation_id, .. } => {
+                            record_alloc(&mut first_use, allocation_id, op_idx);
+                        }
+                        SymbolicArg::TensorDesc { tensor_desc_id, .. } => {
+                            if let Some(&(data_aid, scale_aid)) = tensor_allocs.get(&tensor_desc_id)
+                            {
+                                record_alloc(&mut first_use, data_aid, op_idx);
+                                if let Some(said) = scale_aid {
+                                    record_alloc(&mut first_use, said, op_idx);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            SymbolicOp::ComputeDispatchIndirect {
+                indirect_allocation_id,
+                bindings,
+                ..
+            } => {
+                record_alloc(&mut first_use, *indirect_allocation_id, op_idx);
+                for b in bindings {
+                    match *b {
+                        SymbolicArg::BufferOffset { allocation_id, .. } => {
+                            record_alloc(&mut first_use, allocation_id, op_idx);
+                        }
+                        SymbolicArg::TensorDesc { tensor_desc_id, .. } => {
+                            if let Some(&(data_aid, scale_aid)) = tensor_allocs.get(&tensor_desc_id)
+                            {
+                                record_alloc(&mut first_use, data_aid, op_idx);
+                                if let Some(said) = scale_aid {
+                                    record_alloc(&mut first_use, said, op_idx);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            SymbolicOp::BufferCopy {
+                src_allocation_id,
+                dst_allocation_id,
+                ..
+            } => {
+                record_alloc(&mut first_use, *src_allocation_id, op_idx);
+                record_alloc(&mut first_use, *dst_allocation_id, op_idx);
+            }
+            SymbolicOp::BufferFill {
+                dst_allocation_id, ..
+            } => {
+                record_alloc(&mut first_use, *dst_allocation_id, op_idx);
+            }
+        }
+    }
+
+    if first_use.len() != table_allocs.len() {
+        return Vec::new();
+    }
+
+    let mut stages: Vec<EmbeddingTableStage> = first_use
+        .into_iter()
+        .map(|(table_id, first_use_op)| EmbeddingTableStage {
+            table_id,
+            first_use_op,
+        })
+        .collect();
+    stages.sort_unstable_by_key(|s| (s.first_use_op, s.table_id));
+
+    if stages.windows(2).any(|w| w[1].first_use_op <= w[0].first_use_op) {
+        return Vec::new();
+    }
+    stages
+}
+
 fn validate_graph_arg_bindings(
     graph: &GraphContract,
     allocations: &HashMap<u32, LiveAllocation>,
@@ -2095,46 +2340,73 @@ fn validate_graph_arg_bindings(
 fn pair_speculative_draft_programs(
     programs: &[PreparedProgram],
     index_by_name: &HashMap<String, usize>,
-) -> Vec<Option<usize>> {
-    programs
-        .iter()
-        .map(|prog| {
-            if prog.kind != ProgramKind::Speculative {
-                return None;
+) -> Result<Vec<Option<usize>>, ForgeError> {
+    let mut pairs = Vec::with_capacity(programs.len());
+    for prog in programs {
+        if prog.kind != ProgramKind::Speculative {
+            pairs.push(None);
+            continue;
+        }
+        let draft_name = format!("{}__draft", prog.contract.name);
+        let paired = index_by_name
+            .get(&draft_name)
+            .copied()
+            .filter(|&d_idx| programs[d_idx].kind == ProgramKind::SpeculativeDraft);
+        if paired.is_some() {
+            match prog.contract.verify_tokens {
+                Some(vt) if vt > 1 => {}
+                other => {
+                    return Err(ForgeError::Contract(format!(
+                        "SpeculativeDraft-paired verify program `{}` must declare verify_tokens > 1 (got {:?})",
+                        prog.contract.name, other
+                    )));
+                }
             }
-            let draft_name = format!("{}__draft", prog.contract.name);
-            index_by_name
-                .get(&draft_name)
-                .copied()
-                .filter(|&d_idx| programs[d_idx].kind == ProgramKind::SpeculativeDraft)
-        })
-        .collect()
+        }
+        pairs.push(paired);
+    }
+    Ok(pairs)
 }
 
 /// Pure contract-level helper matching each `ProgramKind::Speculative` graph `N` to its
-/// paired `ProgramKind::SpeculativeDraft` graph `N__draft` (if present).
+/// paired `ProgramKind::SpeculativeDraft` graph `N__draft` (if present), rejecting any paired
+/// verify graph whose `verify_tokens` is unset or `<= 1`.
 #[cfg(test)]
-pub(crate) fn pair_speculative_draft_contracts(graphs: &[GraphContract]) -> Vec<Option<usize>> {
+pub(crate) fn pair_speculative_draft_contracts(
+    graphs: &[GraphContract],
+) -> Result<Vec<Option<usize>>, ForgeError> {
     let index_by_name: HashMap<&str, usize> = graphs
         .iter()
         .enumerate()
         .map(|(i, g)| (g.name.as_str(), i))
         .collect();
-    graphs
-        .iter()
-        .map(|g| {
-            if ProgramKind::try_from(g.kind) != Ok(ProgramKind::Speculative) {
-                return None;
+    let mut pairs = Vec::with_capacity(graphs.len());
+    for g in graphs {
+        if ProgramKind::try_from(g.kind) != Ok(ProgramKind::Speculative) {
+            pairs.push(None);
+            continue;
+        }
+        let draft_name = format!("{}__draft", g.name);
+        let paired = index_by_name
+            .get(draft_name.as_str())
+            .copied()
+            .filter(|&d_idx| {
+                ProgramKind::try_from(graphs[d_idx].kind) == Ok(ProgramKind::SpeculativeDraft)
+            });
+        if paired.is_some() {
+            match g.verify_tokens {
+                Some(vt) if vt > 1 => {}
+                other => {
+                    return Err(ForgeError::Contract(format!(
+                        "SpeculativeDraft-paired verify program `{}` must declare verify_tokens > 1 (got {:?})",
+                        g.name, other
+                    )));
+                }
             }
-            let draft_name = format!("{}__draft", g.name);
-            index_by_name
-                .get(draft_name.as_str())
-                .copied()
-                .filter(|&d_idx| {
-                    ProgramKind::try_from(graphs[d_idx].kind) == Ok(ProgramKind::SpeculativeDraft)
-                })
-        })
-        .collect()
+        }
+        pairs.push(paired);
+    }
+    Ok(pairs)
 }
 
 fn resolve_transport_layout(
@@ -2567,5 +2839,164 @@ mod tests {
         let encoded_addr = (rebased.ops()[0].grid[0] as u64)
             | ((rebased.ops()[0].grid[1] as u64) << 32);
         assert_eq!(encoded_addr, expected_addr);
+    }
+
+    #[test]
+    fn pair_speculative_draft_contracts_rejects_missing_or_unit_verify_tokens() {
+        for bad_verify_tokens in [None, Some(0), Some(1)] {
+            let graphs = vec![
+                GraphContract {
+                    name: "spec_b1_d3".to_string(),
+                    kind: ProgramKind::Speculative as i32,
+                    batch_capacity: 1,
+                    token_capacity: 4,
+                    verify_tokens: bad_verify_tokens,
+                    ..GraphContract::default()
+                },
+                GraphContract {
+                    name: "spec_b1_d3__draft".to_string(),
+                    kind: ProgramKind::SpeculativeDraft as i32,
+                    batch_capacity: 1,
+                    token_capacity: 3,
+                    draft_tokens: Some(3),
+                    ..GraphContract::default()
+                },
+            ];
+            assert!(
+                matches!(
+                    pair_speculative_draft_contracts(&graphs),
+                    Err(ForgeError::Contract(_))
+                ),
+                "paired Speculative verify_tokens={bad_verify_tokens:?} must fail with Contract error"
+            );
+        }
+
+        // Valid paired verify_tokens=4 succeeds.
+        let ok_graphs = vec![
+            GraphContract {
+                name: "spec_b1_d3".to_string(),
+                kind: ProgramKind::Speculative as i32,
+                batch_capacity: 1,
+                token_capacity: 4,
+                verify_tokens: Some(4),
+                ..GraphContract::default()
+            },
+            GraphContract {
+                name: "spec_b1_d3__draft".to_string(),
+                kind: ProgramKind::SpeculativeDraft as i32,
+                batch_capacity: 1,
+                token_capacity: 3,
+                draft_tokens: Some(3),
+                ..GraphContract::default()
+            },
+        ];
+        assert_eq!(
+            pair_speculative_draft_contracts(&ok_graphs).unwrap(),
+            vec![Some(1), None]
+        );
+    }
+
+    #[test]
+    fn compute_embedding_pipeline_stages_discovers_strictly_increasing_first_use_ops() {
+        use superalloy_ingot::proto::{InputIndexing, ValueBinding};
+
+        let make_binding = |alloc_id: u32, table_id: u32, src: ValueSource| ValueBinding {
+            source: src as i32,
+            allocation_id: alloc_id,
+            byte_offset: 0,
+            indexing: InputIndexing::Unspecified as i32,
+            value_offset: 0,
+            padding: 0,
+            core_parameter_index: 0,
+            embedding_table_id: table_id,
+        };
+        let make_dispatch = |allocs: &[u32]| SymbolicOp::ComputeDispatch {
+            pipeline_idx: 0,
+            grid: [1, 1, 1],
+            tg: [1, 1, 1],
+            tg_mem_bytes: 0,
+            barrier_before: 0,
+            bindings: allocs
+                .iter()
+                .enumerate()
+                .map(|(s, &aid)| SymbolicArg::BufferOffset {
+                    slot: s as u8,
+                    allocation_id: aid,
+                    byte_offset: 0,
+                })
+                .collect(),
+        };
+
+        // 4 tables declared out of order in contract.inputs, with Table 1 having companion
+        // scales used earlier (op 5) than its rows (op 6) -> first_use_op must take min = 5!
+        let graph = GraphContract {
+            name: "prefill_4096".to_string(),
+            kind: ProgramKind::Prefill as i32,
+            inputs: vec![
+                make_binding(30, 3, ValueSource::EmbeddingRows),
+                make_binding(10, 0, ValueSource::EmbeddingRows),
+                make_binding(20, 1, ValueSource::EmbeddingRows),
+                make_binding(21, 1, ValueSource::EmbeddingScales),
+                make_binding(25, 2, ValueSource::EmbeddingRows),
+            ],
+            ..GraphContract::default()
+        };
+        let sym = SerializedProgram {
+            name: "prefill_4096".to_string(),
+            ops: vec![
+                make_dispatch(&[1]),     // op 0: Layer 0 (no embedding table)
+                make_dispatch(&[1, 10]), // op 1: Table 0 rows
+                make_dispatch(&[1]),     // op 2
+                make_dispatch(&[1]),     // op 3
+                make_dispatch(&[1]),     // op 4
+                make_dispatch(&[1, 21]), // op 5: Table 1 companion scales (min!)
+                make_dispatch(&[1, 20]), // op 6: Table 1 rows
+                make_dispatch(&[1, 25]), // op 7: Table 2 rows
+                make_dispatch(&[1, 30]), // op 8: Table 3 rows
+            ],
+        };
+        let stages = compute_embedding_pipeline_stages(&graph, &sym, &[]);
+        assert_eq!(
+            stages,
+            vec![
+                EmbeddingTableStage {
+                    table_id: 0,
+                    first_use_op: 1,
+                },
+                EmbeddingTableStage {
+                    table_id: 1,
+                    first_use_op: 5,
+                },
+                EmbeddingTableStage {
+                    table_id: 2,
+                    first_use_op: 7,
+                },
+                EmbeddingTableStage {
+                    table_id: 3,
+                    first_use_op: 8,
+                },
+            ]
+        );
+
+        // Tied first_use_op (tables 0 and 1 both first consumed in op 1) -> returns empty!
+        let sym_tied = SerializedProgram {
+            name: "prefill_tied".to_string(),
+            ops: vec![
+                make_dispatch(&[1]),
+                make_dispatch(&[10, 20]),
+                make_dispatch(&[25]),
+                make_dispatch(&[30]),
+            ],
+        };
+        assert!(compute_embedding_pipeline_stages(&graph, &sym_tied, &[]).is_empty());
+
+        // Single table -> returns empty!
+        let graph_single = GraphContract {
+            name: "prefill_1t".to_string(),
+            kind: ProgramKind::Prefill as i32,
+            inputs: vec![make_binding(10, 0, ValueSource::EmbeddingRows)],
+            ..GraphContract::default()
+        };
+        assert!(compute_embedding_pipeline_stages(&graph_single, &sym, &[]).is_empty());
     }
 }

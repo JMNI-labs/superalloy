@@ -279,6 +279,10 @@ unsafe extern "C" {
         out: *mut *mut QuenchSharedEvent,
     ) -> QuenchStatus;
     pub fn quench_shared_event_signaled_value(ev: *const QuenchSharedEvent) -> u64;
+    pub fn quench_shared_event_signal(
+        ev: *mut QuenchSharedEvent,
+        value: u64,
+    ) -> QuenchStatus;
     pub fn quench_shared_event_wait(
         ev: *const QuenchSharedEvent,
         value: u64,
@@ -373,6 +377,30 @@ unsafe extern "C" {
         timestamps: *mut QuenchCounterHeap,
         ts_start_idx: u32,
         resolve_buf_gpu_addr: u64,
+        fence_event: *mut QuenchSharedEvent,
+        signal_value: u64,
+        on_error_cb: Option<QuenchCommitCallback>,
+        cb_ctx: *mut c_void,
+    ) -> QuenchStatus;
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn quench_submit_program_segment(
+        q: *mut QuenchQueue,
+        frame_alloc: *mut QuenchAllocator,
+        cbs: *const *mut QuenchCmdBuf,
+        n_cbs: usize,
+        ops_per_cb_split: u32,
+        pipelines: *const *mut QuenchPipeline,
+        n_pipelines: usize,
+        ops: *const QuenchOpDesc,
+        n_ops: usize,
+        bindings: *const QuenchArgBinding,
+        n_bindings: usize,
+        timestamps: *mut QuenchCounterHeap,
+        ts_start_idx: u32,
+        resolve_buf_gpu_addr: u64,
+        ts_flags: u32,
+        force_leading_device_barrier: bool,
         fence_event: *mut QuenchSharedEvent,
         signal_value: u64,
         on_error_cb: Option<QuenchCommitCallback>,

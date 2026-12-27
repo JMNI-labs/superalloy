@@ -18,9 +18,7 @@ use std::path::PathBuf;
 
 use pyo3::buffer::PyBuffer;
 use pyo3::prelude::*;
-#[cfg(feature = "qualification")]
-use pyo3::types::PyBytes;
-use pyo3::types::{PyAny, PyDict, PyList};
+use pyo3::types::{PyAny, PyBytes, PyDict, PyList};
 use serde_json::Value;
 
 use crate::archive::{compile_mtl4_archive_native, KernelSourceSpec};
@@ -331,18 +329,93 @@ fn compile_mtl4_archive(
 /// Ed25519 `ProtectedCore`, and return exact digest & path metadata.
 /// Raw read-only slice backed by a pinned `PyBuffer<u8>` or owned `Vec<u8>` that outlives
 /// `py.detach(...)` during `export_ingot`.
-/// Payload byte backing for `export_ingot` while the GIL is released via `py.detach`:
-/// - Read-only C-contiguous Python buffers (`bytes`, read-only `memoryview`) are borrowed
-///   zero-copy behind a pinned `PyBuffer<u8>`.
-/// - Writable buffers (`bytearray`, writable `memoryview`, `numpy.ndarray`) are safely copied
-///   into `Cow::Owned` BEFORE releasing the GIL so concurrent Python threads cannot race.
+/// Read-only kernel-enforced `PROT_READ | MAP_PRIVATE` file mapping (`munmap` on drop).
+/// Backed by a spill file opened `O_RDONLY` with `F_NOCACHE` and immediately closed after `mmap`.
+struct ReadOnlyFileMmap {
+    ptr: *const u8,
+    len: usize,
+}
+
+impl ReadOnlyFileMmap {
+    fn open(path: &std::path::Path) -> PyResult<Self> {
+        use std::os::unix::io::AsRawFd;
+        let file = std::fs::File::open(path).map_err(|source| CrucibleError::Io {
+            op: "open payload file",
+            source,
+        })?;
+        let meta = file.metadata().map_err(|source| CrucibleError::Io {
+            op: "stat payload file",
+            source,
+        })?;
+        let len = usize::try_from(meta.len()).map_err(|_| {
+            CrucibleError::InvalidArg(format!("payload file `{}` exceeds usize", path.display()))
+        })?;
+        if len == 0 {
+            return Ok(Self {
+                ptr: std::ptr::NonNull::<u8>::dangling().as_ptr(),
+                len: 0,
+            });
+        }
+        let fd = file.as_raw_fd();
+        #[cfg(target_os = "macos")]
+        unsafe {
+            let _ = libc::fcntl(fd, libc::F_NOCACHE, 1);
+        }
+        let mapped = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                len,
+                libc::PROT_READ,
+                libc::MAP_PRIVATE,
+                fd,
+                0,
+            )
+        };
+        if mapped == libc::MAP_FAILED {
+            let source = std::io::Error::last_os_error();
+            return Err(CrucibleError::Io {
+                op: "mmap payload file",
+                source,
+            }
+            .into());
+        }
+        unsafe {
+            let _ = libc::madvise(mapped, len, libc::MADV_SEQUENTIAL);
+        }
+        // `file` closes here; POSIX guarantees the mapping remains valid until `munmap`.
+        Ok(Self {
+            ptr: mapped as *const u8,
+            len,
+        })
+    }
+}
+
+impl Drop for ReadOnlyFileMmap {
+    fn drop(&mut self) {
+        if self.len > 0 {
+            unsafe {
+                let _ = libc::munmap(self.ptr as *mut libc::c_void, self.len);
+            }
+        }
+    }
+}
+
+/// Payload byte backing while the GIL is released via `py.detach`:
+/// - Strictly immutable `PyBytes` objects are borrowed zero-copy behind a pinned `PyBuffer<u8>`.
+/// - `os.PathLike` (e.g. `pathlib.Path`) spill files are mapped read-only via `ReadOnlyFileMmap`
+///   (`PROT_READ | MAP_PRIVATE`, `F_NOCACHE`, `MADV_SEQUENTIAL`) so multi-10 GiB exports stay
+///   zero-copy and 0-swap without borrowing any mutable Python buffer across `py.detach`.
+/// - All other Python buffers (including `bytearray`, `memoryview`, `numpy.ndarray`) are safely
+///   copied into `PinnedBytes::Owned` BEFORE releasing the GIL.
 enum PinnedBytes {
     Borrowed { ptr: *const u8, len: usize },
+    Mapped(ReadOnlyFileMmap),
     Owned(Vec<u8>),
 }
 
-// SAFETY: `Borrowed` points into a read-only `PyBuffer<u8>` pinned on the caller's stack for the
-// entire duration of `py.detach(...)`; `Owned` is uniquely owned.
+// SAFETY: `Borrowed` points exclusively into an immutable `PyBytes` buffer pinned on the caller's
+// stack for the entire duration of `py.detach(...)`; `Mapped` is a kernel `PROT_READ` mapping
+// owned by `ReadOnlyFileMmap`; `Owned` is uniquely owned.
 unsafe impl Send for PinnedBytes {}
 unsafe impl Sync for PinnedBytes {}
 
@@ -354,8 +427,16 @@ impl PinnedBytes {
                 if *len == 0 {
                     Cow::Borrowed(&[])
                 } else {
-                    // SAFETY: Backing read-only `PyBuffer<u8>` stays pinned & immutable.
+                    // SAFETY: Backing immutable `PyBytes` `PyBuffer<u8>` stays pinned & unmodified.
                     Cow::Borrowed(unsafe { std::slice::from_raw_parts(*ptr, *len) })
+                }
+            }
+            PinnedBytes::Mapped(m) => {
+                if m.len == 0 {
+                    Cow::Borrowed(&[])
+                } else {
+                    // SAFETY: `ReadOnlyFileMmap` owns a valid `PROT_READ` mapping for `&self`.
+                    Cow::Borrowed(unsafe { std::slice::from_raw_parts(m.ptr, m.len) })
                 }
             }
             PinnedBytes::Owned(v) => Cow::Borrowed(v.as_slice()),
@@ -371,27 +452,12 @@ fn pin_py_bytes_dict(
     let mut map: BTreeMap<String, PinnedBytes> = BTreeMap::new();
     for (k, v) in dict.iter() {
         let name: String = k.extract()?;
-        if let Ok(buf) = PyBuffer::<u8>::get(&v) {
-            if buf.is_c_contiguous() && buf.item_size() == 1 {
-                if buf.readonly() {
-                    let len = buf.len_bytes();
-                    let ptr = if len == 0 {
-                        std::ptr::NonNull::<u8>::dangling().as_ptr()
-                    } else {
-                        buf.buf_ptr() as *const u8
-                    };
-                    pinned_bufs.push(buf);
-                    map.insert(name, PinnedBytes::Borrowed { ptr, len });
-                } else {
-                    // Writable buffer: copy while holding the GIL before `py.detach`!
-                    let copied = buf.to_vec(py)?;
-                    map.insert(name, PinnedBytes::Owned(copied));
-                }
-                continue;
-            }
+        let mut pinned_one: Option<PyBuffer<u8>> = None;
+        let pinned_bytes = pin_single_py_bytes(py, &v, &mut pinned_one)?;
+        if let Some(buf) = pinned_one {
+            pinned_bufs.push(buf);
         }
-        let bytes: Vec<u8> = v.extract()?;
-        map.insert(name, PinnedBytes::Owned(bytes));
+        map.insert(name, pinned_bytes);
     }
     Ok(map)
 }
@@ -523,18 +589,25 @@ fn pin_single_py_bytes(
     obj: &Bound<'_, PyAny>,
     pinned: &mut Option<PyBuffer<u8>>,
 ) -> PyResult<PinnedBytes> {
+    if let Ok(py_bytes) = obj.cast::<PyBytes>() {
+        let buf = PyBuffer::<u8>::get(py_bytes.as_any())?;
+        let len = buf.len_bytes();
+        let ptr = if len == 0 {
+            std::ptr::NonNull::<u8>::dangling().as_ptr()
+        } else {
+            buf.buf_ptr() as *const u8
+        };
+        *pinned = Some(buf);
+        return Ok(PinnedBytes::Borrowed { ptr, len });
+    }
+    if obj.hasattr("__fspath__")? {
+        let fspath_obj = obj.call_method0("__fspath__")?;
+        let path_str: String = fspath_obj.extract()?;
+        let mapped = ReadOnlyFileMmap::open(std::path::Path::new(&path_str))?;
+        return Ok(PinnedBytes::Mapped(mapped));
+    }
     if let Ok(buf) = PyBuffer::<u8>::get(obj) {
         if buf.is_c_contiguous() && buf.item_size() == 1 {
-            if buf.readonly() {
-                let len = buf.len_bytes();
-                let ptr = if len == 0 {
-                    std::ptr::NonNull::<u8>::dangling().as_ptr()
-                } else {
-                    buf.buf_ptr() as *const u8
-                };
-                *pinned = Some(buf);
-                return Ok(PinnedBytes::Borrowed { ptr, len });
-            }
             let copied = buf.to_vec(py)?;
             return Ok(PinnedBytes::Owned(copied));
         }

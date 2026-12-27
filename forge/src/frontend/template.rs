@@ -256,7 +256,16 @@ fn pycompat_unknown_method(
                                 "unmatched '{' in str.format()",
                             ));
                         }
-                        let field = key.split(':').next().unwrap_or("");
+                        let (field, spec) = match key.split_once(':') {
+                            Some((f, s)) => (f, s),
+                            None => (key.as_str(), ""),
+                        };
+                        if !spec.is_empty() {
+                            return Err(Error::new(
+                                ErrorKind::InvalidOperation,
+                                format!("unsupported format specification ':{spec}' in str.format()"),
+                            ));
+                        }
                         if field.is_empty() {
                             let val = pos_args.get(auto_idx).ok_or_else(|| {
                                 Error::new(
@@ -2558,5 +2567,41 @@ TOOLS={{ tools | tojson(sort_keys=true, separators=(",", ":")) }}
             r_turn2_cached.text
         );
         assert_eq!(r_turn2_cached.text.matches("[MODEL_SETTINGS]").count(), 1);
+    }
+
+    #[test]
+    fn str_format_rejects_non_empty_format_spec_and_allows_empty_spec() {
+        let msgs = vec![ChatMessage {
+            role: "user".into(),
+            content: "ok".into(),
+            content_parts: None,
+            reasoning_content: None,
+            name: None,
+            tool_call_id: None,
+            tool_calls: None,
+        }];
+
+        // Empty format specs (`{}`, `{0}`, `{name}`, `{:}`, `{0:}`, `{name:}`) succeed.
+        let ok_tmpl = ChatTemplate::new(
+            "{{ '{} {} {:} {0:} {k:}'.format('a', 'b', 'c', k='d') }}".to_string(),
+        )
+        .unwrap();
+        assert_eq!(ok_tmpl.render(&msgs, None, false).unwrap(), "a b c a d");
+
+        // Non-empty format specifications must fail closed with InvalidOperation rather than silently ignoring them.
+        for bad_src in [
+            "{{ '{:.2f}'.format(3.14159) }}",
+            "{{ '{0:>5}'.format('hi') }}",
+            "{{ '{n:04d}'.format(n=7) }}",
+        ] {
+            let bad_tmpl = ChatTemplate::new(bad_src.to_string()).unwrap();
+            let err = bad_tmpl
+                .render(&msgs, None, false)
+                .expect_err("non-empty format spec must fail");
+            assert!(
+                err.to_string().contains("unsupported format specification"),
+                "unexpected error for {bad_src}: {err}"
+            );
+        }
     }
 }

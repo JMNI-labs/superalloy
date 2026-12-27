@@ -8,16 +8,96 @@
 //! provides recipe-free host unigram / multi-head XOR n-gram `compute_row_ids`, and reports
 //! exact committed `host_ram_bytes()` for UMA budget accounting.
 
+use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
+use std::hash::{BuildHasherDefault, Hasher};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::thread;
 
 use sha2::{Digest, Sha256};
-use superalloy_flux::DirectFile;
+use superalloy_flux::{set_current_thread_qos, DirectFile, ThreadQosClass};
 use superalloy_ingot::proto::EmbeddingTableDesc;
 use superalloy_ingot::SafetensorsFile;
+
+/// Fast non-cryptographic 64-bit hasher for `u64` row-ID deduplication (zero extra crate deps).
+#[derive(Default)]
+struct FxHasher(u64);
+
+impl Hasher for FxHasher {
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = (self.0.rotate_left(5) ^ u64::from(b)).wrapping_mul(0x517c_c1b7_2722_0a95);
+        }
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.0 = (self.0.rotate_left(5) ^ i).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
+
+type FxHashMap<K, V> = HashMap<K, V, BuildHasherDefault<FxHasher>>;
+
+/// Precomputed exact divide-free modulo (`h % d`) for `u64` using 128-bit `umulh` + shift.
+///
+/// Provably exact for all `h in 0..=u64::MAX` and all `d >= 1`:
+/// - `d == 1`: always `0`
+/// - `d` power-of-two: single bitmask `h & (d - 1)`
+/// - general `d >= 2`: `sh = 63 - d.leading_zeros()`, `m = floor(2^(64 + sh) / d) < 2^64`,
+///   `q_lo = ((u128::from(h) * u128::from(m)) >> (64 + sh)) as u64` satisfies
+///   `floor(h / d) - 1 <= q_lo <= floor(h / d)`, so `r = h - q_lo * d` lies in `[0, 2*d - 1]`
+///   and one conditional subtract yields exact `h % d`.
+#[derive(Debug, Clone, Copy)]
+enum FastModU64 {
+    Zero,
+    One,
+    Pow2Mask(u64),
+    General { d: u64, mult: u64, shift: u32 },
+}
+
+impl FastModU64 {
+    #[inline]
+    fn new(d: u64) -> Self {
+        if d == 0 {
+            Self::Zero
+        } else if d == 1 {
+            Self::One
+        } else if d.is_power_of_two() {
+            Self::Pow2Mask(d - 1)
+        } else {
+            let sh = 63 - d.leading_zeros();
+            let shift = 64 + sh;
+            let mult = ((1u128 << shift) / u128::from(d)) as u64;
+            Self::General { d, mult, shift }
+        }
+    }
+
+    #[inline]
+    fn rem(self, h: u64) -> u64 {
+        match self {
+            Self::Zero => 0,
+            Self::One => 0,
+            Self::Pow2Mask(mask) => h & mask,
+            Self::General { d, mult, shift } => {
+                let q_lo = ((u128::from(h) * u128::from(mult)) >> shift) as u64;
+                let r = h.wrapping_sub(q_lo.wrapping_mul(d));
+                if r >= d {
+                    r - d
+                } else {
+                    r
+                }
+            }
+        }
+    }
+}
 
 pub use superalloy_ingot::ple::{
     write_ple_shard, PleHeader, PleShardWriter, PLE_ALIGNMENT_BYTES, PLE_FORMAT_VERSION, PLE_MAGIC,
@@ -36,7 +116,7 @@ pub struct EmbeddingTableRuntimeConfig {
     pub cache_size_bytes: u64,
     /// Retain embedding scales in host RAM while weights remain on disk (default `false` on UMA).
     pub resident_scales: bool,
-    /// Disk gather workers per embedding table (`1 | 2 | 4 | 8 | 16`; default `8` on macOS/Linux).
+    /// Disk gather workers per embedding table (`1 | 2 | 4 | 8 | 16 | 32 | 64`; default `8`).
     pub worker_threads: usize,
 }
 
@@ -53,9 +133,9 @@ impl Default for EmbeddingTableRuntimeConfig {
 
 impl EmbeddingTableRuntimeConfig {
     pub fn validate(&self) -> Result<(), ForgeError> {
-        if !matches!(self.worker_threads, 1 | 2 | 4 | 8 | 16) {
+        if !matches!(self.worker_threads, 1 | 2 | 4 | 8 | 16 | 32 | 64) {
             return Err(ForgeError::InvalidRequest(format!(
-                "embedding table workers must be 1, 2, 4, 8, or 16 (got {})",
+                "embedding table workers must be 1, 2, 4, 8, 16, 32, or 64 (got {})",
                 self.worker_threads
             )));
         }
@@ -69,11 +149,19 @@ pub const MAX_PLE_STAGING_BYTES: usize = 8 * 1024 * 1024;
 pub const DEFAULT_PLE_WORKERS: usize = 8;
 /// Maximum adjacent-offset read coalescing window (`16 KiB`, Apple Silicon NVMe / APFS page size).
 const COALESCE_WINDOW_BYTES: usize = 16 * 1024;
+/// Apple APFS / NVMe block size (`4 KiB`) for zero-bounce `F_NOCACHE` direct DMA `pread(2)`.
+const APFS_BLOCK_BYTES: usize = 4096;
 /// Upper bound on persistent background gather threads owned by a single [`EmbeddingTableStore`].
-const MAX_GATHER_POOL_THREADS: usize = 64;
-/// Maximum transient host buffer size (`16 MiB`) per `prefetch_rows` batch to keep async
-/// next-chunk prefetching strictly bounded in host RAM.
-const MAX_PREFETCH_BATCH_BYTES: usize = 16 * 1024 * 1024;
+const MAX_GATHER_POOL_THREADS: usize = 128;
+/// Maximum transient host buffer size (`8 MiB`) per interleaved `prefetch_multi` / `prefetch_rows`
+/// wave to keep async next-chunk prefetching strictly bounded in host RAM without truncating
+/// any table's misses.
+const PREFETCH_WAVE_BYTES: usize = 8 * 1024 * 1024;
+/// Maximum LBA-sorted misses stolen per atomic work-stealing micro-batch in [`GatherWorkerPool`].
+const WORK_STEAL_MICRO_BATCH: usize = 64;
+/// Minimum total rows across multiple tables to fan out CPU Phase 1 / LBA Sort / Phase 3 across
+/// parallel scoped threads (avoids thread-scope overhead on tiny decode batches).
+const PAR_TABLE_MIN_ROWS: usize = 512;
 
 /// Opened, validated `F_NOCACHE` NVMe shard backing one `EmbeddingTableDesc`.
 #[derive(Debug)]
@@ -85,6 +173,7 @@ pub struct EmbeddingTableShard {
     pub data_offset: u64,
     pub file_len: u64,
     pub sha256: Option<[u8; 32]>,
+    head_fast_mods: Vec<FastModU64>,
     file: DirectFile,
 }
 
@@ -193,6 +282,12 @@ impl EmbeddingTableShard {
             verify_file_sha256(&file, hdr.data_offset, payload_bytes, &hdr.sha256, &desc.name)?;
         }
 
+        let head_fast_mods: Vec<FastModU64> = desc
+            .head_vocab_sizes
+            .iter()
+            .map(|&v| FastModU64::new(v))
+            .collect();
+
         Ok(Self {
             desc,
             path,
@@ -201,6 +296,7 @@ impl EmbeddingTableShard {
             data_offset: hdr.data_offset,
             file_len,
             sha256: Some(hdr.sha256),
+            head_fast_mods,
             file,
         })
     }
@@ -299,6 +395,12 @@ impl EmbeddingTableShard {
             None
         };
 
+        let head_fast_mods: Vec<FastModU64> = desc
+            .head_vocab_sizes
+            .iter()
+            .map(|&v| FastModU64::new(v))
+            .collect();
+
         Ok(Self {
             desc,
             path,
@@ -307,6 +409,7 @@ impl EmbeddingTableShard {
             data_offset: abs_offset,
             file_len,
             sha256: expected_sha,
+            head_fast_mods,
             file,
         })
     }
@@ -411,7 +514,13 @@ fn row_cache_hash(table_id: u32, row_id: u64) -> u64 {
     x ^ (x >> 31)
 }
 
-/// Apple-Silicon 128-byte cache-line-aligned 4-way set metadata (`#1201`).
+/// 4-bit saturating frequency mask packed into `RowCacheSet::meta[way]`.
+const ROW_CACHE_FREQ_MASK: u8 = 0x0F;
+/// 1-bit `prefetch_pending` flag packed into `RowCacheSet::meta[way]` (bit 4).
+const ROW_CACHE_PREFETCH_PENDING_BIT: u8 = 0x10;
+
+/// Apple-Silicon 128-byte cache-line-aligned 4-way set metadata (`#1201`) with packed 4-bit
+/// saturating frequency counter + 1-bit `prefetch_pending` protection per way (zero extra RAM).
 #[repr(C, align(128))]
 #[derive(Debug, Clone, Copy)]
 struct RowCacheSet {
@@ -419,7 +528,10 @@ struct RowCacheSet {
     table_ids: [u32; ROW_CACHE_SET_WAYS],
     lrus: [u32; ROW_CACHE_SET_WAYS],
     valid_mask: u8,
-    _pad: [u8; 63],
+    /// Per-way metadata: bits `0..=3` = 4-bit saturating frequency (`0..=15`),
+    /// bit `4` = `prefetch_pending` (1 when prefetched and not yet consumed by demand `get`).
+    meta: [u8; ROW_CACHE_SET_WAYS],
+    _pad: [u8; 59],
 }
 
 impl Default for RowCacheSet {
@@ -429,40 +541,52 @@ impl Default for RowCacheSet {
             table_ids: [0; ROW_CACHE_SET_WAYS],
             lrus: [0; ROW_CACHE_SET_WAYS],
             valid_mask: 0,
-            _pad: [0; 63],
+            meta: [0; ROW_CACHE_SET_WAYS],
+            _pad: [0; 59],
         }
     }
 }
 
 /// Set-associative RAM row cache for SSD-backed embedding tables (`#1201`),
-/// using 128-byte Apple-Silicon-cache-line-aligned sets and divide-free fast-range indexing.
+/// using 128-byte Apple-Silicon-cache-line-aligned sets, divide-free fast-range indexing,
+/// exact metadata+payload UMA budgeting, and HyperFlare frequency + prefetch-pending eviction.
 pub struct RowCache {
     sets: Vec<RowCacheSet>,
     data: Vec<u8>,
     row_bytes: usize,
     clock: u32,
+    last_decay_clock: u32,
+    decay_interval: u32,
     hits: u64,
     misses: u64,
 }
 
 impl RowCache {
-    /// Create a pre-allocated [`RowCache`] bounded to `budget_bytes` for fixed-width `row_bytes`.
+    /// Create a pre-allocated [`RowCache`] strictly bounded to `budget_bytes` (counting both row
+    /// payload bytes and `size_of::<RowCacheSet>() / 4` per-row metadata bytes).
     pub fn new(budget_bytes: usize, row_bytes: usize) -> Option<Self> {
         if budget_bytes == 0 || row_bytes == 0 {
             return None;
         }
-        let max_rows = budget_bytes / row_bytes;
+        let set_overhead_per_row = std::mem::size_of::<RowCacheSet>() / ROW_CACHE_SET_WAYS;
+        let bytes_per_row_total = row_bytes.checked_add(set_overhead_per_row)?;
+        let max_rows = budget_bytes / bytes_per_row_total;
         let num_sets = max_rows / ROW_CACHE_SET_WAYS;
         if num_sets == 0 {
             return None;
         }
         let total_slots = num_sets.checked_mul(ROW_CACHE_SET_WAYS)?;
         let data_bytes = total_slots.checked_mul(row_bytes)?;
+        let decay_interval = total_slots
+            .saturating_mul(16)
+            .clamp(256, u32::MAX as usize) as u32;
         Some(Self {
             sets: vec![RowCacheSet::default(); num_sets],
             data: vec![0u8; data_bytes],
             row_bytes,
             clock: 1,
+            last_decay_clock: 1,
+            decay_interval,
             hits: 0,
             misses: 0,
         })
@@ -497,68 +621,130 @@ impl RowCache {
         self.misses
     }
 
+    /// Halve all 4-bit frequency counters while preserving `prefetch_pending` so stale hot rows
+    /// decay gracefully across workload shifts.
+    #[cold]
+    fn decay_frequencies(&mut self) {
+        for set in &mut self.sets {
+            for m in &mut set.meta {
+                let pending = *m & ROW_CACHE_PREFETCH_PENDING_BIT;
+                let freq = (*m & ROW_CACHE_FREQ_MASK) >> 1;
+                *m = pending | freq;
+            }
+        }
+        self.last_decay_clock = self.clock;
+    }
+
+    #[inline]
+    fn advance_clock(&mut self) -> u32 {
+        self.clock = self.clock.wrapping_add(1);
+        if self.clock == 0 || self.clock.wrapping_sub(self.last_decay_clock) >= self.decay_interval {
+            self.decay_frequencies();
+        }
+        self.clock
+    }
+
     /// Look up `(table_id, row_id)` and copy into `dst` on hit.
     pub fn get(&mut self, table_id: u32, row_id: u64, dst: &mut [u8]) -> bool {
         debug_assert_eq!(dst.len(), self.row_bytes);
         let hash = row_cache_hash(table_id, row_id);
         let set_idx = fast_range_index(hash, self.sets.len());
-        let set = &mut self.sets[set_idx];
-        for way in 0..ROW_CACHE_SET_WAYS {
-            if (set.valid_mask & (1u8 << way)) != 0
-                && set.table_ids[way] == table_id
-                && set.keys[way] == row_id
-            {
-                self.clock = self.clock.wrapping_add(1);
-                set.lrus[way] = self.clock;
-                let slot = set_idx * ROW_CACHE_SET_WAYS + way;
-                let off = slot * self.row_bytes;
-                dst.copy_from_slice(&self.data[off..off + self.row_bytes]);
-                self.hits += 1;
-                return true;
+        let mut hit_way = None;
+        {
+            let set = &self.sets[set_idx];
+            for way in 0..ROW_CACHE_SET_WAYS {
+                if (set.valid_mask & (1u8 << way)) != 0
+                    && set.table_ids[way] == table_id
+                    && set.keys[way] == row_id
+                {
+                    hit_way = Some(way);
+                    break;
+                }
             }
+        }
+        if let Some(way) = hit_way {
+            let now = self.advance_clock();
+            let set = &mut self.sets[set_idx];
+            set.lrus[way] = now;
+            // Increment 4-bit saturating frequency counter and clear `prefetch_pending`.
+            let next_freq = ((set.meta[way] & ROW_CACHE_FREQ_MASK) + 1).min(ROW_CACHE_FREQ_MASK);
+            set.meta[way] = next_freq;
+            let slot = set_idx * ROW_CACHE_SET_WAYS + way;
+            let off = slot * self.row_bytes;
+            dst.copy_from_slice(&self.data[off..off + self.row_bytes]);
+            self.hits += 1;
+            return true;
         }
         self.misses += 1;
         false
     }
 
     /// Check whether `(table_id, row_id)` is already resident in the cache without copying
-    /// payload bytes or altering demand `hits`/`misses` counters, refreshing LRU recency so
-    /// concurrently prefetched rows do not evict upcoming hits.
+    /// payload bytes or altering demand `hits`/`misses` counters, refreshing LRU recency and
+    /// marking `prefetch_pending` so concurrently prefetched rows do not evict upcoming hits.
     pub fn contains_and_touch(&mut self, table_id: u32, row_id: u64) -> bool {
         let hash = row_cache_hash(table_id, row_id);
         let set_idx = fast_range_index(hash, self.sets.len());
-        let set = &mut self.sets[set_idx];
-        for way in 0..ROW_CACHE_SET_WAYS {
-            if (set.valid_mask & (1u8 << way)) != 0
-                && set.table_ids[way] == table_id
-                && set.keys[way] == row_id
-            {
-                self.clock = self.clock.wrapping_add(1);
-                set.lrus[way] = self.clock;
-                return true;
+        let mut hit_way = None;
+        {
+            let set = &self.sets[set_idx];
+            for way in 0..ROW_CACHE_SET_WAYS {
+                if (set.valid_mask & (1u8 << way)) != 0
+                    && set.table_ids[way] == table_id
+                    && set.keys[way] == row_id
+                {
+                    hit_way = Some(way);
+                    break;
+                }
             }
+        }
+        if let Some(way) = hit_way {
+            let now = self.advance_clock();
+            let set = &mut self.sets[set_idx];
+            set.lrus[way] = now;
+            set.meta[way] |= ROW_CACHE_PREFETCH_PENDING_BIT;
+            return true;
         }
         false
     }
 
-    /// Insert or update `(table_id, row_id)` into its cache-line-aligned set using LRU replacement.
+    /// Insert or update `(table_id, row_id)` from a foreground demand miss.
     pub fn insert(&mut self, table_id: u32, row_id: u64, src: &[u8]) {
+        self.insert_impl(table_id, row_id, src, false);
+    }
+
+    /// Insert or update `(table_id, row_id)` from a prefetch wave, setting `prefetch_pending = 1`
+    /// so it is protected from eviction until consumed by a foreground demand `get`.
+    pub fn insert_prefetch(&mut self, table_id: u32, row_id: u64, src: &[u8]) {
+        self.insert_impl(table_id, row_id, src, true);
+    }
+
+    fn insert_impl(&mut self, table_id: u32, row_id: u64, src: &[u8], is_prefetch: bool) {
         debug_assert_eq!(src.len(), self.row_bytes);
         let hash = row_cache_hash(table_id, row_id);
         let set_idx = fast_range_index(hash, self.sets.len());
+        let now = self.advance_clock();
         let set = &mut self.sets[set_idx];
-        let mut target_way = None;
+        let mut existing_way = None;
         for way in 0..ROW_CACHE_SET_WAYS {
             if (set.valid_mask & (1u8 << way)) != 0
                 && set.table_ids[way] == table_id
                 && set.keys[way] == row_id
             {
-                target_way = Some(way);
+                existing_way = Some(way);
                 break;
             }
         }
-        let way = match target_way {
-            Some(w) => w,
+        let (way, next_meta) = match existing_way {
+            Some(w) => {
+                let cur_freq = set.meta[w] & ROW_CACHE_FREQ_MASK;
+                let meta = if is_prefetch {
+                    cur_freq | ROW_CACHE_PREFETCH_PENDING_BIT
+                } else {
+                    (cur_freq + 1).min(ROW_CACHE_FREQ_MASK)
+                };
+                (w, meta)
+            }
             None => {
                 let mut empty = None;
                 for w in 0..ROW_CACHE_SET_WAYS {
@@ -567,24 +753,36 @@ impl RowCache {
                         break;
                     }
                 }
-                empty.unwrap_or_else(|| {
-                    let mut victim = 0usize;
-                    let mut oldest = u32::MAX;
+                let victim = empty.unwrap_or_else(|| {
+                    // Prefer evicting ways with `!prefetch_pending` and lowest `(freq, oldest_lru)`.
+                    let mut best_w = 0usize;
+                    let mut best_key = (true, u8::MAX, 0u32);
                     for w in 0..ROW_CACHE_SET_WAYS {
-                        let age = self.clock.wrapping_sub(set.lrus[w]);
-                        if age >= oldest || w == 0 {
-                            oldest = age;
-                            victim = w;
+                        let m = set.meta[w];
+                        let pending = (m & ROW_CACHE_PREFETCH_PENDING_BIT) != 0;
+                        let freq = m & ROW_CACHE_FREQ_MASK;
+                        let age = now.wrapping_sub(set.lrus[w]);
+                        // Compare `(pending, freq, Reverse(age))`: smaller is better to evict.
+                        let key = (pending, freq, u32::MAX - age);
+                        if w == 0 || key < best_key {
+                            best_key = key;
+                            best_w = w;
                         }
                     }
-                    victim
-                })
+                    best_w
+                });
+                let meta = if is_prefetch {
+                    ROW_CACHE_PREFETCH_PENDING_BIT
+                } else {
+                    0
+                };
+                (victim, meta)
             }
         };
-        self.clock = self.clock.wrapping_add(1);
         set.keys[way] = row_id;
         set.table_ids[way] = table_id;
-        set.lrus[way] = self.clock;
+        set.lrus[way] = now;
+        set.meta[way] = next_meta;
         set.valid_mask |= 1u8 << way;
         let slot = set_idx * ROW_CACHE_SET_WAYS + way;
         let off = slot * self.row_bytes;
@@ -592,9 +790,9 @@ impl RowCache {
     }
 }
 
-/// Inline stack capacity for hot decode gather scratch buffers (avoids heap allocations up to
-/// 64 rows per table, covering single- and small-batch multi-head n-gram decode steps).
-const SMALL_GATHER_INLINE_CAP: usize = 64;
+/// Inline stack capacity for hot decode & speculative-verify gather scratch buffers (avoids heap
+/// allocations up to 128 rows per table, covering 8-token speculative verification = 128 rows/table).
+const SMALL_GATHER_INLINE_CAP: usize = 128;
 
 /// Inline-backed scratch list that avoids heap allocations on small decode batches while spilling
 /// cleanly to a pre-sized `Vec` for larger prefill chunks.
@@ -694,25 +892,119 @@ impl DisjointSlotWriter {
     }
 }
 
+/// Persistent 16 KiB-aligned (`#[repr(align(16384))]`) reusable DMA scratch buffer enabling
+/// Apple Silicon ARM64 zero-page-split `F_NOCACHE` direct `pread(2)` with zero per-miss `memset`.
+#[repr(align(16384))]
+struct AlignedIoBuf([u8; COALESCE_WINDOW_BYTES]);
+
+struct AlignedIoScratch {
+    ptr: std::ptr::NonNull<AlignedIoBuf>,
+}
+
+impl AlignedIoScratch {
+    fn new() -> Self {
+        let layout = std::alloc::Layout::new::<AlignedIoBuf>();
+        // SAFETY: `AlignedIoBuf` has non-zero size (16384) and 16384-byte alignment; zeroed once
+        // per worker/caller thread lifetime so `&mut [u8]` is always initialized with 0 per-miss cost.
+        let raw = unsafe { std::alloc::alloc_zeroed(layout) }.cast::<AlignedIoBuf>();
+        let ptr = std::ptr::NonNull::new(raw)
+            .unwrap_or_else(|| std::alloc::handle_alloc_error(layout));
+        debug_assert_eq!((ptr.as_ptr() as usize) % 16384, 0);
+        Self { ptr }
+    }
+
+    #[inline]
+    fn as_mut_slice(&mut self) -> &mut [u8] {
+        // SAFETY: exclusively owned by this thread for `COALESCE_WINDOW_BYTES` bytes.
+        unsafe { &mut self.ptr.as_mut().0 }
+    }
+}
+
+impl Drop for AlignedIoScratch {
+    fn drop(&mut self) {
+        // SAFETY: allocated with `Layout::new::<AlignedIoBuf>()`.
+        unsafe {
+            std::alloc::dealloc(
+                self.ptr.as_ptr().cast::<u8>(),
+                std::alloc::Layout::new::<AlignedIoBuf>(),
+            );
+        }
+    }
+}
+
+thread_local! {
+    static CALLER_IO_SCRATCH: RefCell<AlignedIoScratch> = RefCell::new(AlignedIoScratch::new());
+}
+
+#[inline]
+fn with_caller_io_scratch<R>(f: impl FnOnce(&mut [u8]) -> R) -> R {
+    CALLER_IO_SCRATCH.with(|cell| {
+        let mut scratch = cell.borrow_mut();
+        f(scratch.as_mut_slice())
+    })
+}
+
+/// Read a single row or contiguous span using 4 KiB-aligned `F_NOCACHE` direct DMA into a
+/// persistent 16 KiB-aligned scratch buffer when `[aligned_start, aligned_end)` fits within
+/// `file_len` and [`COALESCE_WINDOW_BYTES`], falling back cleanly to exact `pread_exact` otherwise.
+#[inline]
+fn read_span_aligned_or_direct(
+    file: &DirectFile,
+    file_len: u64,
+    off: u64,
+    dst: &mut [u8],
+    io_buf: &mut [u8],
+) -> Result<(), ForgeError> {
+    let len = dst.len();
+    if len == 0 {
+        return Ok(());
+    }
+    if len <= APFS_BLOCK_BYTES {
+        let mask = (APFS_BLOCK_BYTES as u64) - 1;
+        let aligned_start = off & !mask;
+        let aligned_end = (off + (len as u64) + mask) & !mask;
+        let aligned_len = (aligned_end - aligned_start) as usize;
+        if aligned_end <= file_len && aligned_len <= io_buf.len() {
+            file.pread_exact(aligned_start, &mut io_buf[..aligned_len])?;
+            let rel = (off - aligned_start) as usize;
+            dst.copy_from_slice(&io_buf[rel..rel + len]);
+            return Ok(());
+        }
+    }
+    file.pread_exact(off, dst)?;
+    Ok(())
+}
+
 /// Execute `F_NOCACHE` `pread_exact` reads for a chunk of `(row_id, file_offset, dst_slot_idx)`.
 ///
-/// For chunks of 2+ entries sorted by ascending file offset with `elem_bytes <= 16 KiB`,
-/// consecutive misses whose byte span fits within [`COALESCE_WINDOW_BYTES`] are coalesced into
-/// one `pread_exact` into a 16 KiB stack buffer and scattered into their destination slots.
+/// - For single-entry chunks with `elem_bytes <= 4 KiB`: issues a 4 KiB-aligned direct DMA read
+///   into the worker's persistent 16 KiB-aligned scratch buffer when the aligned span fits within
+///   `file_len`.
+/// - For chunks of 2+ entries sorted by ascending file offset with `elem_bytes <= 16 KiB`:
+///   coalesces consecutive misses whose 4 KiB-aligned span fits within [`COALESCE_WINDOW_BYTES`]
+///   into one 4 KiB-aligned `pread_exact` and scatters into their destination slots.
 ///
 /// # Safety
 /// Every `slot_idx` in `chunk` must be exclusively owned by this call and satisfy
 /// `(slot_idx + 1) * elem_bytes <= dst.len`.
 unsafe fn read_miss_chunk(
     file: &DirectFile,
+    file_len: u64,
     chunk: &[(u64, u64, usize)],
     elem_bytes: usize,
     dst: DisjointSlotWriter,
+    io_buf: &mut [u8],
 ) -> Result<(), ForgeError> {
     if chunk.is_empty() {
         return Ok(());
     }
-    if chunk.len() == 1 || elem_bytes > COALESCE_WINDOW_BYTES {
+    if chunk.len() == 1 {
+        let (_rid, off, slot) = chunk[0];
+        // SAFETY: Caller guarantees exclusive ownership and bounds for `slot`.
+        let dst_slice = unsafe { dst.slot_mut(slot, elem_bytes) };
+        return read_span_aligned_or_direct(file, file_len, off, dst_slice, io_buf);
+    }
+    if elem_bytes > COALESCE_WINDOW_BYTES {
         for &(_rid, off, slot) in chunk {
             // SAFETY: Caller guarantees exclusive ownership and bounds for `slot`.
             let dst_slice = unsafe { dst.slot_mut(slot, elem_bytes) };
@@ -721,20 +1013,23 @@ unsafe fn read_miss_chunk(
         return Ok(());
     }
     // SAFETY: Forwarded from caller's exclusive-slot and bounds contract.
-    unsafe { read_miss_chunk_coalesced(file, chunk, elem_bytes, dst) }
+    unsafe { read_miss_chunk_coalesced(file, file_len, chunk, elem_bytes, dst, io_buf) }
 }
 
 #[inline(never)]
 unsafe fn read_miss_chunk_coalesced(
     file: &DirectFile,
+    file_len: u64,
     chunk: &[(u64, u64, usize)],
     elem_bytes: usize,
     dst: DisjointSlotWriter,
+    io_buf: &mut [u8],
 ) -> Result<(), ForgeError> {
-    let mut stack_buf = [0u8; COALESCE_WINDOW_BYTES];
+    let block_mask = (APFS_BLOCK_BYTES as u64) - 1;
     let mut i = 0usize;
     while i < chunk.len() {
         let (_rid, start_off, first_slot) = chunk[i];
+        let aligned_start = start_off & !block_mask;
         let mut end_i = i + 1;
         let mut span_end = start_off + elem_bytes as u64;
         while end_i < chunk.len() {
@@ -742,31 +1037,48 @@ unsafe fn read_miss_chunk_coalesced(
             if next_off < start_off {
                 break;
             }
-            let next_end = next_off + elem_bytes as u64;
-            if next_end.saturating_sub(start_off) <= COALESCE_WINDOW_BYTES as u64 {
-                if next_end > span_end {
-                    span_end = next_end;
-                }
+            let cand_end = (next_off + elem_bytes as u64).max(span_end);
+            let cand_aligned_end = (cand_end + block_mask) & !block_mask;
+            let fits_aligned = cand_aligned_end <= file_len
+                && cand_aligned_end.saturating_sub(aligned_start) <= COALESCE_WINDOW_BYTES as u64;
+            let fits_unaligned_tail = cand_aligned_end > file_len
+                && cand_end.saturating_sub(start_off) <= COALESCE_WINDOW_BYTES as u64;
+            if fits_aligned || fits_unaligned_tail {
+                span_end = cand_end;
                 end_i += 1;
             } else {
                 break;
             }
         }
 
-        if end_i == i + 1 {
-            // Single isolated miss: read directly into destination slot (zero extra copy).
+        let aligned_end = (span_end + block_mask) & !block_mask;
+        let aligned_len = (aligned_end - aligned_start) as usize;
+        let use_aligned = aligned_end <= file_len
+            && aligned_len <= io_buf.len()
+            && (end_i > i + 1 || elem_bytes <= APFS_BLOCK_BYTES);
+
+        if use_aligned {
+            file.pread_exact(aligned_start, &mut io_buf[..aligned_len])?;
+            for &(_rid, off, slot) in &chunk[i..end_i] {
+                let rel = (off - aligned_start) as usize;
+                // SAFETY: Caller guarantees exclusive ownership and bounds for `slot`.
+                let dst_slice = unsafe { dst.slot_mut(slot, elem_bytes) };
+                dst_slice.copy_from_slice(&io_buf[rel..rel + elem_bytes]);
+            }
+        } else if end_i == i + 1 {
+            // Single isolated wide miss (or unpadded file tail): read directly into destination slot.
             // SAFETY: Caller guarantees exclusive ownership and bounds for `first_slot`.
             let dst_slice = unsafe { dst.slot_mut(first_slot, elem_bytes) };
             file.pread_exact(start_off, dst_slice)?;
         } else {
-            // Coalesced multi-miss read: one `pread_exact` into 16 KiB stack buffer.
+            // Unpadded file tail coalesced multi-miss read.
             let read_len = (span_end - start_off) as usize;
-            file.pread_exact(start_off, &mut stack_buf[..read_len])?;
+            file.pread_exact(start_off, &mut io_buf[..read_len])?;
             for &(_rid, off, slot) in &chunk[i..end_i] {
                 let rel = (off - start_off) as usize;
                 // SAFETY: Caller guarantees exclusive ownership and bounds for `slot`.
                 let dst_slice = unsafe { dst.slot_mut(slot, elem_bytes) };
-                dst_slice.copy_from_slice(&stack_buf[rel..rel + elem_bytes]);
+                dst_slice.copy_from_slice(&io_buf[rel..rel + elem_bytes]);
             }
         }
         i = end_i;
@@ -846,42 +1158,96 @@ impl Drop for BatchWaitGuard<'_> {
     }
 }
 
+/// One file's immutable LBA-sorted miss slice and tile range inside a lock-free work-stealing batch.
 #[derive(Clone, Copy)]
-struct GatherChunkJob {
+struct StealFileDesc {
     file: *const DirectFile,
-    chunk_ptr: *const (u64, u64, usize),
-    chunk_len: usize,
+    file_len: u64,
+    misses_ptr: *const (u64, u64, usize),
+    misses_len: usize,
     elem_bytes: usize,
     dst: DisjointSlotWriter,
-    completion: *const BatchCompletion,
+    tile_start: usize,
+    tile_end: usize,
 }
 
-// SAFETY: `file` (`&DirectFile`) and `completion` (`&BatchCompletion`) are `Sync`,
-// `chunk_ptr..chunk_ptr+chunk_len` is immutable and kept alive by `BatchWaitGuard` until
-// completion, and `dst` writes only to verified disjoint in-bounds destination slots.
-unsafe impl Send for GatherChunkJob {}
+/// Shared lock-free work-stealing batch state owned on the caller's stack and kept alive until
+/// [`BatchWaitGuard`] confirms every dispatched pool worker has finished.
+struct StealBatchContext {
+    files_ptr: *const StealFileDesc,
+    files_len: usize,
+    stride: usize,
+    total_tiles: usize,
+    next_tile: AtomicUsize,
+    completion: BatchCompletion,
+}
 
-fn execute_gather_chunk_job(job: GatherChunkJob) {
-    // SAFETY: Caller keeps `completion`, `file`, `chunk`, and `dst` alive until `finish_one()`
-    // signals completion via `BatchCompletion::wait`.
-    let completion = unsafe { &*job.completion };
-    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
-        let file = &*job.file;
-        let chunk = std::slice::from_raw_parts(job.chunk_ptr, job.chunk_len);
-        read_miss_chunk(file, chunk, job.elem_bytes, job.dst)
-    }));
+// SAFETY: `files_ptr..files_ptr+files_len` and each file's `misses_ptr` are immutable and kept
+// alive until `BatchWaitGuard` joins all helper threads; each tile maps to a disjoint sub-slice
+// of unique misses with pairwise-distinct destination slots.
+unsafe impl Sync for StealBatchContext {}
+
+#[inline]
+fn find_steal_file(files: &[StealFileDesc], tile: usize) -> &StealFileDesc {
+    if files.len() <= 8 {
+        for f in files {
+            if tile < f.tile_end {
+                return f;
+            }
+        }
+        return &files[files.len() - 1];
+    }
+    let idx = files.partition_point(|f| f.tile_end <= tile);
+    &files[idx.min(files.len() - 1)]
+}
+
+fn run_steal_loop(ctx: &StealBatchContext, io_buf: &mut [u8]) -> Result<(), ForgeError> {
+    // SAFETY: Caller keeps `files` alive until all workers complete.
+    let files = unsafe { std::slice::from_raw_parts(ctx.files_ptr, ctx.files_len) };
+    loop {
+        let tile = ctx.next_tile.fetch_add(1, Ordering::Relaxed);
+        if tile >= ctx.total_tiles {
+            break;
+        }
+        let f = find_steal_file(files, tile);
+        let local_tile = tile - f.tile_start;
+        let start = local_tile * ctx.stride;
+        let end = (start + ctx.stride).min(f.misses_len);
+        // SAFETY: `f.file` is `&DirectFile` (`Sync`), `f.misses_ptr[start..end]` is immutable and
+        // disjoint from every other tile, and destination slots are verified pairwise-distinct.
+        unsafe {
+            let file = &*f.file;
+            let chunk = std::slice::from_raw_parts(f.misses_ptr.add(start), end - start);
+            read_miss_chunk(file, f.file_len, chunk, f.elem_bytes, f.dst, io_buf)?;
+        }
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+struct GatherStealJob {
+    ctx: *const StealBatchContext,
+}
+
+// SAFETY: `StealBatchContext` is `Sync` and kept alive by `BatchWaitGuard` until `finish_one()`.
+unsafe impl Send for GatherStealJob {}
+
+fn execute_gather_steal_job(job: GatherStealJob, io_buf: &mut [u8]) {
+    // SAFETY: Caller keeps `StealBatchContext` alive until `BatchCompletion::wait` returns.
+    let ctx = unsafe { &*job.ctx };
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_steal_loop(ctx, io_buf)));
     match res {
         Ok(Ok(())) => {}
-        Ok(Err(e)) => completion.record_error(e),
-        Err(_) => completion.record_error(ForgeError::Io(std::io::Error::other(
+        Ok(Err(e)) => ctx.completion.record_error(e),
+        Err(_) => ctx.completion.record_error(ForgeError::Io(std::io::Error::other(
             "PLE gather worker panicked",
         ))),
     }
-    completion.finish_one();
+    ctx.completion.finish_one();
 }
 
 struct PoolQueue {
-    jobs: VecDeque<GatherChunkJob>,
+    jobs: VecDeque<GatherStealJob>,
     shutdown: bool,
 }
 
@@ -891,8 +1257,9 @@ struct PoolShared {
 }
 
 /// Persistent worker thread pool for high-QD `F_NOCACHE` `pread` streaming without per-step
-/// OS thread-spawn overhead. Lazily initialized on the first multi-worker disk gather and
-/// cleanly joined on `Drop`.
+/// OS thread-spawn overhead. Each worker elevates to Apple Silicon P-core `USER_INITIATED` QoS,
+/// owns a persistent 16 KiB-aligned DMA scratch buffer, and dynamically steals LBA-sorted
+/// micro-batches via an atomic cursor.
 struct GatherWorkerPool {
     shared: Arc<PoolShared>,
     workers: Vec<thread::JoinHandle<()>>,
@@ -913,25 +1280,29 @@ impl GatherWorkerPool {
             let shared_clone = Arc::clone(&shared);
             let Ok(handle) = thread::Builder::new()
                 .name(format!("ple-io-{idx}"))
-                .spawn(move || loop {
-                    let job = {
-                        let mut q = shared_clone
-                            .queue
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner());
-                        while q.jobs.is_empty() && !q.shutdown {
-                            q = shared_clone
-                                .cvar
-                                .wait(q)
+                .spawn(move || {
+                    let _ = set_current_thread_qos(ThreadQosClass::UserInitiated, 0);
+                    let mut io_scratch = AlignedIoScratch::new();
+                    loop {
+                        let job = {
+                            let mut q = shared_clone
+                                .queue
+                                .lock()
                                 .unwrap_or_else(|e| e.into_inner());
+                            while q.jobs.is_empty() && !q.shutdown {
+                                q = shared_clone
+                                    .cvar
+                                    .wait(q)
+                                    .unwrap_or_else(|e| e.into_inner());
+                            }
+                            if q.shutdown && q.jobs.is_empty() {
+                                break;
+                            }
+                            q.jobs.pop_front()
+                        };
+                        if let Some(job) = job {
+                            execute_gather_steal_job(job, io_scratch.as_mut_slice());
                         }
-                        if q.shutdown && q.jobs.is_empty() {
-                            break;
-                        }
-                        q.jobs.pop_front()
-                    };
-                    if let Some(job) = job {
-                        execute_gather_chunk_job(job);
                     }
                 })
             else {
@@ -942,16 +1313,23 @@ impl GatherWorkerPool {
         Self { shared, workers }
     }
 
-    fn dispatch_batch(&self, jobs: &[GatherChunkJob]) {
-        if jobs.is_empty() {
+    fn dispatch_helpers(&self, ctx: *const StealBatchContext, helper_count: usize) {
+        if helper_count == 0 {
             return;
         }
-        let mut q = self.shared.queue.lock().unwrap_or_else(|e| e.into_inner());
-        q.jobs.extend(jobs.iter().copied());
-        if jobs.len() == 1 {
-            self.shared.cvar.notify_one();
-        } else {
+        let job = GatherStealJob { ctx };
+        {
+            let mut q = self.shared.queue.lock().unwrap_or_else(|e| e.into_inner());
+            for _ in 0..helper_count {
+                q.jobs.push_back(job);
+            }
+        }
+        if helper_count >= self.workers.len() {
             self.shared.cvar.notify_all();
+        } else {
+            for _ in 0..helper_count {
+                self.shared.cvar.notify_one();
+            }
         }
     }
 }
@@ -967,6 +1345,24 @@ impl Drop for GatherWorkerPool {
             let _ = h.join();
         }
     }
+}
+
+/// Single table entry passed into [`EmbeddingTableStore::gather_multi_into`] /
+/// [`StoreTables::gather_multi_into`] for zero-spawn unified cross-table NVMe gather.
+pub struct MultiTableGatherRequest<'a> {
+    pub table_id: u32,
+    pub row_ids: &'a [u64],
+    pub is_scales: bool,
+    pub dst: &'a mut [u8],
+}
+
+/// One validated table's prepared miss list for unified cross-file pool dispatch.
+struct MultiFileMissBatch<'a> {
+    file: &'a DirectFile,
+    file_len: u64,
+    elem_bytes: usize,
+    unique_misses: &'a mut [(u64, u64, usize)],
+    dst: DisjointSlotWriter,
 }
 
 /// Shared, thread-safe (`Sync`) table storage backing [`EmbeddingTableStore`] so multiple tables
@@ -1007,10 +1403,190 @@ impl StoreTables {
             let num_tables = self.shards.len().max(1);
             let per_table_helpers = self.worker_threads.saturating_sub(1).max(1);
             let pool_threads = num_tables
-                .saturating_mul(per_table_helpers)
+                .saturating_mul(self.worker_threads)
+                .saturating_sub(1)
                 .clamp(per_table_helpers, MAX_GATHER_POOL_THREADS);
             GatherWorkerPool::new(pool_threads)
         })
+    }
+
+    /// Execute `unique_misses` across one or more shards in a single unified lock-free
+    /// work-stealing `GatherWorkerPool` batch (zero per-step OS thread spawns, 16 KiB-aligned
+    /// persistent DMA scratch, parallel LBA sorting, and adaptive <= 64-miss micro-batch stealing).
+    ///
+    /// # Safety invariant
+    /// Every batch's `unique_misses` must have pairwise-distinct, in-bounds `dst_slot_idx` entries
+    /// relative to its disjoint `dst` slice.
+    fn dispatch_multi_file_misses(
+        &self,
+        batches: &mut [MultiFileMissBatch<'_>],
+    ) -> Result<(), ForgeError> {
+        let mut total_misses = 0usize;
+        let mut active_count = 0usize;
+        for b in batches.iter() {
+            if !b.unique_misses.is_empty() {
+                total_misses += b.unique_misses.len();
+                active_count += 1;
+            }
+        }
+        if total_misses == 0 {
+            return Ok(());
+        }
+
+        // Single-worker mode or single total miss: execute strictly inline (zero pool init/wake).
+        if self.worker_threads <= 1 || total_misses == 1 {
+            return with_caller_io_scratch(|io_buf| {
+                for b in batches.iter_mut() {
+                    if b.unique_misses.is_empty() {
+                        continue;
+                    }
+                    if b.unique_misses.len() > 1 {
+                        b.unique_misses.sort_unstable_by_key(|m| m.1);
+                    }
+                    // SAFETY: Caller verified pairwise-distinct in-bounds destination slots.
+                    unsafe {
+                        read_miss_chunk(
+                            b.file,
+                            b.file_len,
+                            b.unique_misses,
+                            b.elem_bytes,
+                            b.dst,
+                            io_buf,
+                        )?;
+                    }
+                }
+                Ok(())
+            });
+        }
+
+        let pool = self.get_or_init_worker_pool();
+        if pool.workers.is_empty() {
+            return with_caller_io_scratch(|io_buf| {
+                for b in batches.iter_mut() {
+                    if b.unique_misses.is_empty() {
+                        continue;
+                    }
+                    if b.unique_misses.len() > 1 {
+                        b.unique_misses.sort_unstable_by_key(|m| m.1);
+                    }
+                    // SAFETY: Caller verified pairwise-distinct in-bounds destination slots.
+                    unsafe {
+                        read_miss_chunk(
+                            b.file,
+                            b.file_len,
+                            b.unique_misses,
+                            b.elem_bytes,
+                            b.dst,
+                            io_buf,
+                        )?;
+                    }
+                }
+                Ok(())
+            });
+        }
+
+        // Full GatherWorkerPool concurrency for both single-table and multi-table gathers.
+        let n_threads = (pool.workers.len() + 1)
+            .min(total_misses)
+            .min(MAX_GATHER_POOL_THREADS + 1);
+        // Adaptive micro-batch size: 1 miss/tile on small decode/spec batches for maximum QD,
+        // up to 64 LBA-sorted misses/tile on large prefill batches to eliminate flash-die tails.
+        let stride = (total_misses / (n_threads * 4)).clamp(1, WORK_STEAL_MICRO_BATCH);
+
+        // LBA-sort batches with > 1 miss whenever micro-batches read >= 2 misses (parallelized
+        // across tables when total_misses >= PAR_TABLE_MIN_ROWS).
+        if stride > 1 {
+            if active_count > 1 && total_misses >= PAR_TABLE_MIN_ROWS {
+                thread::scope(|scope| {
+                    for b in batches.iter_mut() {
+                        if b.unique_misses.len() > 1 {
+                            let slice = &mut *b.unique_misses;
+                            scope.spawn(move || {
+                                slice.sort_unstable_by_key(|m| m.1);
+                            });
+                        }
+                    }
+                });
+            } else {
+                for b in batches.iter_mut() {
+                    if b.unique_misses.len() > 1 {
+                        b.unique_misses.sort_unstable_by_key(|m| m.1);
+                    }
+                }
+            }
+        }
+
+        let mut stack_files = [StealFileDesc {
+            file: std::ptr::null(),
+            file_len: 0,
+            misses_ptr: std::ptr::null(),
+            misses_len: 0,
+            elem_bytes: 0,
+            dst: DisjointSlotWriter {
+                base: std::ptr::null_mut(),
+                len: 0,
+            },
+            tile_start: 0,
+            tile_end: 0,
+        }; 16];
+        let mut heap_files: Vec<StealFileDesc>;
+        let files_slice: &mut [StealFileDesc] = if active_count <= stack_files.len() {
+            &mut stack_files[..active_count]
+        } else {
+            heap_files = Vec::with_capacity(active_count);
+            heap_files.resize(active_count, stack_files[0]);
+            &mut heap_files[..]
+        };
+
+        let mut total_tiles = 0usize;
+        let mut fi = 0usize;
+        for b in batches.iter() {
+            if b.unique_misses.is_empty() {
+                continue;
+            }
+            let n_tiles = b.unique_misses.len().div_ceil(stride);
+            files_slice[fi] = StealFileDesc {
+                file: b.file as *const DirectFile,
+                file_len: b.file_len,
+                misses_ptr: b.unique_misses.as_ptr(),
+                misses_len: b.unique_misses.len(),
+                elem_bytes: b.elem_bytes,
+                dst: b.dst,
+                tile_start: total_tiles,
+                tile_end: total_tiles + n_tiles,
+            };
+            total_tiles += n_tiles;
+            fi += 1;
+        }
+        debug_assert_eq!(fi, active_count);
+
+        let helper_count = n_threads.saturating_sub(1).min(total_tiles.saturating_sub(1));
+        let ctx = StealBatchContext {
+            files_ptr: files_slice.as_ptr(),
+            files_len: files_slice.len(),
+            stride,
+            total_tiles,
+            next_tile: AtomicUsize::new(0),
+            completion: BatchCompletion::new(helper_count),
+        };
+        let ctx_ptr: *const StealBatchContext = &ctx;
+
+        let mut guard = BatchWaitGuard::new(&ctx.completion);
+        if helper_count > 0 {
+            pool.dispatch_helpers(ctx_ptr, helper_count);
+        }
+
+        let local_res = with_caller_io_scratch(|io_buf| run_steal_loop(&ctx, io_buf));
+
+        guard.wait_now();
+
+        if let Err(e) = local_res {
+            return Err(e);
+        }
+        if let Some(e) = ctx.completion.take_error() {
+            return Err(e);
+        }
+        Ok(())
     }
 
     /// Read unique `(row_id, file_offset, dst_slot_idx)` entries (strictly ascending
@@ -1018,16 +1594,14 @@ impl StoreTables {
     /// `F_NOCACHE` `pread(2)`.
     ///
     /// - `0` entries: no-op.
-    /// - `1` entry: inline `pread_exact` (zero pool wake / thread spawn).
+    /// - `1` entry: inline 4 KiB-aligned `pread_exact` into persistent 16 KiB-aligned scratch.
     /// - Contiguous file offsets and destination slots: single coalesced `pread_exact`.
-    /// - Multi-row batches (`len > n_workers`): sorted in-place by ascending file offset (LBA
-    ///   order) for flash-channel locality and 16 KiB adjacent-page coalescing.
-    /// - `worker_threads <= 1`: inline coalesced loop (zero background threads ever spawned).
-    /// - `worker_threads >= 2`: calling thread runs chunk 0 while `n_workers - 1` persistent
-    ///   worker-pool threads execute concurrent `pread_exact` chunks with zero thread creation.
+    /// - Non-contiguous multi-row batches: dispatches across the FULL [`GatherWorkerPool`]
+    ///   (not capped at `self.worker_threads`) via dynamic 64-miss work-stealing.
     fn parallel_direct_read_miss_slots(
         &self,
         file: &DirectFile,
+        file_len: u64,
         unique_misses: &mut [(u64, u64, usize)],
         elem_bytes: usize,
         dst: &mut [u8],
@@ -1038,8 +1612,15 @@ impl StoreTables {
         if unique_misses.len() == 1 {
             let (_rid, off, slot) = unique_misses[0];
             let dst_off = slot * elem_bytes;
-            file.pread_exact(off, &mut dst[dst_off..dst_off + elem_bytes])?;
-            return Ok(());
+            return with_caller_io_scratch(|io_buf| {
+                read_span_aligned_or_direct(
+                    file,
+                    file_len,
+                    off,
+                    &mut dst[dst_off..dst_off + elem_bytes],
+                    io_buf,
+                )
+            });
         }
 
         // Single pass before sorting: prove strictly ascending (hence pairwise-distinct) and
@@ -1070,88 +1651,26 @@ impl StoreTables {
         if is_contiguous {
             let start_byte = unique_misses[0].2 * elem_bytes;
             let total_bytes = unique_misses.len() * elem_bytes;
-            file.pread_exact(
-                unique_misses[0].1,
-                &mut dst[start_byte..start_byte + total_bytes],
-            )?;
-            return Ok(());
-        }
-
-        let n_workers = self.worker_threads.min(unique_misses.len());
-
-        // Sort in-place by ascending file offset whenever any worker will issue >= 2 reads
-        // (covers all prefill batches >= 32 and multi-row single-worker batches).
-        if unique_misses.len() > n_workers {
-            unique_misses.sort_unstable_by_key(|m| m.1);
+            return with_caller_io_scratch(|io_buf| {
+                read_span_aligned_or_direct(
+                    file,
+                    file_len,
+                    unique_misses[0].1,
+                    &mut dst[start_byte..start_byte + total_bytes],
+                    io_buf,
+                )
+            });
         }
 
         let writer = DisjointSlotWriter::from_slice(dst);
-
-        if n_workers <= 1 {
-            // SAFETY: `unique_misses` slots were verified pairwise-distinct and in-bounds above.
-            return unsafe { read_miss_chunk(file, unique_misses, elem_bytes, writer) };
-        }
-
-        let pool = self.get_or_init_worker_pool();
-        if pool.workers.is_empty() {
-            // SAFETY: `unique_misses` slots were verified pairwise-distinct and in-bounds above.
-            return unsafe { read_miss_chunk(file, unique_misses, elem_bytes, writer) };
-        }
-
-        let base = unique_misses.len() / n_workers;
-        let rem = unique_misses.len() % n_workers;
-        let first_end = base + usize::from(0 < rem);
-        let first_chunk = &unique_misses[..first_end];
-
-        // Stack-allocated job array (n_workers <= 16 -> at most 15 helper jobs, zero heap alloc).
-        let mut jobs_buf = [GatherChunkJob {
-            file: std::ptr::null(),
-            chunk_ptr: std::ptr::null(),
-            chunk_len: 0,
-            elem_bytes: 0,
+        let mut single_batch = [MultiFileMissBatch {
+            file,
+            file_len,
+            elem_bytes,
+            unique_misses,
             dst: writer,
-            completion: std::ptr::null(),
-        }; 16];
-        let job_count = n_workers - 1;
-        debug_assert!(job_count <= jobs_buf.len());
-
-        let completion = BatchCompletion::new(job_count);
-        let completion_ptr: *const BatchCompletion = &completion;
-
-        let mut cursor = first_end;
-        for (slot_idx, job_slot) in jobs_buf[..job_count].iter_mut().enumerate() {
-            let chunk_idx = slot_idx + 1;
-            let chunk_len = base + usize::from(chunk_idx < rem);
-            let chunk = &unique_misses[cursor..cursor + chunk_len];
-            *job_slot = GatherChunkJob {
-                file: file as *const DirectFile,
-                chunk_ptr: chunk.as_ptr(),
-                chunk_len: chunk.len(),
-                elem_bytes,
-                dst: writer,
-                completion: completion_ptr,
-            };
-            cursor += chunk_len;
-        }
-        debug_assert_eq!(cursor, unique_misses.len());
-
-        let mut guard = BatchWaitGuard::new(&completion);
-        pool.dispatch_batch(&jobs_buf[..job_count]);
-
-        // Execute chunk 0 on the calling thread while persistent pool workers are in-flight.
-        // SAFETY: `first_chunk` is disjoint from every dispatched worker chunk, and every slot
-        // was verified pairwise-distinct and in-bounds above.
-        let local_res = unsafe { read_miss_chunk(file, first_chunk, elem_bytes, writer) };
-
-        guard.wait_now();
-
-        if let Err(e) = local_res {
-            return Err(e);
-        }
-        if let Some(e) = completion.take_error() {
-            return Err(e);
-        }
-        Ok(())
+        }];
+        self.dispatch_multi_file_misses(&mut single_batch)
     }
     pub fn row_ids_per_token(&self, table_id: u32) -> Result<usize, ForgeError> {
         let shard = self.shards.get(&table_id).ok_or_else(|| {
@@ -1307,9 +1826,9 @@ impl StoreTables {
                 let head_base = order_idx * heads_per_order;
                 for k in 0..heads_per_order {
                     let hi = head_base + k;
-                    let vocab = desc.head_vocab_sizes[hi];
+                    let rem = shard.head_fast_mods[hi].rem(h);
                     let offset = desc.head_offsets[hi];
-                    dst[cursor] = (h % vocab) + offset;
+                    dst[cursor] = rem + offset;
                     cursor += 1;
                 }
             }
@@ -1325,8 +1844,8 @@ impl StoreTables {
     /// - Phase 1: probe `RowCache` (`contains_and_touch`), dedup unique misses, and cap strictly
     ///   to `RowCache::capacity_rows()` so prefetching never thrashes itself.
     /// - Phase 2: lock-free LBA-sorted coalesced parallel `F_NOCACHE` `pread` via
-    ///   [`GatherWorkerPool`] into a bounded temporary buffer (`<= MAX_PREFETCH_BATCH_BYTES`).
-    /// - Phase 3a: insert unique rows into `RowCache` (no destination slice or duplicate scatter).
+    ///   [`GatherWorkerPool`] into a bounded reusable wave buffer (`<= PREFETCH_WAVE_BYTES`).
+    /// - Phase 3a: insert unique rows into `RowCache` via `insert_prefetch` (`prefetch_pending = 1`).
     pub fn prefetch_rows(&self, table_id: u32, row_ids: &[u64]) -> Result<usize, ForgeError> {
         let shard = self.shards.get(&table_id).ok_or_else(|| {
             ForgeError::Contract(format!("unknown PLE embedding table id {table_id}"))
@@ -1354,10 +1873,10 @@ impl StoreTables {
             }
             let cap_hint = row_ids.len().min(max_prefetch_rows);
             let use_hash_dedup = row_ids.len() > SMALL_GATHER_INLINE_CAP;
-            let mut seen: HashMap<u64, ()> = if use_hash_dedup {
-                HashMap::with_capacity(cap_hint)
+            let mut seen: FxHashMap<u64, ()> = if use_hash_dedup {
+                FxHashMap::with_capacity_and_hasher(cap_hint, Default::default())
             } else {
-                HashMap::new()
+                FxHashMap::default()
             };
             unique_misses.reserve(cap_hint);
 
@@ -1386,8 +1905,8 @@ impl StoreTables {
         }
 
         // Phase 2 + 3a: lock-free LBA-sorted coalesced parallel F_NOCACHE pread into a bounded
-        // temporary buffer, then brief lock to insert unique rows into RowCache.
-        let max_batch_rows = (MAX_PREFETCH_BATCH_BYTES / row_bytes).max(1);
+        // reusable temporary buffer, then brief lock to insert unique rows into RowCache.
+        let max_batch_rows = (PREFETCH_WAVE_BYTES / row_bytes).max(1);
         let batch_rows = unique_misses.len().min(max_batch_rows);
         let mut temp_buf = vec![0u8; batch_rows * row_bytes];
         let mut total_cached = 0usize;
@@ -1397,7 +1916,13 @@ impl StoreTables {
                 entry.2 = local_slot;
             }
             let buf_slice = &mut temp_buf[..chunk.len() * row_bytes];
-            self.parallel_direct_read_miss_slots(&shard.file, chunk, row_bytes, buf_slice)?;
+            self.parallel_direct_read_miss_slots(
+                &shard.file,
+                shard.file_len,
+                chunk,
+                row_bytes,
+                buf_slice,
+            )?;
             self.disk_reads
                 .fetch_add(chunk.len() as u64, Ordering::Relaxed);
 
@@ -1405,7 +1930,7 @@ impl StoreTables {
                 let mut rc = rc_mutex.lock().unwrap_or_else(|e| e.into_inner());
                 for &(rid, _off, local_slot) in chunk.iter() {
                     let src_off = local_slot * row_bytes;
-                    rc.insert(table_id, rid, &buf_slice[src_off..src_off + row_bytes]);
+                    rc.insert_prefetch(table_id, rid, &buf_slice[src_off..src_off + row_bytes]);
                 }
             }
             total_cached += chunk.len();
@@ -1469,10 +1994,10 @@ impl StoreTables {
                     row_ids.len(),
                 );
             let use_hash_dedup = row_ids.len() > SMALL_GATHER_INLINE_CAP;
-            let mut miss_dedup: HashMap<u64, usize> = if use_hash_dedup {
-                HashMap::with_capacity(row_ids.len())
+            let mut miss_dedup: FxHashMap<u64, usize> = if use_hash_dedup {
+                FxHashMap::with_capacity_and_hasher(row_ids.len(), Default::default())
             } else {
-                HashMap::new()
+                FxHashMap::default()
             };
 
             // Phase 1: probe RowCache into `dst` and dedup in-batch misses.
@@ -1506,7 +2031,13 @@ impl StoreTables {
             // Phase 2: lock-free parallel F_NOCACHE pread directly into first-occurrence dst slots.
             if !unique_misses.is_empty() {
                 let unique_slice = unique_misses.as_mut_slice();
-                self.parallel_direct_read_miss_slots(&shard.file, unique_slice, row_bytes, dst)?;
+                self.parallel_direct_read_miss_slots(
+                    &shard.file,
+                    shard.file_len,
+                    unique_slice,
+                    row_bytes,
+                    dst,
+                )?;
                 self.disk_reads
                     .fetch_add(unique_slice.len() as u64, Ordering::Relaxed);
 
@@ -1533,7 +2064,9 @@ impl StoreTables {
         let is_contiguous = row_ids.windows(2).all(|w| w[1] == w[0] + 1);
         if is_contiguous {
             let start_off = shard.data_offset + row_ids[0] * (row_bytes as u64);
-            shard.file.pread_exact(start_off, dst)?;
+            with_caller_io_scratch(|io_buf| {
+                read_span_aligned_or_direct(&shard.file, shard.file_len, start_off, dst, io_buf)
+            })?;
             self.disk_reads
                 .fetch_add(row_ids.len() as u64, Ordering::Relaxed);
             return Ok(total_bytes);
@@ -1550,10 +2083,10 @@ impl StoreTables {
                 row_ids.len(),
             );
         let use_hash_dedup = row_ids.len() > SMALL_GATHER_INLINE_CAP;
-        let mut miss_dedup: HashMap<u64, usize> = if use_hash_dedup {
-            HashMap::with_capacity(row_ids.len())
+        let mut miss_dedup: FxHashMap<u64, usize> = if use_hash_dedup {
+            FxHashMap::with_capacity_and_hasher(row_ids.len(), Default::default())
         } else {
-            HashMap::new()
+            FxHashMap::default()
         };
 
         for (idx, &rid) in row_ids.iter().enumerate() {
@@ -1578,7 +2111,13 @@ impl StoreTables {
         }
 
         let unique_slice = unique_misses.as_mut_slice();
-        self.parallel_direct_read_miss_slots(&shard.file, unique_slice, row_bytes, dst)?;
+        self.parallel_direct_read_miss_slots(
+            &shard.file,
+            shard.file_len,
+            unique_slice,
+            row_bytes,
+            dst,
+        )?;
         self.disk_reads
             .fetch_add(unique_slice.len() as u64, Ordering::Relaxed);
 
@@ -1659,10 +2198,10 @@ impl StoreTables {
                 row_ids.len(),
             );
         let use_hash_dedup = row_ids.len() > SMALL_GATHER_INLINE_CAP;
-        let mut miss_dedup: HashMap<u64, usize> = if use_hash_dedup {
-            HashMap::with_capacity(row_ids.len())
+        let mut miss_dedup: FxHashMap<u64, usize> = if use_hash_dedup {
+            FxHashMap::with_capacity_and_hasher(row_ids.len(), Default::default())
         } else {
-            HashMap::new()
+            FxHashMap::default()
         };
 
         for (idx, &rid) in row_ids.iter().enumerate() {
@@ -1687,7 +2226,13 @@ impl StoreTables {
         }
 
         let unique_slice = unique_misses.as_mut_slice();
-        self.parallel_direct_read_miss_slots(&shard.file, unique_slice, scale_bytes, dst)?;
+        self.parallel_direct_read_miss_slots(
+            &shard.file,
+            shard.file_len,
+            unique_slice,
+            scale_bytes,
+            dst,
+        )?;
         self.disk_reads
             .fetch_add(unique_slice.len() as u64, Ordering::Relaxed);
 
@@ -1697,6 +2242,628 @@ impl StoreTables {
             dst.copy_within(src_off..src_off + scale_bytes, dst_off);
         }
         Ok(total_bytes)
+    }
+
+    /// Unified cross-table parallel `F_NOCACHE` gather across multiple tables in a single
+    /// [`GatherWorkerPool`] batch (zero per-step OS thread spawns, 16 KiB-aligned direct DMA,
+    /// parallel per-table Phase 1 / LBA Sort / Phase 3 on large batches, and dynamic work-stealing).
+    pub fn gather_multi_into(
+        &self,
+        reqs: &mut [MultiTableGatherRequest<'_>],
+    ) -> Result<(), ForgeError> {
+        if reqs.is_empty() {
+            return Ok(());
+        }
+        if reqs.len() == 1 {
+            let r = &mut reqs[0];
+            if r.is_scales {
+                self.gather_scales_into(r.table_id, r.row_ids, r.dst)?;
+            } else {
+                self.gather_rows_into(r.table_id, r.row_ids, r.dst)?;
+            }
+            return Ok(());
+        }
+
+        struct PreparedTableState<'a> {
+            table_id: u32,
+            is_scales: bool,
+            shard: &'a EmbeddingTableShard,
+            elem_bytes: usize,
+            total_bytes: usize,
+            unique_misses: InlineOrVec<(u64, u64, usize), SMALL_GATHER_INLINE_CAP>,
+            dup_scatter: InlineOrVec<(usize, usize), SMALL_GATHER_INLINE_CAP>,
+            insert_cache: bool,
+        }
+
+        let prepare_one = |req: &mut MultiTableGatherRequest<'_>| -> Result<PreparedTableState<'_>, ForgeError> {
+            let table_id = req.table_id;
+            let shard = self.shards.get(&table_id).ok_or_else(|| {
+                ForgeError::Contract(format!("unknown PLE embedding table id {table_id}"))
+            })?;
+            let elem_bytes = if req.is_scales {
+                if shard.scale_row_bytes == 0 {
+                    return Err(ForgeError::Contract(format!(
+                        "embedding table `{}` has scale_row_bytes == 0",
+                        shard.desc.name
+                    )));
+                }
+                shard.scale_row_bytes
+            } else {
+                shard.row_bytes
+            };
+            let total_bytes = req
+                .row_ids
+                .len()
+                .checked_mul(elem_bytes)
+                .ok_or_else(|| ForgeError::Capacity("PLE gather byte count overflow".to_string()))?;
+            if total_bytes > req.dst.len() {
+                return Err(ForgeError::Capacity(format!(
+                    "PLE gather requires {total_bytes} B > destination capacity {} B",
+                    req.dst.len()
+                )));
+            }
+            if req.row_ids.is_empty() {
+                return Ok(PreparedTableState {
+                    table_id,
+                    is_scales: req.is_scales,
+                    shard,
+                    elem_bytes,
+                    total_bytes: 0,
+                    unique_misses: InlineOrVec::with_expected_capacity(0),
+                    dup_scatter: InlineOrVec::with_expected_capacity(0),
+                    insert_cache: false,
+                });
+            }
+
+            if req.is_scales {
+                for &rid in req.row_ids {
+                    let _ = shard.scale_offset(rid)?;
+                }
+            } else {
+                for &rid in req.row_ids {
+                    let _ = shard.row_offset(rid)?;
+                }
+            }
+
+            let dst = &mut req.dst[..total_bytes];
+
+            // Fast path: RAM-resident table or resident_scales.
+            if req.is_scales {
+                if let Some(scales) = self.resident_scales.get(&table_id) {
+                    for (idx, &rid) in req.row_ids.iter().enumerate() {
+                        let src_off = (rid as usize) * elem_bytes;
+                        let dst_off = idx * elem_bytes;
+                        dst[dst_off..dst_off + elem_bytes]
+                            .copy_from_slice(&scales[src_off..src_off + elem_bytes]);
+                    }
+                    return Ok(PreparedTableState {
+                        table_id,
+                        is_scales: true,
+                        shard,
+                        elem_bytes,
+                        total_bytes,
+                        unique_misses: InlineOrVec::with_expected_capacity(0),
+                        dup_scatter: InlineOrVec::with_expected_capacity(0),
+                        insert_cache: false,
+                    });
+                }
+                if let Some(ram) = self.ram_tables.get(&table_id) {
+                    let data_part = shard.row_bytes - elem_bytes;
+                    for (idx, &rid) in req.row_ids.iter().enumerate() {
+                        let src_off = (rid as usize) * shard.row_bytes + data_part;
+                        let dst_off = idx * elem_bytes;
+                        dst[dst_off..dst_off + elem_bytes]
+                            .copy_from_slice(&ram[src_off..src_off + elem_bytes]);
+                    }
+                    return Ok(PreparedTableState {
+                        table_id,
+                        is_scales: true,
+                        shard,
+                        elem_bytes,
+                        total_bytes,
+                        unique_misses: InlineOrVec::with_expected_capacity(0),
+                        dup_scatter: InlineOrVec::with_expected_capacity(0),
+                        insert_cache: false,
+                    });
+                }
+            } else if let Some(ram) = self.ram_tables.get(&table_id) {
+                for (idx, &rid) in req.row_ids.iter().enumerate() {
+                    let src_off = (rid as usize) * elem_bytes;
+                    let dst_off = idx * elem_bytes;
+                    dst[dst_off..dst_off + elem_bytes]
+                        .copy_from_slice(&ram[src_off..src_off + elem_bytes]);
+                }
+                return Ok(PreparedTableState {
+                    table_id,
+                    is_scales: false,
+                    shard,
+                    elem_bytes,
+                    total_bytes,
+                    unique_misses: InlineOrVec::with_expected_capacity(0),
+                    dup_scatter: InlineOrVec::with_expected_capacity(0),
+                    insert_cache: false,
+                });
+            }
+
+            let mut unique_misses =
+                InlineOrVec::<(u64, u64, usize), SMALL_GATHER_INLINE_CAP>::with_expected_capacity(
+                    req.row_ids.len(),
+                );
+            let mut dup_scatter =
+                InlineOrVec::<(usize, usize), SMALL_GATHER_INLINE_CAP>::with_expected_capacity(
+                    req.row_ids.len(),
+                );
+            let use_hash_dedup = req.row_ids.len() > SMALL_GATHER_INLINE_CAP;
+            let mut miss_dedup: FxHashMap<u64, usize> = if use_hash_dedup {
+                FxHashMap::with_capacity_and_hasher(req.row_ids.len(), Default::default())
+            } else {
+                FxHashMap::default()
+            };
+            let base_row_extra = if req.is_scales {
+                (shard.row_bytes - elem_bytes) as u64
+            } else {
+                0
+            };
+
+            let insert_cache = if !req.is_scales {
+                if let Some(rc_mutex) = self.row_caches.get(&table_id) {
+                    let mut rc = rc_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                    for (idx, &rid) in req.row_ids.iter().enumerate() {
+                        let slot = &mut dst[idx * elem_bytes..(idx + 1) * elem_bytes];
+                        if !rc.get(table_id, rid, slot) {
+                            let dup_first_slot = if use_hash_dedup {
+                                miss_dedup.get(&rid).copied()
+                            } else {
+                                unique_misses
+                                    .as_slice()
+                                    .iter()
+                                    .find(|&&(u_rid, _, _)| u_rid == rid)
+                                    .map(|&(_, _, first_slot)| first_slot)
+                            };
+                            if let Some(first_slot) = dup_first_slot {
+                                dup_scatter.push((idx, first_slot));
+                            } else {
+                                let off = shard.data_offset + rid * (shard.row_bytes as u64);
+                                if use_hash_dedup {
+                                    miss_dedup.insert(rid, idx);
+                                }
+                                unique_misses.push((rid, off, idx));
+                            }
+                        }
+                    }
+                    true
+                } else {
+                    for (idx, &rid) in req.row_ids.iter().enumerate() {
+                        let dup_first_slot = if use_hash_dedup {
+                            miss_dedup.get(&rid).copied()
+                        } else {
+                            unique_misses
+                                .as_slice()
+                                .iter()
+                                .find(|&&(u_rid, _, _)| u_rid == rid)
+                                .map(|&(_, _, first_slot)| first_slot)
+                        };
+                        if let Some(first_slot) = dup_first_slot {
+                            dup_scatter.push((idx, first_slot));
+                        } else {
+                            let off = shard.data_offset + rid * (shard.row_bytes as u64);
+                            if use_hash_dedup {
+                                miss_dedup.insert(rid, idx);
+                            }
+                            unique_misses.push((rid, off, idx));
+                        }
+                    }
+                    false
+                }
+            } else {
+                for (idx, &rid) in req.row_ids.iter().enumerate() {
+                    let dup_first_slot = if use_hash_dedup {
+                        miss_dedup.get(&rid).copied()
+                    } else {
+                        unique_misses
+                            .as_slice()
+                            .iter()
+                            .find(|&&(u_rid, _, _)| u_rid == rid)
+                            .map(|&(_, _, first_slot)| first_slot)
+                    };
+                    if let Some(first_slot) = dup_first_slot {
+                        dup_scatter.push((idx, first_slot));
+                    } else {
+                        let off =
+                            shard.data_offset + rid * (shard.row_bytes as u64) + base_row_extra;
+                        if use_hash_dedup {
+                            miss_dedup.insert(rid, idx);
+                        }
+                        unique_misses.push((rid, off, idx));
+                    }
+                }
+                false
+            };
+
+            Ok(PreparedTableState {
+                table_id,
+                is_scales: req.is_scales,
+                shard,
+                elem_bytes,
+                total_bytes,
+                unique_misses,
+                dup_scatter,
+                insert_cache,
+            })
+        };
+
+        let total_rows: usize = reqs.iter().map(|r| r.row_ids.len()).sum();
+        let parallelize_tables = reqs.len() > 1 && total_rows >= PAR_TABLE_MIN_ROWS;
+
+        // Phase 1: validate every table, serve RAM/resident_scales/RowCache hits, and collect
+        // deduped unique misses per table (parallelized across tables on prefill batches).
+        let mut states: Vec<PreparedTableState<'_>> = if parallelize_tables {
+            let mut results: Vec<Result<PreparedTableState<'_>, ForgeError>> =
+                Vec::with_capacity(reqs.len());
+            thread::scope(|scope| {
+                let mut handles = Vec::with_capacity(reqs.len());
+                for req in reqs.iter_mut() {
+                    handles.push(scope.spawn(move || prepare_one(req)));
+                }
+                for h in handles {
+                    results.push(h.join().unwrap_or_else(|_| {
+                        Err(ForgeError::Io(std::io::Error::other(
+                            "PLE Phase 1 worker panicked",
+                        )))
+                    }));
+                }
+            });
+            let mut ok_states = Vec::with_capacity(results.len());
+            for r in results {
+                ok_states.push(r?);
+            }
+            ok_states
+        } else {
+            let mut ok_states = Vec::with_capacity(reqs.len());
+            for req in reqs.iter_mut() {
+                ok_states.push(prepare_one(req)?);
+            }
+            ok_states
+        };
+
+        // Phase 2: single unified cross-table lock-free parallel F_NOCACHE pread batch!
+        {
+            let mut batches: Vec<MultiFileMissBatch<'_>> = Vec::with_capacity(states.len());
+            for (st, req) in states.iter_mut().zip(reqs.iter_mut()) {
+                if st.unique_misses.is_empty() {
+                    continue;
+                }
+                let writer = DisjointSlotWriter::from_slice(&mut req.dst[..st.total_bytes]);
+                batches.push(MultiFileMissBatch {
+                    file: &st.shard.file,
+                    file_len: st.shard.file_len,
+                    elem_bytes: st.elem_bytes,
+                    unique_misses: st.unique_misses.as_mut_slice(),
+                    dst: writer,
+                });
+            }
+            self.dispatch_multi_file_misses(&mut batches)?;
+        }
+
+        // Phase 3: account disk reads, insert unique rows into RowCache, and scatter duplicates
+        // (parallelized across tables when total_rows >= PAR_TABLE_MIN_ROWS).
+        let total_disk_reads: u64 = states
+            .iter()
+            .map(|st| st.unique_misses.as_slice().len() as u64)
+            .sum();
+        let finish_one = |st: &PreparedTableState<'_>, req: &mut MultiTableGatherRequest<'_>| {
+            let miss_slice = st.unique_misses.as_slice();
+            if miss_slice.is_empty() {
+                return;
+            }
+            let dst = &mut req.dst[..st.total_bytes];
+            if st.insert_cache && !st.is_scales {
+                if let Some(rc_mutex) = self.row_caches.get(&st.table_id) {
+                    let mut rc = rc_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                    for &(rid, _off, first_slot_idx) in miss_slice {
+                        let src_off = first_slot_idx * st.elem_bytes;
+                        rc.insert(st.table_id, rid, &dst[src_off..src_off + st.elem_bytes]);
+                    }
+                }
+            }
+            for &(dst_slot_idx, src_slot_idx) in st.dup_scatter.as_slice() {
+                let src_off = src_slot_idx * st.elem_bytes;
+                let dst_off = dst_slot_idx * st.elem_bytes;
+                dst.copy_within(src_off..src_off + st.elem_bytes, dst_off);
+            }
+        };
+
+        if total_disk_reads > 0 {
+            if parallelize_tables {
+                thread::scope(|scope| {
+                    for (st, req) in states.iter().zip(reqs.iter_mut()) {
+                        if !st.unique_misses.is_empty() {
+                            scope.spawn(move || finish_one(st, req));
+                        }
+                    }
+                });
+            } else {
+                for (st, req) in states.iter().zip(reqs.iter_mut()) {
+                    finish_one(st, req);
+                }
+            }
+            self.disk_reads
+                .fetch_add(total_disk_reads, Ordering::Relaxed);
+        }
+
+        Ok(())
+    }
+
+    /// Unified cross-table parallel `RowCache` prefetch across multiple `(table_id, row_ids)`
+    /// entries streamed in interleaved bounded waves (`<= PREFETCH_WAVE_BYTES` = 8 MiB per wave)
+    /// reusing a single temporary buffer.
+    ///
+    /// Collects ALL unique misses per table up to each table's `RowCache::capacity_rows()` (zero
+    /// 16 MiB truncation across tables!), dispatches all active tables together per wave via
+    /// [`Self::dispatch_multi_file_misses`], and inserts into `RowCache` with `prefetch_pending = 1`.
+    /// Returns the total number of unique rows newly read from NVMe and inserted into `RowCache`.
+    pub fn prefetch_multi(&self, reqs: &[(u32, &[u64])]) -> Result<usize, ForgeError> {
+        if reqs.is_empty() {
+            return Ok(0);
+        }
+        if reqs.len() == 1 {
+            return self.prefetch_rows(reqs[0].0, reqs[0].1);
+        }
+
+        struct PrefetchTablePlan<'a> {
+            table_id: u32,
+            shard: &'a EmbeddingTableShard,
+            unique_misses: Vec<(u64, u64, usize)>,
+            cursor: usize,
+        }
+
+        let collect_one = |table_id: u32,
+                           row_ids: &[u64]|
+         -> Result<Option<PrefetchTablePlan<'_>>, ForgeError> {
+            let shard = self.shards.get(&table_id).ok_or_else(|| {
+                ForgeError::Contract(format!("unknown PLE embedding table id {table_id}"))
+            })?;
+            let Some(rc_mutex) = self.row_caches.get(&table_id) else {
+                return Ok(None);
+            };
+            if row_ids.is_empty() {
+                return Ok(None);
+            }
+            for &rid in row_ids {
+                let _ = shard.row_offset(rid)?;
+            }
+
+            let row_bytes = shard.row_bytes;
+            let mut unique_misses: Vec<(u64, u64, usize)> = Vec::new();
+            {
+                let mut rc = rc_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                let max_rows = rc.capacity_rows();
+                if max_rows == 0 {
+                    return Ok(None);
+                }
+                let cap_hint = row_ids.len().min(max_rows);
+                let use_hash_dedup = row_ids.len() > SMALL_GATHER_INLINE_CAP;
+                let mut seen: FxHashMap<u64, ()> = if use_hash_dedup {
+                    FxHashMap::with_capacity_and_hasher(cap_hint, Default::default())
+                } else {
+                    FxHashMap::default()
+                };
+                unique_misses.reserve(cap_hint);
+                for &rid in row_ids {
+                    if rc.contains_and_touch(table_id, rid) {
+                        continue;
+                    }
+                    let already_queued = if use_hash_dedup {
+                        seen.insert(rid, ()).is_some()
+                    } else {
+                        unique_misses.iter().any(|&(u_rid, _, _)| u_rid == rid)
+                    };
+                    if !already_queued {
+                        let slot_idx = unique_misses.len();
+                        let off = shard.data_offset + rid * (row_bytes as u64);
+                        unique_misses.push((rid, off, slot_idx));
+                        if unique_misses.len() >= max_rows {
+                            break;
+                        }
+                    }
+                }
+            }
+
+            if unique_misses.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(PrefetchTablePlan {
+                    table_id,
+                    shard,
+                    unique_misses,
+                    cursor: 0,
+                }))
+            }
+        };
+
+        let total_req_rows: usize = reqs.iter().map(|(_, ids)| ids.len()).sum();
+        let parallelize_tables = reqs.len() > 1 && total_req_rows >= PAR_TABLE_MIN_ROWS;
+
+        let mut plans: Vec<PrefetchTablePlan<'_>> = if parallelize_tables {
+            let mut results: Vec<Result<Option<PrefetchTablePlan<'_>>, ForgeError>> =
+                Vec::with_capacity(reqs.len());
+            thread::scope(|scope| {
+                let mut handles = Vec::with_capacity(reqs.len());
+                for &(table_id, row_ids) in reqs {
+                    handles.push(scope.spawn(move || collect_one(table_id, row_ids)));
+                }
+                for h in handles {
+                    results.push(h.join().unwrap_or_else(|_| {
+                        Err(ForgeError::Io(std::io::Error::other(
+                            "PLE prefetch Phase 1 worker panicked",
+                        )))
+                    }));
+                }
+            });
+            let mut out = Vec::with_capacity(results.len());
+            for r in results {
+                if let Some(p) = r? {
+                    out.push(p);
+                }
+            }
+            out
+        } else {
+            let mut out = Vec::with_capacity(reqs.len());
+            for &(table_id, row_ids) in reqs {
+                if let Some(p) = collect_one(table_id, row_ids)? {
+                    out.push(p);
+                }
+            }
+            out
+        };
+
+        if plans.is_empty() {
+            return Ok(0);
+        }
+
+        let mut total_all_bytes = 0usize;
+        let mut max_row_bytes = 0usize;
+        for p in &plans {
+            let rb = p.shard.row_bytes;
+            max_row_bytes = max_row_bytes.max(rb);
+            total_all_bytes = total_all_bytes.saturating_add(p.unique_misses.len().saturating_mul(rb));
+        }
+
+        // Single reusable temp buffer bounded to <= PREFETCH_WAVE_BYTES (8 MiB), or exact total
+        // when smaller (at least max_row_bytes so a single oversized row can still advance).
+        let wave_buf_len = total_all_bytes.min(PREFETCH_WAVE_BYTES).max(max_row_bytes);
+        let mut temp_buf = vec![0u8; wave_buf_len];
+        let mut wave_takes = vec![0usize; plans.len()];
+        let mut wave_offsets = vec![0usize; plans.len()];
+        let mut total_cached = 0usize;
+
+        loop {
+            let active_tables = plans
+                .iter()
+                .filter(|p| p.cursor < p.unique_misses.len())
+                .count();
+            if active_tables == 0 {
+                break;
+            }
+
+            wave_takes.fill(0);
+            wave_offsets.fill(0);
+            let mut used_bytes = 0usize;
+            let fair_bytes = (wave_buf_len / active_tables).max(1);
+
+            // Pass 1: allocate fair interleaved share to every active table so all tables share
+            // NVMe QD together in every wave.
+            for (idx, p) in plans.iter().enumerate() {
+                let rem_rows = p.unique_misses.len() - p.cursor;
+                if rem_rows == 0 {
+                    continue;
+                }
+                let rb = p.shard.row_bytes;
+                let mut take = (fair_bytes / rb).min(rem_rows);
+                if take == 0 && used_bytes + rb <= wave_buf_len {
+                    take = 1;
+                }
+                let max_fit = (wave_buf_len - used_bytes) / rb;
+                take = take.min(max_fit);
+                if take > 0 {
+                    wave_takes[idx] = take;
+                    used_bytes += take * rb;
+                }
+            }
+
+            // Pass 2: distribute remaining wave buffer slack across tables that still have misses.
+            for (idx, p) in plans.iter().enumerate() {
+                let rem_rows = (p.unique_misses.len() - p.cursor).saturating_sub(wave_takes[idx]);
+                if rem_rows == 0 {
+                    continue;
+                }
+                let rb = p.shard.row_bytes;
+                let extra = ((wave_buf_len - used_bytes) / rb).min(rem_rows);
+                if extra > 0 {
+                    wave_takes[idx] += extra;
+                    used_bytes += extra * rb;
+                }
+            }
+
+            // Assign disjoint slices inside `temp_buf` and dispatch all active wave tables together.
+            let mut wave_rows = 0usize;
+            let mut wave_active_tables = 0usize;
+            {
+                let mut batches: Vec<MultiFileMissBatch<'_>> = Vec::with_capacity(active_tables);
+                let mut rem_buf = &mut temp_buf[..used_bytes];
+                let mut buf_cursor = 0usize;
+                for (idx, p) in plans.iter_mut().enumerate() {
+                    let take = wave_takes[idx];
+                    if take == 0 {
+                        continue;
+                    }
+                    let slice_len = take * p.shard.row_bytes;
+                    wave_offsets[idx] = buf_cursor;
+                    buf_cursor += slice_len;
+                    let (part, rest) = rem_buf.split_at_mut(slice_len);
+                    rem_buf = rest;
+
+                    let chunk = &mut p.unique_misses[p.cursor..p.cursor + take];
+                    for (local_slot, entry) in chunk.iter_mut().enumerate() {
+                        entry.2 = local_slot;
+                    }
+                    batches.push(MultiFileMissBatch {
+                        file: &p.shard.file,
+                        file_len: p.shard.file_len,
+                        elem_bytes: p.shard.row_bytes,
+                        unique_misses: chunk,
+                        dst: DisjointSlotWriter::from_slice(part),
+                    });
+                    wave_rows += take;
+                    wave_active_tables += 1;
+                }
+                debug_assert!(wave_rows > 0, "prefetch_multi wave must advance >= 1 row");
+                self.dispatch_multi_file_misses(&mut batches)?;
+            }
+
+            // Insert wave rows into each table's RowCache with `prefetch_pending = 1`.
+            let insert_wave_table = |p: &PrefetchTablePlan<'_>, take: usize, buf_off: usize| {
+                let rb = p.shard.row_bytes;
+                let slice = &temp_buf[buf_off..buf_off + take * rb];
+                let chunk = &p.unique_misses[p.cursor..p.cursor + take];
+                if let Some(rc_mutex) = self.row_caches.get(&p.table_id) {
+                    let mut rc = rc_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                    for &(rid, _off, local_slot) in chunk {
+                        let src_off = local_slot * rb;
+                        rc.insert_prefetch(p.table_id, rid, &slice[src_off..src_off + rb]);
+                    }
+                }
+            };
+
+            if wave_active_tables > 1 && wave_rows >= PAR_TABLE_MIN_ROWS {
+                thread::scope(|scope| {
+                    for idx in 0..plans.len() {
+                        let take = wave_takes[idx];
+                        if take > 0 {
+                            let p = &plans[idx];
+                            let off = wave_offsets[idx];
+                            scope.spawn(move || insert_wave_table(p, take, off));
+                        }
+                    }
+                });
+            } else {
+                for idx in 0..plans.len() {
+                    let take = wave_takes[idx];
+                    if take > 0 {
+                        insert_wave_table(&plans[idx], take, wave_offsets[idx]);
+                    }
+                }
+            }
+
+            for (idx, p) in plans.iter_mut().enumerate() {
+                p.cursor += wave_takes[idx];
+            }
+            total_cached += wave_rows;
+            self.disk_reads
+                .fetch_add(wave_rows as u64, Ordering::Relaxed);
+        }
+
+        Ok(total_cached)
     }
 }
 
@@ -1801,7 +2968,7 @@ impl EmbeddingTableStore {
     }
 
     pub fn with_worker_threads(mut self, threads: usize) -> Self {
-        let clamped = threads.clamp(1, 16);
+        let clamped = threads.clamp(1, 64);
         let tables = Arc::get_mut(&mut self.tables)
             .expect("EmbeddingTableStore tables cannot be mutated while shared");
         if tables.worker_threads != clamped {
@@ -1861,10 +3028,12 @@ impl EmbeddingTableStore {
                 if cfg.cache_size_bytes > 0 {
                     let per_table_budget =
                         (cfg.cache_size_bytes as usize) / tables.shards.len();
+                    let set_overhead_per_row =
+                        std::mem::size_of::<RowCacheSet>() / ROW_CACHE_SET_WAYS;
                     for (&id, shard) in &tables.shards {
-                        let table_bytes =
-                            (shard.desc.rows as usize).saturating_mul(shard.row_bytes);
-                        let budget = per_table_budget.min(table_bytes);
+                        let table_cache_bytes = (shard.desc.rows as usize)
+                            .saturating_mul(shard.row_bytes.saturating_add(set_overhead_per_row));
+                        let budget = per_table_budget.min(table_cache_bytes);
                         if let Some(rc) = RowCache::new(budget, shard.row_bytes) {
                             tables.row_caches.insert(id, Mutex::new(rc));
                         }
@@ -2163,6 +3332,21 @@ impl EmbeddingTableStore {
     /// Safe no-op (`Ok(0)`) when `RowCache` is disabled (`cache_size_bytes == 0`) or storage is `Ram`.
     pub fn prefetch_rows(&self, table_id: u32, row_ids: &[u64]) -> Result<usize, ForgeError> {
         self.tables.prefetch_rows(table_id, row_ids)
+    }
+
+    /// Unified cross-table parallel `RowCache` prefetch across multiple `(table_id, row_ids)`
+    /// entries in a single [`GatherWorkerPool`] batch (zero OS thread spawns).
+    pub fn prefetch_multi(&self, reqs: &[(u32, &[u64])]) -> Result<usize, ForgeError> {
+        self.tables.prefetch_multi(reqs)
+    }
+
+    /// Unified cross-table parallel gather across multiple tables in a single [`GatherWorkerPool`]
+    /// batch (zero per-step OS thread spawns, 4 KiB-aligned direct DMA, and cross-table QD sharing).
+    pub fn gather_multi_into(
+        &self,
+        reqs: &mut [MultiTableGatherRequest<'_>],
+    ) -> Result<(), ForgeError> {
+        self.tables.gather_multi_into(reqs)
     }
 
     /// Concurrent-safe (`&self`) gather of full rows for `row_ids` directly into caller-provided
@@ -2486,8 +3670,10 @@ mod tests {
 
     #[test]
     fn row_cache_disambiguates_same_row_id_across_distinct_table_ids() {
-        let mut rc = RowCache::new(ROW_CACHE_SET_WAYS * 16, 16).expect("single-set row cache");
+        let single_set_budget = ROW_CACHE_SET_WAYS * 16 + std::mem::size_of::<RowCacheSet>();
+        let mut rc = RowCache::new(single_set_budget, 16).expect("single-set row cache");
         assert_eq!(rc.set_count(), 1);
+        assert!(rc.memory_bytes() <= single_set_budget);
 
         let data_t0 = [0xAAu8; 16];
         let data_t1 = [0x55u8; 16];
@@ -2843,14 +4029,14 @@ mod tests {
         assert_eq!(def.worker_threads, 8);
         assert!(def.validate().is_ok());
 
-        for valid in [1usize, 2, 4, 8, 16] {
+        for valid in [1usize, 2, 4, 8, 16, 32, 64] {
             let cfg = EmbeddingTableRuntimeConfig {
                 worker_threads: valid,
                 ..EmbeddingTableRuntimeConfig::default()
             };
             assert!(cfg.validate().is_ok(), "worker_threads={valid} must be valid");
         }
-        for invalid in [0usize, 3, 5, 12, 32] {
+        for invalid in [0usize, 3, 5, 12, 48, 128] {
             let cfg = EmbeddingTableRuntimeConfig {
                 worker_threads: invalid,
                 ..EmbeddingTableRuntimeConfig::default()
@@ -3283,9 +4469,12 @@ mod tests {
         }
 
         // Capacity cap: requesting 200 unique rows on a 16-row RowCache caps cleanly to 16 reads!
+        // Include exact per-set metadata overhead (4 sets * 128 B) in the budget.
+        let tiny_budget =
+            (16 * row_bytes + 4 * std::mem::size_of::<RowCacheSet>()) as u64;
         let tiny_cfg = EmbeddingTableRuntimeConfig {
             storage: EmbeddingTableStorage::Disk,
-            cache_size_bytes: 16 * row_bytes as u64, // 4 sets * 4 ways = 16 rows
+            cache_size_bytes: tiny_budget, // 4 sets * 4 ways = 16 rows
             resident_scales: false,
             worker_threads: 4,
         };
@@ -3350,5 +4539,469 @@ mod tests {
         assert!(!store_ram.has_row_cache());
         assert_eq!(store_ram.prefetch_rows(0, &[0, 5, 17, 63]).unwrap(), 0);
         assert_eq!(store_ram.disk_reads(), 0);
+    }
+
+    #[test]
+    fn unified_gather_multi_and_prefetch_multi_four_tables_parity_and_boundary_alignment() {
+        let dir = temp_dir("gather_multi_4t");
+        let _c = Cleanup(dir.clone());
+
+        // 192 B rows straddle 4 KiB boundaries (4096 % 192 == 64 -> row 21 straddles 4096 B!).
+        let rows = 1024usize;
+        let row_bytes = 192usize;
+        let scale_row_bytes = 32usize;
+        let mut descs = Vec::with_capacity(4);
+        let mut ref_tables = Vec::with_capacity(4);
+        for t in 0..4u32 {
+            let mut data = make_reference_table(rows, row_bytes);
+            for (i, b) in data.iter_mut().enumerate() {
+                *b ^= ((t as usize * 41 + i * 3) & 0xFF) as u8;
+            }
+            let name = format!("multi.shard{t}");
+            let path = dir.join(format!("{name}.ple"));
+            let hdr = write_ple_shard(&path, rows as u64, row_bytes, &data).unwrap();
+            descs.push(EmbeddingTableDesc {
+                id: t,
+                name: name.clone(),
+                rows: rows as u64,
+                embedding_width: 160,
+                scale_block: 32,
+                row_bytes: row_bytes as u32,
+                scale_row_bytes: scale_row_bytes as u32,
+                shard_filename: format!("{name}.ple"),
+                shard_sha256: hdr.sha256.to_vec(),
+                ..EmbeddingTableDesc::default()
+            });
+            ref_tables.push(data);
+        }
+
+        // 1. M=1 single-token decode (4 tables * 1 miss, including 4 KiB-boundary straddler row 21).
+        for workers in [1usize, 8usize] {
+            let cfg = EmbeddingTableRuntimeConfig {
+                storage: EmbeddingTableStorage::Disk,
+                cache_size_bytes: 4 * 64 * row_bytes as u64,
+                resident_scales: false,
+                worker_threads: workers,
+            };
+            let store = EmbeddingTableStore::open_from_dir(&descs, &dir, 64 * 1024, true)
+                .unwrap()
+                .with_runtime_config(cfg)
+                .unwrap();
+
+            let m1_ids: [[u64; 1]; 4] = [[21], [42], [63], [1023]];
+            let mut bufs: Vec<Vec<u8>> = (0..4).map(|_| vec![0u8; row_bytes]).collect();
+            {
+                let mut reqs: Vec<MultiTableGatherRequest<'_>> = bufs
+                    .iter_mut()
+                    .enumerate()
+                    .map(|(t, b)| MultiTableGatherRequest {
+                        table_id: t as u32,
+                        row_ids: &m1_ids[t],
+                        is_scales: false,
+                        dst: b.as_mut_slice(),
+                    })
+                    .collect();
+                store.gather_multi_into(&mut reqs).unwrap();
+            }
+            for t in 0..4usize {
+                let rid = m1_ids[t][0] as usize;
+                assert_eq!(
+                    bufs[t].as_slice(),
+                    &ref_tables[t][rid * row_bytes..(rid + 1) * row_bytes],
+                    "M=1 gather_multi_into mismatch on table {t} (workers={workers})"
+                );
+            }
+            assert_eq!(store.disk_reads(), 4);
+            if workers == 1 {
+                assert!(
+                    store.tables.worker_pool.get().is_none(),
+                    "worker_threads == 1 must never initialize pool in gather_multi_into"
+                );
+            } else {
+                // 4 tables * 8 workers - 1 = 31 helpers (+ 1 caller = QD=32).
+                assert_eq!(store.tables.worker_pool.get().unwrap().workers.len(), 31);
+            }
+
+            // 2. M=8 speculative batch across 4 tables (32 rows total, with slot 0 already cached!).
+            let m8_ids: [Vec<u64>; 4] = [
+                vec![21, 100, 200, 21, 300, 400, 500, 600],
+                vec![42, 101, 201, 301, 401, 401, 501, 601],
+                vec![63, 21, 22, 23, 700, 800, 900, 1000],
+                vec![1023, 0, 1, 2, 511, 512, 513, 1022],
+            ];
+            let reads_before_m8 = store.disk_reads();
+            let mut m8_bufs: Vec<Vec<u8>> = (0..4).map(|_| vec![0u8; 8 * row_bytes]).collect();
+            {
+                let mut reqs: Vec<MultiTableGatherRequest<'_>> = m8_bufs
+                    .iter_mut()
+                    .enumerate()
+                    .map(|(t, b)| MultiTableGatherRequest {
+                        table_id: t as u32,
+                        row_ids: &m8_ids[t],
+                        is_scales: false,
+                        dst: b.as_mut_slice(),
+                    })
+                    .collect();
+                store.gather_multi_into(&mut reqs).unwrap();
+            }
+            for t in 0..4usize {
+                for (i, &rid) in m8_ids[t].iter().enumerate() {
+                    let r = rid as usize;
+                    assert_eq!(
+                        &m8_bufs[t][i * row_bytes..(i + 1) * row_bytes],
+                        &ref_tables[t][r * row_bytes..(r + 1) * row_bytes],
+                        "M=8 gather_multi_into mismatch table {t} slot {i} (workers={workers})"
+                    );
+                }
+            }
+            // Slot 0 of every table hit RowCache + in-batch duplicates deduped:
+            // table 0: 6 new, table 1: 6 new, table 2: 7 new, table 3: 7 new => 26 disk reads!
+            assert_eq!(store.disk_reads(), reads_before_m8 + 26);
+
+            // 3. Repeat M=8 -> 100% RowCache hit (0 new disk reads!).
+            let reads_warm = store.disk_reads();
+            for b in &mut m8_bufs {
+                b.fill(0);
+            }
+            {
+                let mut reqs: Vec<MultiTableGatherRequest<'_>> = m8_bufs
+                    .iter_mut()
+                    .enumerate()
+                    .map(|(t, b)| MultiTableGatherRequest {
+                        table_id: t as u32,
+                        row_ids: &m8_ids[t],
+                        is_scales: false,
+                        dst: b.as_mut_slice(),
+                    })
+                    .collect();
+                store.gather_multi_into(&mut reqs).unwrap();
+            }
+            assert_eq!(store.disk_reads(), reads_warm);
+
+            // 4. Unified `prefetch_multi` across all 4 tables warms new rows with 0 foreground reads.
+            let pf_ids: [Vec<u64>; 4] = [
+                vec![777, 778],
+                vec![779, 780],
+                vec![781, 782],
+                vec![783, 784],
+            ];
+            let pf_reqs: Vec<(u32, &[u64])> = (0..4)
+                .map(|t| (t as u32, pf_ids[t].as_slice()))
+                .collect();
+            let cached = store.prefetch_multi(&pf_reqs).unwrap();
+            assert_eq!(cached, 8);
+            let reads_after_pf = store.disk_reads();
+            let mut pf_out: Vec<Vec<u8>> = (0..4).map(|_| vec![0u8; 2 * row_bytes]).collect();
+            {
+                let mut reqs: Vec<MultiTableGatherRequest<'_>> = pf_out
+                    .iter_mut()
+                    .enumerate()
+                    .map(|(t, b)| MultiTableGatherRequest {
+                        table_id: t as u32,
+                        row_ids: &pf_ids[t],
+                        is_scales: false,
+                        dst: b.as_mut_slice(),
+                    })
+                    .collect();
+                store.gather_multi_into(&mut reqs).unwrap();
+            }
+            assert_eq!(store.disk_reads(), reads_after_pf);
+            for t in 0..4usize {
+                for (i, &rid) in pf_ids[t].iter().enumerate() {
+                    let r = rid as usize;
+                    assert_eq!(
+                        &pf_out[t][i * row_bytes..(i + 1) * row_bytes],
+                        &ref_tables[t][r * row_bytes..(r + 1) * row_bytes]
+                    );
+                }
+            }
+
+            // 5. Scales via `gather_multi_into`.
+            let mut sc_bufs: Vec<Vec<u8>> = (0..4).map(|_| vec![0u8; 2 * scale_row_bytes]).collect();
+            {
+                let mut reqs: Vec<MultiTableGatherRequest<'_>> = sc_bufs
+                    .iter_mut()
+                    .enumerate()
+                    .map(|(t, b)| MultiTableGatherRequest {
+                        table_id: t as u32,
+                        row_ids: &pf_ids[t],
+                        is_scales: true,
+                        dst: b.as_mut_slice(),
+                    })
+                    .collect();
+                store.gather_multi_into(&mut reqs).unwrap();
+            }
+            for t in 0..4usize {
+                for (i, &rid) in pf_ids[t].iter().enumerate() {
+                    let r = rid as usize;
+                    assert_eq!(
+                        &sc_bufs[t][i * scale_row_bytes..(i + 1) * scale_row_bytes],
+                        &ref_tables[t][r * row_bytes + (row_bytes - scale_row_bytes)..(r + 1) * row_bytes]
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn prefetch_multi_streams_above_16mib_across_four_tables_without_truncation() {
+        let dir = temp_dir("prefetch_multi_20mib");
+        let _c = Cleanup(dir.clone());
+
+        // 4 tables * 2560 requested rows * 2048 B = 20 MiB total unique misses (> 16 MiB old
+        // truncation cap and > 8 MiB per-wave temp buffer -> exercises 3 interleaved waves across
+        // all 4 tables!). Backing shards have 12,800 rows each so each table's RowCache allocates
+        // >= 12,800 slots (load factor <= 0.20 -> near-zero 4-way set-associative conflict misses).
+        let shard_rows = 12_800usize;
+        let prefetch_rows = 2560usize;
+        let row_bytes = 2048usize;
+        let mut descs = Vec::with_capacity(4);
+        let mut ref_tables = Vec::with_capacity(4);
+        for t in 0..4u32 {
+            let mut data = vec![0u8; shard_rows * row_bytes];
+            for r in 0..shard_rows {
+                let base = r * row_bytes;
+                let tag = ((t as u64) << 32) | (r as u64);
+                data[base..base + 8].copy_from_slice(&tag.to_le_bytes());
+                data[base + row_bytes - 8..base + row_bytes]
+                    .copy_from_slice(&(!tag).to_le_bytes());
+            }
+            let name = format!("pf20m.t{t}");
+            let path = dir.join(format!("{name}.ple"));
+            let hdr = write_ple_shard(&path, shard_rows as u64, row_bytes, &data).unwrap();
+            descs.push(EmbeddingTableDesc {
+                id: t,
+                name: name.clone(),
+                rows: shard_rows as u64,
+                embedding_width: 1024,
+                row_bytes: row_bytes as u32,
+                shard_filename: format!("{name}.ple"),
+                shard_sha256: hdr.sha256.to_vec(),
+                ..EmbeddingTableDesc::default()
+            });
+            ref_tables.push(data);
+        }
+
+        let cfg = EmbeddingTableRuntimeConfig {
+            storage: EmbeddingTableStorage::Disk,
+            cache_size_bytes: 128 * 1024 * 1024,
+            resident_scales: false,
+            worker_threads: 8,
+        };
+        let store = EmbeddingTableStore::open_from_dir(&descs, &dir, 64 * 1024, true)
+            .unwrap()
+            .with_runtime_config(cfg)
+            .unwrap();
+
+        let pf_ids: Vec<u64> = (0..prefetch_rows as u64).map(|i| i * 5).collect();
+        let reqs: Vec<(u32, &[u64])> = (0..4u32).map(|t| (t, pf_ids.as_slice())).collect();
+        let cached = store.prefetch_multi(&reqs).unwrap();
+        assert_eq!(
+            cached,
+            4 * prefetch_rows,
+            "prefetch_multi MUST NOT truncate at 16 MiB across 4 tables (expected {}, got {cached})",
+            4 * prefetch_rows
+        );
+        assert_eq!(store.disk_reads(), (4 * prefetch_rows) as u64);
+
+        // Verify ALL 4 tables (including Tables 2 & 3 which previously suffered 100% truncation)
+        // are hot in RowCache and return bit-exact bytes!
+        let reads_after_pf = store.disk_reads();
+        let mut out_bufs: Vec<Vec<u8>> = (0..4)
+            .map(|_| vec![0u8; prefetch_rows * row_bytes])
+            .collect();
+        {
+            let mut greqs: Vec<MultiTableGatherRequest<'_>> = out_bufs
+                .iter_mut()
+                .enumerate()
+                .map(|(t, b)| MultiTableGatherRequest {
+                    table_id: t as u32,
+                    row_ids: pf_ids.as_slice(),
+                    is_scales: false,
+                    dst: b.as_mut_slice(),
+                })
+                .collect();
+            store.gather_multi_into(&mut greqs).unwrap();
+        }
+        let extra_reads = store.disk_reads() - reads_after_pf;
+        assert!(
+            extra_reads < 64,
+            "all 4 tables must be populated in RowCache after 20 MiB prefetch_multi (extra_reads={extra_reads})"
+        );
+        for t in 0..4usize {
+            for (i, &rid) in pf_ids.iter().enumerate() {
+                let r = rid as usize;
+                assert_eq!(
+                    &out_bufs[t][i * row_bytes..(i + 1) * row_bytes],
+                    &ref_tables[t][r * row_bytes..(r + 1) * row_bytes],
+                    "table {t} row {rid} byte mismatch"
+                );
+            }
+            let rc = store.row_cache(t as u32).unwrap();
+            assert!(
+                rc.hits() > (prefetch_rows as u64 * 99) / 100,
+                "table {t} RowCache hits {} too low (truncated?)",
+                rc.hits()
+            );
+        }
+    }
+
+    #[test]
+    fn row_cache_budget_adherence_frequency_scan_resistance_prefetch_protection_and_decay() {
+        assert_eq!(std::mem::size_of::<RowCacheSet>(), 128);
+        assert_eq!(std::mem::align_of::<RowCacheSet>(), 128);
+
+        // 1. Strict UMA memory budget adherence (fixes +16.7% metadata over-allocation bug).
+        for (budget, row_bytes) in [
+            (256 * 1024 * 1024usize, 192usize),
+            (1024 * 1024, 192),
+            (64 * 1024, 160),
+            (4096, 256),
+            (192, 16),
+        ] {
+            let rc = RowCache::new(budget, row_bytes).expect("valid RowCache");
+            assert!(
+                rc.memory_bytes() <= budget,
+                "RowCache over-allocated: memory_bytes {} > budget {budget} (row_bytes={row_bytes})",
+                rc.memory_bytes()
+            );
+        }
+        // Budget smaller than 1 set (4*192 + 128 = 896 B) must return None rather than over-allocate.
+        assert!(RowCache::new(895, 192).is_none());
+        assert!(RowCache::new(896, 192).is_some());
+
+        // 2. Single-set cache (4 ways): frequency protection resists a 64-row cold scan!
+        let single_set_budget = ROW_CACHE_SET_WAYS * 16 + std::mem::size_of::<RowCacheSet>();
+        let mut rc = RowCache::new(single_set_budget, 16).unwrap();
+        assert_eq!(rc.set_count(), 1);
+        let hot_a = [0xAAu8; 16];
+        let hot_b = [0xBBu8; 16];
+        rc.insert(0, 1, &hot_a);
+        rc.insert(0, 2, &hot_b);
+        let mut tmp = [0u8; 16];
+        // Hit hot rows multiple times to build saturating frequency.
+        for _ in 0..6 {
+            assert!(rc.get(0, 1, &mut tmp));
+            assert!(rc.get(0, 2, &mut tmp));
+        }
+        // Stream 64 one-shot cold rows through the exact same set!
+        for cold_id in 100u64..164 {
+            let payload = [cold_id as u8; 16];
+            rc.insert(0, cold_id, &payload);
+        }
+        // Both hot rows MUST survive the entire cold scan untouched!
+        assert!(rc.get(0, 1, &mut tmp), "hot row 1 must resist cold scan");
+        assert_eq!(tmp, hot_a);
+        assert!(rc.get(0, 2, &mut tmp), "hot row 2 must resist cold scan");
+        assert_eq!(tmp, hot_b);
+
+        // 3. `prefetch_pending` protection: prefetched row survives eviction until consumed by `get`.
+        let mut rc2 = RowCache::new(single_set_budget, 16).unwrap();
+        let pf_payload = [0x77u8; 16];
+        rc2.insert(0, 10, &[0x10; 16]);
+        rc2.insert(0, 11, &[0x11; 16]);
+        rc2.insert(0, 12, &[0x12; 16]);
+        // Warm 10, 11, 12 with high frequency.
+        for _ in 0..8 {
+            assert!(rc2.get(0, 10, &mut tmp));
+            assert!(rc2.get(0, 11, &mut tmp));
+            assert!(rc2.get(0, 12, &mut tmp));
+        }
+        // Prefetch row 99 into the 4th way (`prefetch_pending = 1`, `freq = 0`).
+        rc2.insert_prefetch(0, 99, &pf_payload);
+        // Demand-insert a new cold row 200 -> must NOT evict `prefetch_pending` row 99!
+        rc2.insert(0, 200, &[0xCC; 16]);
+        assert!(
+            rc2.get(0, 99, &mut tmp),
+            "prefetch_pending row 99 must be protected until consumed by demand get"
+        );
+        assert_eq!(tmp, pf_payload);
+
+        // 4. Periodic decay gracefully halves stale hot frequencies on clock progression.
+        let mut rc3 = RowCache::new(single_set_budget, 16).unwrap();
+        rc3.insert(0, 1, &[0x11; 16]);
+        for _ in 0..15 {
+            assert!(rc3.get(0, 1, &mut tmp));
+        }
+        assert_eq!(rc3.sets[0].meta[0] & ROW_CACHE_FREQ_MASK, 15);
+        // Trigger decay via enough lookups (> decay_interval = 256) on another key.
+        rc3.insert(0, 2, &[0x22; 16]);
+        for _ in 0..300 {
+            assert!(rc3.get(0, 2, &mut tmp));
+        }
+        let decayed_freq = rc3.sets[0].meta[0] & ROW_CACHE_FREQ_MASK;
+        assert!(
+            decayed_freq < 15,
+            "stale hot row frequency should decay gracefully (still {decayed_freq})"
+        );
+    }
+
+    #[test]
+    fn fast_mod_u64_matches_exact_remainder_across_boundaries() {
+        let divisors = [
+            1u64,
+            2,
+            3,
+            4,
+            5,
+            7,
+            8,
+            11,
+            13,
+            16,
+            31,
+            32,
+            127,
+            128,
+            1000,
+            65537,
+            131_071,
+            1_000_003,
+            12_345_679,
+            (1u64 << 32) - 1,
+            (1u64 << 32) + 1,
+            (1u64 << 63) - 1,
+            1u64 << 63,
+            (1u64 << 63) + 1,
+            u64::MAX - 1,
+            u64::MAX,
+        ];
+        let dividends = [
+            0u64,
+            1,
+            2,
+            3,
+            7,
+            15,
+            16,
+            17,
+            127,
+            128,
+            1000,
+            65535,
+            65536,
+            65537,
+            0x1234_5678_9ABC_DEF0,
+            0xDEAD_BEEF_CAFE_BABE,
+            (1u64 << 63) - 1,
+            1u64 << 63,
+            (1u64 << 63) + 1,
+            u64::MAX - 2,
+            u64::MAX - 1,
+            u64::MAX,
+        ];
+        for &d in &divisors {
+            let fm = FastModU64::new(d);
+            for &h in &dividends {
+                assert_eq!(fm.rem(h), h % d, "FastModU64 mismatch for {h} % {d}");
+            }
+            for delta in [d.saturating_sub(1), d, d.saturating_add(1)] {
+                assert_eq!(
+                    fm.rem(delta),
+                    delta % d,
+                    "FastModU64 boundary mismatch for {delta} % {d}"
+                );
+            }
+        }
     }
 }

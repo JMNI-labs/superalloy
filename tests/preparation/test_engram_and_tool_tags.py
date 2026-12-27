@@ -299,3 +299,29 @@ def test_crucible_ple_shard_writer_and_oneshot_parity(tmp_path: Path) -> None:
     assert hdr_one["sha256"] == hashlib.sha256(payload).hexdigest()
     assert p_one.read_bytes() == p_stream.read_bytes()
     assert len(p_one.read_bytes()) % 16_384 == 0
+
+    # Verify bytes, bytearray, memoryview(bytes), and readonly memoryview(bytearray)
+    # all produce identical bit-exact shards (non-PyBytes views safely copy before py.detach).
+    ba = bytearray(payload)
+    ro_mv_over_ba = memoryview(ba).toreadonly()
+    ro_mv_over_bytes = memoryview(payload)
+
+    for tag, obj in (
+        ("bytearray", ba),
+        ("ro_mv_ba", ro_mv_over_ba),
+        ("ro_mv_bytes", ro_mv_over_bytes),
+    ):
+        p_o = tmp_path / f"oneshot_{tag}.ple"
+        p_s = tmp_path / f"stream_{tag}.ple"
+        h_o = crucible.write_ple_shard(str(p_o), rows, row_bytes, obj)
+        w = crucible.PleShardWriter(str(p_s), rows, row_bytes)
+        w.write_chunk(obj[:1000])
+        w.write_chunk(obj[1000:])
+        h_s = w.finish()
+        assert h_o == hdr_one, f"{tag} oneshot header mismatch"
+        assert h_s == hdr_one, f"{tag} streaming header mismatch"
+        assert p_o.read_bytes() == p_one.read_bytes()
+        assert p_s.read_bytes() == p_one.read_bytes()
+
+    ro_mv_over_ba.release()
+    ro_mv_over_bytes.release()
