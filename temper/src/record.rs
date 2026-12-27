@@ -20,6 +20,11 @@ use crate::hash::{CacheGeometry, OffloadIdentity, PrefixKey};
 pub const RECORD_MAGIC: [u8; 8] = *b"SLOYCKP\0";
 /// Record format version.
 pub const RECORD_VERSION: u32 = 1;
+/// Header flag bit indicating optional `trailing_tokens` (`u32` count + `count` LE `u32` token IDs)
+/// encoded immediately after `created_unix_secs` inside the fixed 16 KiB `SLOYCKP\0` header.
+pub const FLAG_HAS_TRAILING_TOKENS: u32 = 1 << 0;
+/// Maximum number of trailing tokens persisted in a `RecordHeader` (for n-gram context carry-over).
+pub const MAX_TRAILING_TOKENS: usize = 64;
 /// Hard 16 KiB record alignment (matching arm64 `vm_page_size` and `F_NOCACHE` NVMe blocks).
 pub const RECORD_ALIGNMENT: usize = PAGE_SIZE_BYTES;
 /// Compact startup metadata catalog magic (`SLOYCAT\0`).
@@ -55,6 +60,10 @@ pub struct RecordHeader {
     pub row_segment_offset: u64,
     pub row_checksum: [u8; 16],
     pub created_unix_secs: u64,
+    /// Optional trailing token IDs (`max_ngram_order - 1`) persisted when `FLAG_HAS_TRAILING_TOKENS`
+    /// is set in `flags`. Backward-compatible: older v1 records decode with an empty Vec.
+    #[serde(default)]
+    pub trailing_tokens: Vec<u32>,
 }
 
 /// Complete unpadded checkpoint payload (page bytes in page-major order + row bytes).
@@ -157,9 +166,21 @@ impl RecordHeader {
             Ok(())
         };
 
+        if self.trailing_tokens.len() > MAX_TRAILING_TOKENS {
+            return Err(TemperError::Record(format!(
+                "trailing_tokens length {} exceeds MAX_TRAILING_TOKENS ({MAX_TRAILING_TOKENS})",
+                self.trailing_tokens.len()
+            )));
+        }
+        let encoded_flags = if !self.trailing_tokens.is_empty() {
+            self.flags | FLAG_HAS_TRAILING_TOKENS
+        } else {
+            self.flags & !FLAG_HAS_TRAILING_TOKENS
+        };
+
         push(&RECORD_MAGIC)?;
         push(&self.version.to_le_bytes())?;
-        push(&self.flags.to_le_bytes())?;
+        push(&encoded_flags.to_le_bytes())?;
         push(&self.identity.0)?;
         push(&self.layout_fingerprint)?;
         push(&self.key.consumed_tokens.to_le_bytes())?;
@@ -190,6 +211,12 @@ impl RecordHeader {
         push(&self.row_segment_offset.to_le_bytes())?;
         push(&self.row_checksum)?;
         push(&self.created_unix_secs.to_le_bytes())?;
+        if (encoded_flags & FLAG_HAS_TRAILING_TOKENS) != 0 {
+            push(&(self.trailing_tokens.len() as u32).to_le_bytes())?;
+            for &tok in &self.trailing_tokens {
+                push(&tok.to_le_bytes())?;
+            }
+        }
 
         Ok(buf)
     }
@@ -268,6 +295,21 @@ impl RecordHeader {
         let mut row_checksum = [0u8; 16];
         row_checksum.copy_from_slice(read(&mut cur, 16)?);
         let created_unix_secs = u64::from_le_bytes(read(&mut cur, 8)?.try_into().unwrap());
+        let trailing_tokens = if (flags & FLAG_HAS_TRAILING_TOKENS) != 0 {
+            let count = u32::from_le_bytes(read(&mut cur, 4)?.try_into().unwrap()) as usize;
+            if count > MAX_TRAILING_TOKENS {
+                return Err(TemperError::Record(format!(
+                    "trailing_tokens count {count} exceeds MAX_TRAILING_TOKENS ({MAX_TRAILING_TOKENS})"
+                )));
+            }
+            let mut toks = Vec::with_capacity(count);
+            for _ in 0..count {
+                toks.push(u32::from_le_bytes(read(&mut cur, 4)?.try_into().unwrap()));
+            }
+            toks
+        } else {
+            Vec::new()
+        };
 
         if checksum_segment_offset % (RECORD_ALIGNMENT as u64) != 0
             || page_segment_offset % (RECORD_ALIGNMENT as u64) != 0
@@ -299,6 +341,7 @@ impl RecordHeader {
             row_segment_offset,
             row_checksum,
             created_unix_secs,
+            trailing_tokens,
         })
     }
 }
@@ -314,6 +357,31 @@ pub fn write_record_atomic(
     parent_key: Option<PrefixKey>,
     bucket_digest: [u8; 16],
     payload: &CheckpointPayload,
+) -> Result<(RecordHeader, u64, PathBuf), TemperError> {
+    write_record_atomic_with_trailing_tokens(
+        namespace_dir,
+        identity,
+        geometry,
+        key,
+        parent_key,
+        bucket_digest,
+        payload,
+        &[],
+    )
+}
+
+/// Write a `SLOYCKP\0` checkpoint record atomically with optional `trailing_tokens`
+/// persisted under `FLAG_HAS_TRAILING_TOKENS`.
+#[allow(clippy::too_many_arguments)]
+pub fn write_record_atomic_with_trailing_tokens(
+    namespace_dir: &Path,
+    identity: OffloadIdentity,
+    geometry: &CacheGeometry,
+    key: PrefixKey,
+    parent_key: Option<PrefixKey>,
+    bucket_digest: [u8; 16],
+    payload: &CheckpointPayload,
+    trailing_tokens: &[u32],
 ) -> Result<(RecordHeader, u64, PathBuf), TemperError> {
     let expected_page_bytes = geometry.total_page_bytes() as usize;
     let expected_row_bytes = geometry.total_row_bytes() as usize;
@@ -358,9 +426,14 @@ pub fn write_record_atomic(
         .map(|d| d.as_secs())
         .unwrap_or(0);
 
+    let flags = if trailing_tokens.is_empty() {
+        0
+    } else {
+        FLAG_HAS_TRAILING_TOKENS
+    };
     let header = RecordHeader {
         version: RECORD_VERSION,
-        flags: 0,
+        flags,
         identity,
         layout_fingerprint: geometry.layout_fingerprint(),
         key,
@@ -376,6 +449,7 @@ pub fn write_record_atomic(
         row_segment_offset,
         row_checksum,
         created_unix_secs: now_secs,
+        trailing_tokens: trailing_tokens.to_vec(),
     };
 
     let header_block = header.encode_16k()?;

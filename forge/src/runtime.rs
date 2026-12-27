@@ -400,7 +400,8 @@ impl EngineHandle {
         )?
         .with_prefix_cache_enabled(prefix_cache_enabled)
         .with_core_parameter_specs(effective_core_parameters)
-        .with_eos_token_ids(eos_token_ids);
+        .with_eos_token_ids(eos_token_ids)
+        .with_max_ngram_order(model.max_ngram_order());
         let ingress_limit = scheduler.ingress_limit();
         // C5: bound admitted image tensor payload against the staging ceiling (and any declared
         // ImageTensor allocation) so oversized vision inputs fail with HTTP 400 instead of
@@ -2058,7 +2059,6 @@ fn upload_plan_inputs(
             .allocation(binding.allocation_id)
             .map(|a| a.buffer.len().saturating_sub(binding.byte_offset as usize))
             .unwrap_or(0);
-
         // Fast path 1: GrammarMask — skip redundant 16–32 KiB all-0xFF staging on unconstrained
         // steps once the GPU buffer has already been initialized to all-0xFF.
         if src == ValueSource::GrammarMask && avail_bytes > 0 {
@@ -2136,6 +2136,96 @@ fn upload_plan_inputs(
                 &lane_views,
             )?
         {
+            continue;
+        } else if matches!(src, ValueSource::EmbeddingRows | ValueSource::EmbeddingScales) {
+            if avail_bytes == 0 {
+                continue;
+            }
+            let table_id = binding.embedding_table_id;
+            let prefill_idx = if matches!(
+                plan.kind,
+                ProgramKind::Prefill | ProgramKind::TerminalPrefill | ProgramKind::ScoredPrefill
+            ) && plan.lanes.len() == 1
+            {
+                Some(0usize)
+            } else if plan.kind == ProgramKind::Mixed && plan.prefill_row >= 0 {
+                let idx = plan.prefill_row as usize;
+                plan.lanes
+                    .get(idx)
+                    .filter(|l| matches!(l.phase, PlannedPhase::Prefill { .. }))
+                    .map(|_| idx)
+            } else {
+                None
+            };
+            let pad_token_id = binding.padding.max(0) as u32;
+            scratch_bytes.clear();
+            {
+                let mut trailing_buf = Vec::new();
+                let store = executor.model_mut().embedding_store_mut().ok_or_else(|| {
+                    ForgeError::Contract(format!(
+                        "graph binds {src:?} for embedding_table_id {table_id}, but EmbeddingTableStore is not open"
+                    ))
+                })?;
+                let row_ids = if let Some(idx) = prefill_idx {
+                    if let (Some(lane), Some(view)) = (
+                        plan.lanes.get(idx),
+                        lane_views.get(idx).and_then(|v| v.as_ref()),
+                    ) {
+                        let qlen = lane_query_len(lane, view);
+                        let step_tokens =
+                            &view.prompt_tokens[view.consumed_tokens..view.consumed_tokens + qlen];
+                        view.fill_trailing_tokens(&mut trailing_buf);
+                        store.compute_row_ids(
+                            table_id,
+                            step_tokens,
+                            &trailing_buf,
+                            pad_token_id,
+                            &[],
+                        )?
+                    } else {
+                        Vec::new()
+                    }
+                } else {
+                    let mut all_ids = Vec::new();
+                    for i in 0..plan.lanes.len().min(lane_cap) {
+                        if let Some(view) = lane_views.get(i).and_then(|v| v.as_ref()) {
+                            let tok = view.last_token.unwrap_or(pad_token_id);
+                            view.fill_trailing_tokens(&mut trailing_buf);
+                            let lane_ids = store.compute_row_ids(
+                                table_id,
+                                &[tok],
+                                &trailing_buf,
+                                pad_token_id,
+                                &[],
+                            )?;
+                            all_ids.extend_from_slice(&lane_ids);
+                        }
+                    }
+                    all_ids
+                };
+                if !row_ids.is_empty() {
+                    let slice = if src == ValueSource::EmbeddingRows {
+                        store.gather_rows(table_id, &row_ids)?
+                    } else {
+                        store.gather_scales(table_id, &row_ids)?
+                    };
+                    if slice.len() > avail_bytes {
+                        return Err(ForgeError::Capacity(format!(
+                            "{src:?} gather ({} B) exceeds target allocation {} available bytes ({avail_bytes} B)",
+                            slice.len(),
+                            binding.allocation_id
+                        )));
+                    }
+                    scratch_bytes.extend_from_slice(slice);
+                }
+            }
+            if !scratch_bytes.is_empty() {
+                executor.stage_input_write(
+                    binding.allocation_id,
+                    binding.byte_offset,
+                    scratch_bytes,
+                )?;
+            }
             continue;
         }
 
@@ -3675,6 +3765,7 @@ mod tests {
         ActiveRequestStageRef {
             prompt_tokens,
             consumed_tokens,
+            generated_tokens: &[],
             generated_len: 0,
             last_token: None,
             inflight_decode_tokens: 0,
@@ -3686,6 +3777,7 @@ mod tests {
             top_k: 0,
             seed: 0,
             core_parameters: &[],
+            max_ngram_order: 1,
         }
     }
 
@@ -3973,5 +4065,156 @@ mod tests {
             .unwrap()
         );
         assert!(sink_decode.writes.is_empty());
+    }
+
+    #[test]
+    fn active_request_stage_view_carries_exact_trailing_tokens_across_prefill_and_decode() {
+        let graphs = vec![
+            make_graph("prefill_4", ProgramKind::Prefill, 1, 4),
+            make_graph("terminal_prefill_4", ProgramKind::TerminalPrefill, 1, 4),
+            make_graph("decode_b1", ProgramKind::Decode, 1, 1),
+        ];
+        let mut sched = UsefulWorkScheduler::new(
+            "test-trailing",
+            &graphs,
+            1,
+            128,
+            64,
+            1024,
+            256,
+            8,
+            2,
+            4,
+            4,
+            PolicyConfig::balanced(),
+            None,
+        )
+        .unwrap()
+        .with_max_ngram_order(3); // carries 2 trailing tokens!
+
+        sched
+            .enqueue_request(SchedulerRequest {
+                id: 1,
+                prompt_tokens: vec![10, 20, 30, 40, 50, 60],
+                message_cuts: Vec::new(),
+                max_output_tokens: 4,
+                seed: 1,
+                sampling: None,
+                core_parameters: Vec::new(),
+                cache_salt: None,
+                skip_prefix_cache_write: false,
+                constrained: false,
+                has_host_stops: false,
+                arrival_ns: 0,
+            })
+            .unwrap();
+        sched.advance_to(10).unwrap();
+
+        let mut ref_trailing = Vec::new();
+        // Chunk 1: prefill [10, 20, 30, 40] -> consumed=0, trailing_tokens=[]
+        let p1 = sched.plan().unwrap();
+        assert_eq!(p1.kind, ProgramKind::Prefill);
+        let v1 = sched.active_request_stage_view(1).unwrap();
+        assert!(v1.trailing_tokens.is_empty());
+        let r1 = sched
+            .active_request_stage_ref(p1.lanes[0].slot, 1, p1.lanes[0].generation)
+            .unwrap();
+        r1.fill_trailing_tokens(&mut ref_trailing);
+        assert_eq!(ref_trailing, v1.trailing_tokens);
+        sched.commit(&p1, 1).unwrap();
+        let timing = FrameTiming {
+            fence: 1,
+            frame_index: 0,
+            gpu_duration_ns: 1_000,
+            wall_duration_ns: 1_000,
+            was_isolated: true,
+        };
+        let rec1 = CompletionRecord {
+            lane: 0,
+            generation: p1.lanes[0].generation as i64,
+            submission_sequence: 1,
+            consumed_tokens: 4,
+            generated_tokens: 0,
+            token_id: 0,
+            status: CompletionStatus::Running,
+            error_code: 0,
+            emitted_count: 0,
+            offered_drafts: 0,
+            accepted_drafts: 0,
+            copy_offered_mask: 0,
+            draft_cache_consumed: -1,
+            verification_width: 0,
+            tokens: vec![],
+        };
+        sched.complete(1, &[rec1], timing, 2_000).unwrap();
+
+        // Chunk 2: terminal prefill [50, 60] -> consumed=4, trailing_tokens=[30, 40]
+        let p2 = sched.plan().unwrap();
+        assert_eq!(p2.kind, ProgramKind::TerminalPrefill);
+        let v2 = sched.active_request_stage_view(1).unwrap();
+        assert_eq!(v2.trailing_tokens, vec![30, 40]);
+        let r2 = sched
+            .active_request_stage_ref(p2.lanes[0].slot, 1, p2.lanes[0].generation)
+            .unwrap();
+        r2.fill_trailing_tokens(&mut ref_trailing);
+        assert_eq!(ref_trailing, v2.trailing_tokens);
+        sched.commit(&p2, 2).unwrap();
+        let rec2 = CompletionRecord {
+            lane: 0,
+            generation: p2.lanes[0].generation as i64,
+            submission_sequence: 2,
+            consumed_tokens: 6,
+            generated_tokens: 1,
+            token_id: 70,
+            status: CompletionStatus::Running,
+            error_code: 0,
+            emitted_count: 1,
+            offered_drafts: 0,
+            accepted_drafts: 0,
+            copy_offered_mask: 0,
+            draft_cache_consumed: -1,
+            verification_width: 1,
+            tokens: vec![70],
+        };
+        sched.complete(2, &[rec2], timing, 3_000).unwrap();
+
+        // Decode step 1: pending token is 70; trailing_tokens before 70 must be [50, 60]!
+        let p3 = sched.plan().unwrap();
+        assert_eq!(p3.kind, ProgramKind::Decode);
+        let v3 = sched.active_request_stage_view(1).unwrap();
+        assert_eq!(v3.trailing_tokens, vec![50, 60]);
+        let r3 = sched
+            .active_request_stage_ref(p3.lanes[0].slot, 1, p3.lanes[0].generation)
+            .unwrap();
+        r3.fill_trailing_tokens(&mut ref_trailing);
+        assert_eq!(ref_trailing, v3.trailing_tokens);
+        sched.commit(&p3, 3).unwrap();
+        let rec3 = CompletionRecord {
+            lane: 0,
+            generation: p3.lanes[0].generation as i64,
+            submission_sequence: 3,
+            consumed_tokens: 6,
+            generated_tokens: 2,
+            token_id: 80,
+            status: CompletionStatus::Running,
+            error_code: 0,
+            emitted_count: 1,
+            offered_drafts: 0,
+            accepted_drafts: 0,
+            copy_offered_mask: 0,
+            draft_cache_consumed: -1,
+            verification_width: 1,
+            tokens: vec![80],
+        };
+        sched.complete(3, &[rec3], timing, 4_000).unwrap();
+
+        // Decode step 2: pending token is 80; trailing_tokens before 80 must be [60, 70]!
+        let v4 = sched.active_request_stage_view(1).unwrap();
+        assert_eq!(v4.trailing_tokens, vec![60, 70]);
+        let r4 = sched
+            .active_request_stage_ref(p3.lanes[0].slot, 1, p3.lanes[0].generation)
+            .unwrap();
+        r4.fill_trailing_tokens(&mut ref_trailing);
+        assert_eq!(ref_trailing, v4.trailing_tokens);
     }
 }

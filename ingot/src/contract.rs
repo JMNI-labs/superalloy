@@ -11,11 +11,11 @@ use blake2::Blake2bVar;
 use crate::error::IngotError;
 use crate::proto::{
     Allocation, ArgBindingTarget, CacheGeometry, ContinuationLayout, CoreParameterSpec,
-    DefaultSamplingParameters, DynamicCapacityGroup, FrontendContract, GraphContract,
-    ImageLayoutKind, ImagePreprocessorKind, Initializer, InputIndexing, ProgramKind,
-    ReasoningParserKind, RelocationKind, SamplingFloatRange, SamplingIntRange, ServingContract,
-    SpeculativeContract, StateAccessKind, StorageClass, TensorDType, TensorDescriptor,
-    ToolParserKind, ValueSource, VisionCapacity, VocabContract,
+    DefaultSamplingParameters, DynamicCapacityGroup, EmbeddingTableDesc, FrontendContract,
+    GraphContract, ImageLayoutKind, ImagePreprocessorKind, Initializer, InputIndexing,
+    ProgramKind, ReasoningParserKind, RelocationKind, SamplingFloatRange, SamplingIntRange,
+    ServingContract, SpeculativeContract, StateAccessKind, StorageClass, TensorDType,
+    TensorDescriptor, ToolParserKind, ValueSource, VisionCapacity, VocabContract,
 };
 
 pub const MIN_MODEL_CONTRACT_VERSION: u32 = 1;
@@ -386,13 +386,15 @@ impl PreparedContract {
             )?;
         }
 
+        // 9d. Validate declared EmbeddingTableDescs (positional id == index, heads, hashes, sha256).
+        validate_embedding_tables(&s.embedding_tables)?;
+
         // 10. Validate graphs & collect request input/state allocation IDs for startup-tuning isolation.
         let mut graph_names: HashSet<&str> = HashSet::new();
         let mut request_input_or_state_allocs: HashSet<u32> = HashSet::new();
         request_input_or_state_allocs.extend(state_row_allocs.iter().copied());
         request_input_or_state_allocs.extend(kv_page_allocs.iter().copied());
 
-        let embedding_catalog_len = s.embedding_tables.len();
         let mut tuning_names: HashSet<&str> = HashSet::new();
         for tp in &s.startup_tuning {
             if tp.name.is_empty() {
@@ -423,7 +425,7 @@ impl PreparedContract {
             }
             validate_graph_contract(
                 graph,
-                embedding_catalog_len,
+                &s.embedding_tables,
                 resolved_t,
                 &alloc_by_id,
                 &tensor_ids,
@@ -895,6 +897,18 @@ pub fn validate_frontend_contract(
                 "ToolParserKind::Unspecified (0) is rejected".to_string(),
             ));
         }
+        for (pair_name, open, close) in [
+            ("call_open/call_close", &tools.call_open, &tools.call_close),
+            ("block_open/block_close", &tools.block_open, &tools.block_close),
+            ("key_open/key_close", &tools.key_open, &tools.key_close),
+            ("value_open/value_close", &tools.value_open, &tools.value_close),
+        ] {
+            if open.is_empty() != close.is_empty() {
+                return Err(IngotError::ContractValidation(format!(
+                    "ToolParser {pair_name} must both be empty or both be non-empty"
+                )));
+            }
+        }
     }
     if let Some(reasoning) = &f.reasoning {
         let kind = ReasoningParserKind::try_from(reasoning.kind).map_err(|_| {
@@ -1260,15 +1274,149 @@ const fn is_text_forward_program(kind: ProgramKind) -> bool {
     )
 }
 
+/// Validate declared [`EmbeddingTableDesc`] entries:
+/// - Positional invariant `embedding_tables[i].id == i as u32` (no ID/index drift).
+/// - Unique non-empty names, positive `rows` and `embedding_width`.
+/// - When `scale_row_bytes > 0` and `row_bytes > 0`, `scale_row_bytes < row_bytes`.
+/// - `head_vocab_sizes` and `head_offsets` have equal length, positive sizes, and fit within `rows`.
+/// - When `ngram_max_order > 1`, `hash_multipliers` has at least `ngram_max_order` non-zero entries
+///   and `head_vocab_sizes` is non-empty and divisible by `ngram_max_order - 1`.
+/// - `shard_sha256` is either empty or exactly 32 bytes.
+/// - `shard_filename`, when non-empty, is a safe relative path without traversal.
+pub fn validate_embedding_tables(tables: &[EmbeddingTableDesc]) -> Result<(), IngotError> {
+    let mut names: HashSet<&str> = HashSet::with_capacity(tables.len());
+    for (idx, desc) in tables.iter().enumerate() {
+        let expected_id = idx as u32;
+        if desc.id != expected_id {
+            return Err(IngotError::ContractValidation(format!(
+                "embedding_tables[{idx}].id ({}) must equal positional index {expected_id}",
+                desc.id
+            )));
+        }
+        if desc.name.is_empty() {
+            return Err(IngotError::ContractValidation(format!(
+                "embedding_tables[{idx}] has empty name"
+            )));
+        }
+        if !names.insert(desc.name.as_str()) {
+            return Err(IngotError::ContractValidation(format!(
+                "duplicate EmbeddingTableDesc name `{}`",
+                desc.name
+            )));
+        }
+        if desc.rows == 0 {
+            return Err(IngotError::ContractValidation(format!(
+                "EmbeddingTableDesc `{}` rows must be > 0",
+                desc.name
+            )));
+        }
+        if desc.embedding_width == 0 {
+            return Err(IngotError::ContractValidation(format!(
+                "EmbeddingTableDesc `{}` embedding_width must be > 0",
+                desc.name
+            )));
+        }
+        if desc.scale_row_bytes > 0 && desc.row_bytes > 0 && desc.scale_row_bytes >= desc.row_bytes
+        {
+            return Err(IngotError::ContractValidation(format!(
+                "EmbeddingTableDesc `{}` scale_row_bytes ({}) must be < row_bytes ({})",
+                desc.name, desc.scale_row_bytes, desc.row_bytes
+            )));
+        }
+        if desc.head_vocab_sizes.len() != desc.head_offsets.len() {
+            return Err(IngotError::ContractValidation(format!(
+                "EmbeddingTableDesc `{}` head_vocab_sizes len ({}) != head_offsets len ({})",
+                desc.name,
+                desc.head_vocab_sizes.len(),
+                desc.head_offsets.len()
+            )));
+        }
+        for (h_idx, (&sz, &off)) in desc
+            .head_vocab_sizes
+            .iter()
+            .zip(desc.head_offsets.iter())
+            .enumerate()
+        {
+            if sz == 0 {
+                return Err(IngotError::ContractValidation(format!(
+                    "EmbeddingTableDesc `{}` head_vocab_sizes[{h_idx}] must be > 0",
+                    desc.name
+                )));
+            }
+            let end = off.checked_add(sz).ok_or_else(|| {
+                IngotError::ContractValidation(format!(
+                    "EmbeddingTableDesc `{}` head[{h_idx}] offset + size overflow",
+                    desc.name
+                ))
+            })?;
+            if end > desc.rows {
+                return Err(IngotError::ContractValidation(format!(
+                    "EmbeddingTableDesc `{}` head[{h_idx}] span [{off}, {end}) exceeds rows ({})",
+                    desc.name, desc.rows
+                )));
+            }
+        }
+        if desc.ngram_max_order > 1 {
+            let need_mults = desc.ngram_max_order as usize;
+            if desc.hash_multipliers.len() < need_mults {
+                return Err(IngotError::ContractValidation(format!(
+                    "EmbeddingTableDesc `{}` ngram_max_order={} requires at least {need_mults} hash_multipliers (got {})",
+                    desc.name,
+                    desc.ngram_max_order,
+                    desc.hash_multipliers.len()
+                )));
+            }
+            if desc.hash_multipliers.iter().any(|&m| m == 0) {
+                return Err(IngotError::ContractValidation(format!(
+                    "EmbeddingTableDesc `{}` hash_multipliers must all be non-zero",
+                    desc.name
+                )));
+            }
+            let num_orders = (desc.ngram_max_order - 1) as usize;
+            if desc.head_vocab_sizes.is_empty() || desc.head_vocab_sizes.len() % num_orders != 0 {
+                return Err(IngotError::ContractValidation(format!(
+                    "EmbeddingTableDesc `{}` ngram_max_order={} requires non-empty head_vocab_sizes divisible by {num_orders} (got {})",
+                    desc.name,
+                    desc.ngram_max_order,
+                    desc.head_vocab_sizes.len()
+                )));
+            }
+        }
+        if !desc.shard_sha256.is_empty() && desc.shard_sha256.len() != 32 {
+            return Err(IngotError::ContractValidation(format!(
+                "EmbeddingTableDesc `{}` shard_sha256 must be 0 or 32 bytes (got {})",
+                desc.name,
+                desc.shard_sha256.len()
+            )));
+        }
+        if !desc.shard_filename.is_empty() {
+            if desc.shard_filename.starts_with('/')
+                || desc.shard_filename.contains('\\')
+                || desc.shard_filename.contains('\0')
+                || std::path::Path::new(&desc.shard_filename)
+                    .components()
+                    .any(|c| matches!(c, std::path::Component::ParentDir | std::path::Component::RootDir | std::path::Component::Prefix(_)))
+            {
+                return Err(IngotError::ContractValidation(format!(
+                    "EmbeddingTableDesc `{}` shard_filename `{}` must be a safe relative path",
+                    desc.name, desc.shard_filename
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn validate_graph_contract(
     g: &GraphContract,
-    embedding_catalog_len: usize,
+    embedding_tables: &[EmbeddingTableDesc],
     resolved_completion_tokens: u64,
     allocs: &HashMap<u32, &Allocation>,
     tensor_ids: &HashSet<u32>,
     tuning_names: &HashSet<&str>,
     core_param_indices: &HashSet<u32>,
 ) -> Result<(), IngotError> {
+    let embedding_catalog_len = embedding_tables.len();
     let kind = ProgramKind::try_from(g.kind).map_err(|_| {
         IngotError::ContractValidation(format!(
             "graph `{}` has unknown ProgramKind {}",
@@ -1343,6 +1491,21 @@ fn validate_graph_contract(
                 )));
             }
             bound_core_params.insert(inp.core_parameter_index);
+        }
+        if matches!(src, ValueSource::EmbeddingRows | ValueSource::EmbeddingScales) {
+            let tid = inp.embedding_table_id as usize;
+            if tid >= embedding_catalog_len {
+                return Err(IngotError::ContractValidation(format!(
+                    "graph `{}` {src:?} binding references absent embedding_table_id {} (catalog len {embedding_catalog_len})",
+                    g.name, inp.embedding_table_id
+                )));
+            }
+            if src == ValueSource::EmbeddingScales && embedding_tables[tid].scale_row_bytes == 0 {
+                return Err(IngotError::ContractValidation(format!(
+                    "graph `{}` EmbeddingScales binding references table `{}` (id={}) with scale_row_bytes == 0",
+                    g.name, embedding_tables[tid].name, inp.embedding_table_id
+                )));
+            }
         }
     }
     if !core_param_indices.is_empty() && is_text_forward_program(kind) {

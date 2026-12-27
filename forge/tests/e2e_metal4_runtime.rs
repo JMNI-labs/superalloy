@@ -298,6 +298,7 @@ fn build_real_metal4_ingot(
             value_offset: 0,
             padding: 0,
             core_parameter_index: 0,
+            embedding_table_id: 0,
         },
         ValueBinding {
             allocation_id: 3,
@@ -307,6 +308,7 @@ fn build_real_metal4_ingot(
             value_offset: 0,
             padding: 0,
             core_parameter_index: 0,
+            embedding_table_id: 0,
         },
         ValueBinding {
             allocation_id: 4,
@@ -316,6 +318,7 @@ fn build_real_metal4_ingot(
             value_offset: 0,
             padding: 0,
             core_parameter_index: 0,
+            embedding_table_id: 0,
         },
         ValueBinding {
             allocation_id: 5,
@@ -325,6 +328,7 @@ fn build_real_metal4_ingot(
             value_offset: 0,
             padding: 0,
             core_parameter_index: 0,
+            embedding_table_id: 0,
         },
         ValueBinding {
             allocation_id: 15,
@@ -334,6 +338,7 @@ fn build_real_metal4_ingot(
             value_offset: 0,
             padding: 0,
             core_parameter_index: 0,
+            embedding_table_id: 0,
         },
         ValueBinding {
             allocation_id: 16,
@@ -343,6 +348,7 @@ fn build_real_metal4_ingot(
             value_offset: 0,
             padding: 0,
             core_parameter_index: 0,
+            embedding_table_id: 0,
         },
     ];
 
@@ -392,6 +398,7 @@ fn build_real_metal4_ingot(
                 kind: ToolParserKind::XmlFunctionCall as i32,
                 wrapping_newlines: 1,
                 tag_separator: "\n".to_string(),
+                ..ToolParser::default()
             }),
             reasoning: Some(ReasoningParser {
                 kind: ReasoningParserKind::ThinkTags as i32,
@@ -1205,6 +1212,7 @@ fn frontend_utf8_retraction_free_streaming_reasoning_tools_stops_and_grammar() {
             kind: ToolParserKind::XmlFunctionCall as i32,
             wrapping_newlines: 1,
             tag_separator: "\n".to_string(),
+            ..ToolParser::default()
         }),
         reasoning: Some(ReasoningParser {
             kind: ReasoningParserKind::ThinkTags as i32,
@@ -2204,6 +2212,7 @@ async fn e2e_metal4_speculative_multi_token_eos_trim_and_metrics() {
             value_offset: 0,
             padding: 0,
             core_parameter_index: 0,
+            embedding_table_id: 0,
         },
         ValueBinding {
             allocation_id: 3,
@@ -2213,6 +2222,7 @@ async fn e2e_metal4_speculative_multi_token_eos_trim_and_metrics() {
             value_offset: 0,
             padding: 0,
             core_parameter_index: 0,
+            embedding_table_id: 0,
         },
         ValueBinding {
             allocation_id: 4,
@@ -2222,6 +2232,7 @@ async fn e2e_metal4_speculative_multi_token_eos_trim_and_metrics() {
             value_offset: 0,
             padding: 0,
             core_parameter_index: 0,
+            embedding_table_id: 0,
         },
         ValueBinding {
             allocation_id: 5,
@@ -2231,6 +2242,7 @@ async fn e2e_metal4_speculative_multi_token_eos_trim_and_metrics() {
             value_offset: 0,
             padding: 0,
             core_parameter_index: 0,
+            embedding_table_id: 0,
         },
     ];
     let mut spec_inputs = common_inputs.clone();
@@ -2242,6 +2254,7 @@ async fn e2e_metal4_speculative_multi_token_eos_trim_and_metrics() {
         value_offset: 0,
         padding: 0,
         core_parameter_index: 0,
+        embedding_table_id: 0,
     });
 
     let serving = ServingContract {
@@ -3212,6 +3225,7 @@ async fn e2e_metal4_prompt_opened_think_and_multiturn_prefix_cache_hit() {
             value_offset: 0,
             padding: 0,
             core_parameter_index: 0,
+            embedding_table_id: 0,
         },
         ValueBinding {
             allocation_id: 3,
@@ -3221,6 +3235,7 @@ async fn e2e_metal4_prompt_opened_think_and_multiturn_prefix_cache_hit() {
             value_offset: 0,
             padding: 0,
             core_parameter_index: 0,
+            embedding_table_id: 0,
         },
         ValueBinding {
             allocation_id: 4,
@@ -3230,6 +3245,7 @@ async fn e2e_metal4_prompt_opened_think_and_multiturn_prefix_cache_hit() {
             value_offset: 0,
             padding: 0,
             core_parameter_index: 0,
+            embedding_table_id: 0,
         },
         ValueBinding {
             allocation_id: 5,
@@ -3239,6 +3255,7 @@ async fn e2e_metal4_prompt_opened_think_and_multiturn_prefix_cache_hit() {
             value_offset: 0,
             padding: 0,
             core_parameter_index: 0,
+            embedding_table_id: 0,
         },
     ];
 
@@ -3279,6 +3296,7 @@ async fn e2e_metal4_prompt_opened_think_and_multiturn_prefix_cache_hit() {
                 kind: ToolParserKind::XmlFunctionCall as i32,
                 wrapping_newlines: 1,
                 tag_separator: "\n".to_string(),
+                ..ToolParser::default()
             }),
             reasoning: Some(ReasoningParser {
                 kind: ReasoningParserKind::ThinkTags as i32,
@@ -4144,6 +4162,7 @@ fn build_pipelined_metal4_ingot(
         value_offset: 0,
         padding: 0,
         core_parameter_index: 0,
+        embedding_table_id: 0,
     };
 
     // Note: Decode binds PromptPosition + ConsumedTokens (projected deterministically by forge),

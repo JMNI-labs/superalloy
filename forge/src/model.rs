@@ -23,7 +23,9 @@ use superalloy_quench::{
 };
 
 use crate::error::ForgeError;
+use crate::frontend::tokenizer::read_verified_asset;
 use crate::limits::{KvCacheLimit, MemoryLimit};
+use crate::ple_store::{EmbeddingTableRuntimeConfig, EmbeddingTableStore, MAX_PLE_STAGING_BYTES};
 use crate::program_format::{SerializedProgram, SerializedProgramBundle, SymbolicArg, SymbolicOp};
 
 /// Metal driver safety margin preserved when sizing dynamic `STATE_ROWS` and `KV_PAGES` (64 MiB).
@@ -69,6 +71,12 @@ pub struct ModelLoadConfig {
     pub ops_per_cb_split: u32,
     /// When true, `ProgramExecutor` fills all `ScratchArena` buffers with `0x7FC0_DEAD` before every step.
     pub poison_scratch: bool,
+    /// Tier 2 runtime configuration for auxiliary embedding tables (storage mode, row cache,
+    /// resident scales, worker threads).
+    pub embedding_table_config: EmbeddingTableRuntimeConfig,
+    /// Optional directory containing `.ple` / `.safetensors` embedding table sidecar shards
+    /// (defaults to the ingot container's root directory when omitted).
+    pub embedding_shard_dir: Option<PathBuf>,
 }
 
 impl Default for ModelLoadConfig {
@@ -89,6 +97,8 @@ impl Default for ModelLoadConfig {
             state_rows_override: None,
             ops_per_cb_split: DEFAULT_OPS_PER_CB_SPLIT,
             poison_scratch: false,
+            embedding_table_config: EmbeddingTableRuntimeConfig::default(),
+            embedding_shard_dir: None,
         }
     }
 }
@@ -178,6 +188,8 @@ pub struct NativeModel {
     program_index_by_name: HashMap<String, usize>,
     /// Fallback executor-owned completion buffer if the core did not declare one in allocations.
     fallback_completion_buf: Option<Buffer>,
+    /// Optional `F_NOCACHE` / RAM auxiliary embedding table store (PLE / n-gram lookup tables).
+    embedding_store: Option<EmbeddingTableStore>,
     /// Snapshot of `device.info().current_allocated_bytes` & `residency_set.allocated_bytes()`
     /// captured immediately after load completes (proves 0 B steady-state drift).
     pub post_load_residency_bytes: u64,
@@ -333,13 +345,28 @@ impl NativeModel {
             allocations.insert(alloc.id, live);
         }
 
+        // 4b. Open auxiliary EmbeddingTableStore (PLE / n-gram tables) BEFORE dynamic KV sizing so
+        //     its exact committed host RAM (row_cache + resident_scales + staging + Ram tables) is
+        //     subtracted inside `plan_dynamic_sizing()` and KV cache never over-commits UMA!
+        let embedding_store = open_embedding_store_if_configured(
+            &serving,
+            &allocations,
+            authorized,
+            &config,
+        )?;
+        let embedding_host_ram_bytes = embedding_store
+            .as_ref()
+            .map(EmbeddingTableStore::host_ram_bytes)
+            .unwrap_or(0);
+
         // 5. Compute dynamic STATE_ROWS & KV_PAGES sizing respecting `--memory-limit`,
-        //    `--kv-cache-limit`, `--max-concurrency`, and Apple Silicon UMA headroom.
+        //    `--kv-cache-limit`, `--max-concurrency`, auxiliary embedding host RAM, and Apple Silicon UMA headroom.
         let mut sizing = plan_dynamic_sizing(
             &serving,
             &dynamic_specs,
             &device_info,
             fixed_bytes,
+            embedding_host_ram_bytes,
             &config,
         )?;
 
@@ -593,11 +620,42 @@ impl NativeModel {
             programs,
             program_index_by_name,
             fallback_completion_buf,
+            embedding_store,
             post_load_residency_bytes,
             post_load_device_allocated_bytes,
             fallback_cache_warning,
             sleeping: false,
         })
+    }
+
+    pub fn embedding_store(&self) -> Option<&EmbeddingTableStore> {
+        self.embedding_store.as_ref()
+    }
+
+    pub fn embedding_store_mut(&mut self) -> Option<&mut EmbeddingTableStore> {
+        self.embedding_store.as_mut()
+    }
+
+    pub fn embedding_host_ram_bytes(&self) -> u64 {
+        self.embedding_store
+            .as_ref()
+            .map(EmbeddingTableStore::host_ram_bytes)
+            .unwrap_or(0)
+    }
+
+    pub fn max_ngram_order(&self) -> usize {
+        self.embedding_store
+            .as_ref()
+            .map(EmbeddingTableStore::max_ngram_order)
+            .unwrap_or_else(|| {
+                self.contract
+                    .serving
+                    .embedding_tables
+                    .iter()
+                    .map(|t| t.ngram_max_order.max(1) as usize)
+                    .max()
+                    .unwrap_or(1)
+            })
     }
 
     pub fn contract(&self) -> &PreparedContract {
@@ -1176,13 +1234,17 @@ fn verify_all_payload_hashes(authorized: &AuthorizedCore) -> Result<(), ForgeErr
 }
 
 /// Plan dynamic `STATE_ROWS` and `KV_PAGES` capacities under Apple Silicon UMA working-set
-/// limits, `--memory-limit`, `--kv-cache-limit`, and `--max-concurrency`.
+/// limits, `--memory-limit`, `--kv-cache-limit`, `--max-concurrency`, and auxiliary embedding
+/// table host RAM (`embedding_host_ram_bytes`).
 ///
 /// On Apple Silicon UMA, `total_uma = device_info.recommended_max_working_set_bytes`:
+/// - `embedding_host_ram_bytes` (committed `RowCache` + `resident_scales` + `Ram` tables + staging)
+///   shares unified physical memory with Metal buffers and is subtracted upfront alongside
+///   `fixed_bytes` so KV cache never over-commits UMA.
 /// - `MemoryLimit::Reserve(r)` leaves `r + 1 GiB` runtime headroom below `total_uma`.
-/// - `MemoryLimit::Bytes(b)` and `MemoryLimit::Fraction(f)` cap total occupied Metal memory
-///   (fixed weights + scratch + runtime headroom + state + KV) at `cap`, returning
-///   [`ForgeError::Capacity`] if fixed resources + headroom alone exceed `cap`.
+/// - `MemoryLimit::Bytes(b)` and `MemoryLimit::Fraction(f)` cap total occupied memory
+///   (fixed weights + embedding host RAM + scratch + runtime headroom + state + KV) at `cap`,
+///   returning [`ForgeError::Capacity`] if fixed resources + embedding RAM + headroom alone exceed `cap`.
 /// - `DynamicSizing.maximum == 0` is treated as uncapped (`u64::MAX`), never `0` pages.
 /// - `effective_max_context` shrinks to `min(requested_max_context, total_kv_pages * page_tokens)`
 ///   when KV planes are present so `/v1/models` `max_model_len` and admission reflect live KV capacity.
@@ -1191,11 +1253,20 @@ pub fn plan_dynamic_sizing(
     dynamic_specs: &[&Allocation],
     device_info: &DeviceInfo,
     fixed_bytes: u64,
+    embedding_host_ram_bytes: u64,
     config: &ModelLoadConfig,
 ) -> Result<DynamicCacheSizing, ForgeError> {
     if let Some(limit) = config.memory_limit {
         limit.validate().map_err(ForgeError::Capacity)?;
     }
+
+    let total_fixed_bytes = fixed_bytes
+        .checked_add(embedding_host_ram_bytes)
+        .ok_or_else(|| {
+            ForgeError::Capacity(
+                "fixed model bytes + embedding host RAM overflows u64".to_string(),
+            )
+        })?;
 
     let continuation = serving
         .continuation
@@ -1258,23 +1329,23 @@ pub fn plan_dynamic_sizing(
                 ForgeError::Capacity("memory reserve overflows the device budget".to_string())
             })?;
             total_uma
-                .saturating_sub(fixed_bytes)
+                .saturating_sub(total_fixed_bytes)
                 .saturating_sub(reserve_plus_headroom)
         }
         Some(limit @ (MemoryLimit::Bytes(_) | MemoryLimit::Fraction(_))) => {
             let cap = limit
                 .occupied_bytes(total_uma)
                 .expect("Bytes/Fraction always yields an occupied cap");
-            let required = fixed_bytes.checked_add(headroom).ok_or_else(|| {
+            let required = total_fixed_bytes.checked_add(headroom).ok_or_else(|| {
                 ForgeError::Capacity("loaded memory footprint overflows the device budget".to_string())
             })?;
             let cap_remaining = cap.checked_sub(required).ok_or_else(|| {
                 ForgeError::Capacity(format!(
-                    "memory limit is {cap} bytes, but loaded model resources ({fixed_bytes} B) and UMA runtime headroom ({headroom} B) require {required} bytes"
+                    "memory limit is {cap} bytes, but loaded model resources ({fixed_bytes} B), embedding host RAM ({embedding_host_ram_bytes} B), and UMA runtime headroom ({headroom} B) require {required} bytes"
                 ))
             })?;
             let working_set_remaining = total_uma
-                .saturating_sub(fixed_bytes)
+                .saturating_sub(total_fixed_bytes)
                 .saturating_sub(headroom);
             working_set_remaining.min(cap_remaining)
         }
@@ -1285,7 +1356,7 @@ pub fn plan_dynamic_sizing(
                 .unwrap_or(0);
             let total_reserve = default_reserve.saturating_add(headroom);
             total_uma
-                .saturating_sub(fixed_bytes)
+                .saturating_sub(total_fixed_bytes)
                 .saturating_sub(total_reserve)
         }
     };
@@ -1415,6 +1486,85 @@ pub fn plan_dynamic_sizing(
         effective_max_context,
         kv_cache_limit: config.kv_cache_limit,
     })
+}
+
+fn open_embedding_store_if_configured(
+    serving: &ServingContract,
+    allocations: &HashMap<u32, LiveAllocation>,
+    authorized: &AuthorizedCore,
+    config: &ModelLoadConfig,
+) -> Result<Option<EmbeddingTableStore>, ForgeError> {
+    if serving.embedding_tables.is_empty() {
+        return Ok(None);
+    }
+    let graph_binds_embedding = serving.graphs.iter().any(|g| {
+        g.inputs.iter().any(|b| {
+            matches!(
+                ValueSource::try_from(b.source).unwrap_or(ValueSource::Unspecified),
+                ValueSource::EmbeddingRows | ValueSource::EmbeddingScales
+            )
+        })
+    });
+    let explicit_dir = config.embedding_shard_dir.clone();
+    let shard_dir = explicit_dir
+        .clone()
+        .unwrap_or_else(|| authorized.container().root_dir().to_path_buf());
+
+    // Size per-gather staging upfront to cover the largest declared EmbeddingRows/EmbeddingScales
+    // binding (clamped to [64 KiB, MAX_PLE_STAGING_BYTES]).
+    let mut staging_bytes = 64 * 1024usize;
+    for g in &serving.graphs {
+        for b in &g.inputs {
+            if matches!(
+                ValueSource::try_from(b.source).unwrap_or(ValueSource::Unspecified),
+                ValueSource::EmbeddingRows | ValueSource::EmbeddingScales
+            ) {
+                if let Some(alloc) = allocations.get(&b.allocation_id) {
+                    let avail = alloc.buffer.len().saturating_sub(b.byte_offset as usize);
+                    staging_bytes = staging_bytes.max(avail);
+                }
+            }
+        }
+    }
+    staging_bytes = align_up(staging_bytes, PAGE_SIZE_BYTES).min(MAX_PLE_STAGING_BYTES);
+
+    let store_res = EmbeddingTableStore::open_from_dir(
+        &serving.embedding_tables,
+        &shard_dir,
+        staging_bytes,
+        config.verify_weights,
+    );
+    let mut store = match store_res {
+        Ok(s) => s.with_runtime_config(config.embedding_table_config)?,
+        Err(e) => {
+            if explicit_dir.is_some() || graph_binds_embedding {
+                return Err(e);
+            }
+            return Ok(None);
+        }
+    };
+
+    // Load any signed `canonical_map_asset` blobs declared on embedding tables.
+    for desc in &serving.embedding_tables {
+        if desc.canonical_map_asset.is_empty() {
+            continue;
+        }
+        let asset = authorized
+            .core_body()
+            .assets
+            .iter()
+            .find(|a| a.name == desc.canonical_map_asset)
+            .ok_or_else(|| {
+                ForgeError::Contract(format!(
+                    "embedding table `{}` references missing FrontendAsset `{}`",
+                    desc.name, desc.canonical_map_asset
+                ))
+            })?;
+        let bytes = read_verified_asset(authorized, asset)?;
+        store.set_canonical_lut_from_bytes(desc.id, &bytes)?;
+    }
+
+    Ok(Some(store))
 }
 
 fn map_tensor_dtype(dtype: TensorDType) -> Result<TensorDataType, ForgeError> {
@@ -1996,12 +2146,34 @@ mod tests {
         let fixed_bytes = 32 << 30; // 32 GiB weights
 
         // 1. Default Memory mode: maximum == 0 MUST be uncapped (NOT 0 pages!).
-        let s_default =
-            plan_dynamic_sizing(&serving, &specs, &dev, fixed_bytes, &ModelLoadConfig::default())
-                .expect("default sizing");
+        let s_default = plan_dynamic_sizing(
+            &serving,
+            &specs,
+            &dev,
+            fixed_bytes,
+            0,
+            &ModelLoadConfig::default(),
+        )
+        .expect("default sizing");
         assert!(s_default.total_kv_pages > 4000);
         assert_eq!(s_default.effective_max_context, 131_072);
         assert_eq!(s_default.effective_max_active, 4);
+
+        // 1b. Subtracting 2 GiB of embedding host RAM reduces KV pages by ~512 (2 GiB / 4 MiB)
+        //     so KV cache never over-commits UMA!
+        let s_with_emb = plan_dynamic_sizing(
+            &serving,
+            &specs,
+            &dev,
+            fixed_bytes,
+            2 << 30,
+            &ModelLoadConfig::default(),
+        )
+        .expect("sizing with 2 GiB embedding host RAM");
+        assert_eq!(
+            s_default.total_kv_pages.saturating_sub(s_with_emb.total_kv_pages),
+            512
+        );
 
         // 2. Tight Bytes limit (35 GiB = 32 GiB weights + 1 GiB headroom + 2 GiB remaining)
         //    shrinks total_kv_pages and effective_max_context automatically!
@@ -2009,7 +2181,7 @@ mod tests {
             memory_limit: Some(MemoryLimit::Bytes(35 << 30)),
             ..ModelLoadConfig::default()
         };
-        let s_bytes = plan_dynamic_sizing(&serving, &specs, &dev, fixed_bytes, &cfg_bytes)
+        let s_bytes = plan_dynamic_sizing(&serving, &specs, &dev, fixed_bytes, 0, &cfg_bytes)
             .expect("tight bytes sizing");
         // ~2 GiB - 36 MiB state rows => ~503 pages; H5 reserves 1 output page => 502 * 64 = 32,128
         assert!(s_bytes.total_kv_pages > 450 && s_bytes.total_kv_pages <= 512);
@@ -2019,13 +2191,19 @@ mod tests {
         );
         assert!(s_bytes.effective_max_context < 131_072);
 
+        // 2b. Bytes limit fails cleanly when fixed_bytes + embedding_host_ram_bytes + headroom > cap.
+        assert!(matches!(
+            plan_dynamic_sizing(&serving, &specs, &dev, fixed_bytes, 3 << 30, &cfg_bytes),
+            Err(ForgeError::Capacity(_))
+        ));
+
         // 3. Bytes limit below fixed weights + headroom fails with Capacity error.
         let cfg_too_small = ModelLoadConfig {
             memory_limit: Some(MemoryLimit::Bytes(32 << 30)),
             ..ModelLoadConfig::default()
         };
         assert!(matches!(
-            plan_dynamic_sizing(&serving, &specs, &dev, fixed_bytes, &cfg_too_small),
+            plan_dynamic_sizing(&serving, &specs, &dev, fixed_bytes, 0, &cfg_too_small),
             Err(ForgeError::Capacity(_))
         ));
 
@@ -2034,7 +2212,7 @@ mod tests {
             memory_limit: Some(MemoryLimit::Reserve(16 << 30)),
             ..ModelLoadConfig::default()
         };
-        let s_res = plan_dynamic_sizing(&serving, &specs, &dev, fixed_bytes, &cfg_res)
+        let s_res = plan_dynamic_sizing(&serving, &specs, &dev, fixed_bytes, 0, &cfg_res)
             .expect("reserve sizing");
         assert!(s_res.total_kv_pages > s_bytes.total_kv_pages);
         assert!(s_res.total_kv_pages < s_default.total_kv_pages);
@@ -2044,7 +2222,7 @@ mod tests {
             memory_limit: Some(MemoryLimit::Fraction(0.75)),
             ..ModelLoadConfig::default()
         };
-        let s_frac = plan_dynamic_sizing(&serving, &specs, &dev, fixed_bytes, &cfg_frac)
+        let s_frac = plan_dynamic_sizing(&serving, &specs, &dev, fixed_bytes, 0, &cfg_frac)
             .expect("fraction sizing");
         assert!(s_frac.total_kv_pages > 1400 && s_frac.total_kv_pages <= 1536);
 
@@ -2055,7 +2233,7 @@ mod tests {
             max_context_override: Some(16_384),
             ..ModelLoadConfig::default()
         };
-        let s_ctx = plan_dynamic_sizing(&serving, &specs, &dev, fixed_bytes, &cfg_ctx)
+        let s_ctx = plan_dynamic_sizing(&serving, &specs, &dev, fixed_bytes, 0, &cfg_ctx)
             .expect("context mode sizing");
         assert_eq!(s_ctx.total_kv_pages, 257);
         assert_eq!(s_ctx.effective_max_context, 16_384);
@@ -2067,7 +2245,7 @@ mod tests {
             max_concurrency_override: Some(2),
             ..ModelLoadConfig::default()
         };
-        let s_conc = plan_dynamic_sizing(&serving, &specs, &dev, fixed_bytes, &cfg_conc)
+        let s_conc = plan_dynamic_sizing(&serving, &specs, &dev, fixed_bytes, 0, &cfg_conc)
             .expect("concurrency mode sizing");
         assert_eq!(s_conc.effective_max_active, 2);
         assert_eq!(s_conc.total_kv_pages, 514);
@@ -2079,7 +2257,7 @@ mod tests {
             ..ModelLoadConfig::default()
         };
         assert!(matches!(
-            plan_dynamic_sizing(&serving, &specs, &dev, fixed_bytes, &cfg_bad0),
+            plan_dynamic_sizing(&serving, &specs, &dev, fixed_bytes, 0, &cfg_bad0),
             Err(ForgeError::Capacity(_))
         ));
         let cfg_bad5 = ModelLoadConfig {
@@ -2087,7 +2265,7 @@ mod tests {
             ..ModelLoadConfig::default()
         };
         assert!(matches!(
-            plan_dynamic_sizing(&serving, &specs, &dev, fixed_bytes, &cfg_bad5),
+            plan_dynamic_sizing(&serving, &specs, &dev, fixed_bytes, 0, &cfg_bad5),
             Err(ForgeError::Capacity(_))
         ));
     }
@@ -2108,6 +2286,7 @@ mod tests {
             &[&kv_alloc, &st_alloc, &draft_k, &draft_v],
             &dev,
             1 << 30,
+            0,
             &ModelLoadConfig::default(),
         )
         .expect("sizing with draft_kv_ring");

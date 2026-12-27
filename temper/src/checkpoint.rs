@@ -237,6 +237,8 @@ pub struct CheckpointNode {
     pub last_touch_tick: u64,
     pub gdsf_priority: f64,
     pub ready_after: Fence,
+    /// Optional trailing token IDs (`max_ngram_order - 1`) ending at this checkpoint boundary.
+    pub trailing_tokens: Vec<u32>,
 }
 
 impl CheckpointNode {
@@ -274,6 +276,7 @@ pub struct CheckpointMatch {
     pub key: PrefixKey,
     pub snapshot: SnapshotId,
     pub full_page_chain: Vec<PageId>,
+    pub trailing_tokens: Vec<u32>,
 }
 
 /// Offload-aware GDSF-clock prefix checkpoint tree managing GPU UMA checkpoints,
@@ -430,6 +433,7 @@ impl PrefixCheckpointTree {
             last_touch_tick: self.tick,
             gdsf_priority: priority,
             ready_after,
+            trailing_tokens: Vec::new(),
         };
 
         if let Some(pid) = parent {
@@ -441,6 +445,20 @@ impl PrefixCheckpointTree {
         self.buckets.entry(bucket_digest).or_default().push(id);
         self.nodes.insert(id, node);
         Ok(id)
+    }
+
+    /// Attach trailing token IDs (`max_ngram_order - 1`) to a published checkpoint node.
+    pub fn set_trailing_tokens(
+        &mut self,
+        id: CheckpointId,
+        trailing_tokens: Vec<u32>,
+    ) -> Result<(), TemperError> {
+        let node = self
+            .nodes
+            .get_mut(&id)
+            .ok_or_else(|| TemperError::Checkpoint(format!("unknown checkpoint {id:?}")))?;
+        node.trailing_tokens = trailing_tokens;
+        Ok(())
     }
 
     fn node_size_units(&self, tail_pages_len: usize) -> f64 {
@@ -572,6 +590,7 @@ impl PrefixCheckpointTree {
                     key: winner.key,
                     snapshot: winner.snapshot,
                     full_page_chain: chain,
+                    trailing_tokens: winner.trailing_tokens.clone(),
                 });
             }
         }

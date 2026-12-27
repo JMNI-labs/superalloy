@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use superalloy_ingot::proto::ProgramKind;
+use superalloy_ingot::proto::{ProgramKind, ValueSource};
 use superalloy_quench::ffi::QuenchStatus;
 use superalloy_quench::{
     ticks_to_us, Buffer, CommandAllocator, CommandBuffer, CounterHeap, Program, ResidencySet,
@@ -477,9 +477,47 @@ impl ProgramExecutor {
         let mut timestamp_buf = model.device.alloc_buffer(64)?;
         timestamp_buf.as_bytes_mut().fill(0);
 
-        let mut staging0 = model.device.alloc_buffer(FRAME_STAGING_BYTES)?;
+        // Size per-frame staging upfront to cover the largest program's EmbeddingRows /
+        // EmbeddingScales bindings (+ FRAME_STAGING_BYTES headroom, capped at MAX_FRAME_STAGING_BYTES)
+        // so steady-state embedding streaming incurs 0 B post-load buffer drift.
+        let max_emb_stage_bytes: usize = model
+            .programs()
+            .iter()
+            .map(|p| {
+                p.contract
+                    .inputs
+                    .iter()
+                    .filter(|b| {
+                        matches!(
+                            ValueSource::try_from(b.source).unwrap_or(ValueSource::Unspecified),
+                            ValueSource::EmbeddingRows | ValueSource::EmbeddingScales
+                        )
+                    })
+                    .map(|b| {
+                        model
+                            .allocation(b.allocation_id)
+                            .map(|a| a.buffer.len().saturating_sub(b.byte_offset as usize))
+                            .unwrap_or(0)
+                    })
+                    .fold(0usize, |acc, n| acc.saturating_add((n + 15) & !15))
+            })
+            .max()
+            .unwrap_or(0);
+        let initial_staging_bytes = if max_emb_stage_bytes > 0 {
+            superalloy_flux::align_up(
+                FRAME_STAGING_BYTES
+                    .saturating_add(max_emb_stage_bytes)
+                    .min(MAX_FRAME_STAGING_BYTES),
+                superalloy_flux::PAGE_SIZE_BYTES,
+            )
+            .min(MAX_FRAME_STAGING_BYTES)
+        } else {
+            FRAME_STAGING_BYTES
+        };
+
+        let mut staging0 = model.device.alloc_buffer(initial_staging_bytes)?;
         staging0.as_bytes_mut().fill(0);
-        let mut staging1 = model.device.alloc_buffer(FRAME_STAGING_BYTES)?;
+        let mut staging1 = model.device.alloc_buffer(initial_staging_bytes)?;
         staging1.as_bytes_mut().fill(0);
 
         let exec_residency =
@@ -538,6 +576,11 @@ impl ProgramExecutor {
 
     pub fn model_mut(&mut self) -> &mut NativeModel {
         self.model.as_mut().expect("NativeModel present while active")
+    }
+
+    #[inline]
+    pub fn frame_staging_capacity(&self) -> usize {
+        self.staging_bufs[0].len()
     }
 
     pub fn poison_state(&self) -> &Arc<PoisonState> {

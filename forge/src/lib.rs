@@ -38,8 +38,8 @@ pub use limits::{
 pub use metrics::{AtomicHistogram, ForgeMetrics};
 pub use ple_store::{
     fast_range_index, write_ple_shard, EmbeddingTableRuntimeConfig, EmbeddingTableShard,
-    EmbeddingTableStore, PleHeader, RowCache, MAX_PLE_STAGING_BYTES, PLE_ALIGNMENT_BYTES,
-    PLE_MAGIC, ROW_CACHE_SET_WAYS,
+    EmbeddingTableStore, PleHeader, PleShardWriter, RowCache, MAX_PLE_STAGING_BYTES,
+    PLE_ALIGNMENT_BYTES, PLE_FORMAT_VERSION, PLE_MAGIC, ROW_CACHE_SET_WAYS,
 };
 pub use model::{
     plan_dynamic_sizing, DynamicCacheSizing, LiveAllocation, ModelLoadConfig, NativeModel,

@@ -1022,9 +1022,23 @@ async fn dispatch(cli: Cli) -> Result<(), SuperalloyError> {
                         if !fe.embedding_tables.is_empty() {
                             println!("    Embedding tables ({}):", fe.embedding_tables.len());
                             for et in &fe.embedding_tables {
+                                let shard = if et.shard_filename.is_empty() {
+                                    "-"
+                                } else {
+                                    et.shard_filename.as_str()
+                                };
                                 println!(
-                                    "      [id={}] {} rows={} width={} scale_block={}",
-                                    et.id, et.name, et.rows, et.embedding_width, et.scale_block
+                                    "      [id={}] {} rows={} width={} row_bytes={} scale_row_bytes={} scale_block={} ngram_order={} heads={} shard={}",
+                                    et.id,
+                                    et.name,
+                                    et.rows,
+                                    et.embedding_width,
+                                    et.row_bytes,
+                                    et.scale_row_bytes,
+                                    et.scale_block,
+                                    et.ngram_max_order,
+                                    et.head_vocab_sizes.len(),
+                                    shard
                                 );
                             }
                         }
