@@ -229,6 +229,71 @@ fn pycompat_unknown_method(
                 }
                 Ok(Value::from(parts.join(s)))
             }
+            "format" => {
+                let (pos_args, kwargs): (&[Value], Kwargs) = from_args(args)?;
+                let mut out = String::with_capacity(s.len());
+                let mut chars = s.chars().peekable();
+                let mut auto_idx = 0usize;
+                while let Some(ch) = chars.next() {
+                    if ch == '{' {
+                        if chars.peek() == Some(&'{') {
+                            chars.next();
+                            out.push('{');
+                            continue;
+                        }
+                        let mut key = String::new();
+                        let mut closed = false;
+                        for next in chars.by_ref() {
+                            if next == '}' {
+                                closed = true;
+                                break;
+                            }
+                            key.push(next);
+                        }
+                        if !closed {
+                            return Err(Error::new(
+                                ErrorKind::InvalidOperation,
+                                "unmatched '{' in str.format()",
+                            ));
+                        }
+                        let field = key.split(':').next().unwrap_or("");
+                        if field.is_empty() {
+                            let val = pos_args.get(auto_idx).ok_or_else(|| {
+                                Error::new(
+                                    ErrorKind::InvalidOperation,
+                                    "replacement index out of range in str.format()",
+                                )
+                            })?;
+                            auto_idx += 1;
+                            out.push_str(&val.to_string());
+                        } else if let Ok(idx) = field.parse::<usize>() {
+                            let val = pos_args.get(idx).ok_or_else(|| {
+                                Error::new(
+                                    ErrorKind::InvalidOperation,
+                                    "replacement index out of range in str.format()",
+                                )
+                            })?;
+                            out.push_str(&val.to_string());
+                        } else {
+                            let val: Value = kwargs.get(field)?;
+                            out.push_str(&val.to_string());
+                        }
+                    } else if ch == '}' {
+                        if chars.peek() == Some(&'}') {
+                            chars.next();
+                            out.push('}');
+                        } else {
+                            return Err(Error::new(
+                                ErrorKind::InvalidOperation,
+                                "single '}' encountered in str.format()",
+                            ));
+                        }
+                    } else {
+                        out.push(ch);
+                    }
+                }
+                Ok(Value::from(out))
+            }
             _ => Err(Error::from(ErrorKind::UnknownMethod)),
         };
     }
