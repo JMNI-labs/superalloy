@@ -27,7 +27,7 @@ use crate::discovery::{DiscoveryOptions, discover_instances};
 use crate::live::{HostTelemetry, LiveTelemetryRing};
 use crate::models::{
     ClinkReport, ClusterTopology, DecodeCellResult, DeepContextDecodePoint, DiscoveredInstance,
-    EvalProfileResult, ForgeMetrics, LiveSnapshot, MixedSuiteResult, PrefillPointResult,
+    EvalProfileResult, ForgeMetrics, MixedSuiteResult, PrefillPointResult,
     PrefixCacheCheckResult, SmokeCheckResult, SpeedBenchResult, ToolEvalResult,
 };
 use crate::suites::{SuiteEvent, run_all_suites};
@@ -102,9 +102,6 @@ pub struct InstanceViewState {
     pub last_report: Option<ClinkReport>,
     pub last_saved_path: Option<String>,
     pub logs: Vec<String>,
-    pub live: Option<LiveSnapshot>,
-    pub live_tok_history: Vec<u64>,
-    pub live_steps_history: Vec<u64>,
     pub run_started_at: Option<Instant>,
 }
 
@@ -424,17 +421,6 @@ fn handle_bg_message(app: &mut App, msg: BgMessage) {
                 SuiteEvent::WarmupDone(ms) => {
                     v.push_log(format!("Warm-up complete ({ms:.1} ms)"));
                 }
-                SuiteEvent::LiveTick(snap) => {
-                    v.live_tok_history.push(snap.live_tok_s.round() as u64);
-                    if v.live_tok_history.len() > 80 {
-                        v.live_tok_history.remove(0);
-                    }
-                    v.live_steps_history.push(snap.live_steps_s.round() as u64);
-                    if v.live_steps_history.len() > 80 {
-                        v.live_steps_history.remove(0);
-                    }
-                    v.live = Some(snap);
-                }
                 SuiteEvent::SmokeCheck(c) => v.smoke_checks.push(c),
                 SuiteEvent::PrefillPoint(p) => v.prefill_points.push(p),
                 SuiteEvent::PrefixCache(pc) => v.prefix_cache_check = Some(pc),
@@ -457,7 +443,8 @@ fn handle_bg_message(app: &mut App, msg: BgMessage) {
                         app.active_cancel = None;
                     }
                 }
-                SuiteEvent::TetrisFinished(_)
+                SuiteEvent::LiveTick(_)
+                | SuiteEvent::TetrisFinished(_)
                 | SuiteEvent::SpeedBenchQualitativeCell(_)
                 | SuiteEvent::SpeedBenchThroughputCell(_) => {}
             }

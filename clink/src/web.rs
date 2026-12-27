@@ -279,33 +279,29 @@ pub async fn run_web(cli: Cli, bind: String, poll_ms: u64, history: usize) -> Re
     let ssh_target_bg = ssh_target.or_else(|| cli.ssh_host.clone());
     let poll_url = target_url.clone();
 
-    let poller = tokio::spawn(async move {
-        let Ok(client) = ForgeClient::new(&poll_url, api_key) else {
-            return;
-        };
-        let mut ticker = tokio::time::interval(Duration::from_millis(poll_ms));
-        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-
-        let host_interval = if ssh_target_bg.is_some() {
+    // Decoupled background host hardware telemetry task (1s local Apple Silicon / 2s remote SSH)
+    // so slow SSH/sysctl/ioreg probes never delay `/metrics` scrape deltas.
+    let host_poller = if is_local_apple || ssh_target_bg.is_some() {
+        let host_state = Arc::clone(&state);
+        let host_cancel = cancel.clone();
+        let sa_bin_bg = sa_bin.clone();
+        let ssh_bg = ssh_target_bg.clone();
+        let host_interval = if ssh_bg.is_some() {
             Duration::from_secs(2)
         } else {
             Duration::from_secs(1)
         };
-        let mut last_host_poll = Instant::now() - host_interval;
-        let mut last_model_poll = Instant::now() - Duration::from_secs(20);
-
-        loop {
-            tokio::select! {
-                _ = poll_cancel.cancelled() => break,
-                _ = ticker.tick() => {
-                    // Refresh Apple Silicon / SSH host telemetry on slower cadence
-                    let mut refreshed_host: Option<HostTelemetry> = None;
-                    if last_host_poll.elapsed() >= host_interval {
-                        last_host_poll = Instant::now();
-                        if is_local_apple {
+        Some(tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(host_interval);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tokio::select! {
+                    _ = host_cancel.cancelled() => break,
+                    _ = ticker.tick() => {
+                        let refreshed_host = if is_local_apple {
                             let host = read_hostname();
-                            let sb = sa_bin.clone();
-                            refreshed_host = tokio::task::spawn_blocking(move || {
+                            let sb = sa_bin_bg.clone();
+                            tokio::task::spawn_blocking(move || {
                                 crate::discovery::apple_silicon::sample_local_apple_silicon(&host, sb.as_deref())
                                     .ok()
                                     .and_then(|gpus| {
@@ -326,20 +322,46 @@ pub async fn run_web(cli: Cli, bind: String, poll_ms: u64, history: usize) -> Re
                             })
                             .await
                             .ok()
-                            .flatten();
-                        } else if let Some(ref ssh_t) = ssh_target_bg {
+                            .flatten()
+                        } else if let Some(ref ssh_t) = ssh_bg {
                             let target = ssh_t.clone();
-                            refreshed_host = tokio::task::spawn_blocking(move || {
+                            tokio::task::spawn_blocking(move || {
                                 crate::discovery::ssh::sample_remote_macos_ssh(&target)
                                     .ok()
                                     .and_then(|topo| HostTelemetry::from_topology(&topo))
                             })
                             .await
                             .ok()
-                            .flatten();
+                            .flatten()
+                        } else {
+                            None
+                        };
+
+                        if let Some(h) = refreshed_host {
+                            let mut st = host_state.write().await;
+                            st.host = Some(h);
                         }
                     }
+                }
+            }
+        }))
+    } else {
+        None
+    };
 
+    // Fast `/metrics` scraping loop at `poll_ms` cadence
+    let poller = tokio::spawn(async move {
+        let Ok(client) = ForgeClient::new(&poll_url, api_key) else {
+            return;
+        };
+        let mut ticker = tokio::time::interval(Duration::from_millis(poll_ms));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut last_model_poll = Instant::now() - Duration::from_secs(20);
+
+        loop {
+            tokio::select! {
+                _ = poll_cancel.cancelled() => break,
+                _ = ticker.tick() => {
                     // Scrape `/metrics`
                     let metrics_opt = client.fetch_metrics().await.ok();
 
@@ -361,9 +383,6 @@ pub async fn run_web(cli: Cli, bind: String, poll_ms: u64, history: usize) -> Re
                     }
 
                     let mut st = poll_state.write().await;
-                    if let Some(h) = refreshed_host {
-                        st.host = Some(h);
-                    }
                     if let Some(m) = refreshed_model {
                         st.model = Some(m);
                     }
@@ -379,6 +398,9 @@ pub async fn run_web(cli: Cli, bind: String, poll_ms: u64, history: usize) -> Re
     let serve_res = serve_on_listener(listener, Arc::clone(&state), cancel.clone()).await;
     cancel.cancel();
     let _ = poller.await;
+    if let Some(hp) = host_poller {
+        let _ = hp.await;
+    }
     serve_res
 }
 

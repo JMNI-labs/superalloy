@@ -74,7 +74,7 @@ async fn models() -> Json<Value> {
     Json(json!({
         "object": "list",
         "data": [{
-            "id": "Qwen4-35B-A3B-mock",
+            "id": "mock-35b",
             "object": "model",
             "max_model_len": 4096,
             "superalloy": {
@@ -812,7 +812,7 @@ async fn live_web_dashboard_serves_html_and_computes_live_rates_against_mock_for
 
     let payload = last_payload.expect("received /api/live payload from clink web");
     assert_eq!(payload.status, "HEALTHY");
-    assert_eq!(payload.model.as_ref().map(|m| m.id.as_str()), Some("Qwen4-35B-A3B-mock"));
+    assert_eq!(payload.model.as_ref().map(|m| m.id.as_str()), Some("mock-35b"));
     let latest = payload.latest.expect("latest live sample");
     assert!(
         latest.inst_decode_tok_s > 10.0,

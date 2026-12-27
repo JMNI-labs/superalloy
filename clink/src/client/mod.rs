@@ -838,9 +838,7 @@ pub fn parse_prometheus_metrics(text: &str) -> ForgeMetrics {
             "superalloy_active_requests" | "superalloy_requests_active" => {
                 m.active = val_u;
             }
-            "superalloy_requests_queued"
-            | "superalloy_waiting_requests"
-            | "superalloy_requests_waiting" => {
+            "superalloy_requests_queued" => {
                 m.pending = val_u;
             }
             "superalloy_requests_completed_total" => {
