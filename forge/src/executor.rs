@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use superalloy_ingot::proto::{ProgramKind, ValueSource};
+use superalloy_ingot::proto::ProgramKind;
 use superalloy_quench::ffi::QuenchStatus;
 use superalloy_quench::{
     ticks_to_us, Buffer, CommandAllocator, CommandBuffer, CounterHeap, Program, ResidencySet,
@@ -357,8 +357,8 @@ struct StagedCopy {
 }
 
 const FRAME_STAGING_BYTES: usize = 1024 * 1024;
-/// Hard ceiling on dynamic frame staging growth (64 MiB) for large multimodal inputs (C5).
-pub const MAX_FRAME_STAGING_BYTES: usize = 64 * 1024 * 1024;
+/// Hard ceiling on dynamic frame staging growth (128 MiB) for large multimodal / pipelined inputs (C5).
+pub const MAX_FRAME_STAGING_BYTES: usize = 128 * 1024 * 1024;
 
 /// Double-buffered Metal 4 program replay executor owning `NativeModel` and all Metal 4 sync objects.
 pub struct ProgramExecutor {
@@ -483,47 +483,14 @@ impl ProgramExecutor {
         let mut timestamp_buf = model.device.alloc_buffer(64)?;
         timestamp_buf.as_bytes_mut().fill(0);
 
-        // Size per-frame staging upfront to cover the largest program's EmbeddingRows /
-        // EmbeddingScales bindings (+ FRAME_STAGING_BYTES headroom, capped at MAX_FRAME_STAGING_BYTES)
-        // so steady-state embedding streaming incurs 0 B post-load buffer drift.
-        let max_emb_stage_bytes: usize = model
-            .programs()
-            .iter()
-            .map(|p| {
-                p.contract
-                    .inputs
-                    .iter()
-                    .filter(|b| {
-                        matches!(
-                            ValueSource::try_from(b.source).unwrap_or(ValueSource::Unspecified),
-                            ValueSource::EmbeddingRows | ValueSource::EmbeddingScales
-                        )
-                    })
-                    .map(|b| {
-                        model
-                            .allocation(b.allocation_id)
-                            .map(|a| a.buffer.len().saturating_sub(b.byte_offset as usize))
-                            .unwrap_or(0)
-                    })
-                    .fold(0usize, |acc, n| acc.saturating_add((n + 15) & !15))
-            })
-            .max()
-            .unwrap_or(0);
-        let initial_staging_bytes = if max_emb_stage_bytes > 0 {
-            superalloy_flux::align_up(
-                FRAME_STAGING_BYTES
-                    .saturating_add(max_emb_stage_bytes)
-                    .min(MAX_FRAME_STAGING_BYTES),
-                superalloy_flux::PAGE_SIZE_BYTES,
-            )
-            .min(MAX_FRAME_STAGING_BYTES)
-        } else {
-            FRAME_STAGING_BYTES
-        };
-
-        let mut staging0 = model.device.alloc_buffer(initial_staging_bytes)?;
+        // Keep per-frame staging lean at `FRAME_STAGING_BYTES` (1 MiB): `EmbeddingRows` and
+        // `EmbeddingScales` write directly into their target shared UMA `MTLBuffer` whenever
+        // `inflight_count() == 0`, avoiding up to 256 MiB of duplicate staging allocation and
+        // GPU blit traffic. Dynamic growth up to `MAX_FRAME_STAGING_BYTES` (128 MiB) remains
+        // available for large multimodal / pipelined fallback writes.
+        let mut staging0 = model.device.alloc_buffer(FRAME_STAGING_BYTES)?;
         staging0.as_bytes_mut().fill(0);
-        let mut staging1 = model.device.alloc_buffer(initial_staging_bytes)?;
+        let mut staging1 = model.device.alloc_buffer(FRAME_STAGING_BYTES)?;
         staging1.as_bytes_mut().fill(0);
 
         let exec_residency =
@@ -589,6 +556,11 @@ impl ProgramExecutor {
     #[inline]
     pub fn frame_staging_capacity(&self) -> usize {
         self.staging_bufs[0].len()
+    }
+
+    #[inline]
+    pub fn staging_cursor(&self) -> usize {
+        self.staging_cursor
     }
 
     pub fn poison_state(&self) -> &Arc<PoisonState> {
@@ -743,8 +715,8 @@ impl ProgramExecutor {
         self.pending_aux_wall_ns = self.pending_aux_wall_ns.saturating_add(extra_wall_ns);
     }
 
-    /// Execute an auxiliary GPU program (such as `ProgramKind::SpeculativeDraft`) synchronously
-    /// while the main pipeline is idle (`inflight.is_empty()`).
+    /// Execute an auxiliary GPU program (such as `ProgramKind::SpeculativeDraft` or
+    /// `ProgramKind::Vision`) synchronously while the main pipeline is idle (`inflight.is_empty()`).
     ///
     /// Reuses the current idle frame's allocator, command buffers, staging buffer, shared event,
     /// and timestamp counter heap WITHOUT advancing `next_frame`, touching `inflight`, modifying

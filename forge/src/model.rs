@@ -6,7 +6,6 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::ptr;
 
 use superalloy_flux::{align_up, PAGE_SIZE_BYTES};
 use superalloy_ingot::proto::{
@@ -188,6 +187,8 @@ pub struct NativeModel {
     program_index_by_name: HashMap<String, usize>,
     /// Precomputed `Speculative` -> paired `SpeculativeDraft` (`<name>__draft`) program index map.
     speculative_draft_pair: Vec<Option<usize>>,
+    /// Precomputed index of the first `ProgramKind::Vision` auxiliary program, if declared.
+    vision_program_index: Option<usize>,
     /// Fallback executor-owned completion buffer if the core did not declare one in allocations.
     fallback_completion_buf: Option<Buffer>,
     /// Optional `F_NOCACHE` / RAM auxiliary embedding table store (PLE / n-gram lookup tables).
@@ -547,6 +548,7 @@ impl NativeModel {
             });
         }
         let speculative_draft_pair = pair_speculative_draft_programs(&programs, &program_index_by_name);
+        let vision_program_index = programs.iter().position(|p| p.kind == ProgramKind::Vision);
 
         let mut draft_kv_ring_state_rows: u32 = sizing.total_state_rows;
         for alloc in &dynamic_specs {
@@ -623,6 +625,7 @@ impl NativeModel {
             programs,
             program_index_by_name,
             speculative_draft_pair,
+            vision_program_index,
             fallback_completion_buf,
             embedding_store,
             post_load_residency_bytes,
@@ -696,6 +699,46 @@ impl NativeModel {
             .get(verify_program_index)
             .copied()
             .flatten()
+    }
+
+    /// Return the index of the first declared `ProgramKind::Vision` auxiliary program, if any.
+    #[inline]
+    pub fn vision_program_index(&self) -> Option<usize> {
+        self.vision_program_index
+    }
+
+    /// Copy `src` directly into a live shared UMA allocation at `byte_offset` (zero staging copy).
+    pub fn write_allocation_bytes(
+        &mut self,
+        allocation_id: u32,
+        byte_offset: u64,
+        src: &[u8],
+    ) -> Result<(), ForgeError> {
+        let alloc = self.allocations.get_mut(&allocation_id).ok_or_else(|| {
+            ForgeError::Contract(format!("allocation {allocation_id} not found"))
+        })?;
+        let start = usize::try_from(byte_offset).map_err(|_| {
+            ForgeError::Capacity(format!(
+                "allocation `{}` (id={allocation_id}) byte_offset {byte_offset} overflow",
+                alloc.name
+            ))
+        })?;
+        let end = start.checked_add(src.len()).ok_or_else(|| {
+            ForgeError::Capacity(format!(
+                "allocation `{}` (id={allocation_id}) write range overflow",
+                alloc.name
+            ))
+        })?;
+        let dst = alloc.buffer.as_bytes_mut();
+        if end > dst.len() {
+            return Err(ForgeError::Contract(format!(
+                "write [{start}, {end}) exceeds allocation `{}` length {}",
+                alloc.name,
+                dst.len()
+            )));
+        }
+        dst[start..end].copy_from_slice(src);
+        Ok(())
     }
 
     /// Copy `dst.len()` bytes from a live UMA allocation at `byte_offset` into `dst` (zero heap alloc).
@@ -2147,31 +2190,14 @@ fn resolve_transport_layout(
     }
 }
 
-/// Write a little-endian scalar into a live allocation at `byte_offset`.
+/// Write a little-endian scalar or byte slice into a live allocation at `byte_offset`.
 pub fn write_allocation_bytes(
     model: &mut NativeModel,
     allocation_id: u32,
     byte_offset: u64,
     src: &[u8],
 ) -> Result<(), ForgeError> {
-    let alloc = model.allocation_mut(allocation_id).ok_or_else(|| {
-        ForgeError::Contract(format!("allocation {allocation_id} not found"))
-    })?;
-    let off = byte_offset as usize;
-    let dst = alloc.buffer.as_bytes_mut();
-    if off + src.len() > dst.len() {
-        return Err(ForgeError::Contract(format!(
-            "write [{off}, {}) exceeds allocation `{}` length {}",
-            off + src.len(),
-            alloc.name,
-            dst.len()
-        )));
-    }
-    // SAFETY: bounds checked above; shared UMA buffer is CPU-writable.
-    unsafe {
-        ptr::copy_nonoverlapping(src.as_ptr(), dst.as_mut_ptr().add(off), src.len());
-    }
-    Ok(())
+    model.write_allocation_bytes(allocation_id, byte_offset, src)
 }
 
 #[cfg(test)]

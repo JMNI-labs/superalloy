@@ -10,7 +10,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use superalloy_ingot::proto::{
     CoreParameterSpec, DefaultSamplingParameters, FrontendContract, InputIndexing, ProgramKind,
-    ValueBinding, ValueSource, VisionCapacity,
+    StorageClass, ValueBinding, ValueSource, VisionCapacity,
 };
 use superalloy_ingot::ResolvedSamplingRequest;
 use superalloy_lattice::{RankConsensus, RankCoordinator, SingleRankCoordinator};
@@ -207,6 +207,7 @@ struct ActiveStreamState {
     grammar: Option<CompiledGrammar>,
     sampling: ResolvedSamplingRequest,
     image_tensor_bytes: Option<Vec<u8>>,
+    vision_encoded: bool,
     tx: tokio_mpsc::UnboundedSender<StreamEvent>,
     prompt_tokens: usize,
     cached_prompt_tokens: usize,
@@ -917,6 +918,7 @@ fn run_worker_loop(
                         .tokens_prompt_total
                         .fetch_add(prompt_len as u64, Ordering::Relaxed);
                     metrics.hist_prompt_tokens.observe(prompt_len as f64);
+                    let vision_encoded = req.image_tensor_bytes.is_none();
                     streams.insert(
                         request_id,
                         ActiveStreamState {
@@ -924,6 +926,7 @@ fn run_worker_loop(
                             grammar: req.grammar,
                             sampling: req.sampling,
                             image_tensor_bytes: req.image_tensor_bytes,
+                            vision_encoded,
                             tx,
                             prompt_tokens: prompt_len,
                             cached_prompt_tokens: 0,
@@ -1057,6 +1060,61 @@ fn run_worker_loop(
                 // Join any overlapped Chunk `c + 1` SSD embedding prefetch BEFORE Phase 1 of
                 // `upload_plan_inputs` probes `RowCache`, guaranteeing zero duplicate NVMe reads.
                 inflight_embed_prefetch.join_if_active();
+                // Auxiliary `ProgramKind::Vision` execution: for any multimodal lane entering its
+                // first Prefill / TerminalPrefill / ScoredPrefill / Mixed step, run the declared
+                // Vision encoder synchronously on an empty GPU window before staging the text step.
+                if let Some(vision_prog_idx) = executor.model().vision_program_index() {
+                    let pending_vision_lanes = pending_vision_lanes_for_plan(&plan, &streams);
+                    if !pending_vision_lanes.is_empty() {
+                        if executor.inflight_count() > 0 {
+                            // Drain outstanding GPU frames before invoking auxiliary Vision.
+                            break;
+                        }
+                        let mut vision_failed = false;
+                        for lane in pending_vision_lanes {
+                            let t0 = Instant::now();
+                            let vision_plan = build_vision_lane_plan(vision_prog_idx, &plan, lane.clone());
+                            if let Err(e) = upload_plan_inputs(
+                                &mut executor,
+                                vision_prog_idx,
+                                &vision_plan,
+                                &scheduler,
+                                &streams,
+                                &tokenizer,
+                                &default_grammar_mask,
+                                &mut grammar_mask_is_default,
+                                &mut page_table_written_pages,
+                                &mut staging_scratch,
+                                None,
+                            ) {
+                                executor.inject_fault(format!("vision input upload failed: {e}"));
+                                vision_failed = true;
+                                break;
+                            }
+                            let vis_gpu_ns = match executor
+                                .execute_auxiliary_program(vision_prog_idx, gpu_timeout_ms)
+                            {
+                                Ok(ns) => ns,
+                                Err(e) => {
+                                    executor.inject_fault(format!("vision execution failed: {e}"));
+                                    vision_failed = true;
+                                    break;
+                                }
+                            };
+                            if let Some(st) = streams.get_mut(&lane.request_id) {
+                                st.vision_encoded = true;
+                                st.image_tensor_bytes = None;
+                            }
+                            executor.add_pending_auxiliary_timing(
+                                vis_gpu_ns,
+                                t0.elapsed().as_nanos() as u64,
+                            );
+                        }
+                        if vision_failed {
+                            break;
+                        }
+                    }
+                }
                 // Upload per-lane input bindings & optional grammar allowlist mask before dispatch
                 // using zero-copy borrowed lane views and a single reusable staging scratch buffer.
                 // For split-speculative pairs (`<name>__draft` + `<name>`), run Phase 1 GPU draft,
@@ -1685,6 +1743,52 @@ fn spawn_next_chunk_embed_prefetch(
             execute_next_chunk_embed_prefetch(&tables, &job);
         })
         .ok()
+}
+
+/// Collect every lane in `plan` that still requires auxiliary `ProgramKind::Vision` encoding
+/// before entering its first `Prefill` / `TerminalPrefill` / `ScoredPrefill` / `Mixed` step.
+fn pending_vision_lanes_for_plan(
+    plan: &ScheduledPlan,
+    streams: &HashMap<u64, ActiveStreamState>,
+) -> Vec<PlannedLane> {
+    if !matches!(
+        plan.kind,
+        ProgramKind::Prefill
+            | ProgramKind::TerminalPrefill
+            | ProgramKind::ScoredPrefill
+            | ProgramKind::Mixed
+    ) {
+        return Vec::new();
+    }
+    plan.lanes
+        .iter()
+        .filter(|lane| {
+            streams
+                .get(&lane.request_id)
+                .is_some_and(|st| st.image_tensor_bytes.is_some() && !st.vision_encoded)
+        })
+        .cloned()
+        .collect()
+}
+
+/// Construct a 1-lane [`ScheduledPlan`] targeting `vision_prog_idx` so `upload_plan_inputs`
+/// stages `RequestSlot`, `QueryLength`, `ImageTensor`, etc. for the exact multimodal lane at
+/// index `0` (even when extracted from a multi-lane `Mixed` plan).
+fn build_vision_lane_plan(
+    vision_prog_idx: usize,
+    parent_plan: &ScheduledPlan,
+    lane: PlannedLane,
+) -> ScheduledPlan {
+    let mut vision_plan = parent_plan.clone();
+    vision_plan.program_index = vision_prog_idx;
+    vision_plan.kind = if parent_plan.kind == ProgramKind::Mixed {
+        ProgramKind::Prefill
+    } else {
+        parent_plan.kind
+    };
+    vision_plan.lanes = vec![lane];
+    vision_plan.prefill_row = 0;
+    vision_plan
 }
 
 /// Returns true when a `Decode` or `Speculative` program consumes host-staged inputs whose
@@ -2943,11 +3047,30 @@ fn upload_plan_inputs(
         };
         for (task, span) in embedding_tasks.iter().zip(spans.iter()) {
             if span.len > 0 {
-                executor.stage_input_write(
-                    task.allocation_id,
-                    task.byte_offset,
-                    &scratch_bytes[span.offset..span.offset + span.len],
-                )?;
+                let payload = &scratch_bytes[span.offset..span.offset + span.len];
+                // When the GPU pipeline is idle (`inflight_count() == 0`), write `EmbeddingRows`
+                // and `EmbeddingScales` directly into the target shared UMA `MTLBuffer` allocation:
+                // zero staging buffer growth, zero redundant memcpy, and zero GPU blit copy.
+                // Guard against `--poison-scratch` overwriting a `ScratchArena` target before submit.
+                let direct_uma = executor.inflight_count() == 0
+                    && (!executor.model().config.poison_scratch
+                        || executor
+                            .model()
+                            .allocation(task.allocation_id)
+                            .is_none_or(|a| a.storage_class != StorageClass::ScratchArena));
+                if direct_uma {
+                    executor.model_mut().write_allocation_bytes(
+                        task.allocation_id,
+                        task.byte_offset,
+                        payload,
+                    )?;
+                } else {
+                    executor.stage_input_write(
+                        task.allocation_id,
+                        task.byte_offset,
+                        payload,
+                    )?;
+                }
             }
         }
     }
@@ -3085,6 +3208,7 @@ mod tests {
                 grammar: None,
                 sampling,
                 image_tensor_bytes: None,
+                vision_encoded: true,
                 tx,
                 prompt_tokens: 5,
                 cached_prompt_tokens: 0,
@@ -5525,5 +5649,153 @@ mod tests {
                 "Chunk 1 prefetched embedding parity mismatch on table {t}"
             );
         }
+    }
+
+    #[test]
+    fn vision_pending_lane_selection_and_scheduler_ignores_vision_kind() {
+        let vision_graph = make_graph("vision_encode", ProgramKind::Vision, 1, 64);
+        let graphs = vec![
+            vision_graph,
+            make_graph("prefill_4", ProgramKind::Prefill, 1, 4),
+            make_graph("terminal_prefill_4", ProgramKind::TerminalPrefill, 1, 4),
+            make_graph("decode_b2", ProgramKind::Decode, 2, 2),
+        ];
+
+        // 1. Scheduler must never schedule `ProgramKind::Vision` standalone.
+        let mut sched = UsefulWorkScheduler::new(
+            "vision-sched-test",
+            &graphs,
+            2,
+            128,
+            64,
+            1024,
+            256,
+            32,
+            5,
+            8,
+            16,
+            PolicyConfig::balanced(),
+            None,
+        )
+        .unwrap();
+        sched
+            .enqueue_request(SchedulerRequest {
+                id: 10,
+                prompt_tokens: vec![1, 2, 3, 4, 5, 6],
+                message_cuts: Vec::new(),
+                max_output_tokens: 4,
+                seed: 1,
+                sampling: None,
+                core_parameters: Vec::new(),
+                cache_salt: None,
+                skip_prefix_cache_write: false,
+                constrained: false,
+                has_host_stops: false,
+                arrival_ns: 0,
+            })
+            .unwrap();
+        sched.advance_to(100).unwrap();
+        let p0 = sched.plan().expect("first plan");
+        assert_ne!(p0.kind, ProgramKind::Vision);
+        assert_eq!(p0.kind, ProgramKind::Prefill);
+
+        // 2. `pending_vision_lanes_for_plan` selects only unencoded multimodal lanes on
+        //    Prefill / TerminalPrefill / ScoredPrefill / Mixed and skips Decode / Speculative.
+        let make_stream = |img: Option<Vec<u8>>| {
+            let (tx, _rx) = tokio_mpsc::unbounded_channel();
+            let vision_encoded = img.is_none();
+            ActiveStreamState {
+                parser: StreamingOutputParser::from_contract(
+                    None,
+                    true,
+                    StopConfig::default(),
+                    OutputStart::Content,
+                    None,
+                ),
+                grammar: None,
+                sampling: ResolvedSamplingRequest {
+                    temperature: 1.0,
+                    top_k: 0,
+                    top_p: 1.0,
+                    min_p: 0.0,
+                    repetition_penalty: 1.0,
+                    presence_penalty: 0.0,
+                    frequency_penalty: 0.0,
+                },
+                image_tensor_bytes: img,
+                vision_encoded,
+                tx,
+                prompt_tokens: 6,
+                cached_prompt_tokens: 0,
+                completion_tokens: 0,
+                submitted_at: Instant::now(),
+                first_token_at: None,
+                last_token_at: None,
+                finished: false,
+            }
+        };
+
+        let mut streams: HashMap<u64, ActiveStreamState> = HashMap::new();
+        streams.insert(10, make_stream(Some(vec![1, 2, 3, 4])));
+        streams.insert(11, make_stream(None));
+
+        let lane_mm = PlannedLane {
+            slot: 1,
+            request_id: 10,
+            generation: 1,
+            phase: PlannedPhase::Prefill {
+                tokens: 4,
+                terminal: false,
+            },
+            expected_tokens: 4,
+        };
+        let lane_txt = PlannedLane {
+            slot: 2,
+            request_id: 11,
+            generation: 1,
+            phase: PlannedPhase::Decode { width: 1 },
+            expected_tokens: 1,
+        };
+
+        // Prefill / TerminalPrefill / ScoredPrefill select multimodal lane 10.
+        for kind in [
+            ProgramKind::Prefill,
+            ProgramKind::TerminalPrefill,
+            ProgramKind::ScoredPrefill,
+        ] {
+            let plan = ScheduledPlan::test_stub(kind, 0, vec![lane_mm.clone()]);
+            let pending = pending_vision_lanes_for_plan(&plan, &streams);
+            assert_eq!(pending.len(), 1);
+            assert_eq!(pending[0].request_id, 10);
+        }
+
+        // Mixed plan with text decode in lane 0 and multimodal prefill in lane 1 extracts ONLY lane 1
+        // and builds a 1-lane Vision plan with `prefill_row = 0` and `program_index = 0`.
+        let mixed_plan =
+            ScheduledPlan::test_stub(ProgramKind::Mixed, 1, vec![lane_txt.clone(), lane_mm.clone()]);
+        let pending_mixed = pending_vision_lanes_for_plan(&mixed_plan, &streams);
+        assert_eq!(pending_mixed.len(), 1);
+        assert_eq!(pending_mixed[0].request_id, 10);
+        let vision_plan = build_vision_lane_plan(0, &mixed_plan, pending_mixed[0].clone());
+        assert_eq!(vision_plan.program_index, 0);
+        assert_eq!(vision_plan.kind, ProgramKind::Prefill);
+        assert_eq!(vision_plan.lanes.len(), 1);
+        assert_eq!(vision_plan.lanes[0].slot, 1);
+        assert_eq!(vision_plan.prefill_row, 0);
+
+        // Decode / Speculative never trigger Vision.
+        for kind in [ProgramKind::Decode, ProgramKind::Speculative] {
+            let plan = ScheduledPlan::test_stub(kind, -1, vec![lane_mm.clone()]);
+            assert!(pending_vision_lanes_for_plan(&plan, &streams).is_empty());
+        }
+
+        // Once marked vision_encoded and image_tensor_bytes freed, Prefill chunk 2 / TerminalPrefill
+        // must NOT re-trigger Vision.
+        let st10 = streams.get_mut(&10).unwrap();
+        st10.vision_encoded = true;
+        st10.image_tensor_bytes = None;
+        let prefill_chunk2 =
+            ScheduledPlan::test_stub(ProgramKind::TerminalPrefill, 0, vec![lane_mm]);
+        assert!(pending_vision_lanes_for_plan(&prefill_chunk2, &streams).is_empty());
     }
 }

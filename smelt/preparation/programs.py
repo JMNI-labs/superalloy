@@ -1027,8 +1027,12 @@ class ProgramCatalog:
                     )
 
             # Serving programs must bind executor-owned frame_index and submission_sequence.
-            # Auxiliary StartupTuning and SpeculativeDraft programs do not emit ABI 6 completion records.
-            if prog.kind not in (ProgramKind.STARTUP_TUNING, ProgramKind.SPECULATIVE_DRAFT):
+            # Auxiliary StartupTuning, SpeculativeDraft, and Vision programs do not emit ABI 6 completion records.
+            if prog.kind not in (
+                ProgramKind.STARTUP_TUNING,
+                ProgramKind.SPECULATIVE_DRAFT,
+                ProgramKind.VISION,
+            ):
                 input_sources = {inp.source for inp in prog.inputs}
                 if ValueSourceKind.FRAME_INDEX not in input_sources:
                     raise ValueError(f"Serving program {prog.name!r} must bind FRAME_INDEX")

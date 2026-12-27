@@ -1183,3 +1183,124 @@ def test_speculative_draft_and_draft_tokens_contract() -> None:
 
     with pytest.raises(ValueError, match="available bytes"):
         _build_contract(draft_tok_offset=60).validate(storage)
+
+
+def test_vision_auxiliary_program_exempt_from_frame_sync_and_core_params() -> None:
+    """Auxiliary ProgramKind.VISION (11) validates cleanly without FRAME_INDEX/SUBMISSION_SEQUENCE or CORE_PARAMETER."""
+    from smelt.preparation.contract import (
+        CoreParameterSpec,
+        ImageLayoutKind,
+        ImagePreprocessorKind,
+    )
+
+    storage = CoreStorage()
+    img_buf = storage.allocate_retained("abi.image_tensor", 65_536)
+    slot_buf = storage.allocate_retained("abi.request_slots", 256)
+    qlen_buf = storage.allocate_retained("abi.query_lengths", 256)
+    feat_buf = storage.allocate_retained("retained.vision_features", 4096)
+    frame_buf = storage.allocate_retained("executor.frame_index", 256)
+    seq_buf = storage.allocate_retained("executor.submission_sequence", 256)
+    param_buf = storage.allocate_retained("abi.core_param0", 256)
+
+    vision_rec = ProgramRecorder(
+        ProgramSignature(
+            name="vision_encode",
+            kind=ProgramKind.VISION,
+            batch_capacity=1,
+            token_capacity=64,
+            packed_token_capacity=64,
+        )
+    )
+    vision_rec.bind_input(img_buf.id, ValueSourceKind.IMAGE_TENSOR, indexing=InputIndexingKind.SCALAR)
+    vision_rec.bind_input(slot_buf.id, ValueSourceKind.REQUEST_SLOT, indexing=InputIndexingKind.SUBMISSION_ROW)
+    vision_rec.bind_input(qlen_buf.id, ValueSourceKind.QUERY_LENGTH, indexing=InputIndexingKind.SUBMISSION_ROW)
+    vision_rec.dispatch(
+        "vision_k",
+        "vision_entry",
+        (1, 1, 1),
+        (32, 1, 1),
+        [
+            SymbolicArgBinding.buffer(0, img_buf.id),
+            SymbolicArgBinding.buffer(1, feat_buf.id),
+        ],
+    )
+
+    decode_rec = ProgramRecorder(
+        ProgramSignature(
+            name="decode_b1",
+            kind=ProgramKind.DECODE,
+            batch_capacity=1,
+            token_capacity=1,
+        )
+    )
+    decode_rec.bind_input(frame_buf.id, ValueSourceKind.FRAME_INDEX)
+    decode_rec.bind_input(seq_buf.id, ValueSourceKind.SUBMISSION_SEQUENCE)
+    decode_rec.bind_input(
+        param_buf.id,
+        ValueSourceKind.CORE_PARAMETER,
+        indexing=InputIndexingKind.SUBMISSION_ROW,
+        core_parameter_index=0,
+    )
+    decode_rec.dispatch(
+        "decode_k",
+        "decode_entry",
+        (1, 1, 1),
+        (32, 1, 1),
+        [SymbolicArgBinding.buffer(0, feat_buf.id)],
+    )
+
+    cat = ProgramCatalog()
+    cat.add_program(vision_rec.finalize())
+    cat.add_program(decode_rec.finalize())
+    cat.validate(storage)
+
+    spec = ServingContractSpec(
+        model_id="test/vision-aux",
+        identity="test-vision-aux-v1",
+        vocab=VocabContract(vocabulary=1024, input_vocabulary=1024, eos_token_ids=(2,)),
+        sampling_defaults=DefaultSamplingParameters(temperature=0.7),
+        vision=VisionCapacity(
+            max_images_per_request=1,
+            patches_per_feature=4,
+            patch_capacities=(4, 16, 64),
+        ),
+        frontend=FrontendContract(
+            image_preprocessor=ImagePreprocessorKind.PATCH_MERGE,
+            image_layout=ImageLayoutKind.MERGED_SPATIAL_2X2,
+            position_dimensions=2,
+        ),
+        cache_geometry=CacheGeometryContract(
+            page_tokens=64,
+            planes=(PagePlaneContract("kv", 1024),),
+            row_bytes=256,
+        ),
+        continuation=ContinuationPoolLayout(
+            total_rows=4,
+            execution_rows=1,
+            regions=(StateRegion("r0", 0, 256),),
+            row_bytes=256,
+        ),
+        max_active=1,
+        max_sequence_tokens=8192,
+        prefill_chunk_size=256,
+        page_tokens=64,
+        catalog=cat,
+        core_parameters=(
+            CoreParameterSpec(
+                name="steer_scale",
+                parameter_index=0,
+                default_value=0.0,
+                min_value=-1.0,
+                max_value=1.0,
+            ),
+        ),
+        rebuild_manifest=RebuildManifest(
+            reproduction_args=("--vision-aux",),
+            recipe_name="synthetic",
+            arm_name="base",
+            model_id="test/vision-aux",
+            hardware_identity="apple10",
+        ),
+    )
+    spec.validate(storage)
+    assert len(spec.to_protobuf_bytes()) > 0

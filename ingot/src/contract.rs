@@ -2055,4 +2055,196 @@ mod tests {
         let undersized_off = minimal_split_spec_contract(4, 4, 64, 20);
         assert!(undersized_off.validate().is_err());
     }
+
+    #[test]
+    fn vision_auxiliary_program_validates_without_frame_sync_or_core_params() {
+        use crate::proto::{PagePlane, StateRegion, ValueBinding};
+
+        let serving = ServingContract {
+            model_id: "vision-aux-test".to_string(),
+            identity: "vision-aux-test-v1".to_string(),
+            execution_abi: 6,
+            model_contract_version: 3,
+            payload_format_version: 2,
+            vocab: Some(VocabContract {
+                vocabulary: 1024,
+                input_vocabulary: 1024,
+                eos_token_ids: vec![2],
+                rejected_tokens: vec![],
+            }),
+            sampling_defaults: Some(sample_defaults(0.7)),
+            vision: Some(VisionCapacity {
+                feature_slots: 16,
+                features_per_request: 16,
+                max_images: 1,
+                patches_per_feature: 4,
+                patch_capacities: vec![4, 16, 64],
+            }),
+            frontend: Some(FrontendContract {
+                tools: None,
+                reasoning: None,
+                image_preprocessor: Some(ImagePreprocessorKind::PatchMerge as i32),
+                image_layout: Some(ImageLayoutKind::MergedSpatial2x2 as i32),
+                position_dimensions: 2,
+                assistant_marker: String::new(),
+                message_end_markers: vec![],
+            }),
+            cache_geometry: Some(CacheGeometry {
+                page_tokens: 64,
+                planes: vec![PagePlane {
+                    name: "kv".to_string(),
+                    unit_bytes: 1024,
+                }],
+                row_plane_name: "state".to_string(),
+                row_bytes: 256,
+            }),
+            continuation: Some(ContinuationLayout {
+                row_bytes: 256,
+                regions: vec![StateRegion {
+                    name: "r0".to_string(),
+                    offset_bytes: 0,
+                    size_bytes: 256,
+                }],
+                state_rows_per_request: 1,
+            }),
+            max_active: 4,
+            max_sequence_tokens: 4096,
+            prefill_chunk_size: 256,
+            page_tokens: 64,
+            completion_token_capacity: 8,
+            reserve_bytes: None,
+            embedding_tables: vec![],
+            graphs: vec![
+                GraphContract {
+                    name: "vision_encode".to_string(),
+                    kind: ProgramKind::Vision as i32,
+                    batch_capacity: 1,
+                    token_capacity: 64,
+                    prefill_capacity: 0,
+                    draft_tokens: None,
+                    verify_tokens: None,
+                    packed_token_capacity: 64,
+                    state_rows_per_request: 1,
+                    inputs: vec![
+                        ValueBinding {
+                            allocation_id: 1,
+                            byte_offset: 0,
+                            source: ValueSource::ImageTensor as i32,
+                            indexing: InputIndexing::Scalar as i32,
+                            value_offset: 0,
+                            padding: 0,
+                            core_parameter_index: 0,
+                            embedding_table_id: 0,
+                        },
+                        ValueBinding {
+                            allocation_id: 2,
+                            byte_offset: 0,
+                            source: ValueSource::RequestSlot as i32,
+                            indexing: InputIndexing::SubmissionRow as i32,
+                            value_offset: 0,
+                            padding: 0,
+                            core_parameter_index: 0,
+                            embedding_table_id: 0,
+                        },
+                        ValueBinding {
+                            allocation_id: 3,
+                            byte_offset: 0,
+                            source: ValueSource::QueryLength as i32,
+                            indexing: InputIndexing::SubmissionRow as i32,
+                            value_offset: 0,
+                            padding: 0,
+                            core_parameter_index: 0,
+                            embedding_table_id: 0,
+                        },
+                    ],
+                    state: vec![],
+                    draft_cursor: None,
+                    embedding_tables: vec![],
+                    tuned_bindings: vec![],
+                    arg_bindings: vec![],
+                },
+                GraphContract {
+                    name: "decode_b1".to_string(),
+                    kind: ProgramKind::Decode as i32,
+                    batch_capacity: 1,
+                    token_capacity: 1,
+                    prefill_capacity: 0,
+                    draft_tokens: None,
+                    verify_tokens: None,
+                    packed_token_capacity: 1,
+                    state_rows_per_request: 1,
+                    inputs: vec![ValueBinding {
+                        allocation_id: 4,
+                        byte_offset: 0,
+                        source: ValueSource::CoreParameter as i32,
+                        indexing: InputIndexing::SubmissionRow as i32,
+                        value_offset: 0,
+                        padding: 0,
+                        core_parameter_index: 0,
+                        embedding_table_id: 0,
+                    }],
+                    state: vec![],
+                    draft_cursor: None,
+                    embedding_tables: vec![],
+                    tuned_bindings: vec![],
+                    arg_bindings: vec![],
+                },
+            ],
+            startup_tuning: vec![],
+            tensors: vec![],
+            core_parameters: vec![CoreParameterSpec {
+                name: "steer_scale".to_string(),
+                parameter_index: 0,
+                default_value: 0.0,
+                min_value: -1.0,
+                max_value: 1.0,
+                affects_prefix_cache: false,
+            }],
+            speculative: None,
+        };
+        let allocations = vec![
+            Allocation {
+                id: 1,
+                name: "abi.image_tensor".to_string(),
+                storage_class: StorageClass::RetainedStorage as i32,
+                nbytes: 65_536,
+                alignment: 256,
+                sizing: None,
+                relocations: vec![],
+            },
+            Allocation {
+                id: 2,
+                name: "abi.request_slots".to_string(),
+                storage_class: StorageClass::RetainedStorage as i32,
+                nbytes: 256,
+                alignment: 256,
+                sizing: None,
+                relocations: vec![],
+            },
+            Allocation {
+                id: 3,
+                name: "abi.query_lengths".to_string(),
+                storage_class: StorageClass::RetainedStorage as i32,
+                nbytes: 256,
+                alignment: 256,
+                sizing: None,
+                relocations: vec![],
+            },
+            Allocation {
+                id: 4,
+                name: "abi.core_param0".to_string(),
+                storage_class: StorageClass::RetainedStorage as i32,
+                nbytes: 256,
+                alignment: 256,
+                sizing: None,
+                relocations: vec![],
+            },
+        ];
+
+        assert!(!is_text_forward_program(ProgramKind::Vision));
+        let contract = PreparedContract::new(serving, allocations, vec![]);
+        contract
+            .validate()
+            .expect("ProgramKind::Vision auxiliary graph must validate cleanly");
+    }
 }
