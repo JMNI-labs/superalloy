@@ -71,6 +71,9 @@ pub const DEFAULT_PLE_WORKERS: usize = 8;
 const COALESCE_WINDOW_BYTES: usize = 16 * 1024;
 /// Upper bound on persistent background gather threads owned by a single [`EmbeddingTableStore`].
 const MAX_GATHER_POOL_THREADS: usize = 64;
+/// Maximum transient host buffer size (`16 MiB`) per `prefetch_rows` batch to keep async
+/// next-chunk prefetching strictly bounded in host RAM.
+const MAX_PREFETCH_BATCH_BYTES: usize = 16 * 1024 * 1024;
 
 /// Opened, validated `F_NOCACHE` NVMe shard backing one `EmbeddingTableDesc`.
 #[derive(Debug)]
@@ -518,6 +521,26 @@ impl RowCache {
         false
     }
 
+    /// Check whether `(table_id, row_id)` is already resident in the cache without copying
+    /// payload bytes or altering demand `hits`/`misses` counters, refreshing LRU recency so
+    /// concurrently prefetched rows do not evict upcoming hits.
+    pub fn contains_and_touch(&mut self, table_id: u32, row_id: u64) -> bool {
+        let hash = row_cache_hash(table_id, row_id);
+        let set_idx = fast_range_index(hash, self.sets.len());
+        let set = &mut self.sets[set_idx];
+        for way in 0..ROW_CACHE_SET_WAYS {
+            if (set.valid_mask & (1u8 << way)) != 0
+                && set.table_ids[way] == table_id
+                && set.keys[way] == row_id
+            {
+                self.clock = self.clock.wrapping_add(1);
+                set.lrus[way] = self.clock;
+                return true;
+            }
+        }
+        false
+    }
+
     /// Insert or update `(table_id, row_id)` into its cache-line-aligned set using LRU replacement.
     pub fn insert(&mut self, table_id: u32, row_id: u64, src: &[u8]) {
         debug_assert_eq!(src.len(), self.row_bytes);
@@ -947,8 +970,9 @@ impl Drop for GatherWorkerPool {
 }
 
 /// Shared, thread-safe (`Sync`) table storage backing [`EmbeddingTableStore`] so multiple tables
-/// can be indexed and gathered concurrently via `&self` without blocking disk I/O behind locks.
-struct StoreTables {
+/// can be indexed, gathered, and asynchronously prefetched concurrently via `&self` / `Arc<Self>`
+/// without blocking disk I/O behind locks.
+pub struct StoreTables {
     shards: HashMap<u32, EmbeddingTableShard>,
     row_caches: HashMap<u32, Mutex<RowCache>>,
     ram_tables: HashMap<u32, Vec<u8>>,
@@ -960,6 +984,24 @@ struct StoreTables {
 }
 
 impl StoreTables {
+    /// Returns `true` if at least one opened table has an active [`RowCache`].
+    #[inline]
+    pub fn has_row_cache(&self) -> bool {
+        !self.row_caches.is_empty()
+    }
+
+    /// Returns `true` if `table_id` has an active [`RowCache`].
+    #[inline]
+    pub fn has_row_cache_for(&self, table_id: u32) -> bool {
+        self.row_caches.contains_key(&table_id)
+    }
+
+    /// Total number of unique row reads issued to disk across gathers and prefetches.
+    #[inline]
+    pub fn disk_reads(&self) -> u64 {
+        self.disk_reads.load(Ordering::Relaxed)
+    }
+
     fn get_or_init_worker_pool(&self) -> &GatherWorkerPool {
         self.worker_pool.get_or_init(|| {
             let num_tables = self.shards.len().max(1);
@@ -1111,7 +1153,7 @@ impl StoreTables {
         }
         Ok(())
     }
-    fn row_ids_per_token(&self, table_id: u32) -> Result<usize, ForgeError> {
+    pub fn row_ids_per_token(&self, table_id: u32) -> Result<usize, ForgeError> {
         let shard = self.shards.get(&table_id).ok_or_else(|| {
             ForgeError::Contract(format!("unknown PLE embedding table id {table_id}"))
         })?;
@@ -1161,7 +1203,7 @@ impl StoreTables {
         }
     }
 
-    fn compute_row_ids_into_slice(
+    pub fn compute_row_ids_into_slice(
         &self,
         table_id: u32,
         tokens: &[u32],
@@ -1273,6 +1315,103 @@ impl StoreTables {
             }
         }
         Ok(needed)
+    }
+
+    /// Asynchronously or synchronously warm `RowCache` for `table_id` with `row_ids`, returning
+    /// the number of unique rows newly read from NVMe and inserted into `RowCache`.
+    ///
+    /// - Returns `Ok(0)` immediately with zero I/O or allocation when `table_id` has no `RowCache`
+    ///   (e.g. `cache_size_bytes == 0` or `EmbeddingTableStorage::Ram`) or when `row_ids` is empty.
+    /// - Phase 1: probe `RowCache` (`contains_and_touch`), dedup unique misses, and cap strictly
+    ///   to `RowCache::capacity_rows()` so prefetching never thrashes itself.
+    /// - Phase 2: lock-free LBA-sorted coalesced parallel `F_NOCACHE` `pread` via
+    ///   [`GatherWorkerPool`] into a bounded temporary buffer (`<= MAX_PREFETCH_BATCH_BYTES`).
+    /// - Phase 3a: insert unique rows into `RowCache` (no destination slice or duplicate scatter).
+    pub fn prefetch_rows(&self, table_id: u32, row_ids: &[u64]) -> Result<usize, ForgeError> {
+        let shard = self.shards.get(&table_id).ok_or_else(|| {
+            ForgeError::Contract(format!("unknown PLE embedding table id {table_id}"))
+        })?;
+        let Some(rc_mutex) = self.row_caches.get(&table_id) else {
+            return Ok(0);
+        };
+        if row_ids.is_empty() {
+            return Ok(0);
+        }
+
+        for &rid in row_ids {
+            let _ = shard.row_offset(rid)?;
+        }
+
+        let row_bytes = shard.row_bytes;
+        let mut unique_misses: Vec<(u64, u64, usize)> = Vec::new();
+
+        // Phase 1: probe RowCache without copying bytes, dedup unique misses, and cap to capacity.
+        {
+            let mut rc = rc_mutex.lock().unwrap_or_else(|e| e.into_inner());
+            let max_prefetch_rows = rc.capacity_rows();
+            if max_prefetch_rows == 0 {
+                return Ok(0);
+            }
+            let cap_hint = row_ids.len().min(max_prefetch_rows);
+            let use_hash_dedup = row_ids.len() > SMALL_GATHER_INLINE_CAP;
+            let mut seen: HashMap<u64, ()> = if use_hash_dedup {
+                HashMap::with_capacity(cap_hint)
+            } else {
+                HashMap::new()
+            };
+            unique_misses.reserve(cap_hint);
+
+            for &rid in row_ids {
+                if rc.contains_and_touch(table_id, rid) {
+                    continue;
+                }
+                let already_queued = if use_hash_dedup {
+                    seen.insert(rid, ()).is_some()
+                } else {
+                    unique_misses.iter().any(|&(u_rid, _, _)| u_rid == rid)
+                };
+                if !already_queued {
+                    let slot_idx = unique_misses.len();
+                    let off = shard.data_offset + rid * (row_bytes as u64);
+                    unique_misses.push((rid, off, slot_idx));
+                    if unique_misses.len() >= max_prefetch_rows {
+                        break;
+                    }
+                }
+            }
+        }
+
+        if unique_misses.is_empty() {
+            return Ok(0);
+        }
+
+        // Phase 2 + 3a: lock-free LBA-sorted coalesced parallel F_NOCACHE pread into a bounded
+        // temporary buffer, then brief lock to insert unique rows into RowCache.
+        let max_batch_rows = (MAX_PREFETCH_BATCH_BYTES / row_bytes).max(1);
+        let batch_rows = unique_misses.len().min(max_batch_rows);
+        let mut temp_buf = vec![0u8; batch_rows * row_bytes];
+        let mut total_cached = 0usize;
+
+        for chunk in unique_misses.chunks_mut(max_batch_rows) {
+            for (local_slot, entry) in chunk.iter_mut().enumerate() {
+                entry.2 = local_slot;
+            }
+            let buf_slice = &mut temp_buf[..chunk.len() * row_bytes];
+            self.parallel_direct_read_miss_slots(&shard.file, chunk, row_bytes, buf_slice)?;
+            self.disk_reads
+                .fetch_add(chunk.len() as u64, Ordering::Relaxed);
+
+            {
+                let mut rc = rc_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                for &(rid, _off, local_slot) in chunk.iter() {
+                    let src_off = local_slot * row_bytes;
+                    rc.insert(table_id, rid, &buf_slice[src_off..src_off + row_bytes]);
+                }
+            }
+            total_cached += chunk.len();
+        }
+
+        Ok(total_cached)
     }
 
     fn gather_rows_into(
@@ -1565,7 +1704,7 @@ impl StoreTables {
 /// (`<= 8 MiB`), parallel deduped 3-phase [`RowCache`], optional `resident_scales`, optional
 /// `EmbeddingTableStorage::Ram` residency, and recipe-free host n-gram row indexing.
 pub struct EmbeddingTableStore {
-    tables: StoreTables,
+    tables: Arc<StoreTables>,
     staging: Vec<u8>,
     runtime_config: EmbeddingTableRuntimeConfig,
 }
@@ -1646,7 +1785,7 @@ impl EmbeddingTableStore {
             shards.insert(id, shard);
         }
         Ok(Self {
-            tables: StoreTables {
+            tables: Arc::new(StoreTables {
                 shards,
                 row_caches: HashMap::new(),
                 ram_tables: HashMap::new(),
@@ -1655,7 +1794,7 @@ impl EmbeddingTableStore {
                 disk_reads: AtomicU64::new(0),
                 worker_threads: DEFAULT_PLE_WORKERS,
                 worker_pool: OnceLock::new(),
-            },
+            }),
             staging: vec![0u8; staging_bytes],
             runtime_config: EmbeddingTableRuntimeConfig::default(),
         })
@@ -1663,9 +1802,11 @@ impl EmbeddingTableStore {
 
     pub fn with_worker_threads(mut self, threads: usize) -> Self {
         let clamped = threads.clamp(1, 16);
-        if self.tables.worker_threads != clamped {
-            self.tables.worker_threads = clamped;
-            self.tables.worker_pool = OnceLock::new();
+        let tables = Arc::get_mut(&mut self.tables)
+            .expect("EmbeddingTableStore tables cannot be mutated while shared");
+        if tables.worker_threads != clamped {
+            tables.worker_threads = clamped;
+            tables.worker_pool = OnceLock::new();
         }
         self.runtime_config.worker_threads = clamped;
         self
@@ -1678,25 +1819,31 @@ impl EmbeddingTableStore {
         cfg: EmbeddingTableRuntimeConfig,
     ) -> Result<Self, ForgeError> {
         cfg.validate()?;
-        if self.tables.worker_threads != cfg.worker_threads
+        let tables = Arc::get_mut(&mut self.tables).ok_or_else(|| {
+            ForgeError::Contract(
+                "cannot reconfigure EmbeddingTableStore while shared table handles exist"
+                    .to_string(),
+            )
+        })?;
+        if tables.worker_threads != cfg.worker_threads
             || cfg.storage == EmbeddingTableStorage::Ram
         {
-            self.tables.worker_pool = OnceLock::new();
+            tables.worker_pool = OnceLock::new();
         }
-        self.tables.worker_threads = cfg.worker_threads;
+        tables.worker_threads = cfg.worker_threads;
         self.runtime_config = cfg;
-        self.tables.row_caches.clear();
-        self.tables.ram_tables.clear();
-        self.tables.resident_scales.clear();
+        tables.row_caches.clear();
+        tables.ram_tables.clear();
+        tables.resident_scales.clear();
 
-        if self.tables.shards.is_empty() {
+        if tables.shards.is_empty() {
             return Ok(self);
         }
 
         match cfg.storage {
             EmbeddingTableStorage::Ram => {
                 // Load entire table payloads into host RAM via F_NOCACHE pread.
-                for (&id, shard) in &self.tables.shards {
+                for (&id, shard) in &tables.shards {
                     let payload_bytes = usize::try_from(shard.payload_bytes()?).map_err(|_| {
                         ForgeError::Capacity(format!(
                             "table `{}` exceeds host addressable RAM",
@@ -1707,24 +1854,24 @@ impl EmbeddingTableStore {
                     if payload_bytes > 0 {
                         shard.file.pread_exact(shard.data_offset, &mut buf)?;
                     }
-                    self.tables.ram_tables.insert(id, buf);
+                    tables.ram_tables.insert(id, buf);
                 }
             }
             EmbeddingTableStorage::Disk => {
                 if cfg.cache_size_bytes > 0 {
                     let per_table_budget =
-                        (cfg.cache_size_bytes as usize) / self.tables.shards.len();
-                    for (&id, shard) in &self.tables.shards {
+                        (cfg.cache_size_bytes as usize) / tables.shards.len();
+                    for (&id, shard) in &tables.shards {
                         let table_bytes =
                             (shard.desc.rows as usize).saturating_mul(shard.row_bytes);
                         let budget = per_table_budget.min(table_bytes);
                         if let Some(rc) = RowCache::new(budget, shard.row_bytes) {
-                            self.tables.row_caches.insert(id, Mutex::new(rc));
+                            tables.row_caches.insert(id, Mutex::new(rc));
                         }
                     }
                 }
                 if cfg.resident_scales {
-                    for (&id, shard) in &self.tables.shards {
+                    for (&id, shard) in &tables.shards {
                         if shard.scale_row_bytes == 0 {
                             continue;
                         }
@@ -1763,7 +1910,7 @@ impl EmbeddingTableStore {
                             }
                             row_cursor += take;
                         }
-                        self.tables.resident_scales.insert(id, scales);
+                        tables.resident_scales.insert(id, scales);
                     }
                 }
             }
@@ -1773,7 +1920,10 @@ impl EmbeddingTableStore {
 
     /// Register a canonical token lookup table (`raw_token_id -> canonical_id`) for `table_id`.
     pub fn set_canonical_lut(&mut self, table_id: u32, lut: Vec<i32>) {
-        self.tables.canonical_luts.insert(table_id, lut);
+        Arc::get_mut(&mut self.tables)
+            .expect("EmbeddingTableStore tables cannot be mutated while shared")
+            .canonical_luts
+            .insert(table_id, lut);
     }
 
     /// Decode a little-endian `i32` byte blob (from a signed `FrontendAsset`) and register it
@@ -1793,7 +1943,12 @@ impl EmbeddingTableStore {
             .chunks_exact(4)
             .map(|c| i32::from_le_bytes(c.try_into().unwrap()))
             .collect();
-        self.tables.canonical_luts.insert(table_id, lut);
+        let tables = Arc::get_mut(&mut self.tables).ok_or_else(|| {
+            ForgeError::Contract(
+                "cannot set canonical LUT while shared table handles exist".to_string(),
+            )
+        })?;
+        tables.canonical_luts.insert(table_id, lut);
         Ok(())
     }
 
@@ -1982,6 +2137,32 @@ impl EmbeddingTableStore {
             &mut out,
         )?;
         Ok(out)
+    }
+
+    /// Clone a zero-copy shared handle to the underlying `Sync` table storage for background
+    /// next-chunk prefetching while GPU executes the current chunk.
+    #[inline]
+    pub fn clone_shared_tables(&self) -> Arc<StoreTables> {
+        Arc::clone(&self.tables)
+    }
+
+    /// Returns `true` if at least one opened table has an active [`RowCache`].
+    #[inline]
+    pub fn has_row_cache(&self) -> bool {
+        self.tables.has_row_cache()
+    }
+
+    /// Returns `true` if `table_id` has an active [`RowCache`].
+    #[inline]
+    pub fn has_row_cache_for(&self, table_id: u32) -> bool {
+        self.tables.has_row_cache_for(table_id)
+    }
+
+    /// Warm `RowCache` for `table_id` with `row_ids`, returning the count of newly cached rows.
+    ///
+    /// Safe no-op (`Ok(0)`) when `RowCache` is disabled (`cache_size_bytes == 0`) or storage is `Ram`.
+    pub fn prefetch_rows(&self, table_id: u32, row_ids: &[u64]) -> Result<usize, ForgeError> {
+        self.tables.prefetch_rows(table_id, row_ids)
     }
 
     /// Concurrent-safe (`&self`) gather of full rows for `row_ids` directly into caller-provided
@@ -3023,5 +3204,151 @@ mod tests {
                 "high-QD microbench parity mismatch for workers={workers}"
             );
         }
+    }
+
+    #[test]
+    fn prefetch_rows_populates_row_cache_for_zero_disk_read_gather_and_respects_capacity() {
+        let dir = temp_dir("prefetch_rows_cache");
+        let _c = Cleanup(dir.clone());
+
+        let rows = 512usize;
+        let row_bytes = 192usize;
+        let ref_data = make_reference_table(rows, row_bytes);
+        let ple_path = dir.join("prefetch.table.ple");
+        write_ple_shard(&ple_path, rows as u64, row_bytes, &ref_data).unwrap();
+        let desc = EmbeddingTableDesc {
+            id: 0,
+            name: "prefetch.table".to_string(),
+            rows: rows as u64,
+            embedding_width: 192,
+            row_bytes: row_bytes as u32,
+            ..EmbeddingTableDesc::default()
+        };
+
+        // Cache holds 64 rows (16 sets * 4 ways).
+        let cfg = EmbeddingTableRuntimeConfig {
+            storage: EmbeddingTableStorage::Disk,
+            cache_size_bytes: 64 * row_bytes as u64,
+            resident_scales: false,
+            worker_threads: 4,
+        };
+        let store = EmbeddingTableStore::open_explicit(
+            vec![(desc.clone(), ple_path.clone())],
+            64 * 1024,
+            true,
+        )
+        .unwrap()
+        .with_runtime_config(cfg)
+        .unwrap();
+        assert!(store.has_row_cache());
+        assert!(store.has_row_cache_for(0));
+
+        // 24 requested slots with heavy duplicates -> 10 unique rows.
+        let ids: Vec<u64> = vec![
+            400, 12, 511, 12, 0, 255, 77, 400, 199, 88, 3, 255, 199, 511, 400, 77, 1, 88, 3, 1, 0,
+            12, 255, 77,
+        ];
+        // Prefetch from a background thread via zero-copy `clone_shared_tables()`.
+        let shared = store.clone_shared_tables();
+        let ids_bg = ids.clone();
+        let prefetched = thread::spawn(move || shared.prefetch_rows(0, &ids_bg))
+            .join()
+            .unwrap()
+            .unwrap();
+        assert_eq!(prefetched, 10);
+        let reads_after_prefetch = store.disk_reads();
+        assert_eq!(reads_after_prefetch, 10);
+
+        // Repeat prefetch on already-warm rows -> 0 newly cached, 0 disk reads.
+        assert_eq!(store.prefetch_rows(0, &ids).unwrap(), 0);
+        assert_eq!(store.disk_reads(), reads_after_prefetch);
+
+        // Subsequent foreground `gather_rows_into` executes ZERO disk reads and returns exact bytes!
+        let mut gathered = vec![0u8; ids.len() * row_bytes];
+        let written = store.gather_rows_into(0, &ids, &mut gathered).unwrap();
+        assert_eq!(written, ids.len() * row_bytes);
+        assert_eq!(
+            store.disk_reads(),
+            reads_after_prefetch,
+            "gather_rows_into after prefetch must issue 0 disk reads"
+        );
+        assert_eq!(store.row_cache(0).unwrap().hits(), ids.len() as u64);
+        assert_eq!(store.row_cache(0).unwrap().misses(), 0);
+        for (i, &rid) in ids.iter().enumerate() {
+            assert_eq!(
+                &gathered[i * row_bytes..(i + 1) * row_bytes],
+                &ref_data[rid as usize * row_bytes..(rid as usize + 1) * row_bytes],
+                "prefetched row {rid} parity mismatch"
+            );
+        }
+
+        // Capacity cap: requesting 200 unique rows on a 16-row RowCache caps cleanly to 16 reads!
+        let tiny_cfg = EmbeddingTableRuntimeConfig {
+            storage: EmbeddingTableStorage::Disk,
+            cache_size_bytes: 16 * row_bytes as u64, // 4 sets * 4 ways = 16 rows
+            resident_scales: false,
+            worker_threads: 4,
+        };
+        let tiny_store = EmbeddingTableStore::open_explicit(
+            vec![(desc, ple_path)],
+            64 * 1024,
+            true,
+        )
+        .unwrap()
+        .with_runtime_config(tiny_cfg)
+        .unwrap();
+        let many_ids: Vec<u64> = (0..200).collect();
+        let capped = tiny_store.prefetch_rows(0, &many_ids).unwrap();
+        assert_eq!(capped, 16);
+        assert_eq!(tiny_store.disk_reads(), 16);
+        // OOB row_id still fails closed.
+        assert!(tiny_store.prefetch_rows(0, &[512]).is_err());
+        // Unknown table_id fails closed.
+        assert!(tiny_store.prefetch_rows(99, &[0]).is_err());
+    }
+
+    #[test]
+    fn prefetch_rows_is_noop_when_row_cache_disabled_or_ram_storage() {
+        let dir = temp_dir("prefetch_rows_noop");
+        let _c = Cleanup(dir.clone());
+
+        let rows = 64usize;
+        let row_bytes = 128usize;
+        let ref_data = make_reference_table(rows, row_bytes);
+        let ple_path = dir.join("noop.table.ple");
+        write_ple_shard(&ple_path, rows as u64, row_bytes, &ref_data).unwrap();
+        let desc = simple_desc(0, "noop.table", rows as u64, 64);
+
+        // 1. Disk storage with cache_size_bytes == 0 -> no-op (Ok(0), 0 disk reads).
+        let store_nocache = EmbeddingTableStore::open_explicit(
+            vec![(desc.clone(), ple_path.clone())],
+            16 * 1024,
+            true,
+        )
+        .unwrap()
+        .with_runtime_config(EmbeddingTableRuntimeConfig {
+            storage: EmbeddingTableStorage::Disk,
+            cache_size_bytes: 0,
+            resident_scales: false,
+            worker_threads: 4,
+        })
+        .unwrap();
+        assert!(!store_nocache.has_row_cache());
+        assert_eq!(store_nocache.prefetch_rows(0, &[0, 5, 17, 63]).unwrap(), 0);
+        assert_eq!(store_nocache.disk_reads(), 0);
+
+        // 2. Ram storage -> no-op (Ok(0), 0 disk reads).
+        let store_ram = EmbeddingTableStore::open_explicit(vec![(desc, ple_path)], 16 * 1024, true)
+            .unwrap()
+            .with_runtime_config(EmbeddingTableRuntimeConfig {
+                storage: EmbeddingTableStorage::Ram,
+                cache_size_bytes: 64 * 1024,
+                resident_scales: false,
+                worker_threads: 4,
+            })
+            .unwrap();
+        assert!(!store_ram.has_row_cache());
+        assert_eq!(store_ram.prefetch_rows(0, &[0, 5, 17, 63]).unwrap(), 0);
+        assert_eq!(store_ram.disk_reads(), 0);
     }
 }

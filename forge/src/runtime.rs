@@ -10,7 +10,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use superalloy_ingot::proto::{
     CoreParameterSpec, DefaultSamplingParameters, FrontendContract, InputIndexing, ProgramKind,
-    ValueSource, VisionCapacity,
+    ValueBinding, ValueSource, VisionCapacity,
 };
 use superalloy_ingot::ResolvedSamplingRequest;
 use superalloy_lattice::{RankConsensus, RankCoordinator, SingleRankCoordinator};
@@ -26,7 +26,7 @@ use crate::frontend::{
 use crate::limits::{parse_pool_address, KvCacheLimit, MemoryLimit};
 use crate::metrics::ForgeMetrics;
 use crate::model::NativeModel;
-use crate::ple_store::EmbeddingTableStore;
+use crate::ple_store::{EmbeddingTableStore, StoreTables};
 use crate::scheduler::policy::{
     program_binds_host_decode_sync, PlannedLane, PlannedPhase, PolicyConfig, ScheduledPlan,
     SelectionReason,
@@ -813,6 +813,10 @@ fn run_worker_loop(
     // only `used_pages * 4` bytes per active lane while shorter/reassigned plans zero stale tails
     // and previously populated inactive rows.
     let mut page_table_written_pages: HashMap<(u32, u64), Vec<usize>> = HashMap::new();
+    // At most one overlapped background SSD embedding prefetch thread for Chunk `c + 1` while
+    // GPU executes Chunk `c`. Joined cleanly before the next `upload_plan_inputs`, on poison,
+    // on shutdown, and on Drop (including unwind).
+    let mut inflight_embed_prefetch = InflightEmbedPrefetch::default();
     let mut shutting_down = false;
     let mut shutdown_timeout = Duration::from_secs(5);
 
@@ -949,6 +953,7 @@ fn run_worker_loop(
 
         // 2. If permanently poisoned, fail every active stream cleanly and wait for shutdown.
         if executor.is_poisoned() {
+            inflight_embed_prefetch.join_if_active();
             let reason = executor
                 .poison_state()
                 .reason()
@@ -1049,6 +1054,9 @@ fn run_worker_loop(
                     // GPU output must wait for that frame to complete before staging the next step.
                     break;
                 }
+                // Join any overlapped Chunk `c + 1` SSD embedding prefetch BEFORE Phase 1 of
+                // `upload_plan_inputs` probes `RowCache`, guaranteeing zero duplicate NVMe reads.
+                inflight_embed_prefetch.join_if_active();
                 // Upload per-lane input bindings & optional grammar allowlist mask before dispatch
                 // using zero-copy borrowed lane views and a single reusable staging scratch buffer.
                 // For split-speculative pairs (`<name>__draft` + `<name>`), run Phase 1 GPU draft,
@@ -1190,6 +1198,39 @@ fn run_worker_loop(
                         if let Err(e) = scheduler.commit(&plan, fence) {
                             executor.inject_fault(format!("scheduler commit failed: {e}"));
                             break;
+                        }
+                        // Overlap Chunk `c + 1`'s SSD `EmbeddingRows` gather with GPU execution
+                        // of Chunk `c` before blocking on `wait_next_completion()`.
+                        if !inflight_embed_prefetch.is_active()
+                            && plan.kind == ProgramKind::Prefill
+                            && plan.lanes.len() == 1
+                        {
+                            if let Some(store) = executor.model().embedding_store() {
+                                if store.has_row_cache() {
+                                    let lane = &plan.lanes[0];
+                                    if let Some(view) = scheduler.active_request_stage_ref(
+                                        lane.slot,
+                                        lane.request_id,
+                                        lane.generation,
+                                    ) {
+                                        let inputs = &executor.model().programs()
+                                            [plan.program_index]
+                                            .contract
+                                            .inputs;
+                                        if let Some(job) = build_next_chunk_prefetch_plan(
+                                            &plan, &view, inputs, store,
+                                        ) {
+                                            let shared_tables = store.clone_shared_tables();
+                                            if let Some(handle) = spawn_next_chunk_embed_prefetch(
+                                                shared_tables,
+                                                job,
+                                            ) {
+                                                inflight_embed_prefetch.set(handle);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                     Err(e) => {
@@ -1464,10 +1505,186 @@ fn run_worker_loop(
         }
     }
 
-    // Clean Gate G7 shutdown: drain `temper` NVMe writes and GPU fences before exiting.
+    // Clean Gate G7 shutdown: join any overlapped embedding prefetch thread, then drain
+    // `temper` NVMe writes and GPU fences before exiting.
+    inflight_embed_prefetch.join_if_active();
     let _ = scheduler.drain_temper(shutdown_timeout);
     coordinator.shutdown();
     let _ = executor.shutdown_drain(shutdown_timeout);
+}
+
+/// RAII guard for at most one active background next-chunk SSD embedding prefetch thread.
+/// Guarantees clean thread join before next input upload, on poison, on shutdown, and on unwind.
+#[derive(Default)]
+struct InflightEmbedPrefetch(Option<JoinHandle<()>>);
+
+impl InflightEmbedPrefetch {
+    #[inline]
+    fn is_active(&self) -> bool {
+        self.0.is_some()
+    }
+
+    #[inline]
+    fn join_if_active(&mut self) {
+        if let Some(handle) = self.0.take() {
+            let _ = handle.join();
+        }
+    }
+
+    #[inline]
+    fn set(&mut self, handle: JoinHandle<()>) {
+        self.join_if_active();
+        self.0 = Some(handle);
+    }
+}
+
+impl Drop for InflightEmbedPrefetch {
+    fn drop(&mut self) {
+        self.join_if_active();
+    }
+}
+
+/// Owned, self-contained specification for asynchronously prefetching Chunk `c + 1`'s
+/// `EmbeddingRows` into `RowCache` while GPU executes Chunk `c`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct NextChunkPrefetchPlan {
+    next_tokens: Vec<u32>,
+    trailing_prefix: Vec<u32>,
+    /// Unique `(table_id, pad_token_id)` bindings backed by an active `RowCache`.
+    tables: Vec<(u32, u32)>,
+}
+
+/// Compute the next-chunk SSD embedding prefetch window for a non-terminal `ProgramKind::Prefill`
+/// step. Preserves exact `trailing_prefix` continuity (`next_start - (max_ngram_order - 1) ..
+/// next_start`) across the chunk boundary so multi-head n-gram row IDs match Chunk `c + 1`
+/// bit-for-bit.
+fn build_next_chunk_prefetch_plan(
+    plan: &ScheduledPlan,
+    view: &ActiveRequestStageRef<'_>,
+    program_inputs: &[ValueBinding],
+    store: &EmbeddingTableStore,
+) -> Option<NextChunkPrefetchPlan> {
+    if plan.kind != ProgramKind::Prefill || plan.lanes.len() != 1 || !store.has_row_cache() {
+        return None;
+    }
+    let lane = &plan.lanes[0];
+    let query_len = lane_query_len(lane, view);
+    if query_len == 0 {
+        return None;
+    }
+    let next_start = view.consumed_tokens.checked_add(query_len)?;
+    if next_start >= view.prompt_tokens.len() {
+        return None;
+    }
+    let next_len = (view.prompt_tokens.len() - next_start).min(query_len);
+    if next_len == 0 {
+        return None;
+    }
+
+    let mut tables: Vec<(u32, u32)> = Vec::new();
+    for binding in program_inputs {
+        if ValueSource::try_from(binding.source).unwrap_or(ValueSource::Unspecified)
+            != ValueSource::EmbeddingRows
+        {
+            continue;
+        }
+        let table_id = binding.embedding_table_id;
+        if !store.has_row_cache_for(table_id) {
+            continue;
+        }
+        let entry = (table_id, binding.padding.max(0) as u32);
+        if !tables.contains(&entry) {
+            tables.push(entry);
+        }
+    }
+    if tables.is_empty() {
+        return None;
+    }
+
+    let need_prefix = view.max_ngram_order.saturating_sub(1);
+    let prefix_start = next_start.saturating_sub(need_prefix);
+    let trailing_prefix = view.prompt_tokens[prefix_start..next_start].to_vec();
+    let next_tokens = view.prompt_tokens[next_start..next_start + next_len].to_vec();
+
+    Some(NextChunkPrefetchPlan {
+        next_tokens,
+        trailing_prefix,
+        tables,
+    })
+}
+
+fn prefetch_single_table(
+    tables: &StoreTables,
+    table_id: u32,
+    pad_token_id: u32,
+    next_tokens: &[u32],
+    trailing_prefix: &[u32],
+) {
+    let Ok(per_token) = tables.row_ids_per_token(table_id) else {
+        return;
+    };
+    let Some(row_count) = next_tokens.len().checked_mul(per_token) else {
+        return;
+    };
+    if row_count == 0 {
+        return;
+    }
+    let mut row_ids = vec![0u64; row_count];
+    let Ok(written) = tables.compute_row_ids_into_slice(
+        table_id,
+        next_tokens,
+        trailing_prefix,
+        pad_token_id,
+        &[],
+        &mut row_ids,
+    ) else {
+        return;
+    };
+    let _ = tables.prefetch_rows(table_id, &row_ids[..written]);
+}
+
+fn execute_next_chunk_embed_prefetch(tables: &StoreTables, job: &NextChunkPrefetchPlan) {
+    if job.next_tokens.is_empty() || job.tables.is_empty() {
+        return;
+    }
+    if job.tables.len() == 1 {
+        let (table_id, pad_token_id) = job.tables[0];
+        prefetch_single_table(
+            tables,
+            table_id,
+            pad_token_id,
+            &job.next_tokens,
+            &job.trailing_prefix,
+        );
+        return;
+    }
+    thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(job.tables.len() - 1);
+        for &(table_id, pad_token_id) in &job.tables[1..] {
+            let next_tokens = job.next_tokens.as_slice();
+            let trailing_prefix = job.trailing_prefix.as_slice();
+            handles.push(scope.spawn(move || {
+                prefetch_single_table(tables, table_id, pad_token_id, next_tokens, trailing_prefix);
+            }));
+        }
+        let (t0, p0) = job.tables[0];
+        prefetch_single_table(tables, t0, p0, &job.next_tokens, &job.trailing_prefix);
+        for h in handles {
+            let _ = h.join();
+        }
+    });
+}
+
+fn spawn_next_chunk_embed_prefetch(
+    tables: Arc<StoreTables>,
+    job: NextChunkPrefetchPlan,
+) -> Option<JoinHandle<()>> {
+    thread::Builder::new()
+        .name("ple-prefetch".to_string())
+        .spawn(move || {
+            execute_next_chunk_embed_prefetch(&tables, &job);
+        })
+        .ok()
 }
 
 /// Returns true when a `Decode` or `Speculative` program consumes host-staged inputs whose
@@ -5098,5 +5315,215 @@ mod tests {
             p_next.kind,
             ProgramKind::Decode | ProgramKind::Speculative
         ));
+    }
+
+    #[test]
+    fn next_chunk_embed_prefetch_window_trailing_prefix_and_zero_disk_read_overlap() {
+        use crate::limits::EmbeddingTableStorage;
+        use crate::ple_store::{write_ple_shard, EmbeddingTableRuntimeConfig};
+        use superalloy_ingot::proto::EmbeddingTableDesc;
+
+        let dir = std::env::temp_dir().join(format!(
+            "superalloy_runtime_next_chunk_prefetch_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(dir.clone());
+
+        let rows = 256usize;
+        let row_bytes = 128usize;
+        let heads = 8usize; // order=3 -> 4 bigram + 4 trigram heads
+        let mut descs = Vec::with_capacity(4);
+        for t in 0..4u32 {
+            let mut data = vec![0u8; rows * row_bytes];
+            for r in 0..rows {
+                for c in 0..row_bytes {
+                    data[r * row_bytes + c] =
+                        (((r * 109 + c * 19 + t as usize * 37) ^ (r >> 1)) & 0xFF) as u8;
+                }
+            }
+            let name = format!("prefetch.table{t}");
+            let path = dir.join(format!("{name}.ple"));
+            let hdr = write_ple_shard(&path, rows as u64, row_bytes, &data).unwrap();
+            descs.push(EmbeddingTableDesc {
+                id: t,
+                name: name.clone(),
+                rows: rows as u64,
+                embedding_width: 64,
+                row_bytes: row_bytes as u32,
+                shard_filename: format!("{name}.ple"),
+                shard_sha256: hdr.sha256.to_vec(),
+                ngram_max_order: 3,
+                hash_multipliers: vec![131 + u64::from(t) * 7, 257 + u64::from(t) * 11, 521],
+                head_vocab_sizes: vec![32; heads],
+                head_offsets: (0..heads as u64).map(|k| k * 32).collect(),
+                ..EmbeddingTableDesc::default()
+            });
+        }
+
+        let cfg = EmbeddingTableRuntimeConfig {
+            storage: EmbeddingTableStorage::Disk,
+            cache_size_bytes: 4 * 128 * row_bytes as u64,
+            resident_scales: false,
+            worker_threads: 4,
+        };
+        let store = EmbeddingTableStore::open_from_dir(&descs, &dir, 256 * 1024, true)
+            .unwrap()
+            .with_runtime_config(cfg)
+            .unwrap();
+        let mut ref_store = EmbeddingTableStore::open_from_dir(&descs, &dir, 256 * 1024, true)
+            .unwrap()
+            .with_runtime_config(EmbeddingTableRuntimeConfig {
+                storage: EmbeddingTableStorage::Disk,
+                cache_size_bytes: 0,
+                resident_scales: false,
+                worker_threads: 1,
+            })
+            .unwrap();
+
+        let program_inputs: Vec<ValueBinding> = (0..4u32)
+            .map(|t| ValueBinding {
+                allocation_id: 200 + t,
+                byte_offset: 0,
+                source: ValueSource::EmbeddingRows as i32,
+                indexing: InputIndexing::PackedToken as i32,
+                padding: 7,
+                embedding_table_id: t,
+                ..ValueBinding::default()
+            })
+            .collect();
+
+        // 10-token prompt processed in 4-token chunks: [0..4], [4..8], [8..10].
+        let prompt: [u32; 10] = [11, 22, 33, 44, 55, 66, 77, 88, 99, 111];
+        let make_view = |consumed: usize, max_ngram_order: usize| ActiveRequestStageRef {
+            prompt_tokens: &prompt,
+            consumed_tokens: consumed,
+            generated_tokens: &[],
+            generated_len: 0,
+            last_token: None,
+            inflight_decode_tokens: 0,
+            pinned_pages: &[],
+            owned_pages: &[],
+            max_output_tokens: 32,
+            temperature: 1.0,
+            top_p: 1.0,
+            top_k: 0,
+            seed: 0,
+            core_parameters: &[],
+            max_ngram_order,
+        };
+        let make_prefill_plan = |kind: ProgramKind, chunk_tokens: usize| {
+            ScheduledPlan::test_stub(
+                kind,
+                0,
+                vec![PlannedLane {
+                    slot: 0,
+                    request_id: 1,
+                    generation: 1,
+                    phase: PlannedPhase::Prefill {
+                        tokens: chunk_tokens,
+                        terminal: kind == ProgramKind::TerminalPrefill,
+                    },
+                    expected_tokens: chunk_tokens as u32,
+                }],
+            )
+        };
+
+        // 1. Chunk 0 (consumed=0, query_len=4, max_ngram_order=3):
+        //    next window is [4..8] with exact trailing_prefix [2..4] = [33, 44]!
+        let plan_c0 = make_prefill_plan(ProgramKind::Prefill, 4);
+        let view_c0 = make_view(0, 3);
+        let job_c1 = build_next_chunk_prefetch_plan(&plan_c0, &view_c0, &program_inputs, &store)
+            .expect("chunk 0 must plan chunk 1 prefetch");
+        assert_eq!(job_c1.next_tokens, vec![55, 66, 77, 88]);
+        assert_eq!(job_c1.trailing_prefix, vec![33, 44]);
+        assert_eq!(job_c1.tables, vec![(0, 7), (1, 7), (2, 7), (3, 7)]);
+
+        // 2. Chunk 1 (consumed=4, query_len=4, max_ngram_order=3):
+        //    next window is final partial tail [8..10] with exact trailing_prefix [6..8] = [77, 88]!
+        let view_c1 = make_view(4, 3);
+        let job_c2 = build_next_chunk_prefetch_plan(&plan_c0, &view_c1, &program_inputs, &store)
+            .expect("chunk 1 must plan partial tail prefetch");
+        assert_eq!(job_c2.next_tokens, vec![99, 111]);
+        assert_eq!(job_c2.trailing_prefix, vec![77, 88]);
+
+        // 3. Short first chunk (consumed=0, query_len=1, max_ngram_order=4 -> need_prefix=3):
+        //    clamps safely to prompt[0..1] = [11] without underflow!
+        let plan_q1 = make_prefill_plan(ProgramKind::Prefill, 1);
+        let job_q1 =
+            build_next_chunk_prefetch_plan(&plan_q1, &make_view(0, 4), &program_inputs, &store)
+                .expect("query_len=1 must clamp trailing_prefix cleanly");
+        assert_eq!(job_q1.next_tokens, vec![22]);
+        assert_eq!(job_q1.trailing_prefix, vec![11]);
+
+        // 4. Guards: exact end, TerminalPrefill, Decode, and no-RowCache store all return None.
+        assert!(
+            build_next_chunk_prefetch_plan(&plan_c0, &make_view(6, 3), &program_inputs, &store)
+                .is_none()
+        );
+        let plan_tp = make_prefill_plan(ProgramKind::TerminalPrefill, 4);
+        assert!(
+            build_next_chunk_prefetch_plan(&plan_tp, &view_c0, &program_inputs, &store).is_none()
+        );
+        assert!(
+            build_next_chunk_prefetch_plan(&plan_c0, &view_c0, &program_inputs, &ref_store)
+                .is_none()
+        );
+
+        // 5. Spawn async prefetch for Chunk 1 across all 4 tables, join, then run Chunk 1's real
+        //    foreground `gather_embedding_tasks_into_scratch` and assert 0 additional disk reads
+        //    and bit-exact parity across the chunk boundary!
+        let handle = spawn_next_chunk_embed_prefetch(store.clone_shared_tables(), job_c1)
+            .expect("spawn prefetch thread");
+        handle.join().unwrap();
+        let reads_after_prefetch = store.disk_reads();
+        assert!(reads_after_prefetch > 0);
+
+        let tasks_4: Vec<EmbeddingGatherTask> = (0..4u32)
+            .map(|t| EmbeddingGatherTask {
+                allocation_id: 200 + t,
+                byte_offset: 0,
+                avail_bytes: 256 * 1024,
+                table_id: t,
+                pad_token_id: 7,
+                is_scales: false,
+                src: ValueSource::EmbeddingRows,
+            })
+            .collect();
+        let mut scratch = Vec::new();
+        let views_c1 = [Some(view_c1)];
+        let spans = gather_embedding_tasks_into_scratch(
+            &store,
+            &tasks_4,
+            &plan_c0,
+            &views_c1,
+            4,
+            None,
+            &mut scratch,
+        )
+        .unwrap();
+        assert_eq!(
+            store.disk_reads(),
+            reads_after_prefetch,
+            "Chunk 1 foreground gather after overlapped prefetch must issue 0 disk reads"
+        );
+        for t in 0..4usize {
+            let expected_ids = ref_store
+                .compute_row_ids(t as u32, &[55, 66, 77, 88], &[33, 44], 7, &[])
+                .unwrap();
+            let expected_bytes = ref_store.gather_rows(t as u32, &expected_ids).unwrap();
+            let got = &scratch[spans[t].offset..spans[t].offset + spans[t].len];
+            assert_eq!(
+                got, expected_bytes,
+                "Chunk 1 prefetched embedding parity mismatch on table {t}"
+            );
+        }
     }
 }
