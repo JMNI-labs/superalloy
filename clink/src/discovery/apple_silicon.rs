@@ -17,6 +17,8 @@ pub struct SysctlInfo {
     pub eff_cpu_cores: Option<u32>,
     pub logical_cpus: Option<u32>,
     pub load_avg: Option<(f64, f64, f64)>,
+    pub swap_used_bytes: Option<u64>,
+    pub swap_total_bytes: Option<u64>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -117,6 +119,7 @@ pub fn collect_local_sample(superalloy_bin: Option<&Path>) -> Result<AppleSilico
             "hw.perflevel1.physicalcpu",
             "hw.ncpu",
             "vm.loadavg",
+            "vm.swapusage",
         ],
     )?;
     let sysctl = parse_sysctl_output(&sysctl_out);
@@ -208,6 +211,8 @@ pub fn sample_to_gpu_telemetry(
             .then(|| sample.vm_stat.active_bytes()),
         memory_compressed_bytes: (sample.vm_stat.pages_compressor > 0)
             .then(|| sample.vm_stat.compressed_bytes()),
+        swap_used_bytes: sample.sysctl.swap_used_bytes,
+        swap_total_bytes: sample.sysctl.swap_total_bytes,
         gpu_in_use_bytes: gpu_in_use,
         gpu_alloc_bytes: sample.ioaccel.alloc_system_memory_bytes,
         recommended_working_set_bytes: sample
@@ -303,10 +308,37 @@ pub fn parse_sysctl_output(text: &str) -> SysctlInfo {
                     info.load_avg = Some((nums[0], nums[1], nums[2]));
                 }
             }
+            "vm.swapusage" => {
+                // Format: `total = 1024.00M  used = 0.25M  free = 1023.75M  (encrypted)`
+                info.swap_total_bytes = parse_swap_field_bytes(val, "total =");
+                info.swap_used_bytes = parse_swap_field_bytes(val, "used =");
+            }
             _ => {}
         }
     }
     info
+}
+
+fn parse_swap_field_bytes(text: &str, needle: &str) -> Option<u64> {
+    let pos = text.find(needle)?;
+    let tail = text[pos + needle.len()..].trim_start();
+    let tok = tail.split_whitespace().next()?;
+    let (num_str, mult) = if let Some(s) = tok.strip_suffix('G') {
+        (s, 1024.0 * 1024.0 * 1024.0)
+    } else if let Some(s) = tok.strip_suffix('M') {
+        (s, 1024.0 * 1024.0)
+    } else if let Some(s) = tok.strip_suffix('K') {
+        (s, 1024.0)
+    } else if let Some(s) = tok.strip_suffix('T') {
+        (s, 1024.0 * 1024.0 * 1024.0 * 1024.0)
+    } else {
+        (tok, 1.0)
+    };
+    let n = num_str.parse::<f64>().ok()?;
+    if !n.is_finite() || n < 0.0 {
+        return None;
+    }
+    Some((n * mult).round() as u64)
 }
 
 /// Parses `ioreg -r -d 1 -w 0 -c IOAccelerator` output for GPU core count, model name,
@@ -442,6 +474,7 @@ hw.perflevel0.physicalcpu: 6
 hw.perflevel1.physicalcpu: 12
 hw.ncpu: 18
 vm.loadavg: { 1.42 1.88 2.05 }
+vm.swapusage: total = 2048.00M  used = 128.50M  free = 1919.50M  (encrypted)
 ";
         let sys = parse_sysctl_output(sysctl_text);
         assert_eq!(sys.hw_model, "Mac17,9");
@@ -451,6 +484,8 @@ vm.loadavg: { 1.42 1.88 2.05 }
         assert_eq!(sys.eff_cpu_cores, Some(12));
         assert_eq!(sys.logical_cpus, Some(18));
         assert_eq!(sys.load_avg, Some((1.42, 1.88, 2.05)));
+        assert_eq!(sys.swap_total_bytes, Some(2048 * 1024 * 1024));
+        assert_eq!(sys.swap_used_bytes, Some(134_742_016));
 
         let ioreg_text = r#"
 +-o AGXAcceleratorG17X <class AGXAcceleratorG17X>

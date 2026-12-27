@@ -198,6 +198,19 @@ pub enum Command {
         baseline: Option<PathBuf>,
     },
 
+    /// Launch the Orbit-style live browser telemetry dashboard (`Superalloy Observatory`).
+    Web {
+        /// Local socket address to bind the web dashboard server to.
+        #[arg(long, default_value = "127.0.0.1:8090")]
+        bind: String,
+        /// Metrics polling interval in milliseconds (clamped to 100..=10000).
+        #[arg(long, default_value_t = 500)]
+        poll_ms: u64,
+        /// Rolling history window capacity in samples (default: 180).
+        #[arg(long, default_value_t = 180)]
+        history: usize,
+    },
+
     /// Run benchmark suites headlessly (CI / scripting friendly) and optionally write JSON / Markdown.
     Run {
         /// Suites to run (comma-separated or repeated): all, smoke, prefill, decode, mixed, speed-bench, evals, tool-eval, ...
@@ -595,5 +608,36 @@ mod tests {
                 SuiteKind::Code
             ]
         );
+    }
+
+    #[test]
+    fn parses_web_subcommand_flags() {
+        let cli = Cli::try_parse_from([
+            "clink",
+            "web",
+            "--url",
+            "http://127.0.0.1:8000",
+            "--bind",
+            "0.0.0.0:8090",
+            "--poll-ms",
+            "250",
+            "--ssh-host",
+            "studio-1",
+        ])
+        .expect("parse clink web");
+        assert_eq!(cli.url, vec!["http://127.0.0.1:8000"]);
+        assert_eq!(cli.ssh_host.as_deref(), Some("studio-1"));
+        match cli.command {
+            Some(Command::Web {
+                bind,
+                poll_ms,
+                history,
+            }) => {
+                assert_eq!(bind, "0.0.0.0:8090");
+                assert_eq!(poll_ms, 250);
+                assert_eq!(history, 180);
+            }
+            other => panic!("expected Command::Web, got {other:?}"),
+        }
     }
 }

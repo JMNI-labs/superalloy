@@ -13,7 +13,7 @@ use crate::models::{ClusterTopology, HostTopology};
 /// `vm_stat`, and `pmset -g therm`.
 const REMOTE_MACOS_PROBE_CMD: &str = "\
 printf '===HOST===\\n'; hostname -s 2>/dev/null || hostname; \
-printf '===SYSCTL===\\n'; sysctl hw.model machdep.cpu.brand_string hw.memsize hw.perflevel0.physicalcpu hw.perflevel1.physicalcpu hw.ncpu vm.loadavg 2>/dev/null; \
+printf '===SYSCTL===\\n'; sysctl hw.model machdep.cpu.brand_string hw.memsize hw.perflevel0.physicalcpu hw.perflevel1.physicalcpu hw.ncpu vm.loadavg vm.swapusage 2>/dev/null; \
 printf '===IOREG===\\n'; ioreg -r -d 1 -w 0 -c IOAccelerator 2>/dev/null; \
 printf '===VMSTAT===\\n'; vm_stat 2>/dev/null; \
 printf '===THERM===\\n'; pmset -g therm 2>/dev/null || true";

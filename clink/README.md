@@ -13,8 +13,13 @@ clink hygiene
 # Discover running local `superalloy run` processes, mDNS gateways, SSH Macs, and `lattice` clusters
 clink discover
 
-# Launch interactive Ratatui observatory TUI
-clink
+# Launch interactive Ratatui observatory TUI (500ms live decode/prefill/α/GPU+KV sparklines in Overview)
+clink tui --url http://127.0.0.1:8000
+
+# Launch self-contained Orbit-style live browser dashboard (open http://127.0.0.1:8090)
+clink web --url http://127.0.0.1:8000 --bind 127.0.0.1:8090 --poll-ms 500
+# Remote Mac with SSH Apple Silicon GPU/UMA/swap/thermal telemetry
+clink web --url http://superalloy0.local:8000 --bind 127.0.0.1:8090 --ssh-host superalloy0
 
 # Run headless qualification suites against a `forge` endpoint
 clink --url http://127.0.0.1:8000 run --suites smoke,decode,prefill --json baseline.json --markdown baseline.md

@@ -12,6 +12,7 @@ use superalloy_clink::discovery::{DiscoveryOptions, discover_instances, format_g
 use superalloy_clink::hygiene;
 use superalloy_clink::suites::{SuiteEvent, mixed, run_all_suites};
 use superalloy_clink::tui;
+use superalloy_clink::web;
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -20,6 +21,11 @@ async fn main() -> Result<()> {
     match cli.command.clone() {
         None => tui::run_tui(cli, None).await,
         Some(Command::Tui { baseline }) => tui::run_tui(cli, baseline).await,
+        Some(Command::Web {
+            bind,
+            poll_ms,
+            history,
+        }) => web::run_web(cli, bind, poll_ms, history).await,
         Some(Command::Discover { as_json }) => cmd_discover(&cli, as_json).await,
         Some(Command::Hygiene { as_json }) => cmd_hygiene(&cli, as_json),
         Some(Command::Run { suites }) => cmd_run(&cli, suites).await,
