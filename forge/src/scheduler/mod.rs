@@ -123,6 +123,41 @@ impl<'a> ActiveRequestStageRef<'a> {
             out,
         );
     }
+
+    /// Populate `out` with up to `min(max_ngram_order - 1, out.len())` tokens strictly preceding
+    /// the current step's input token(s) without heap allocation, returning the count written.
+    #[inline]
+    pub fn fill_trailing_tokens_slice(&self, out: &mut [u32]) -> usize {
+        let need = self.max_ngram_order.saturating_sub(1).min(out.len());
+        if need == 0 {
+            return 0;
+        }
+        if !self.generated_tokens.is_empty() {
+            let prev_gen_len = self.generated_tokens.len().saturating_sub(1);
+            let take_gen = prev_gen_len.min(need);
+            let take_prompt = (need - take_gen).min(self.prompt_tokens.len());
+            let mut written = 0usize;
+            if take_prompt > 0 {
+                let src = &self.prompt_tokens[self.prompt_tokens.len() - take_prompt..];
+                out[..take_prompt].copy_from_slice(src);
+                written = take_prompt;
+            }
+            if take_gen > 0 {
+                let src = &self.generated_tokens[prev_gen_len - take_gen..prev_gen_len];
+                out[written..written + take_gen].copy_from_slice(src);
+                written += take_gen;
+            }
+            written
+        } else {
+            let start = self.consumed_tokens.saturating_sub(need);
+            let end = self.consumed_tokens.min(self.prompt_tokens.len());
+            let written = end.saturating_sub(start).min(out.len());
+            if written > 0 {
+                out[..written].copy_from_slice(&self.prompt_tokens[start..start + written]);
+            }
+            written
+        }
+    }
 }
 
 fn collect_trailing_tokens(

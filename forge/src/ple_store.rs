@@ -10,6 +10,8 @@
 
 use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, MutexGuard};
 use std::thread;
 
 use sha2::{Digest, Sha256};
@@ -563,65 +565,166 @@ impl RowCache {
     }
 }
 
-/// Read `(offset, slot_len)` entries in parallel across `worker_threads` into contiguous `dst`,
-/// coalescing strictly contiguous runs into a single `pread` / `preadv`.
-fn parallel_direct_read_rows(
+/// Inline stack capacity for hot decode gather scratch buffers (avoids heap allocations up to
+/// 64 rows per table, covering single- and small-batch multi-head n-gram decode steps).
+const SMALL_GATHER_INLINE_CAP: usize = 64;
+
+/// Inline-backed scratch list that avoids heap allocations on small decode batches while spilling
+/// cleanly to a pre-sized `Vec` for larger prefill chunks.
+enum InlineOrVec<T: Copy, const N: usize> {
+    Inline { buf: [T; N], len: usize },
+    Heap(Vec<T>),
+}
+
+impl<T: Copy + Default, const N: usize> InlineOrVec<T, N> {
+    #[inline]
+    fn with_expected_capacity(cap: usize) -> Self {
+        if cap <= N {
+            Self::Inline {
+                buf: [T::default(); N],
+                len: 0,
+            }
+        } else {
+            Self::Heap(Vec::with_capacity(cap))
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, value: T) {
+        match self {
+            Self::Inline { buf, len } => {
+                if *len < N {
+                    buf[*len] = value;
+                    *len += 1;
+                } else {
+                    let mut v = Vec::with_capacity(N * 2);
+                    v.extend_from_slice(&buf[..*len]);
+                    v.push(value);
+                    *self = Self::Heap(v);
+                }
+            }
+            Self::Heap(v) => v.push(value),
+        }
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[T] {
+        match self {
+            Self::Inline { buf, len } => &buf[..*len],
+            Self::Heap(v) => v.as_slice(),
+        }
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.as_slice().is_empty()
+    }
+}
+
+/// Read unique `(row_id, file_offset, dst_slot_idx)` entries (strictly ascending `dst_slot_idx`)
+/// directly into their disjoint destination slots in `dst` via `F_NOCACHE` `pread(2)`.
+///
+/// - `0` entries: no-op.
+/// - `1` entry: inline `pread_exact` (zero thread spawn).
+/// - Contiguous file offsets and destination slots: single coalesced `pread_exact`.
+/// - Scattered with `worker_threads <= 1`: inline loop (zero thread spawn).
+/// - Scattered with `worker_threads >= 2`: calling thread runs chunk 0 while `n_workers - 1`
+///   scoped workers execute concurrent `pread_exact` calls on disjoint slices of `dst`.
+fn parallel_direct_read_miss_slots(
     file: &DirectFile,
-    offsets: &[u64],
+    unique_misses: &[(u64, u64, usize)],
     row_bytes: usize,
     dst: &mut [u8],
     worker_threads: usize,
 ) -> Result<(), ForgeError> {
-    if offsets.is_empty() {
+    if unique_misses.is_empty() {
         return Ok(());
     }
-    debug_assert_eq!(dst.len(), offsets.len() * row_bytes);
+    if unique_misses.len() == 1 {
+        let (_rid, off, slot) = unique_misses[0];
+        let dst_off = slot * row_bytes;
+        file.pread_exact(off, &mut dst[dst_off..dst_off + row_bytes])?;
+        return Ok(());
+    }
 
-    let is_contiguous = offsets
+    let is_contiguous = unique_misses
         .windows(2)
-        .all(|w| w[1] == w[0] + row_bytes as u64);
-
+        .all(|w| w[1].1 == w[0].1 + row_bytes as u64 && w[1].2 == w[0].2 + 1);
     if is_contiguous {
-        if offsets.len() == 1 {
-            file.pread_exact(offsets[0], dst)?;
-        } else {
-            let mut slices: Vec<&mut [u8]> = dst.chunks_exact_mut(row_bytes).collect();
-            file.preadv_exact(offsets[0], &mut slices)?;
-        }
+        let start_byte = unique_misses[0].2 * row_bytes;
+        let total_bytes = unique_misses.len() * row_bytes;
+        file.pread_exact(
+            unique_misses[0].1,
+            &mut dst[start_byte..start_byte + total_bytes],
+        )?;
         return Ok(());
     }
 
-    let n_workers = worker_threads.min(offsets.len());
+    let n_workers = worker_threads.min(unique_misses.len());
     if n_workers <= 1 {
-        for (chunk, &off) in dst.chunks_exact_mut(row_bytes).zip(offsets.iter()) {
-            file.pread_exact(off, chunk)?;
+        for &(_rid, off, slot) in unique_misses {
+            let dst_off = slot * row_bytes;
+            file.pread_exact(off, &mut dst[dst_off..dst_off + row_bytes])?;
         }
         return Ok(());
     }
 
-    let rows_per_worker = offsets.len().div_ceil(n_workers);
-    let bytes_per_worker = rows_per_worker * row_bytes;
+    fn read_miss_chunk(
+        file: &DirectFile,
+        chunk: &[(u64, u64, usize)],
+        base_slot: usize,
+        row_bytes: usize,
+        part_dst: &mut [u8],
+    ) -> Result<(), ForgeError> {
+        for &(_rid, off, slot) in chunk {
+            let local_off = (slot - base_slot) * row_bytes;
+            file.pread_exact(off, &mut part_dst[local_off..local_off + row_bytes])?;
+        }
+        Ok(())
+    }
+
+    let rows_per_worker = unique_misses.len().div_ceil(n_workers);
     let mut first_err: Option<ForgeError> = None;
 
+    let first_base_slot = unique_misses[0].2;
+    let first_end = rows_per_worker.min(unique_misses.len());
+    let first_chunk = &unique_misses[..first_end];
+
+    let (_, tail_dst) = dst.split_at_mut(first_base_slot * row_bytes);
+    let (first_dst, mut rem_dst) = if first_end < unique_misses.len() {
+        let next_base = unique_misses[first_end].2;
+        tail_dst.split_at_mut((next_base - first_base_slot) * row_bytes)
+    } else {
+        (tail_dst, &mut [][..])
+    };
+
     thread::scope(|scope| {
-        let mut handles = Vec::with_capacity(n_workers);
-        let mut rem_dst = dst;
-        let mut off_start = 0usize;
-        while !rem_dst.is_empty() && off_start < offsets.len() {
-            let take_rows = rows_per_worker.min(offsets.len() - off_start);
-            let take_bytes = (take_rows * row_bytes).min(bytes_per_worker);
-            let (part_dst, rest_dst) = rem_dst.split_at_mut(take_bytes);
-            rem_dst = rest_dst;
-            let part_offs = &offsets[off_start..off_start + take_rows];
-            off_start += take_rows;
+        let mut handles = Vec::with_capacity(n_workers.saturating_sub(1));
+        let mut cursor = first_end;
+        while cursor < unique_misses.len() {
+            let chunk_end = (cursor + rows_per_worker).min(unique_misses.len());
+            let chunk = &unique_misses[cursor..chunk_end];
+            let base_slot = chunk[0].2;
+            let part_dst = if chunk_end < unique_misses.len() {
+                let next_base = unique_misses[chunk_end].2;
+                let (part, rest) = rem_dst.split_at_mut((next_base - base_slot) * row_bytes);
+                rem_dst = rest;
+                part
+            } else {
+                std::mem::take(&mut rem_dst)
+            };
+            cursor = chunk_end;
 
             handles.push(scope.spawn(move || -> Result<(), ForgeError> {
-                for (slot, &off) in part_dst.chunks_exact_mut(row_bytes).zip(part_offs.iter()) {
-                    file.pread_exact(off, slot)?;
-                }
-                Ok(())
+                read_miss_chunk(file, chunk, base_slot, row_bytes, part_dst)
             }));
         }
+
+        // Execute chunk 0 on the calling thread while worker threads are already in-flight.
+        if let Err(e) = read_miss_chunk(file, first_chunk, first_base_slot, row_bytes, first_dst) {
+            first_err = Some(e);
+        }
+
         for h in handles {
             match h.join() {
                 Ok(Ok(())) => {}
@@ -647,25 +750,493 @@ fn parallel_direct_read_rows(
     Ok(())
 }
 
+/// Shared, thread-safe (`Sync`) table storage backing [`EmbeddingTableStore`] so multiple tables
+/// can be indexed and gathered concurrently via `&self` without blocking disk I/O behind locks.
+struct StoreTables {
+    shards: HashMap<u32, EmbeddingTableShard>,
+    row_caches: HashMap<u32, Mutex<RowCache>>,
+    ram_tables: HashMap<u32, Vec<u8>>,
+    resident_scales: HashMap<u32, Vec<u8>>,
+    canonical_luts: HashMap<u32, Vec<i32>>,
+    disk_reads: AtomicU64,
+    worker_threads: usize,
+}
+
+impl StoreTables {
+    fn row_ids_per_token(&self, table_id: u32) -> Result<usize, ForgeError> {
+        let shard = self.shards.get(&table_id).ok_or_else(|| {
+            ForgeError::Contract(format!("unknown PLE embedding table id {table_id}"))
+        })?;
+        let desc = &shard.desc;
+        if desc.ngram_max_order <= 1 && desc.head_vocab_sizes.is_empty() {
+            return Ok(1);
+        }
+        let max_order = desc.ngram_max_order as usize;
+        if max_order < 2
+            || desc.hash_multipliers.len() < max_order
+            || desc.head_vocab_sizes.is_empty()
+            || desc.head_vocab_sizes.len() != desc.head_offsets.len()
+        {
+            return Err(ForgeError::Contract(format!(
+                "invalid n-gram metadata on embedding table `{}` (order={}, mults={}, heads={})",
+                desc.name,
+                desc.ngram_max_order,
+                desc.hash_multipliers.len(),
+                desc.head_vocab_sizes.len()
+            )));
+        }
+        let num_orders = max_order - 1;
+        let total_heads = desc.head_vocab_sizes.len();
+        if total_heads % num_orders != 0 {
+            return Err(ForgeError::Contract(format!(
+                "embedding table `{}` head count {total_heads} not divisible by (ngram_max_order - 1) = {num_orders}",
+                desc.name
+            )));
+        }
+        Ok(total_heads)
+    }
+
+    fn gather_row_bytes(&self, table_id: u32, is_scales: bool) -> Result<usize, ForgeError> {
+        let shard = self.shards.get(&table_id).ok_or_else(|| {
+            ForgeError::Contract(format!("unknown PLE embedding table id {table_id}"))
+        })?;
+        if is_scales {
+            if shard.scale_row_bytes == 0 {
+                return Err(ForgeError::Contract(format!(
+                    "embedding table `{}` has scale_row_bytes == 0",
+                    shard.desc.name
+                )));
+            }
+            Ok(shard.scale_row_bytes)
+        } else {
+            Ok(shard.row_bytes)
+        }
+    }
+
+    fn compute_row_ids_into_slice(
+        &self,
+        table_id: u32,
+        tokens: &[u32],
+        trailing_prefix: &[u32],
+        pad_token_id: u32,
+        masked_token_ids: &[u32],
+        dst: &mut [u64],
+    ) -> Result<usize, ForgeError> {
+        let shard = self.shards.get(&table_id).ok_or_else(|| {
+            ForgeError::Contract(format!("unknown PLE embedding table id {table_id}"))
+        })?;
+        let desc = &shard.desc;
+        let lut = self.canonical_luts.get(&table_id).map(Vec::as_slice);
+        let has_masked = !masked_token_ids.is_empty();
+
+        let canonicalize = |tok: u32, fallback: u64| -> u64 {
+            match lut {
+                Some(table) => table
+                    .get(tok as usize)
+                    .copied()
+                    .map(|v| v.max(0) as u64)
+                    .unwrap_or(fallback),
+                None => u64::from(tok),
+            }
+        };
+
+        let pad_canon = canonicalize(pad_token_id, 0);
+
+        if desc.ngram_max_order <= 1 && desc.head_vocab_sizes.is_empty() {
+            let needed = tokens.len();
+            if dst.len() < needed {
+                return Err(ForgeError::Capacity(format!(
+                    "row_id output slice ({}) smaller than required ({needed})",
+                    dst.len()
+                )));
+            }
+            for (i, &tok) in tokens.iter().enumerate() {
+                if has_masked && masked_token_ids.contains(&tok) {
+                    dst[i] = 0;
+                } else {
+                    let rid = canonicalize(tok, pad_canon);
+                    if rid >= desc.rows {
+                        return Err(ForgeError::InvalidRequest(format!(
+                            "unigram row_id {rid} (from token {tok}) out of bounds for table `{}` (rows={})",
+                            desc.name, desc.rows
+                        )));
+                    }
+                    dst[i] = rid;
+                }
+            }
+            return Ok(needed);
+        }
+
+        let total_heads = self.row_ids_per_token(table_id)?;
+        let needed = tokens
+            .len()
+            .checked_mul(total_heads)
+            .ok_or_else(|| ForgeError::Capacity("n-gram row_id count overflow".to_string()))?;
+        if dst.len() < needed {
+            return Err(ForgeError::Capacity(format!(
+                "row_id output slice ({}) smaller than required ({needed})",
+                dst.len()
+            )));
+        }
+        if needed == 0 {
+            return Ok(0);
+        }
+
+        let max_order = desc.ngram_max_order as usize;
+        let num_orders = max_order - 1;
+        let heads_per_order = total_heads / num_orders;
+        let keep_prefix = trailing_prefix.len().min(max_order - 1);
+        let prefix_tail = &trailing_prefix[trailing_prefix.len() - keep_prefix..];
+
+        let mut cursor = 0usize;
+        for (t, &raw_tok) in tokens.iter().enumerate() {
+            if has_masked && masked_token_ids.contains(&raw_tok) {
+                dst[cursor..cursor + total_heads].copy_from_slice(&desc.head_offsets);
+                cursor += total_heads;
+                continue;
+            }
+            let pos = prefix_tail.len() + t;
+            let token_at_lag = |lag: usize| -> u64 {
+                if pos < lag {
+                    pad_canon
+                } else {
+                    let idx = pos - lag;
+                    let raw = if idx < prefix_tail.len() {
+                        prefix_tail[idx]
+                    } else {
+                        tokens[idx - prefix_tail.len()]
+                    };
+                    canonicalize(raw, pad_canon)
+                }
+            };
+
+            let mut h = token_at_lag(0).wrapping_mul(desc.hash_multipliers[0]);
+            for order_idx in 0..num_orders {
+                let lag = order_idx + 1;
+                h ^= token_at_lag(lag).wrapping_mul(desc.hash_multipliers[lag]);
+                let head_base = order_idx * heads_per_order;
+                for k in 0..heads_per_order {
+                    let hi = head_base + k;
+                    let vocab = desc.head_vocab_sizes[hi];
+                    let offset = desc.head_offsets[hi];
+                    dst[cursor] = (h % vocab) + offset;
+                    cursor += 1;
+                }
+            }
+        }
+        Ok(needed)
+    }
+
+    fn gather_rows_into(
+        &self,
+        table_id: u32,
+        row_ids: &[u64],
+        dst: &mut [u8],
+    ) -> Result<usize, ForgeError> {
+        let shard = self.shards.get(&table_id).ok_or_else(|| {
+            ForgeError::Contract(format!("unknown PLE embedding table id {table_id}"))
+        })?;
+        let row_bytes = shard.row_bytes;
+        let total_bytes = row_ids
+            .len()
+            .checked_mul(row_bytes)
+            .ok_or_else(|| ForgeError::Capacity("PLE gather byte count overflow".to_string()))?;
+        if total_bytes > dst.len() {
+            return Err(ForgeError::Capacity(format!(
+                "PLE gather requires {total_bytes} B > destination capacity {} B",
+                dst.len()
+            )));
+        }
+        if row_ids.is_empty() {
+            return Ok(0);
+        }
+
+        // Validate every row_id upfront before issuing any memory copy or I/O.
+        for &rid in row_ids {
+            let _ = shard.row_offset(rid)?;
+        }
+
+        let dst = &mut dst[..total_bytes];
+
+        // Fast path 1: full RAM-resident table (`EmbeddingTableStorage::Ram`).
+        if let Some(ram) = self.ram_tables.get(&table_id) {
+            for (idx, &rid) in row_ids.iter().enumerate() {
+                let src_off = (rid as usize) * row_bytes;
+                let dst_off = idx * row_bytes;
+                dst[dst_off..dst_off + row_bytes]
+                    .copy_from_slice(&ram[src_off..src_off + row_bytes]);
+            }
+            return Ok(total_bytes);
+        }
+
+        // Fast path 2: 3-phase parallel deduped `RowCache` gather.
+        // Locks `Mutex<RowCache>` strictly during Phase 1 (probe) and Phase 3a (insert),
+        // NEVER during Phase 2 (`F_NOCACHE` disk `pread`s) or Phase 3b (duplicate scatter).
+        if let Some(rc_mutex) = self.row_caches.get(&table_id) {
+            let mut unique_misses =
+                InlineOrVec::<(u64, u64, usize), SMALL_GATHER_INLINE_CAP>::with_expected_capacity(
+                    row_ids.len(),
+                );
+            let mut dup_scatter =
+                InlineOrVec::<(usize, usize), SMALL_GATHER_INLINE_CAP>::with_expected_capacity(
+                    row_ids.len(),
+                );
+            let use_hash_dedup = row_ids.len() > SMALL_GATHER_INLINE_CAP;
+            let mut miss_dedup: HashMap<u64, usize> = if use_hash_dedup {
+                HashMap::with_capacity(row_ids.len())
+            } else {
+                HashMap::new()
+            };
+
+            // Phase 1: probe RowCache into `dst` and dedup in-batch misses.
+            {
+                let mut rc = rc_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                for (idx, &rid) in row_ids.iter().enumerate() {
+                    let slot = &mut dst[idx * row_bytes..(idx + 1) * row_bytes];
+                    if !rc.get(table_id, rid, slot) {
+                        let dup_first_slot = if use_hash_dedup {
+                            miss_dedup.get(&rid).copied()
+                        } else {
+                            unique_misses
+                                .as_slice()
+                                .iter()
+                                .find(|&&(u_rid, _, _)| u_rid == rid)
+                                .map(|&(_, _, first_slot)| first_slot)
+                        };
+                        if let Some(first_slot) = dup_first_slot {
+                            dup_scatter.push((idx, first_slot));
+                        } else {
+                            let off = shard.data_offset + rid * (row_bytes as u64);
+                            if use_hash_dedup {
+                                miss_dedup.insert(rid, idx);
+                            }
+                            unique_misses.push((rid, off, idx));
+                        }
+                    }
+                }
+            }
+
+            // Phase 2: lock-free parallel F_NOCACHE pread directly into first-occurrence dst slots.
+            if !unique_misses.is_empty() {
+                let unique_slice = unique_misses.as_slice();
+                parallel_direct_read_miss_slots(
+                    &shard.file,
+                    unique_slice,
+                    row_bytes,
+                    dst,
+                    self.worker_threads,
+                )?;
+                self.disk_reads
+                    .fetch_add(unique_slice.len() as u64, Ordering::Relaxed);
+
+                // Phase 3a: lock briefly to insert fetched unique rows into RowCache.
+                {
+                    let mut rc = rc_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                    for &(rid, _off, first_slot_idx) in unique_slice {
+                        let src_off = first_slot_idx * row_bytes;
+                        rc.insert(table_id, rid, &dst[src_off..src_off + row_bytes]);
+                    }
+                }
+
+                // Phase 3b: lock-free scatter from first-occurrence slots to duplicate slots.
+                for &(dst_slot_idx, src_slot_idx) in dup_scatter.as_slice() {
+                    let src_off = src_slot_idx * row_bytes;
+                    let dst_off = dst_slot_idx * row_bytes;
+                    dst.copy_within(src_off..src_off + row_bytes, dst_off);
+                }
+            }
+            return Ok(total_bytes);
+        }
+
+        // Fast path 3: no RowCache; single coalesced `pread_exact` for strictly contiguous runs.
+        let is_contiguous = row_ids.windows(2).all(|w| w[1] == w[0] + 1);
+        if is_contiguous {
+            let start_off = shard.data_offset + row_ids[0] * (row_bytes as u64);
+            shard.file.pread_exact(start_off, dst)?;
+            self.disk_reads
+                .fetch_add(row_ids.len() as u64, Ordering::Relaxed);
+            return Ok(total_bytes);
+        }
+
+        // Non-contiguous without RowCache: dedup in-batch rows, read unique rows directly into
+        // their first-occurrence slots, then scatter duplicates.
+        let mut unique_misses =
+            InlineOrVec::<(u64, u64, usize), SMALL_GATHER_INLINE_CAP>::with_expected_capacity(
+                row_ids.len(),
+            );
+        let mut dup_scatter =
+            InlineOrVec::<(usize, usize), SMALL_GATHER_INLINE_CAP>::with_expected_capacity(
+                row_ids.len(),
+            );
+        let use_hash_dedup = row_ids.len() > SMALL_GATHER_INLINE_CAP;
+        let mut miss_dedup: HashMap<u64, usize> = if use_hash_dedup {
+            HashMap::with_capacity(row_ids.len())
+        } else {
+            HashMap::new()
+        };
+
+        for (idx, &rid) in row_ids.iter().enumerate() {
+            let dup_first_slot = if use_hash_dedup {
+                miss_dedup.get(&rid).copied()
+            } else {
+                unique_misses
+                    .as_slice()
+                    .iter()
+                    .find(|&&(u_rid, _, _)| u_rid == rid)
+                    .map(|&(_, _, first_slot)| first_slot)
+            };
+            if let Some(first_slot) = dup_first_slot {
+                dup_scatter.push((idx, first_slot));
+            } else {
+                let off = shard.data_offset + rid * (row_bytes as u64);
+                if use_hash_dedup {
+                    miss_dedup.insert(rid, idx);
+                }
+                unique_misses.push((rid, off, idx));
+            }
+        }
+
+        let unique_slice = unique_misses.as_slice();
+        parallel_direct_read_miss_slots(
+            &shard.file,
+            unique_slice,
+            row_bytes,
+            dst,
+            self.worker_threads,
+        )?;
+        self.disk_reads
+            .fetch_add(unique_slice.len() as u64, Ordering::Relaxed);
+
+        for &(dst_slot_idx, src_slot_idx) in dup_scatter.as_slice() {
+            let src_off = src_slot_idx * row_bytes;
+            let dst_off = dst_slot_idx * row_bytes;
+            dst.copy_within(src_off..src_off + row_bytes, dst_off);
+        }
+
+        Ok(total_bytes)
+    }
+
+    fn gather_scales_into(
+        &self,
+        table_id: u32,
+        row_ids: &[u64],
+        dst: &mut [u8],
+    ) -> Result<usize, ForgeError> {
+        let shard = self.shards.get(&table_id).ok_or_else(|| {
+            ForgeError::Contract(format!("unknown PLE embedding table id {table_id}"))
+        })?;
+        let scale_bytes = shard.scale_row_bytes;
+        if scale_bytes == 0 {
+            return Err(ForgeError::Contract(format!(
+                "embedding table `{}` has scale_row_bytes == 0",
+                shard.desc.name
+            )));
+        }
+        let row_bytes = shard.row_bytes;
+        let data_part = row_bytes - scale_bytes;
+        let total_bytes = row_ids
+            .len()
+            .checked_mul(scale_bytes)
+            .ok_or_else(|| ForgeError::Capacity("PLE scale gather overflow".to_string()))?;
+        if total_bytes > dst.len() {
+            return Err(ForgeError::Capacity(format!(
+                "PLE scale gather requires {total_bytes} B > destination capacity {} B",
+                dst.len()
+            )));
+        }
+        if row_ids.is_empty() {
+            return Ok(0);
+        }
+
+        for &rid in row_ids {
+            let _ = shard.scale_offset(rid)?;
+        }
+
+        let dst = &mut dst[..total_bytes];
+
+        if let Some(scales) = self.resident_scales.get(&table_id) {
+            for (idx, &rid) in row_ids.iter().enumerate() {
+                let src_off = (rid as usize) * scale_bytes;
+                let dst_off = idx * scale_bytes;
+                dst[dst_off..dst_off + scale_bytes]
+                    .copy_from_slice(&scales[src_off..src_off + scale_bytes]);
+            }
+            return Ok(total_bytes);
+        }
+
+        if let Some(ram) = self.ram_tables.get(&table_id) {
+            for (idx, &rid) in row_ids.iter().enumerate() {
+                let src_off = (rid as usize) * row_bytes + data_part;
+                let dst_off = idx * scale_bytes;
+                dst[dst_off..dst_off + scale_bytes]
+                    .copy_from_slice(&ram[src_off..src_off + scale_bytes]);
+            }
+            return Ok(total_bytes);
+        }
+
+        // Disk fallback: deduped parallel direct reads of trailing scale slices directly into dst.
+        let mut unique_misses =
+            InlineOrVec::<(u64, u64, usize), SMALL_GATHER_INLINE_CAP>::with_expected_capacity(
+                row_ids.len(),
+            );
+        let mut dup_scatter =
+            InlineOrVec::<(usize, usize), SMALL_GATHER_INLINE_CAP>::with_expected_capacity(
+                row_ids.len(),
+            );
+        let use_hash_dedup = row_ids.len() > SMALL_GATHER_INLINE_CAP;
+        let mut miss_dedup: HashMap<u64, usize> = if use_hash_dedup {
+            HashMap::with_capacity(row_ids.len())
+        } else {
+            HashMap::new()
+        };
+
+        for (idx, &rid) in row_ids.iter().enumerate() {
+            let dup_first_slot = if use_hash_dedup {
+                miss_dedup.get(&rid).copied()
+            } else {
+                unique_misses
+                    .as_slice()
+                    .iter()
+                    .find(|&&(u_rid, _, _)| u_rid == rid)
+                    .map(|&(_, _, first_slot)| first_slot)
+            };
+            if let Some(first_slot) = dup_first_slot {
+                dup_scatter.push((idx, first_slot));
+            } else {
+                let off = shard.data_offset + rid * (row_bytes as u64) + data_part as u64;
+                if use_hash_dedup {
+                    miss_dedup.insert(rid, idx);
+                }
+                unique_misses.push((rid, off, idx));
+            }
+        }
+
+        let unique_slice = unique_misses.as_slice();
+        parallel_direct_read_miss_slots(
+            &shard.file,
+            unique_slice,
+            scale_bytes,
+            dst,
+            self.worker_threads,
+        )?;
+        self.disk_reads
+            .fetch_add(unique_slice.len() as u64, Ordering::Relaxed);
+
+        for &(dst_slot_idx, src_slot_idx) in dup_scatter.as_slice() {
+            let src_off = src_slot_idx * scale_bytes;
+            let dst_off = dst_slot_idx * scale_bytes;
+            dst.copy_within(src_off..src_off + scale_bytes, dst_off);
+        }
+        Ok(total_bytes)
+    }
+}
+
 /// Zero-UMA-growth `F_NOCACHE` NVMe embedding table store with bounded pre-allocated staging
 /// (`<= 8 MiB`), parallel deduped 3-phase [`RowCache`], optional `resident_scales`, optional
 /// `EmbeddingTableStorage::Ram` residency, and recipe-free host n-gram row indexing.
 pub struct EmbeddingTableStore {
-    shards: HashMap<u32, EmbeddingTableShard>,
-    row_caches: HashMap<u32, RowCache>,
-    ram_tables: HashMap<u32, Vec<u8>>,
-    resident_scales: HashMap<u32, Vec<u8>>,
-    canonical_luts: HashMap<u32, Vec<i32>>,
+    tables: StoreTables,
     staging: Vec<u8>,
-    miss_staging: Vec<u8>,
-    /// Pre-allocated scratch for 3-phase deduped gather (zero steady-state allocations).
-    offsets_scratch: Vec<u64>,
-    miss_offsets_scratch: Vec<u64>,
-    miss_dedup: HashMap<u64, usize>,
-    unique_misses: Vec<(u64, u64, usize)>,
-    dup_scatter: Vec<(usize, usize)>,
-    disk_reads: u64,
-    worker_threads: usize,
     runtime_config: EmbeddingTableRuntimeConfig,
 }
 
@@ -745,20 +1316,16 @@ impl EmbeddingTableStore {
             shards.insert(id, shard);
         }
         Ok(Self {
-            shards,
-            row_caches: HashMap::new(),
-            ram_tables: HashMap::new(),
-            resident_scales: HashMap::new(),
-            canonical_luts: HashMap::new(),
+            tables: StoreTables {
+                shards,
+                row_caches: HashMap::new(),
+                ram_tables: HashMap::new(),
+                resident_scales: HashMap::new(),
+                canonical_luts: HashMap::new(),
+                disk_reads: AtomicU64::new(0),
+                worker_threads: DEFAULT_PLE_WORKERS,
+            },
             staging: vec![0u8; staging_bytes],
-            miss_staging: vec![0u8; staging_bytes],
-            offsets_scratch: Vec::with_capacity(256),
-            miss_offsets_scratch: Vec::with_capacity(256),
-            miss_dedup: HashMap::with_capacity(256),
-            unique_misses: Vec::with_capacity(256),
-            dup_scatter: Vec::with_capacity(256),
-            disk_reads: 0,
-            worker_threads: DEFAULT_PLE_WORKERS,
             runtime_config: EmbeddingTableRuntimeConfig {
                 worker_threads: DEFAULT_PLE_WORKERS,
                 ..EmbeddingTableRuntimeConfig::default()
@@ -768,7 +1335,7 @@ impl EmbeddingTableStore {
 
     pub fn with_worker_threads(mut self, threads: usize) -> Self {
         let clamped = threads.clamp(1, 16);
-        self.worker_threads = clamped;
+        self.tables.worker_threads = clamped;
         self.runtime_config.worker_threads = clamped;
         self
     }
@@ -780,20 +1347,20 @@ impl EmbeddingTableStore {
         cfg: EmbeddingTableRuntimeConfig,
     ) -> Result<Self, ForgeError> {
         cfg.validate()?;
-        self.worker_threads = cfg.worker_threads;
+        self.tables.worker_threads = cfg.worker_threads;
         self.runtime_config = cfg;
-        self.row_caches.clear();
-        self.ram_tables.clear();
-        self.resident_scales.clear();
+        self.tables.row_caches.clear();
+        self.tables.ram_tables.clear();
+        self.tables.resident_scales.clear();
 
-        if self.shards.is_empty() {
+        if self.tables.shards.is_empty() {
             return Ok(self);
         }
 
         match cfg.storage {
             EmbeddingTableStorage::Ram => {
                 // Load entire table payloads into host RAM via F_NOCACHE pread.
-                for (&id, shard) in &self.shards {
+                for (&id, shard) in &self.tables.shards {
                     let payload_bytes = usize::try_from(shard.payload_bytes()?).map_err(|_| {
                         ForgeError::Capacity(format!(
                             "table `{}` exceeds host addressable RAM",
@@ -804,22 +1371,24 @@ impl EmbeddingTableStore {
                     if payload_bytes > 0 {
                         shard.file.pread_exact(shard.data_offset, &mut buf)?;
                     }
-                    self.ram_tables.insert(id, buf);
+                    self.tables.ram_tables.insert(id, buf);
                 }
             }
             EmbeddingTableStorage::Disk => {
                 if cfg.cache_size_bytes > 0 {
-                    let per_table_budget = (cfg.cache_size_bytes as usize) / self.shards.len();
-                    for (&id, shard) in &self.shards {
-                        let table_bytes = (shard.desc.rows as usize).saturating_mul(shard.row_bytes);
+                    let per_table_budget =
+                        (cfg.cache_size_bytes as usize) / self.tables.shards.len();
+                    for (&id, shard) in &self.tables.shards {
+                        let table_bytes =
+                            (shard.desc.rows as usize).saturating_mul(shard.row_bytes);
                         let budget = per_table_budget.min(table_bytes);
                         if let Some(rc) = RowCache::new(budget, shard.row_bytes) {
-                            self.row_caches.insert(id, rc);
+                            self.tables.row_caches.insert(id, Mutex::new(rc));
                         }
                     }
                 }
                 if cfg.resident_scales {
-                    for (&id, shard) in &self.shards {
+                    for (&id, shard) in &self.tables.shards {
                         if shard.scale_row_bytes == 0 {
                             continue;
                         }
@@ -829,7 +1398,9 @@ impl EmbeddingTableStore {
                                 .rows
                                 .checked_mul(shard.scale_row_bytes as u64)
                                 .ok_or_else(|| {
-                                    ForgeError::Capacity("resident_scales size overflow".to_string())
+                                    ForgeError::Capacity(
+                                        "resident_scales size overflow".to_string(),
+                                    )
                                 })?,
                         )
                         .map_err(|_| {
@@ -844,17 +1415,19 @@ impl EmbeddingTableStore {
                         while row_cursor < total_rows {
                             let take = (total_rows - row_cursor).min(rows_per_chunk);
                             let byte_len = take * shard.row_bytes;
-                            let off = shard.data_offset + (row_cursor as u64) * (shard.row_bytes as u64);
+                            let off = shard.data_offset
+                                + (row_cursor as u64) * (shard.row_bytes as u64);
                             shard.file.pread_exact(off, &mut chunk_buf[..byte_len])?;
                             for r in 0..take {
                                 let src_off = r * shard.row_bytes + data_part;
                                 let dst_off = (row_cursor + r) * shard.scale_row_bytes;
-                                scales[dst_off..dst_off + shard.scale_row_bytes]
-                                    .copy_from_slice(&chunk_buf[src_off..src_off + shard.scale_row_bytes]);
+                                scales[dst_off..dst_off + shard.scale_row_bytes].copy_from_slice(
+                                    &chunk_buf[src_off..src_off + shard.scale_row_bytes],
+                                );
                             }
                             row_cursor += take;
                         }
-                        self.resident_scales.insert(id, scales);
+                        self.tables.resident_scales.insert(id, scales);
                     }
                 }
             }
@@ -864,7 +1437,7 @@ impl EmbeddingTableStore {
 
     /// Register a canonical token lookup table (`raw_token_id -> canonical_id`) for `table_id`.
     pub fn set_canonical_lut(&mut self, table_id: u32, lut: Vec<i32>) {
-        self.canonical_luts.insert(table_id, lut);
+        self.tables.canonical_luts.insert(table_id, lut);
     }
 
     /// Decode a little-endian `i32` byte blob (from a signed `FrontendAsset`) and register it
@@ -884,17 +1457,18 @@ impl EmbeddingTableStore {
             .chunks_exact(4)
             .map(|c| i32::from_le_bytes(c.try_into().unwrap()))
             .collect();
-        self.canonical_luts.insert(table_id, lut);
+        self.tables.canonical_luts.insert(table_id, lut);
         Ok(())
     }
 
     pub fn canonical_lut(&self, table_id: u32) -> Option<&[i32]> {
-        self.canonical_luts.get(&table_id).map(Vec::as_slice)
+        self.tables.canonical_luts.get(&table_id).map(Vec::as_slice)
     }
 
     /// Maximum n-gram order across all opened embedding tables (`1` for pure unigram / empty).
     pub fn max_ngram_order(&self) -> usize {
-        self.shards
+        self.tables
+            .shards
             .values()
             .map(|s| s.desc.ngram_max_order.max(1) as usize)
             .max()
@@ -905,22 +1479,30 @@ impl EmbeddingTableStore {
     /// `canonical_luts`, and pre-allocated staging buffers.
     pub fn host_ram_bytes(&self) -> u64 {
         let rc_bytes: u64 = self
+            .tables
             .row_caches
             .values()
-            .map(|rc| rc.memory_bytes() as u64)
+            .map(|rc| rc.lock().unwrap_or_else(|e| e.into_inner()).memory_bytes() as u64)
             .sum();
         let scales_bytes: u64 = self
+            .tables
             .resident_scales
             .values()
             .map(|v| v.len() as u64)
             .sum();
-        let ram_table_bytes: u64 = self.ram_tables.values().map(|v| v.len() as u64).sum();
+        let ram_table_bytes: u64 = self
+            .tables
+            .ram_tables
+            .values()
+            .map(|v| v.len() as u64)
+            .sum();
         let lut_bytes: u64 = self
+            .tables
             .canonical_luts
             .values()
             .map(|v| (v.len() * std::mem::size_of::<i32>()) as u64)
             .sum();
-        let staging_bytes = (self.staging.len() + self.miss_staging.len()) as u64;
+        let staging_bytes = self.staging.len() as u64;
         rc_bytes
             .saturating_add(scales_bytes)
             .saturating_add(ram_table_bytes)
@@ -931,11 +1513,14 @@ impl EmbeddingTableStore {
     /// Total number of unique row reads issued to disk (for diagnostics & dedup verification).
     #[inline]
     pub fn disk_reads(&self) -> u64 {
-        self.disk_reads
+        self.tables.disk_reads.load(Ordering::Relaxed)
     }
 
-    pub fn row_cache(&self, table_id: u32) -> Option<&RowCache> {
-        self.row_caches.get(&table_id)
+    pub fn row_cache(&self, table_id: u32) -> Option<MutexGuard<'_, RowCache>> {
+        self.tables
+            .row_caches
+            .get(&table_id)
+            .map(|rc| rc.lock().unwrap_or_else(|e| e.into_inner()))
     }
 
     #[inline]
@@ -954,7 +1539,78 @@ impl EmbeddingTableStore {
     }
 
     pub fn shard(&self, table_id: u32) -> Option<&EmbeddingTableShard> {
-        self.shards.get(&table_id)
+        self.tables.shards.get(&table_id)
+    }
+
+    /// Number of row IDs emitted per input token for `table_id` (`1` for unigram tables,
+    /// `desc.head_vocab_sizes.len()` for multi-head n-gram tables).
+    #[inline]
+    pub fn row_ids_per_token(&self, table_id: u32) -> Result<usize, ForgeError> {
+        self.tables.row_ids_per_token(table_id)
+    }
+
+    /// Byte width per gathered row (`row_bytes`) or scale slice (`scale_row_bytes`) for `table_id`.
+    #[inline]
+    pub fn gather_row_bytes(&self, table_id: u32, is_scales: bool) -> Result<usize, ForgeError> {
+        self.tables.gather_row_bytes(table_id, is_scales)
+    }
+
+    /// Write computed row IDs directly into caller-provided `dst` (zero heap allocations on hot
+    /// decode steps), returning the exact number of row IDs written.
+    pub fn compute_row_ids_into_slice(
+        &self,
+        table_id: u32,
+        tokens: &[u32],
+        trailing_prefix: &[u32],
+        pad_token_id: u32,
+        masked_token_ids: &[u32],
+        dst: &mut [u64],
+    ) -> Result<usize, ForgeError> {
+        self.tables.compute_row_ids_into_slice(
+            table_id,
+            tokens,
+            trailing_prefix,
+            pad_token_id,
+            masked_token_ids,
+            dst,
+        )
+    }
+
+    /// Append computed row IDs to `out` (reusing existing capacity across lanes/steps), returning
+    /// the number of row IDs appended.
+    pub fn compute_row_ids_into(
+        &self,
+        table_id: u32,
+        tokens: &[u32],
+        trailing_prefix: &[u32],
+        pad_token_id: u32,
+        masked_token_ids: &[u32],
+        out: &mut Vec<u64>,
+    ) -> Result<usize, ForgeError> {
+        let per_token = self.tables.row_ids_per_token(table_id)?;
+        let needed = tokens
+            .len()
+            .checked_mul(per_token)
+            .ok_or_else(|| ForgeError::Capacity("n-gram row_id count overflow".to_string()))?;
+        let base = out.len();
+        out.resize(base + needed, 0);
+        match self.tables.compute_row_ids_into_slice(
+            table_id,
+            tokens,
+            trailing_prefix,
+            pad_token_id,
+            masked_token_ids,
+            &mut out[base..base + needed],
+        ) {
+            Ok(written) => {
+                out.truncate(base + written);
+                Ok(written)
+            }
+            Err(e) => {
+                out.truncate(base);
+                Err(e)
+            }
+        }
     }
 
     /// Recipe-free host row-ID indexer supporting both direct unigram lookup and multi-head
@@ -975,123 +1631,49 @@ impl EmbeddingTableStore {
         pad_token_id: u32,
         masked_token_ids: &[u32],
     ) -> Result<Vec<u64>, ForgeError> {
-        let shard = self.shards.get(&table_id).ok_or_else(|| {
-            ForgeError::Contract(format!("unknown PLE embedding table id {table_id}"))
-        })?;
-        let desc = &shard.desc;
-        let lut = self.canonical_luts.get(&table_id).map(Vec::as_slice);
-
-        let canonicalize = |tok: u32, fallback: u64| -> u64 {
-            match lut {
-                Some(table) => table
-                    .get(tok as usize)
-                    .copied()
-                    .map(|v| v.max(0) as u64)
-                    .unwrap_or(fallback),
-                None => u64::from(tok),
-            }
-        };
-
-        let pad_canon = canonicalize(pad_token_id, 0);
-
-        if desc.ngram_max_order <= 1 && desc.head_vocab_sizes.is_empty() {
-            let mut out = Vec::with_capacity(tokens.len());
-            for &tok in tokens {
-                if masked_token_ids.contains(&tok) {
-                    out.push(0);
-                } else {
-                    let rid = canonicalize(tok, pad_canon);
-                    if rid >= desc.rows {
-                        return Err(ForgeError::InvalidRequest(format!(
-                            "unigram row_id {rid} (from token {tok}) out of bounds for table `{}` (rows={})",
-                            desc.name, desc.rows
-                        )));
-                    }
-                    out.push(rid);
-                }
-            }
-            return Ok(out);
-        }
-
-        let max_order = desc.ngram_max_order as usize;
-        if max_order < 2
-            || desc.hash_multipliers.len() < max_order
-            || desc.head_vocab_sizes.is_empty()
-            || desc.head_vocab_sizes.len() != desc.head_offsets.len()
-        {
-            return Err(ForgeError::Contract(format!(
-                "invalid n-gram metadata on embedding table `{}` (order={}, mults={}, heads={})",
-                desc.name,
-                desc.ngram_max_order,
-                desc.hash_multipliers.len(),
-                desc.head_vocab_sizes.len()
-            )));
-        }
-        let num_orders = max_order - 1;
-        let total_heads = desc.head_vocab_sizes.len();
-        if total_heads % num_orders != 0 {
-            return Err(ForgeError::Contract(format!(
-                "embedding table `{}` head count {total_heads} not divisible by (ngram_max_order - 1) = {num_orders}",
-                desc.name
-            )));
-        }
-        let heads_per_order = total_heads / num_orders;
-        let keep_prefix = trailing_prefix.len().min(max_order - 1);
-        let prefix_tail = &trailing_prefix[trailing_prefix.len() - keep_prefix..];
-
-        let mut out = Vec::with_capacity(tokens.len() * total_heads);
-        for (t, &raw_tok) in tokens.iter().enumerate() {
-            if masked_token_ids.contains(&raw_tok) {
-                for &off in &desc.head_offsets {
-                    out.push(off);
-                }
-                continue;
-            }
-            let pos = prefix_tail.len() + t;
-            let token_at_lag = |lag: usize| -> u64 {
-                if pos < lag {
-                    pad_canon
-                } else {
-                    let idx = pos - lag;
-                    let raw = if idx < prefix_tail.len() {
-                        prefix_tail[idx]
-                    } else {
-                        tokens[idx - prefix_tail.len()]
-                    };
-                    canonicalize(raw, pad_canon)
-                }
-            };
-
-            let mut h = token_at_lag(0).wrapping_mul(desc.hash_multipliers[0]);
-            for order_idx in 0..num_orders {
-                let lag = order_idx + 1;
-                h ^= token_at_lag(lag).wrapping_mul(desc.hash_multipliers[lag]);
-                let head_base = order_idx * heads_per_order;
-                for k in 0..heads_per_order {
-                    let hi = head_base + k;
-                    let vocab = desc.head_vocab_sizes[hi];
-                    let offset = desc.head_offsets[hi];
-                    out.push((h % vocab) + offset);
-                }
-            }
-        }
+        let per_token = self.tables.row_ids_per_token(table_id)?;
+        let needed = tokens
+            .len()
+            .checked_mul(per_token)
+            .ok_or_else(|| ForgeError::Capacity("n-gram row_id count overflow".to_string()))?;
+        let mut out = vec![0u64; needed];
+        self.tables.compute_row_ids_into_slice(
+            table_id,
+            tokens,
+            trailing_prefix,
+            pad_token_id,
+            masked_token_ids,
+            &mut out,
+        )?;
         Ok(out)
+    }
+
+    /// Concurrent-safe (`&self`) gather of full rows for `row_ids` directly into caller-provided
+    /// `dst`, returning the exact byte count written (`row_ids.len() * row_bytes`).
+    ///
+    /// Safe to invoke concurrently across distinct or identical `table_id`s from `thread::scope`:
+    /// `Mutex<RowCache>` is held only during Phase 1 probe and Phase 3 insert, never during disk
+    /// `pread(2)` I/O.
+    pub fn gather_rows_into(
+        &self,
+        table_id: u32,
+        row_ids: &[u64],
+        dst: &mut [u8],
+    ) -> Result<usize, ForgeError> {
+        self.tables.gather_rows_into(table_id, row_ids, dst)
     }
 
     /// Gather full rows for `row_ids` into the pre-allocated staging buffer.
     ///
     /// - `EmbeddingTableStorage::Ram`: zero-I/O copy from resident host table.
-    /// - `EmbeddingTableStorage::Disk` with `RowCache`: 3-phase pre-allocated gather:
+    /// - `EmbeddingTableStorage::Disk` with `RowCache`: 3-phase gather:
     ///   (1) cache probe + in-batch miss dedup,
-    ///   (2) parallel `F_NOCACHE` `pread`/`preadv` across `worker_threads` for unique misses only,
-    ///   (3) `RowCache` insert + scatter to first & duplicate output slots.
-    /// - `EmbeddingTableStorage::Disk` without `RowCache`: contiguous `pread`/`preadv` fast path,
+    ///   (2) lock-free parallel `F_NOCACHE` `pread` across `worker_threads` for unique misses only,
+    ///   (3) `RowCache` insert + scatter to duplicate output slots.
+    /// - `EmbeddingTableStorage::Disk` without `RowCache`: contiguous `pread` fast path,
     ///   else in-batch dedup + parallel `F_NOCACHE` `pread` across `worker_threads`.
     pub fn gather_rows(&mut self, table_id: u32, row_ids: &[u64]) -> Result<&[u8], ForgeError> {
-        let shard = self.shards.get(&table_id).ok_or_else(|| {
-            ForgeError::Contract(format!("unknown PLE embedding table id {table_id}"))
-        })?;
-        let row_bytes = shard.row_bytes;
+        let row_bytes = self.tables.gather_row_bytes(table_id, false)?;
         let total_bytes = row_ids
             .len()
             .checked_mul(row_bytes)
@@ -1102,155 +1684,21 @@ impl EmbeddingTableStore {
                 self.staging.len()
             )));
         }
-        if row_ids.is_empty() {
-            return Ok(&self.staging[..0]);
-        }
+        let written = self
+            .tables
+            .gather_rows_into(table_id, row_ids, &mut self.staging[..total_bytes])?;
+        Ok(&self.staging[..written])
+    }
 
-        // Validate every row_id upfront before issuing any memory copy or I/O.
-        self.offsets_scratch.clear();
-        for &rid in row_ids {
-            self.offsets_scratch.push(shard.row_offset(rid)?);
-        }
-
-        // Fast path 1: full RAM-resident table (`EmbeddingTableStorage::Ram`).
-        if let Some(ram) = self.ram_tables.get(&table_id) {
-            let dst = &mut self.staging[..total_bytes];
-            for (idx, &rid) in row_ids.iter().enumerate() {
-                let src_off = (rid as usize) * row_bytes;
-                let dst_off = idx * row_bytes;
-                dst[dst_off..dst_off + row_bytes].copy_from_slice(&ram[src_off..src_off + row_bytes]);
-            }
-            return Ok(&self.staging[..total_bytes]);
-        }
-
-        // Fast path 2: 3-phase parallel deduped `RowCache` gather.
-        if self.row_caches.contains_key(&table_id) {
-            self.miss_dedup.clear();
-            self.unique_misses.clear();
-            self.dup_scatter.clear();
-            self.miss_offsets_scratch.clear();
-
-            // Phase 1: probe RowCache into `self.staging` and dedup in-batch misses.
-            {
-                let rc = self.row_caches.get_mut(&table_id).expect("checked");
-                let dst = &mut self.staging[..total_bytes];
-                for (idx, (&rid, &off)) in row_ids
-                    .iter()
-                    .zip(self.offsets_scratch.iter())
-                    .enumerate()
-                {
-                    let slot = &mut dst[idx * row_bytes..(idx + 1) * row_bytes];
-                    if !rc.get(table_id, rid, slot) {
-                        if let Some(&miss_idx) = self.miss_dedup.get(&rid) {
-                            self.dup_scatter.push((idx, miss_idx));
-                        } else {
-                            let miss_idx = self.unique_misses.len();
-                            self.miss_dedup.insert(rid, miss_idx);
-                            self.unique_misses.push((rid, off, idx));
-                            self.miss_offsets_scratch.push(off);
-                        }
-                    }
-                }
-            }
-
-            // Phase 2: parallel F_NOCACHE pread/preadv for unique misses only into `miss_staging`.
-            let unique_count = self.unique_misses.len();
-            if unique_count > 0 {
-                let miss_total = unique_count * row_bytes;
-                let file_ref = &self.shards[&table_id].file;
-                parallel_direct_read_rows(
-                    file_ref,
-                    &self.miss_offsets_scratch,
-                    row_bytes,
-                    &mut self.miss_staging[..miss_total],
-                    self.worker_threads,
-                )?;
-                self.disk_reads = self.disk_reads.saturating_add(unique_count as u64);
-
-                // Phase 3: insert unique misses into RowCache and scatter to first + duplicate slots.
-                let rc = self.row_caches.get_mut(&table_id).expect("checked");
-                let dst = &mut self.staging[..total_bytes];
-                let miss_src = &self.miss_staging[..miss_total];
-                for (miss_idx, &(rid, _off, first_slot_idx)) in
-                    self.unique_misses.iter().enumerate()
-                {
-                    let src = &miss_src[miss_idx * row_bytes..(miss_idx + 1) * row_bytes];
-                    rc.insert(table_id, rid, src);
-                    dst[first_slot_idx * row_bytes..(first_slot_idx + 1) * row_bytes]
-                        .copy_from_slice(src);
-                }
-                for &(dst_slot_idx, miss_idx) in &self.dup_scatter {
-                    let src = &miss_src[miss_idx * row_bytes..(miss_idx + 1) * row_bytes];
-                    dst[dst_slot_idx * row_bytes..(dst_slot_idx + 1) * row_bytes]
-                        .copy_from_slice(src);
-                }
-            }
-            return Ok(&self.staging[..total_bytes]);
-        }
-
-        // Fast path 3: no RowCache; check contiguous run first for single pread/preadv.
-        let is_contiguous = self
-            .offsets_scratch
-            .windows(2)
-            .all(|w| w[1] == w[0] + row_bytes as u64);
-        if is_contiguous {
-            let file_ref = &self.shards[&table_id].file;
-            parallel_direct_read_rows(
-                file_ref,
-                &self.offsets_scratch,
-                row_bytes,
-                &mut self.staging[..total_bytes],
-                1,
-            )?;
-            self.disk_reads = self.disk_reads.saturating_add(row_ids.len() as u64);
-            return Ok(&self.staging[..total_bytes]);
-        }
-
-        // Non-contiguous without RowCache: dedup in-batch rows, parallel read unique rows, scatter.
-        self.miss_dedup.clear();
-        self.unique_misses.clear();
-        self.dup_scatter.clear();
-        self.miss_offsets_scratch.clear();
-
-        for (idx, (&rid, &off)) in row_ids
-            .iter()
-            .zip(self.offsets_scratch.iter())
-            .enumerate()
-        {
-            if let Some(&miss_idx) = self.miss_dedup.get(&rid) {
-                self.dup_scatter.push((idx, miss_idx));
-            } else {
-                let miss_idx = self.unique_misses.len();
-                self.miss_dedup.insert(rid, miss_idx);
-                self.unique_misses.push((rid, off, idx));
-                self.miss_offsets_scratch.push(off);
-            }
-        }
-
-        let unique_count = self.unique_misses.len();
-        let miss_total = unique_count * row_bytes;
-        let file_ref = &self.shards[&table_id].file;
-        parallel_direct_read_rows(
-            file_ref,
-            &self.miss_offsets_scratch,
-            row_bytes,
-            &mut self.miss_staging[..miss_total],
-            self.worker_threads,
-        )?;
-        self.disk_reads = self.disk_reads.saturating_add(unique_count as u64);
-
-        let dst = &mut self.staging[..total_bytes];
-        let miss_src = &self.miss_staging[..miss_total];
-        for (miss_idx, &(_rid, _off, first_slot_idx)) in self.unique_misses.iter().enumerate() {
-            let src = &miss_src[miss_idx * row_bytes..(miss_idx + 1) * row_bytes];
-            dst[first_slot_idx * row_bytes..(first_slot_idx + 1) * row_bytes].copy_from_slice(src);
-        }
-        for &(dst_slot_idx, miss_idx) in &self.dup_scatter {
-            let src = &miss_src[miss_idx * row_bytes..(miss_idx + 1) * row_bytes];
-            dst[dst_slot_idx * row_bytes..(dst_slot_idx + 1) * row_bytes].copy_from_slice(src);
-        }
-
-        Ok(&self.staging[..total_bytes])
+    /// Concurrent-safe (`&self`) gather of per-row scale slices (`scale_row_bytes`) for `row_ids`
+    /// directly into caller-provided `dst`, returning the exact byte count written.
+    pub fn gather_scales_into(
+        &self,
+        table_id: u32,
+        row_ids: &[u64],
+        dst: &mut [u8],
+    ) -> Result<usize, ForgeError> {
+        self.tables.gather_scales_into(table_id, row_ids, dst)
     }
 
     /// Gather per-row scale slices (`scale_row_bytes`) for `row_ids` into `self.staging`.
@@ -1258,18 +1706,7 @@ impl EmbeddingTableStore {
     /// Serves directly from host RAM with zero disk I/O when `resident_scales` or
     /// `EmbeddingTableStorage::Ram` is active; otherwise issues deduped parallel `F_NOCACHE` reads.
     pub fn gather_scales(&mut self, table_id: u32, row_ids: &[u64]) -> Result<&[u8], ForgeError> {
-        let shard = self.shards.get(&table_id).ok_or_else(|| {
-            ForgeError::Contract(format!("unknown PLE embedding table id {table_id}"))
-        })?;
-        let scale_bytes = shard.scale_row_bytes;
-        if scale_bytes == 0 {
-            return Err(ForgeError::Contract(format!(
-                "embedding table `{}` has scale_row_bytes == 0",
-                shard.desc.name
-            )));
-        }
-        let row_bytes = shard.row_bytes;
-        let data_part = row_bytes - scale_bytes;
+        let scale_bytes = self.tables.gather_row_bytes(table_id, true)?;
         let total_bytes = row_ids
             .len()
             .checked_mul(scale_bytes)
@@ -1280,80 +1717,10 @@ impl EmbeddingTableStore {
                 self.staging.len()
             )));
         }
-        if row_ids.is_empty() {
-            return Ok(&self.staging[..0]);
-        }
-
-        self.offsets_scratch.clear();
-        for &rid in row_ids {
-            self.offsets_scratch.push(shard.scale_offset(rid)?);
-        }
-
-        if let Some(scales) = self.resident_scales.get(&table_id) {
-            let dst = &mut self.staging[..total_bytes];
-            for (idx, &rid) in row_ids.iter().enumerate() {
-                let src_off = (rid as usize) * scale_bytes;
-                let dst_off = idx * scale_bytes;
-                dst[dst_off..dst_off + scale_bytes]
-                    .copy_from_slice(&scales[src_off..src_off + scale_bytes]);
-            }
-            return Ok(&self.staging[..total_bytes]);
-        }
-
-        if let Some(ram) = self.ram_tables.get(&table_id) {
-            let dst = &mut self.staging[..total_bytes];
-            for (idx, &rid) in row_ids.iter().enumerate() {
-                let src_off = (rid as usize) * row_bytes + data_part;
-                let dst_off = idx * scale_bytes;
-                dst[dst_off..dst_off + scale_bytes]
-                    .copy_from_slice(&ram[src_off..src_off + scale_bytes]);
-            }
-            return Ok(&self.staging[..total_bytes]);
-        }
-
-        // Disk fallback: deduped parallel direct reads of trailing scale slices.
-        self.miss_dedup.clear();
-        self.unique_misses.clear();
-        self.dup_scatter.clear();
-        self.miss_offsets_scratch.clear();
-        for (idx, (&rid, &off)) in row_ids
-            .iter()
-            .zip(self.offsets_scratch.iter())
-            .enumerate()
-        {
-            if let Some(&miss_idx) = self.miss_dedup.get(&rid) {
-                self.dup_scatter.push((idx, miss_idx));
-            } else {
-                let miss_idx = self.unique_misses.len();
-                self.miss_dedup.insert(rid, miss_idx);
-                self.unique_misses.push((rid, off, idx));
-                self.miss_offsets_scratch.push(off);
-            }
-        }
-        let unique_count = self.unique_misses.len();
-        let miss_total = unique_count * scale_bytes;
-        let file_ref = &self.shards[&table_id].file;
-        parallel_direct_read_rows(
-            file_ref,
-            &self.miss_offsets_scratch,
-            scale_bytes,
-            &mut self.miss_staging[..miss_total],
-            self.worker_threads,
-        )?;
-        self.disk_reads = self.disk_reads.saturating_add(unique_count as u64);
-
-        let dst = &mut self.staging[..total_bytes];
-        let miss_src = &self.miss_staging[..miss_total];
-        for (miss_idx, &(_rid, _off, first_slot_idx)) in self.unique_misses.iter().enumerate() {
-            let src = &miss_src[miss_idx * scale_bytes..(miss_idx + 1) * scale_bytes];
-            dst[first_slot_idx * scale_bytes..(first_slot_idx + 1) * scale_bytes]
-                .copy_from_slice(src);
-        }
-        for &(dst_slot_idx, miss_idx) in &self.dup_scatter {
-            let src = &miss_src[miss_idx * scale_bytes..(miss_idx + 1) * scale_bytes];
-            dst[dst_slot_idx * scale_bytes..(dst_slot_idx + 1) * scale_bytes].copy_from_slice(src);
-        }
-        Ok(&self.staging[..total_bytes])
+        let written =
+            self.tables
+                .gather_scales_into(table_id, row_ids, &mut self.staging[..total_bytes])?;
+        Ok(&self.staging[..written])
     }
 }
 
@@ -1654,7 +2021,7 @@ mod tests {
                 .unwrap();
         assert_eq!(
             store_scales.host_ram_bytes(),
-            (rows * scale_row_bytes + 2 * 4096) as u64
+            (rows * scale_row_bytes + 4096) as u64
         );
         let scale_ids = [3u64, 15, 63, 0];
         let gathered_scales = store_scales.gather_scales(0, &scale_ids).unwrap().to_vec();
@@ -1681,7 +2048,7 @@ mod tests {
                 .unwrap();
         assert_eq!(
             store_ram.host_ram_bytes(),
-            (rows * row_bytes + 2 * 4096) as u64
+            (rows * row_bytes + 4096) as u64
         );
         let gathered_rows = store_ram.gather_rows(0, &[10, 20, 30]).unwrap().to_vec();
         assert_eq!(store_ram.disk_reads(), 0);
@@ -1744,5 +2111,208 @@ mod tests {
         // Masked token (7) maps to safe head offsets [0, 7, 18, 31].
         let ids_masked = store.compute_row_ids(0, &[7], &[2, 3], 0, &[7]).unwrap();
         assert_eq!(ids_masked, vec![0, 7, 18, 31]);
+
+        // Zero-alloc `compute_row_ids_into_slice` & `compute_row_ids_into` match `compute_row_ids` bit-for-bit.
+        let mut slice_buf = [0u64; 16];
+        let written = store
+            .compute_row_ids_into_slice(0, &[4], &[2, 3], 0, &[7], &mut slice_buf)
+            .unwrap();
+        assert_eq!(written, 4);
+        assert_eq!(&slice_buf[..written], ids_step.as_slice());
+
+        let mut vec_buf = vec![999u64];
+        let appended = store
+            .compute_row_ids_into(0, &[1, 2, 3], &[], 0, &[7], &mut vec_buf)
+            .unwrap();
+        assert_eq!(appended, 12);
+        assert_eq!(vec_buf[0], 999);
+        assert_eq!(&vec_buf[1..], ids_full.as_slice());
+    }
+
+    #[test]
+    fn concurrent_four_table_gather_rows_and_scales_parity_with_row_cache_hits_misses_and_duplicates(
+    ) {
+        let dir = temp_dir("concurrent_4table_parity");
+        let _c = Cleanup(dir.clone());
+
+        let rows = 512usize;
+        let row_bytes = 160usize; // 128 B quantized payload + 32 B trailing scales
+        let scale_row_bytes = 32usize;
+        let mut descs = Vec::with_capacity(4);
+        let mut ref_tables: Vec<Vec<u8>> = Vec::with_capacity(4);
+
+        for t in 0..4u32 {
+            let mut data = make_reference_table(rows, row_bytes);
+            // Salt each table distinctly so cross-table corruption would fail immediately.
+            for (i, b) in data.iter_mut().enumerate() {
+                *b ^= ((t as usize * 53 + i) & 0xFF) as u8;
+            }
+            let name = format!("ngram.shard{t}");
+            let path = dir.join("embeddings").join(format!("{name}.ple"));
+            let hdr = write_ple_shard(&path, rows as u64, row_bytes, &data).unwrap();
+            descs.push(EmbeddingTableDesc {
+                id: t,
+                name: name.clone(),
+                rows: rows as u64,
+                embedding_width: 256,
+                scale_block: 32,
+                row_bytes: row_bytes as u32,
+                scale_row_bytes: scale_row_bytes as u32,
+                shard_filename: format!("embeddings/{name}.ple"),
+                shard_sha256: hdr.sha256.to_vec(),
+                ngram_max_order: 3,
+                hash_multipliers: vec![101 + u64::from(t) * 17, 211 + u64::from(t) * 19, 307],
+                head_vocab_sizes: vec![32; 16],
+                head_offsets: (0..16u64).map(|k| k * 32).collect(),
+                ..EmbeddingTableDesc::default()
+            });
+            ref_tables.push(data);
+        }
+
+        for worker_threads in [1usize, 4usize] {
+            let cfg = EmbeddingTableRuntimeConfig {
+                storage: EmbeddingTableStorage::Disk,
+                cache_size_bytes: 4 * 64 * row_bytes as u64, // 64 cached rows per table (16 sets)
+                resident_scales: false,
+                worker_threads,
+            };
+            let mut seq_store = EmbeddingTableStore::open_from_dir(&descs, &dir, 256 * 1024, true)
+                .unwrap()
+                .with_runtime_config(cfg)
+                .unwrap();
+            let par_store = EmbeddingTableStore::open_from_dir(&descs, &dir, 256 * 1024, true)
+                .unwrap()
+                .with_runtime_config(cfg)
+                .unwrap();
+
+            // Round 1: Cold cache + heavy in-batch duplicates across all 4 tables (16 rows/table).
+            let round1_ids: [Vec<u64>; 4] = [
+                vec![0, 5, 17, 5, 63, 127, 0, 17, 200, 5, 127, 0, 300, 200, 400, 300],
+                vec![11, 22, 33, 44, 11, 55, 66, 22, 77, 88, 33, 99, 100, 44, 111, 55],
+                vec![511, 0, 511, 1, 510, 2, 509, 3, 508, 4, 507, 5, 506, 6, 505, 7],
+                vec![42, 42, 42, 100, 100, 200, 200, 300, 300, 400, 400, 500, 42, 100, 200, 500],
+            ];
+            let expected_unique_r1: u64 = round1_ids
+                .iter()
+                .map(|ids| {
+                    let mut s = ids.clone();
+                    s.sort_unstable();
+                    s.dedup();
+                    s.len() as u64
+                })
+                .sum();
+
+            let mut par_out = vec![0u8; 4 * 16 * row_bytes];
+            thread::scope(|scope| {
+                let mut rem = par_out.as_mut_slice();
+                let mut handles = Vec::with_capacity(4);
+                for t in 0..4usize {
+                    let (slot, rest) = rem.split_at_mut(16 * row_bytes);
+                    rem = rest;
+                    let ids = &round1_ids[t];
+                    let store_ref = &par_store;
+                    handles.push(scope.spawn(move || {
+                        store_ref.gather_rows_into(t as u32, ids, slot)
+                    }));
+                }
+                for h in handles {
+                    assert_eq!(h.join().unwrap().unwrap(), 16 * row_bytes);
+                }
+            });
+
+            for t in 0..4usize {
+                let seq = seq_store.gather_rows(t as u32, &round1_ids[t]).unwrap();
+                let par = &par_out[t * 16 * row_bytes..(t + 1) * 16 * row_bytes];
+                assert_eq!(par, seq, "round1 table {t} (workers={worker_threads}) parity mismatch");
+            }
+            assert_eq!(par_store.disk_reads(), expected_unique_r1);
+            assert_eq!(seq_store.disk_reads(), expected_unique_r1);
+
+            // Round 2: Mixed hits + misses + single-miss fast path + duplicates.
+            // - Table 0: 100% cache hit (0 misses)
+            // - Table 1: exactly 1 unique miss (row 250, duplicated 3x) + 13 cache hits!
+            // - Table 2: partial hits + 4 new scattered misses + duplicates
+            // - Table 3: all misses with duplicates
+            let round2_ids: [Vec<u64>; 4] = [
+                vec![0, 5, 17, 63, 127, 200, 300, 400, 0, 5, 17, 63, 127, 200, 300, 400],
+                vec![11, 250, 22, 33, 250, 44, 55, 66, 77, 88, 99, 100, 111, 250, 11, 22],
+                vec![511, 150, 0, 151, 1, 150, 510, 152, 2, 153, 509, 151, 3, 152, 508, 153],
+                vec![10, 20, 30, 10, 40, 50, 60, 20, 70, 80, 30, 90, 10, 40, 70, 90],
+            ];
+            let reads_before_r2 = par_store.disk_reads();
+            thread::scope(|scope| {
+                let mut rem = par_out.as_mut_slice();
+                let mut handles = Vec::with_capacity(4);
+                for t in 0..4usize {
+                    let (slot, rest) = rem.split_at_mut(16 * row_bytes);
+                    rem = rest;
+                    let ids = &round2_ids[t];
+                    let store_ref = &par_store;
+                    handles.push(scope.spawn(move || {
+                        store_ref.gather_rows_into(t as u32, ids, slot)
+                    }));
+                }
+                for h in handles {
+                    assert_eq!(h.join().unwrap().unwrap(), 16 * row_bytes);
+                }
+            });
+            for t in 0..4usize {
+                let seq = seq_store.gather_rows(t as u32, &round2_ids[t]).unwrap();
+                let par = &par_out[t * 16 * row_bytes..(t + 1) * 16 * row_bytes];
+                assert_eq!(par, seq, "round2 table {t} (workers={worker_threads}) parity mismatch");
+            }
+            assert_eq!(par_store.disk_reads(), seq_store.disk_reads());
+            // Table 0: 0, Table 1: 1, Table 2: 4, Table 3: 9 -> at least 14 new reads (exact if no LRU eviction).
+            assert!(par_store.disk_reads() >= reads_before_r2 + 14);
+
+            // Round 3: Repeat Round 2 -> 100% RowCache hit across all 4 tables (0 new disk reads!).
+            let reads_before_r3 = par_store.disk_reads();
+            thread::scope(|scope| {
+                let mut rem = par_out.as_mut_slice();
+                let mut handles = Vec::with_capacity(4);
+                for t in 0..4usize {
+                    let (slot, rest) = rem.split_at_mut(16 * row_bytes);
+                    rem = rest;
+                    let ids = &round2_ids[t];
+                    let store_ref = &par_store;
+                    handles.push(scope.spawn(move || {
+                        store_ref.gather_rows_into(t as u32, ids, slot)
+                    }));
+                }
+                for h in handles {
+                    assert_eq!(h.join().unwrap().unwrap(), 16 * row_bytes);
+                }
+            });
+            assert_eq!(par_store.disk_reads(), reads_before_r3);
+            for t in 0..4usize {
+                let seq = seq_store.gather_rows(t as u32, &round2_ids[t]).unwrap();
+                let par = &par_out[t * 16 * row_bytes..(t + 1) * 16 * row_bytes];
+                assert_eq!(par, seq, "round3 warm table {t} parity mismatch");
+            }
+
+            // Round 4: Concurrent 4-table `gather_scales_into` parity vs sequential `gather_scales`.
+            let mut par_scales = vec![0u8; 4 * 16 * scale_row_bytes];
+            thread::scope(|scope| {
+                let mut rem = par_scales.as_mut_slice();
+                let mut handles = Vec::with_capacity(4);
+                for t in 0..4usize {
+                    let (slot, rest) = rem.split_at_mut(16 * scale_row_bytes);
+                    rem = rest;
+                    let ids = &round1_ids[t];
+                    let store_ref = &par_store;
+                    handles.push(scope.spawn(move || {
+                        store_ref.gather_scales_into(t as u32, ids, slot)
+                    }));
+                }
+                for h in handles {
+                    assert_eq!(h.join().unwrap().unwrap(), 16 * scale_row_bytes);
+                }
+            });
+            for t in 0..4usize {
+                let seq_sc = seq_store.gather_scales(t as u32, &round1_ids[t]).unwrap();
+                let par_sc = &par_scales[t * 16 * scale_row_bytes..(t + 1) * 16 * scale_row_bytes];
+                assert_eq!(par_sc, seq_sc, "round4 scales table {t} parity mismatch");
+            }
+        }
     }
 }
