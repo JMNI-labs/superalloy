@@ -227,6 +227,13 @@ impl HostStore for UmaDiskHostStore {
         let disk_hit = hit.disk_hit.as_ref().ok_or_else(|| {
             TemperError::DiskStore("HostHit missing DiskLookupHit for UmaDiskHostStore".to_string())
         })?;
+        if hit.restore_pages == 0 {
+            // Zero-copy prefix split: KV pages are already resident, restore ONLY the row.
+            self.disk.submit_row_read(ticket_id.0, disk_hit)?;
+            self.inflight_read_chains
+                .insert(ticket_id.0, vec![disk_hit.key]);
+            return Ok(());
+        }
         self.disk.submit_read(ticket_id.0, disk_hit)?;
         self.inflight_read_chains
             .insert(ticket_id.0, disk_hit.chain.clone());
@@ -376,6 +383,14 @@ impl HostStore for NonUmaMemoryStore {
 
     fn fetch(&mut self, hit: &HostHit, ticket_id: TicketId) -> Result<(), TemperError> {
         if let Some(payload) = self.records.get(&hit.key).cloned() {
+            let payload = if hit.restore_pages == 0 {
+                CheckpointPayload {
+                    pages: Vec::new(),
+                    row: payload.row,
+                }
+            } else {
+                payload
+            };
             self.pending_events.push(StoreEvent::Fetched {
                 ticket_id,
                 key: hit.key,

@@ -12,9 +12,9 @@ pub mod store;
 pub mod tickets;
 
 pub use checkpoint::{
-    CheckpointId, CheckpointMatch, CheckpointNode, ContiguousPageAllocator, EvictionAction, Fence,
-    PageId, PrefixCheckpointTree, RetentionRole, RetiredResources, SnapshotAllocator, SnapshotId,
-    CONTIGUOUS_RUN_PAGES, FREE_SORT_BATCH,
+    CheckpointId, CheckpointMatch, CheckpointNode, CompactedBranchMatch, ContiguousPageAllocator,
+    EvictionAction, Fence, PageId, PrefixCheckpointTree, RetentionRole, RetiredResources,
+    SnapshotAllocator, SnapshotId, CONTIGUOUS_RUN_PAGES, FREE_SORT_BATCH,
 };
 pub use disk::{
     warm_retirement_pin_budget, DiskEvent, DiskLookupHit, DiskNode, DiskStore, DiskStoreConfig,
@@ -895,5 +895,739 @@ mod tests {
         tree.set_trailing_tokens(cid, trailing.clone()).unwrap();
         let m = tree.lookup(&hist).expect("checkpoint match");
         assert_eq!(m.trailing_tokens, trailing);
+    }
+
+    fn build_three_level_chain(
+        tree: &mut PrefixCheckpointTree,
+        hist: &PrefixHistory,
+    ) -> (
+        CheckpointId,
+        CheckpointId,
+        CheckpointId,
+        Vec<PageId>,
+        Vec<PageId>,
+        Vec<PageId>,
+    ) {
+        let pages_a = tree.pages.alloc(2).unwrap();
+        let snap_a = tree.snapshots.alloc().unwrap();
+        let cp_a = tree
+            .publish(
+                None,
+                hist.key_at(128).unwrap(),
+                hist.bucket_digest_at(128).unwrap(),
+                pages_a.clone(),
+                snap_a,
+                RetentionRole::Endpoint,
+                Fence(0),
+            )
+            .unwrap();
+
+        let pages_b = tree.pages.alloc(2).unwrap();
+        let snap_b = tree.snapshots.alloc().unwrap();
+        let cp_b = tree
+            .publish(
+                Some(cp_a),
+                hist.key_at(256).unwrap(),
+                hist.bucket_digest_at(256).unwrap(),
+                pages_b.clone(),
+                snap_b,
+                RetentionRole::Message,
+                Fence(0),
+            )
+            .unwrap();
+
+        let pages_c = tree.pages.alloc(2).unwrap();
+        let snap_c = tree.snapshots.alloc().unwrap();
+        let cp_c = tree
+            .publish(
+                Some(cp_b),
+                hist.key_at(384).unwrap(),
+                hist.bucket_digest_at(384).unwrap(),
+                pages_c.clone(),
+                snap_c,
+                RetentionRole::Anchor,
+                Fence(0),
+            )
+            .unwrap();
+
+        (cp_a, cp_b, cp_c, pages_a, pages_b, pages_c)
+    }
+
+    #[test]
+    fn compacted_ancestor_zero_copy_split_preserves_pages_and_allows_new_branch() {
+        let id = OffloadIdentity::derive("org/split-model", StateMode::Ordinary);
+        let tokens: Vec<u32> = (0..512).collect();
+        let hist = PrefixHistory::new(id, &tokens);
+        let key_a = hist.key_at(128).unwrap();
+        let key_b = hist.key_at(256).unwrap();
+        let key_c_new = hist.key_at(192).unwrap();
+
+        let mut tree = PrefixCheckpointTree::new(64, 16_384, 1024, 32, 1, 8).unwrap();
+        let pages_a = tree.pages.alloc(2).unwrap();
+        let snap_a = tree.snapshots.alloc().unwrap();
+        let cp_a = tree
+            .publish(
+                None,
+                key_a,
+                hist.bucket_digest_at(128).unwrap(),
+                pages_a.clone(),
+                snap_a,
+                RetentionRole::Endpoint,
+                Fence(0),
+            )
+            .unwrap();
+        let pages_b = tree.pages.alloc(2).unwrap();
+        let snap_b = tree.snapshots.alloc().unwrap();
+        let cp_b = tree
+            .publish(
+                Some(cp_a),
+                key_b,
+                hist.bucket_digest_at(256).unwrap(),
+                pages_b.clone(),
+                snap_b,
+                RetentionRole::Message,
+                Fence(0),
+            )
+            .unwrap();
+        tree.set_trailing_tokens(cp_a, vec![11, 12]).unwrap();
+
+        // Compact A into B.
+        tree.compact_ancestor(cp_a, Fence(5)).unwrap();
+        assert_eq!(tree.get(cp_b).unwrap().tail_pages.len(), 4);
+        let m = tree
+            .lookup_compacted_ancestor(&[key_b, key_a])
+            .expect("compacted ancestor match");
+        assert_eq!(m.key, key_a);
+        assert_eq!(m.heir_id, cp_b);
+        assert_eq!(m.consumed_tokens, 128);
+        assert_eq!(m.pages_to_split, 2);
+        assert_eq!(m.retention_role, RetentionRole::Endpoint);
+
+        // Split A back out with a fresh SnapshotId: ZERO page allocations or copies.
+        let free_pages_before = tree.pages.free_count();
+        let free_snaps_before = tree.snapshots.free_count();
+        let nodes_before = tree.len();
+        let restored_snap = tree.snapshots.alloc().unwrap();
+        let free_snaps_after_alloc = tree.snapshots.free_count();
+
+        let cp_a2 = tree
+            .split_compacted_ancestor(
+                key_a,
+                cp_b,
+                128,
+                restored_snap,
+                RetentionRole::Endpoint,
+            )
+            .unwrap();
+        assert_ne!(cp_a2, cp_a);
+        assert_eq!(tree.pages.free_count(), free_pages_before);
+        assert_eq!(tree.snapshots.free_count(), free_snaps_after_alloc);
+        assert!(free_snaps_before > free_snaps_after_alloc);
+        assert_eq!(tree.len(), nodes_before + 1);
+
+        let node_a = tree.get(cp_a2).unwrap();
+        assert_eq!(node_a.tail_pages, pages_a);
+        assert_eq!(node_a.parent, None);
+        assert_eq!(node_a.children, vec![cp_b]);
+        assert_eq!(node_a.snapshot, restored_snap);
+        assert_eq!(node_a.trailing_tokens, vec![11, 12]);
+        assert_eq!(node_a.child_count(), 1);
+        let node_b = tree.get(cp_b).unwrap();
+        assert_eq!(node_b.tail_pages, pages_b);
+        assert_eq!(node_b.parent, Some(cp_a2));
+        assert_eq!(node_b.children.len(), 0);
+
+        let expected_a: Vec<PageId> = pages_a.clone();
+        let expected_b: Vec<PageId> = pages_a.iter().chain(pages_b.iter()).copied().collect();
+        assert_eq!(tree.full_page_chain(cp_a2).unwrap(), expected_a);
+        assert_eq!(tree.full_page_chain(cp_b).unwrap(), expected_b);
+        assert_eq!(tree.lookup(&hist).unwrap().id, cp_b);
+        assert!(tree.lookup_compacted_ancestor(&[key_a]).is_none());
+
+        // A new branch C attaches right under the restored ancestor A!
+        let pages_c = tree.pages.alloc(1).unwrap();
+        let snap_c = tree.snapshots.alloc().unwrap();
+        let cp_c = tree
+            .publish(
+                Some(cp_a2),
+                key_c_new,
+                hist.bucket_digest_at(192).unwrap(),
+                pages_c.clone(),
+                snap_c,
+                RetentionRole::Message,
+                Fence(0),
+            )
+            .unwrap();
+        let expected_c: Vec<PageId> = pages_a.iter().chain(pages_c.iter()).copied().collect();
+        assert_eq!(tree.full_page_chain(cp_c).unwrap(), expected_c);
+        assert_eq!(tree.get(cp_a2).unwrap().children, vec![cp_b, cp_c]);
+        // Both original full chains are still intact after branching.
+        assert_eq!(tree.full_page_chain(cp_b).unwrap(), expected_b);
+    }
+
+    #[test]
+    fn cascading_compaction_splits_cleanly_at_shallow_and_mid_boundaries() {
+        let id = OffloadIdentity::derive("org/cascade-model", StateMode::Ordinary);
+        let tokens: Vec<u32> = (0..512).collect();
+        let hist = PrefixHistory::new(id, &tokens);
+
+        // Case 1: cascading A -> B -> C compacted into C, split A then B.
+        let mut tree = PrefixCheckpointTree::new(64, 16_384, 1024, 32, 1, 8).unwrap();
+        let (cp_a, cp_b, cp_c, pages_a, pages_b, pages_c) =
+            build_three_level_chain(&mut tree, &hist);
+        tree.compact_ancestor(cp_a, Fence(1)).unwrap();
+        tree.compact_ancestor(cp_b, Fence(1)).unwrap();
+        assert_eq!(tree.get(cp_c).unwrap().tail_pages.len(), 6);
+
+        let deepest = tree
+            .lookup_compacted_ancestor(&[
+                hist.key_at(128).unwrap(),
+                hist.key_at(256).unwrap(),
+            ])
+            .expect("cascading compacted ancestors");
+        assert_eq!(deepest.consumed_tokens, 256);
+        assert_eq!(deepest.heir_id, cp_c);
+        assert_eq!(deepest.pages_to_split, 4);
+        assert_eq!(deepest.retention_role, RetentionRole::Message);
+
+        let free_pages_before = tree.pages.free_count();
+        let snap_a2 = tree.snapshots.alloc().unwrap();
+        let cp_a2 = tree
+            .split_compacted_ancestor(
+                hist.key_at(128).unwrap(),
+                cp_c,
+                128,
+                snap_a2,
+                RetentionRole::Endpoint,
+            )
+            .unwrap();
+        assert_eq!(tree.pages.free_count(), free_pages_before);
+        assert_eq!(tree.get(cp_a2).unwrap().tail_pages, pages_a);
+        assert_eq!(tree.get(cp_c).unwrap().tail_pages.len(), 4);
+        assert_eq!(tree.get(cp_c).unwrap().parent, Some(cp_a2));
+
+        // Remaining compacted B entry now splits relative to A with 2 pages.
+        let mid = tree
+            .lookup_compacted_ancestor(&[hist.key_at(256).unwrap()])
+            .expect("B entry reparented after splitting A");
+        assert_eq!(mid.key, hist.key_at(256).unwrap());
+        assert_eq!(mid.heir_id, cp_c);
+        assert_eq!(mid.pages_to_split, 2);
+
+        let snap_b2 = tree.snapshots.alloc().unwrap();
+        let cp_b2 = tree
+            .split_compacted_ancestor(
+                hist.key_at(256).unwrap(),
+                cp_c,
+                256,
+                snap_b2,
+                RetentionRole::Message,
+            )
+            .unwrap();
+        let expected_a = pages_a.clone();
+        let expected_b: Vec<PageId> = pages_a.iter().chain(pages_b.iter()).copied().collect();
+        let expected_c_full: Vec<PageId> = pages_a
+            .iter()
+            .chain(pages_b.iter())
+            .chain(pages_c.iter())
+            .copied()
+            .collect();
+        assert_eq!(tree.get(cp_b2).unwrap().parent, Some(cp_a2));
+        assert_eq!(tree.get(cp_b2).unwrap().tail_pages, pages_b);
+        assert_eq!(tree.get(cp_b2).unwrap().children, vec![cp_c]);
+        assert_eq!(tree.get(cp_c).unwrap().tail_pages, pages_c);
+        assert_eq!(tree.full_page_chain(cp_a2).unwrap(), expected_a);
+        assert_eq!(tree.full_page_chain(cp_b2).unwrap(), expected_b);
+        assert_eq!(tree.full_page_chain(cp_c).unwrap(), expected_c_full);
+        assert_eq!(tree.pages.free_count(), free_pages_before);
+
+        // Case 2: same cascade, split the mid boundary B directly out of C first, then A from B.
+        let mut tree2 = PrefixCheckpointTree::new(64, 16_384, 1024, 32, 1, 8).unwrap();
+        let (cp_a, cp_b, cp_c, pages_a, pages_b, pages_c) =
+            build_three_level_chain(&mut tree2, &hist);
+        tree2.compact_ancestor(cp_a, Fence(1)).unwrap();
+        tree2.compact_ancestor(cp_b, Fence(1)).unwrap();
+        let free_pages_before = tree2.pages.free_count();
+
+        let snap_b = tree2.snapshots.alloc().unwrap();
+        let cp_b2 = tree2
+            .split_compacted_ancestor(
+                hist.key_at(256).unwrap(),
+                cp_c,
+                256,
+                snap_b,
+                RetentionRole::Message,
+            )
+            .unwrap();
+        assert_eq!(tree2.pages.free_count(), free_pages_before);
+        let expected_ab: Vec<PageId> = pages_a.iter().chain(pages_b.iter()).copied().collect();
+        let expected_bc: Vec<PageId> = pages_a
+            .iter()
+            .chain(pages_b.iter())
+            .chain(pages_c.iter())
+            .copied()
+            .collect();
+        assert_eq!(tree2.get(cp_b2).unwrap().tail_pages, expected_ab);
+        assert_eq!(tree2.get(cp_c).unwrap().parent, Some(cp_b2));
+        assert_eq!(tree2.get(cp_c).unwrap().tail_pages, pages_c);
+        assert_eq!(tree2.full_page_chain(cp_c).unwrap(), expected_bc);
+
+        // A's compacted entry was reparented to the freshly split B.
+        let a_match = tree2
+            .lookup_compacted_ancestor(&[hist.key_at(128).unwrap()])
+            .expect("A entry reparented to split B");
+        assert_eq!(a_match.heir_id, cp_b2);
+        assert_eq!(a_match.pages_to_split, 2);
+
+        let snap_a = tree2.snapshots.alloc().unwrap();
+        let cp_a2 = tree2
+            .split_compacted_ancestor(
+                hist.key_at(128).unwrap(),
+                cp_b2,
+                128,
+                snap_a,
+                RetentionRole::Endpoint,
+            )
+            .unwrap();
+        assert_eq!(tree2.pages.free_count(), free_pages_before);
+        assert_eq!(tree2.get(cp_a2).unwrap().tail_pages, pages_a);
+        assert_eq!(tree2.get(cp_b2).unwrap().parent, Some(cp_a2));
+        assert_eq!(tree2.get(cp_b2).unwrap().tail_pages, pages_b);
+        assert_eq!(tree2.full_page_chain(cp_a2).unwrap(), pages_a);
+        assert_eq!(tree2.full_page_chain(cp_b2).unwrap(), expected_ab);
+        assert_eq!(tree2.full_page_chain(cp_c).unwrap(), expected_bc);
+    }
+
+    #[test]
+    fn oversized_record_is_rejected_before_evicting_existing_disk_records() {
+        let dir = temp_dir("oversized_no_evict");
+        let _cleanup = TempCleanup(dir.clone());
+        let id = OffloadIdentity::derive("org/oversize-model", StateMode::Ordinary);
+        let geo = sample_geometry(64);
+        let limit = 100_000u64;
+        let mut store = DiskStore::open(
+            DiskStoreConfig {
+                base_dir: dir.clone(),
+                disk_limit_bytes: limit,
+                max_wave_pages: 64,
+                max_inflight_writes: 4,
+            },
+            id,
+            geo.clone(),
+        )
+        .unwrap();
+
+        let tokens64: Vec<u32> = (0..64).map(|i| i + 1).collect();
+        let hist64 = PrefixHistory::new(id, &tokens64);
+        let k1 = hist64.key_at(64).unwrap();
+        let b1 = hist64.bucket_digest_at(64).unwrap();
+        let page = vec![0x11u8; geo.total_page_bytes() as usize];
+        let row = vec![0x22u8; geo.total_row_bytes() as usize];
+        assert!(store.submit_write(k1, &[], b1, &[page], row).unwrap());
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut events = Vec::new();
+        let mut committed = false;
+        while !committed && Instant::now() < deadline {
+            store.poll(&mut events).unwrap();
+            for ev in events.drain(..) {
+                if matches!(ev, DiskEvent::Stored { key, .. } if key == k1) {
+                    committed = true;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(committed);
+        let before = store.stats();
+        assert_eq!(before.committed_records, 1);
+        assert_eq!(before.evicted_records, 0);
+        let path1 = store.namespace_dir().join(k1.record_filename());
+        assert!(path1.is_file());
+
+        // 8-page tail record (~160 KiB) exceeds the 100 KB limit: must fail BEFORE any eviction.
+        let tokens512: Vec<u32> = (0..512).map(|i| i + 1).collect();
+        let hist512 = PrefixHistory::new(id, &tokens512);
+        let k2 = hist512.key_at(512).unwrap();
+        let b2 = hist512.bucket_digest_at(512).unwrap();
+        let big_pages = vec![vec![0x33u8; geo.total_page_bytes() as usize]; 8];
+        let row2 = vec![0x44u8; geo.total_row_bytes() as usize];
+        let err = store
+            .submit_write(k2, &[k1], b2, &big_pages, row2)
+            .unwrap_err();
+        assert!(err.to_string().contains("exceeds disk_limit_bytes"));
+
+        let after = store.stats();
+        assert_eq!(after.committed_records, 1);
+        assert_eq!(after.evicted_records, 0);
+        assert_eq!(after.inflight_writes, 0);
+        assert_eq!(after.used_bytes, before.used_bytes);
+        assert!(store.contains_committed(&k1));
+        assert!(path1.is_file());
+        store.close_with_drain(Duration::from_secs(2)).unwrap();
+    }
+
+    #[test]
+    fn disk_store_row_only_load_and_checksum_validation() {
+        let dir = temp_dir("row_only");
+        let _cleanup = TempCleanup(dir.clone());
+        let id = OffloadIdentity::derive("org/row-model", StateMode::Ordinary);
+        let geo = sample_geometry(64);
+        let tokens: Vec<u32> = (0..192).map(|i| i + 7).collect();
+        let hist = PrefixHistory::new(id, &tokens);
+        let key = hist.key_at(128).unwrap();
+        let bucket = hist.bucket_digest_at(128).unwrap();
+
+        let mut store = DiskStore::open(
+            DiskStoreConfig {
+                base_dir: dir.clone(),
+                disk_limit_bytes: 32 * 1024 * 1024,
+                max_wave_pages: 64,
+                max_inflight_writes: 4,
+            },
+            id,
+            geo.clone(),
+        )
+        .unwrap();
+        let page0 = vec![0x5Au8; geo.total_page_bytes() as usize];
+        let row0: Vec<u8> = (0..geo.total_row_bytes() as usize)
+            .map(|i| ((i * 13 + 5) % 251) as u8)
+            .collect();
+        assert!(store
+            .submit_write(key, &[], bucket, &[page0, vec![0x6Bu8; geo.total_page_bytes() as usize]], row0.clone())
+            .unwrap());
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut events = Vec::new();
+        let mut committed = false;
+        while !committed && Instant::now() < deadline {
+            store.poll(&mut events).unwrap();
+            for ev in events.drain(..) {
+                if matches!(ev, DiskEvent::Stored { key: k, .. } if k == key) {
+                    committed = true;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(committed);
+
+        let hit = store.lookup(&hist, 0).expect("disk hit");
+        assert_eq!(hit.restore_pages, 2);
+        let loaded = store.load_row_only(&hit).unwrap();
+        assert_eq!(loaded, row0);
+
+        // Async row-only restore emits Fetched with zero pages and exact row bytes.
+        store.submit_row_read(777, &hit).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut row_fetched = false;
+        while !row_fetched && Instant::now() < deadline {
+            store.poll(&mut events).unwrap();
+            for ev in events.drain(..) {
+                if let DiskEvent::Fetched {
+                    req_id,
+                    payload,
+                    ..
+                } = ev
+                {
+                    if req_id == 777 {
+                        assert!(payload.pages.is_empty());
+                        assert_eq!(payload.row.as_deref(), Some(row0.as_slice()));
+                        row_fetched = true;
+                    }
+                }
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(row_fetched, "row-only read must complete");
+        store.release_chain_pins(&[hit.key]);
+
+        // Corrupting the row segment must fail BLAKE2b-128 row checksum verification.
+        let path = store.namespace_dir().join(hit.key.record_filename());
+        let (hdr, _len, _has_row) = read_record_header(&path).unwrap();
+        let mut raw = fs::read(&path).unwrap();
+        raw[hdr.row_segment_offset as usize] ^= 0xAA;
+        fs::write(&path, &raw).unwrap();
+        let err = store.load_row_only(&hit).unwrap_err();
+        assert!(err.to_string().contains("checksum mismatch"));
+        store.close_with_drain(Duration::from_secs(2)).unwrap();
+    }
+
+    #[test]
+    fn host_store_fetch_with_zero_restore_pages_reads_only_continuation_row() {
+        let dir = temp_dir("host_row_only");
+        let _cleanup = TempCleanup(dir.clone());
+        let id = OffloadIdentity::derive("org/host-row-model", StateMode::Ordinary);
+        let geo = sample_geometry(64);
+        let tokens: Vec<u32> = (0..128).map(|i| i + 50).collect();
+        let hist = PrefixHistory::new(id, &tokens);
+        let key = hist.key_at(64).unwrap();
+        let bucket = hist.bucket_digest_at(64).unwrap();
+        let row0: Vec<u8> = (0..geo.total_row_bytes() as usize)
+            .map(|i| ((i * 7 + 9) % 253) as u8)
+            .collect();
+
+        let mut store = HostStoreBuilder::build(
+            StoreConfig {
+                memory_bytes: 0,
+                allow_non_uma_memory_store: false,
+                disk: Some(DiskStoreConfig {
+                    base_dir: dir.clone(),
+                    disk_limit_bytes: 32 * 1024 * 1024,
+                    max_wave_pages: 64,
+                    max_inflight_writes: 4,
+                }),
+            },
+            id,
+            geo.clone(),
+        )
+        .unwrap()
+        .expect("disk host store");
+
+        assert_eq!(
+            store
+                .store(StoreOffer {
+                    key,
+                    offered_ancestors: vec![],
+                    bucket_digest: bucket,
+                    full_pages: vec![vec![0x7Cu8; geo.total_page_bytes() as usize]],
+                    row: row0.clone(),
+                })
+                .unwrap(),
+            StoreOutcome::Queued
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut events = Vec::new();
+        let mut stored = false;
+        while !stored && Instant::now() < deadline {
+            store.poll(&mut events).unwrap();
+            for ev in events.drain(..) {
+                if matches!(ev, StoreEvent::Stored { key: k, .. } if k == key) {
+                    stored = true;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(stored);
+
+        let mut hit = store.lookup(&hist, 0).expect("host hit");
+        assert_eq!(hit.restore_pages, 1);
+        // Simulate zero-copy prefix split: all pages already resident, only row needed.
+        hit.restore_pages = 0;
+        store.fetch(&hit, TicketId(9)).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut fetched = false;
+        while !fetched && Instant::now() < deadline {
+            store.poll(&mut events).unwrap();
+            for ev in events.drain(..) {
+                if let StoreEvent::Fetched {
+                    ticket_id,
+                    payload,
+                    ..
+                } = ev
+                {
+                    if ticket_id == TicketId(9) {
+                        assert!(payload.pages.is_empty());
+                        assert_eq!(payload.row.as_deref(), Some(row0.as_slice()));
+                        fetched = true;
+                    }
+                }
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(fetched, "row-only host fetch must complete");
+        store.close_with_drain(Duration::from_secs(2)).unwrap();
+    }
+
+    #[test]
+    fn disk_store_eviction_wave_reclaims_multiple_records_and_respects_limit() {
+        let dir = temp_dir("eviction_wave");
+        let _cleanup = TempCleanup(dir.clone());
+        let id = OffloadIdentity::derive("org/evict-wave-model", StateMode::Ordinary);
+        let geo = sample_geometry(64);
+        let record_bytes = 4 * RECORD_ALIGNMENT as u64; // header + csum + 1 page + row
+        let limit = 64 * record_bytes;
+        let mut store = DiskStore::open(
+            DiskStoreConfig {
+                base_dir: dir.clone(),
+                disk_limit_bytes: limit,
+                max_wave_pages: 64,
+                max_inflight_writes: 4,
+            },
+            id,
+            geo.clone(),
+        )
+        .unwrap();
+
+        let page = vec![0x21u8; geo.total_page_bytes() as usize];
+        let row = vec![0x32u8; geo.total_row_bytes() as usize];
+        let mut leaf_keys = Vec::new();
+        let mut events = Vec::new();
+        for i in 0..60u32 {
+            let tokens: Vec<u32> = (0..64u32)
+                .map(|t| i.wrapping_mul(1000).wrapping_add(t + 1))
+                .collect();
+            let hist = PrefixHistory::new(id, &tokens);
+            let key = hist.key_at(64).unwrap();
+            let bucket = hist.bucket_digest_at(64).unwrap();
+            assert!(store.submit_write(key, &[], bucket, &[page.clone()], row.clone()).unwrap());
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut committed = false;
+            while !committed && Instant::now() < deadline {
+                store.poll(&mut events).unwrap();
+                for ev in events.drain(..) {
+                    if matches!(ev, DiskEvent::Stored { key: k, .. } if k == key) {
+                        committed = true;
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert!(committed, "leaf {i} failed to commit");
+            leaf_keys.push(key);
+        }
+        assert_eq!(store.stats().committed_records, 60);
+        assert_eq!(store.stats().used_bytes, 60 * record_bytes);
+
+        // One 50-page root record (~868 KiB) forces a single eviction wave to reclaim ~10 leaves.
+        let tokens_big: Vec<u32> = (0..3200u32).map(|i| i * 3 + 11).collect();
+        let hist_big = PrefixHistory::new(id, &tokens_big);
+        let key_big = hist_big.key_at(3200).unwrap();
+        let bucket_big = hist_big.bucket_digest_at(3200).unwrap();
+        let big_pages = vec![vec![0x43u8; geo.total_page_bytes() as usize]; 50];
+        assert!(store
+            .submit_write(key_big, &[], bucket_big, &big_pages, row.clone())
+            .unwrap());
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut big_committed = false;
+        while !big_committed && Instant::now() < deadline {
+            store.poll(&mut events).unwrap();
+            for ev in events.drain(..) {
+                if matches!(ev, DiskEvent::Stored { key: k, .. } if k == key_big) {
+                    big_committed = true;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(big_committed, "large record failed to commit");
+
+        let st = store.stats();
+        assert_eq!(st.evicted_records, 10);
+        assert_eq!(st.committed_records, 51);
+        assert!(st.used_bytes <= limit);
+        // Oldest leaves were reclaimed first; newer leaves and the large record survive.
+        for k in &leaf_keys[..10] {
+            assert!(!store.contains_committed(k), "oldest leaf must be evicted first");
+        }
+        for k in &leaf_keys[10..] {
+            assert!(store.contains_committed(k), "newer leaf must survive");
+        }
+        let hit = store.lookup(&hist_big, 0).expect("large record hittable");
+        assert_eq!(hit.key, key_big);
+        assert_eq!(hit.restore_pages, 50);
+        store.close_with_drain(Duration::from_secs(2)).unwrap();
+    }
+
+    #[test]
+    fn duplicate_ticket_and_waiter_ids_are_rejected_and_cancellation_cleans_up() {
+        let key_a = PrefixKey {
+            consumed_tokens: 64,
+            digest: [0x11; 16],
+        };
+        let key_b = PrefixKey {
+            consumed_tokens: 128,
+            digest: [0x22; 16],
+        };
+        let mut pool = RestoreTicketPool::new();
+        let mut allocs = 0usize;
+        let tid = match pool
+            .attach_or_create(RequestId(1), key_a, None, 256, || {
+                allocs += 1;
+                Ok((vec![PageId(1), PageId(2)], SnapshotId(1)))
+            })
+            .unwrap()
+        {
+            TicketAttach::Created(tid) => tid,
+            other => panic!("expected Created, got {other:?}"),
+        };
+        assert_eq!(allocs, 1);
+
+        // Duplicate active RequestId is rejected without allocating permits.
+        let err = pool.attach_or_create(RequestId(1), key_a, None, 256, || {
+            allocs += 1;
+            Ok((vec![PageId(3)], SnapshotId(2)))
+        });
+        assert!(err.is_err());
+        assert_eq!(allocs, 1);
+        assert_eq!(pool.active_ticket_count(), 1);
+        assert_eq!(pool.active_waiter_count(), 1);
+
+        // Second request joins existing ticket with zero extra allocation.
+        assert_eq!(
+            pool.attach_or_create(RequestId(2), key_a, None, 256, || {
+                allocs += 1;
+                Ok((vec![], SnapshotId(9)))
+            })
+            .unwrap(),
+            TicketAttach::JoinedExisting(tid)
+        );
+        assert_eq!(allocs, 1);
+
+        // Cancel waiter 1: detaches cleanly, doesn't disturb waiter 2, and blocks reattach while
+        // the ticket is still in flight.
+        assert_eq!(pool.cancel_waiter(RequestId(1)), Some(tid));
+        assert_eq!(pool.active_waiter_count(), 1);
+        assert_eq!(pool.get_by_id(tid).unwrap().waiters, vec![RequestId(2)]);
+        assert!(pool
+            .attach_or_create(RequestId(1), key_b, None, 256, || {
+                allocs += 1;
+                Ok((vec![], SnapshotId(10)))
+            })
+            .is_err());
+        assert_eq!(allocs, 1);
+
+        // Tick another ticket where the sole waiter cancels: completion still returns the ticket's
+        // destination permits to the caller for fence-gated release (no leaked permit).
+        let tid_b = match pool
+            .attach_or_create(RequestId(3), key_b, None, 64, || {
+                Ok((vec![PageId(4)], SnapshotId(3)))
+            })
+            .unwrap()
+        {
+            TicketAttach::Created(tid) => tid,
+            other => panic!("expected Created, got {other:?}"),
+        };
+        assert_eq!(pool.cancel_waiter(RequestId(3)), Some(tid_b));
+        let completed_b = pool
+            .complete(tid_b, Ok(CheckpointPayload { pages: vec![], row: None }))
+            .unwrap();
+        assert!(completed_b.ticket.waiters.is_empty());
+        assert_eq!(completed_b.ticket.destination_pages, vec![PageId(4)]);
+        assert_eq!(completed_b.ticket.destination_snapshot, SnapshotId(3));
+
+        // Completing active ticket 1 returns remaining waiter and destination pages.
+        let completed = pool
+            .complete(tid, Ok(CheckpointPayload { pages: vec![], row: None }))
+            .unwrap();
+        assert_eq!(completed.ticket.waiters, vec![RequestId(2)]);
+        assert_eq!(completed.ticket.destination_pages, vec![PageId(1), PageId(2)]);
+        assert_eq!(completed.ticket.destination_snapshot, SnapshotId(1));
+        assert_eq!(pool.active_ticket_count(), 0);
+        assert_eq!(pool.active_waiter_count(), 0);
+
+        // Duplicate complete is rejected cleanly.
+        assert!(pool
+            .complete(tid, Ok(CheckpointPayload { pages: vec![], row: None }))
+            .is_err());
+
+        // After completion, cancelled request IDs are released and can be reused cleanly.
+        let tid_reused = match pool
+            .attach_or_create(RequestId(1), key_b, None, 64, || {
+                Ok((vec![PageId(5)], SnapshotId(4)))
+            })
+            .unwrap()
+        {
+            TicketAttach::Created(tid) => tid,
+            other => panic!("expected Created, got {other:?}"),
+        };
+        assert_ne!(tid_reused, tid);
     }
 }
