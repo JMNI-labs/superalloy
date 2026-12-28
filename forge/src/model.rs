@@ -7,7 +7,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
-use superalloy_flux::{align_up, HostInfo, PAGE_SIZE_BYTES};
+use superalloy_flux::{align_up, PAGE_SIZE_BYTES};
 use superalloy_ingot::proto::{
     Allocation, CoreParameterSpec, DynamicCapacityGroup, ExecutableKind, GraphContract,
     ProgramKind, RelocationKind, ServingContract, StorageClass, TensorDType, TensorDescriptor,
@@ -24,8 +24,8 @@ use superalloy_quench::{
 use crate::error::ForgeError;
 use crate::frontend::tokenizer::read_verified_asset;
 use crate::limits::{
-    classify_apple_silicon_topology, plan_concurrency_and_context, ConcurrencyContextPlan,
-    DeviceMemoryTopology, KvCacheLimit, MemoryLimit, DEFAULT_MIN_CACHED_TOKENS_PER_ACTIVE,
+    plan_concurrency_and_context, ConcurrencyContextPlan, DeviceMemoryTopology, KvCacheLimit,
+    MemoryLimit, DEFAULT_MIN_CACHED_TOKENS_PER_ACTIVE,
 };
 use crate::ple_store::{EmbeddingTableRuntimeConfig, EmbeddingTableStore, MAX_PLE_STAGING_BYTES};
 use crate::program_format::{SerializedProgram, SerializedProgramBundle, SymbolicArg, SymbolicOp};
@@ -63,6 +63,10 @@ pub struct ModelLoadConfig {
     pub max_context_override: Option<u64>,
     /// Minimum cached tokens per active request (defaults to `8_192`; explicit test override allowed).
     pub min_cached_tokens_per_active: u64,
+    /// Opt into `DedicatedUnified` memory topology when running on a dedicated headless
+    /// inference host; defaults to `false`, which uses fail-closed `InteractiveUnified`
+    /// semantics.
+    pub dedicated_host: bool,
     /// Explicit override for `KV_PAGES` count (for deterministic bounded tests).
     pub kv_pages_override: Option<u32>,
     /// Explicit override for `STATE_ROWS` count (for deterministic bounded tests).
@@ -93,6 +97,7 @@ impl Default for ModelLoadConfig {
             verify_weights: false,
             max_context_override: None,
             min_cached_tokens_per_active: DEFAULT_MIN_CACHED_TOKENS_PER_ACTIVE,
+            dedicated_host: false,
             kv_pages_override: None,
             state_rows_override: None,
             ops_per_cb_split: DEFAULT_OPS_PER_CB_SPLIT,
@@ -1515,10 +1520,10 @@ fn verify_all_payload_hashes(authorized: &AuthorizedCore) -> Result<(), ForgeErr
 /// - Stateless `Encode`-only contracts are rejected with [`ForgeError::Contract`] because the
 ///   autoregressive runtime cannot serve them.
 ///
-/// This probes host physical RAM via [`HostInfo::probe`] and classifies the Apple Silicon
-/// unified-memory topology with [`classify_apple_silicon_topology`] from that physical memory
-/// and `device_info.recommended_max_working_set_bytes`. Runtime load carries no desktop-role
-/// flag, so it treats the serving process as non-interactive; offline previews pass an explicit
+/// Runtime load defaults conservatively to [`DeviceMemoryTopology::InteractiveUnified`],
+/// failing closed when a single request cannot meet `min_cached_tokens_per_active` unless
+/// `config.dedicated_host` is explicitly set to `true`, which selects
+/// [`DeviceMemoryTopology::DedicatedUnified`]. Offline previews pass an explicit
 /// classification to [`plan_serving_capacity`].
 pub fn plan_dynamic_sizing(
     serving: &ServingContract,
@@ -1528,14 +1533,11 @@ pub fn plan_dynamic_sizing(
     embedding_host_ram_bytes: u64,
     config: &ModelLoadConfig,
 ) -> Result<DynamicCacheSizing, ForgeError> {
-    let physical_memory_bytes = HostInfo::probe()
-        .map(|host| host.physical_memory_bytes)
-        .unwrap_or(0);
-    let topology = classify_apple_silicon_topology(
-        physical_memory_bytes,
-        device_info.recommended_max_working_set_bytes,
-        false,
-    );
+    let topology = if config.dedicated_host {
+        DeviceMemoryTopology::DedicatedUnified
+    } else {
+        DeviceMemoryTopology::InteractiveUnified
+    };
     plan_serving_capacity(
         serving,
         dynamic_specs,
@@ -2988,6 +2990,42 @@ mod tests {
             plan_dynamic_sizing(&serving, &specs, &dev, fixed_bytes, 0, &cfg_bad5),
             Err(ForgeError::Capacity(_))
         ));
+    }
+
+    #[test]
+    fn plan_dynamic_sizing_defaults_to_interactive_fail_closed_and_honors_dedicated_host() {
+        let dev = synthetic_device(52); // 52 GiB working set
+        let serving = synthetic_serving(4, 131_072, 64); // 64 tok/page
+        let kv_alloc = dyn_alloc(1, DynamicCapacityGroup::KvPages, 4 << 20, 0);
+        let st_alloc = dyn_alloc(2, DynamicCapacityGroup::StateRows, 1 << 20, 0);
+        let specs = [&kv_alloc, &st_alloc];
+
+        // 127 KV pages are positive but below the 8192-token (128-page) single-request floor.
+        let default_cfg = ModelLoadConfig {
+            max_concurrency_override: Some(4),
+            kv_pages_override: Some(127),
+            state_rows_override: Some(64),
+            min_cached_tokens_per_active: 8_192,
+            ..ModelLoadConfig::default()
+        };
+        assert!(!default_cfg.dedicated_host);
+        assert!(matches!(
+            plan_dynamic_sizing(&serving, &specs, &dev, 0, 0, &default_cfg),
+            Err(ForgeError::Capacity(_))
+        ));
+
+        let dedicated_cfg = ModelLoadConfig {
+            dedicated_host: true,
+            ..default_cfg
+        };
+        let sizing = plan_dynamic_sizing(&serving, &specs, &dev, 0, 0, &dedicated_cfg)
+            .expect("dedicated host clamps the single-request floor to available KV pages");
+        assert_eq!(sizing.effective_max_active, 1);
+        assert_eq!(sizing.total_kv_pages, 127);
+        assert_eq!(
+            sizing.effective_max_context,
+            u64::from(sizing.total_kv_pages.saturating_sub(1)) * 64
+        );
     }
 
     #[test]
