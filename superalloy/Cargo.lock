@@ -999,6 +999,7 @@ dependencies = [
  "scrypt",
  "serde",
  "serde_json",
+ "sha2",
  "superalloy-flux",
  "superalloy-forge",
  "superalloy-ingot",

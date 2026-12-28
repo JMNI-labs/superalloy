@@ -1,5 +1,5 @@
-//! `superalloy` zero-Python Metal 4 inference CLI (`run`, `inspect`, `sign`, `doctor`,
-//! `models`, `trust`).
+//! `superalloy` zero-Python Metal 4 inference CLI (`run`, `plan`, `inspect`, `sign`, `doctor`,
+//! `models`, `trust`, `temper`).
 //!
 //! Strictly ZERO environment-variable behavior toggles — all configuration comes from explicit
 //! CLI arguments or on-disk config/trust files (`~/.config/superalloy/config.toml`).
@@ -14,20 +14,26 @@ use std::time::Duration;
 
 use clap::{ArgAction, Args, Parser, Subcommand, ValueEnum};
 use superalloy::{
-    build_ingot_inspect_report, default_cache_dir, default_trust_path, generate_signing_key,
-    inspect_ingot_json_with_options, inspect_unverified_claim, is_encrypted_signing_key_file,
-    load_signing_key_with_passphrase, parse_public_key, publisher_json_entry,
-    read_passphrase_from_file, read_passphrase_interactive, run_doctor,
+    build_ingot_inspect_report, default_cache_dir, default_trust_path, format_byte_count,
+    generate_signing_key, inspect_ingot_json_with_options, inspect_unverified_claim,
+    is_encrypted_signing_key_file, load_signing_key_with_passphrase, parse_public_key,
+    publisher_json_entry, read_passphrase_from_file, read_passphrase_interactive, run_doctor,
     save_encrypted_signing_key_file, sign_ingot_file_with_passphrase, validate_passphrase,
-    ModelCacheManager, ServingSession, SessionConfig, SuperalloyConfig, SuperalloyError,
-    TrustManager,
+    DoctorReport, HubClient, HubConfig, ModelCacheManager, ModelSearchQuery, PublishedCoreEntry,
+    SessionConfig, ServingSession, SuperalloyConfig, SuperalloyError, TrustManager,
+    DEFAULT_SEARCH_LIMIT,
 };
+use superalloy_flux::{align_up, HostInfo, PAGE_SIZE_BYTES};
+use superalloy_forge::limits::{classify_apple_silicon_topology, DeviceMemoryTopology};
+use superalloy_forge::model::{plan_serving_capacity, ModelLoadConfig, ServingCapacityPlan};
 use superalloy_forge::{
     parse_drain_on_shutdown, parse_duration, parse_pool_address, parse_size,
-    EmbeddingTableStorage, KvCacheLimit, MemoryLimit, ModelInfo, PolicyPreset,
-    DEFAULT_MIN_CACHED_TOKENS_PER_ACTIVE, DEFAULT_OPS_PER_CB_SPLIT,
+    EmbeddingTableRuntimeConfig, EmbeddingTableStorage, KvCacheLimit, MemoryLimit, ModelInfo,
+    PolicyPreset, DEFAULT_MIN_CACHED_TOKENS_PER_ACTIVE, DEFAULT_OPS_PER_CB_SPLIT,
 };
-use superalloy_ingot::{InspectOptions, PublisherProfile};
+use superalloy_ingot::proto::{Allocation, ServingContract, StorageClass};
+use superalloy_ingot::{InspectOptions, PublisherProfile, PublisherTrustStore, VerifiedCore};
+use superalloy_temper_mgr::{BrokerConfig, TemperBroker};
 
 const DEFAULT_DISK_CACHE_LIMIT_BYTES: u64 = 16 * 1024 * 1024 * 1024;
 
@@ -133,6 +139,8 @@ struct Cli {
 enum Command {
     /// Serve a verified signed ingot core over HTTP / SSE / WebSocket.
     Run(RunArgs),
+    /// Preview serving capacity, topology classification, and KV/concurrency sizing without booting a server.
+    Plan(PlanArgs),
     /// Verify and inspect a signed ingot core's contract, deployments, and allocations.
     Inspect(InspectArgs),
     /// Sign or re-sign an ingot core with an Ed25519 private key (encrypted PEM or legacy dev key).
@@ -147,6 +155,9 @@ enum Command {
     Models(ModelsArgs),
     /// Manage trusted publisher keys and revocations in `publisher.json`.
     Trust(TrustArgs),
+    /// Run the shared `F_NOCACHE` NVMe prefix-cache record broker.
+    #[command(visible_alias = "cache-server")]
+    Temper(TemperArgs),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -214,6 +225,15 @@ struct RunArgs {
     /// File containing the serving API key; overrides `[server].api_key`, including with an empty file.
     #[arg(long, value_name = "PATH", help_heading = "Serving options")]
     api_key_file: Option<PathBuf>,
+
+    /// Additional browser Origin allowed on API routes (repeatable; e.g. `https://app.example`).
+    #[arg(
+        long = "allow-origin",
+        action = ArgAction::Append,
+        value_name = "ORIGIN",
+        help_heading = "Serving options"
+    )]
+    allowed_origins: Vec<String>,
 
     /// Path to offline `publisher.json` trust store.
     #[arg(long, value_name = "PATH", help_heading = "Serving options")]
@@ -448,6 +468,78 @@ struct RunArgs {
 }
 
 #[derive(Debug, Args)]
+struct PlanArgs {
+    /// Local ingot path (packed `.safetensors` or directory) or cached core reference.
+    core: PathBuf,
+
+    /// Per-device UMA serving memory: occupied size (`36G`), free reserve (`-8G`), or working-set fraction (`0.8`).
+    #[arg(long, allow_hyphen_values = true, value_name = "LIMIT")]
+    memory_limit: Option<MemoryLimit>,
+
+    /// Limit KV capacity by available memory, one context, or context times concurrency [default: memory].
+    #[arg(long, value_name = "MODE")]
+    kv_cache_limit: Option<KvCacheLimit>,
+
+    /// Maximum simultaneous active requests to plan for (`1..=contract.max_active`).
+    #[arg(long, alias = "max-concurrency", value_name = "N")]
+    max_active: Option<NonZeroU32>,
+
+    /// Treat this host as an interactive workstation (shared unified memory).
+    #[arg(
+        long,
+        default_value_t = false,
+        conflicts_with = "dedicated_host"
+    )]
+    interactive_workstation: bool,
+
+    /// Treat this host as a dedicated inference host (unified memory reserved for serving).
+    #[arg(long, default_value_t = false)]
+    dedicated_host: bool,
+
+    /// Path to offline `publisher.json` trust store.
+    #[arg(long = "trust-store", alias = "trust-file", value_name = "PATH")]
+    trust_store: Option<PathBuf>,
+
+    /// Allow a development-marked core whose publisher profile is not bound to the claimed namespace.
+    #[arg(long, default_value_t = false)]
+    allow_untrusted_dev: bool,
+
+    /// Emit machine-readable JSON plan output.
+    #[arg(long, default_value_t = false)]
+    json: bool,
+}
+
+#[derive(Debug, Args)]
+struct TemperArgs {
+    /// Address pool name advertised in the broker handshake.
+    #[arg(long, default_value = "default", value_name = "POOL")]
+    name: String,
+
+    /// NVMe disk directory backing the broker's `F_NOCACHE` prefix-cache namespaces.
+    #[arg(long = "root", alias = "disk-dir", value_name = "DIR")]
+    root_dir: PathBuf,
+
+    /// Unix-domain socket path the broker listens on.
+    #[arg(long, value_name = "PATH")]
+    socket: PathBuf,
+
+    /// Maximum NVMe bytes retained across broker namespaces (`16GiB`, `100G`, or bytes).
+    #[arg(
+        long = "disk-limit-bytes",
+        alias = "max-disk-bytes",
+        alias = "disk-limit",
+        default_value = "16GiB",
+        value_name = "SIZE",
+        value_parser = parse_size
+    )]
+    disk_limit_bytes: u64,
+
+    /// Graceful shutdown drain timeout in seconds.
+    #[arg(long = "drain-timeout-secs", default_value_t = 30, value_name = "S")]
+    drain_timeout_secs: u64,
+}
+
+#[derive(Debug, Args)]
 struct InspectArgs {
     /// Path to a packed `.safetensors` ingot file or directory ingot.
     ingot_path: PathBuf,
@@ -571,6 +663,27 @@ enum ModelsAction {
         #[arg(long, default_value_t = false)]
         json: bool,
     },
+    /// Search the Hub for published `superalloy`-tagged cores.
+    #[command(visible_alias = "discover")]
+    Search(ModelsSearchArgs),
+}
+
+#[derive(Debug, Args)]
+struct ModelsSearchArgs {
+    /// Case-insensitive substring filter on repository ID.
+    query: Option<String>,
+    /// Platform tag filter (`apple_silicon` default; `all` disables platform filtering).
+    #[arg(long, default_value = "apple_silicon", value_name = "PLATFORM")]
+    platform: String,
+    /// Maximum number of results to return.
+    #[arg(long, default_value_t = DEFAULT_SEARCH_LIMIT, value_name = "N")]
+    limit: usize,
+    /// Override Hub base URL.
+    #[arg(long, value_name = "URL")]
+    hub_url: Option<String>,
+    /// Emit machine-readable JSON search results.
+    #[arg(long, default_value_t = false)]
+    json: bool,
 }
 
 #[derive(Debug, Args)]
@@ -760,6 +873,7 @@ fn resolve_run_config(
     cfg.stage_only = args.stage_only;
 
     cfg.api_key = resolve_api_key(args.api_key.as_ref(), args.api_key_file.as_ref(), file_cfg)?;
+    cfg.allowed_origins = args.allowed_origins.clone();
 
     cfg.core_parameters = file_cfg.core_parameters.clone();
     for (name, val) in &args.core_parameter {
@@ -825,6 +939,551 @@ fn heading(title: &str, plain: bool) -> String {
     }
 }
 
+#[derive(Debug, Clone)]
+struct PlanMetadata {
+    core: String,
+    deployment_id: String,
+    model_id: String,
+    identity: String,
+    device_name: String,
+    topology_source: &'static str,
+    physical_memory_bytes: u64,
+    working_set_bytes: u64,
+    memory_limit: Option<MemoryLimit>,
+    memory_limit_source: &'static str,
+    kv_cache_limit: KvCacheLimit,
+    kv_cache_limit_source: &'static str,
+    requested_max_active: u32,
+    max_active_source: &'static str,
+    max_sequence_tokens: u64,
+    min_cached_tokens_per_active: u64,
+    fixed_bytes: u64,
+    embedding_host_ram_bytes: u64,
+}
+
+#[derive(Debug, Clone)]
+struct PlanPreview {
+    meta: PlanMetadata,
+    plan: ServingCapacityPlan,
+}
+
+fn allocation_metal_bytes(alloc: &Allocation) -> u64 {
+    let align = (alloc.alignment as usize).max(256);
+    let len = align_up(alloc.nbytes.max(1) as usize, align);
+    align_up(len, PAGE_SIZE_BYTES) as u64
+}
+
+fn embedding_runtime_config_from_file(file_cfg: &SuperalloyConfig) -> EmbeddingTableRuntimeConfig {
+    let mut cfg = EmbeddingTableRuntimeConfig::default();
+    if let Some(storage) = file_cfg.embedding_table_storage {
+        cfg.storage = storage;
+    }
+    if let Some(size) = file_cfg.embedding_table_cache_size {
+        cfg.cache_size_bytes = size;
+    }
+    if let Some(resident) = file_cfg.embedding_table_resident_scales {
+        cfg.resident_scales = resident;
+    }
+    if let Some(workers) = file_cfg.embedding_table_workers {
+        cfg.worker_threads = workers;
+    }
+    cfg
+}
+
+fn resolve_plan_core_path(
+    core: &std::path::Path,
+    file_cfg: &SuperalloyConfig,
+) -> Result<PathBuf, SuperalloyError> {
+    if core.exists() {
+        return Ok(core.to_path_buf());
+    }
+    let cache_dir = file_cfg
+        .cache_dir
+        .clone()
+        .unwrap_or_else(default_cache_dir);
+    let mgr = ModelCacheManager::open(&cache_dir)?;
+    let entries = mgr.list_models()?;
+    let raw = core.to_string_lossy();
+    let raw = raw.trim();
+    let matches: Vec<_> = entries
+        .into_iter()
+        .filter(|entry| {
+            entry.model_key == raw
+                || entry.entry_id == raw
+                || format!("{}/{}", entry.model_key, entry.entry_id) == raw
+                || format!("{}@{}", entry.model_key, entry.entry_id) == raw
+        })
+        .collect();
+    match matches.as_slice() {
+        [one] => Ok(one.entry_dir.clone()),
+        [] => Err(SuperalloyError::Config(format!(
+            "core `{raw}` is neither a local ingot path nor a cached core under `{}`",
+            cache_dir.display()
+        ))),
+        many => Err(SuperalloyError::Config(format!(
+            "cached core `{raw}` is ambiguous ({} matches); pass `model_key/entry_id`",
+            many.len()
+        ))),
+    }
+}
+
+fn open_verified_for_plan(
+    core_path: &std::path::Path,
+    trust_path: &std::path::Path,
+    allow_untrusted_dev: bool,
+) -> Result<VerifiedCore, SuperalloyError> {
+    let trust_store = TrustManager::new(trust_path).load_store()?;
+    match VerifiedCore::open(core_path, &trust_store) {
+        Ok(verified) => Ok(verified),
+        Err(first_err) if allow_untrusted_dev => {
+            let claim = inspect_unverified_claim(core_path)?;
+            if !claim.development {
+                return Err(SuperalloyError::Config(
+                    "--allow-untrusted-dev requires a core whose publisher development flag is true"
+                        .to_string(),
+                ));
+            }
+            let doc = TrustManager::new(trust_path).load_file()?;
+            let mut relaxed = PublisherTrustStore::new();
+            for fp_hex in &doc.revoked_fingerprints {
+                let decoded = hex::decode(fp_hex).map_err(|e| {
+                    SuperalloyError::Config(format!(
+                        "--allow-untrusted-dev could not parse revoked fingerprint `{fp_hex}`: {e}"
+                    ))
+                })?;
+                let fp: [u8; 32] = decoded.as_slice().try_into().map_err(|_| {
+                    SuperalloyError::Config(format!(
+                        "--allow-untrusted-dev revoked fingerprint `{fp_hex}` must be 32 bytes"
+                    ))
+                })?;
+                relaxed.revoke_fingerprint(fp);
+            }
+            if doc
+                .revoked_fingerprints
+                .iter()
+                .any(|fp| fp.trim().eq_ignore_ascii_case(claim.signer_fingerprint_hex.trim()))
+            {
+                return Err(SuperalloyError::Config(format!(
+                    "--allow-untrusted-dev cannot bypass revoked publisher key {}",
+                    claim.signer_fingerprint_hex
+                )));
+            }
+            for profile in doc.publishers {
+                if hex::encode(profile.fingerprint()) == claim.signer_fingerprint_hex {
+                    relaxed.add_profile(PublisherProfile {
+                        name: profile.name,
+                        namespace: claim.namespace.clone(),
+                        public_key: profile.public_key,
+                        development: claim.development,
+                    })?;
+                }
+            }
+            VerifiedCore::open(core_path, &relaxed).map_err(|relaxed_err| {
+                SuperalloyError::Config(format!(
+                    "--allow-untrusted-dev could not verify the development core against `{}` (first error: {first_err}): {relaxed_err}",
+                    trust_path.display()
+                ))
+            })
+        }
+        Err(err) => Err(err.into()),
+    }
+}
+
+fn resolve_plan_topology(
+    dedicated_host: bool,
+    interactive_workstation: bool,
+    physical_memory_bytes: u64,
+    working_set_bytes: u64,
+) -> DeviceMemoryTopology {
+    if interactive_workstation {
+        DeviceMemoryTopology::InteractiveUnified
+    } else if dedicated_host {
+        DeviceMemoryTopology::DedicatedUnified
+    } else {
+        classify_apple_silicon_topology(
+            physical_memory_bytes,
+            working_set_bytes,
+            interactive_workstation,
+        )
+    }
+}
+
+fn build_plan_preview(
+    args: &PlanArgs,
+    file_cfg: &SuperalloyConfig,
+    core_label: &str,
+    deployment_id: &str,
+    serving: &ServingContract,
+    allocations: &[Allocation],
+    host: &HostInfo,
+    doctor: &DoctorReport,
+) -> Result<PlanPreview, SuperalloyError> {
+    let mut dynamic_specs: Vec<&Allocation> = Vec::new();
+    let mut fixed_bytes: u64 = 0;
+    for alloc in allocations {
+        if let Ok(StorageClass::Transient) = StorageClass::try_from(alloc.storage_class) {
+            continue;
+        }
+        if alloc.sizing.is_some() {
+            dynamic_specs.push(alloc);
+            continue;
+        }
+        fixed_bytes = fixed_bytes.saturating_add(allocation_metal_bytes(alloc));
+    }
+
+    let memory_limit = args.memory_limit.or(file_cfg.memory_limit);
+    let kv_cache_limit = args
+        .kv_cache_limit
+        .or(file_cfg.kv_cache_limit)
+        .unwrap_or(KvCacheLimit::Memory);
+    let max_active_override = args
+        .max_active
+        .map(NonZeroU32::get)
+        .or(file_cfg.max_concurrency);
+
+    let memory_limit_source = if args.memory_limit.is_some() {
+        "cli"
+    } else if file_cfg.memory_limit.is_some() {
+        "config"
+    } else if serving.reserve_bytes.is_some() {
+        "contract"
+    } else {
+        "default"
+    };
+    let kv_cache_limit_source = if args.kv_cache_limit.is_some() {
+        "cli"
+    } else if file_cfg.kv_cache_limit.is_some() {
+        "config"
+    } else {
+        "default"
+    };
+    let max_active_source = if args.max_active.is_some() {
+        "cli"
+    } else if file_cfg.max_concurrency.is_some() {
+        "config"
+    } else {
+        "contract"
+    };
+    let topology_source = if args.interactive_workstation {
+        "cli-interactive"
+    } else if args.dedicated_host {
+        "cli-dedicated"
+    } else {
+        "host-ram"
+    };
+
+    let working_set_bytes = doctor.metal_device.recommended_max_working_set_bytes;
+    let topology = resolve_plan_topology(
+        args.dedicated_host,
+        args.interactive_workstation,
+        host.physical_memory_bytes,
+        working_set_bytes,
+    );
+    let embedding_cfg = embedding_runtime_config_from_file(file_cfg);
+    let embedding_host_ram_bytes =
+        superalloy_forge::estimate_embedding_host_ram_bytes(serving, allocations, &embedding_cfg);
+
+    let loader_cfg = ModelLoadConfig {
+        device_ordinal: 0,
+        memory_limit,
+        kv_cache_limit,
+        max_concurrency_override: max_active_override,
+        max_context_override: file_cfg.max_context,
+        min_cached_tokens_per_active: DEFAULT_MIN_CACHED_TOKENS_PER_ACTIVE,
+        embedding_table_config: embedding_cfg,
+        ..ModelLoadConfig::default()
+    };
+
+    let plan = plan_serving_capacity(
+        serving,
+        &dynamic_specs,
+        &doctor.metal_device,
+        fixed_bytes,
+        embedding_host_ram_bytes,
+        &loader_cfg,
+        topology,
+    )?;
+
+    let requested_max_active = max_active_override.unwrap_or_else(|| {
+        u32::try_from(serving.max_active.max(1)).unwrap_or(u32::MAX)
+    });
+
+    Ok(PlanPreview {
+        meta: PlanMetadata {
+            core: core_label.to_string(),
+            deployment_id: deployment_id.to_string(),
+            model_id: serving.model_id.clone(),
+            identity: serving.identity.clone(),
+            device_name: doctor.metal_device.name.clone(),
+            topology_source,
+            physical_memory_bytes: host.physical_memory_bytes,
+            working_set_bytes,
+            memory_limit,
+            memory_limit_source,
+            kv_cache_limit,
+            kv_cache_limit_source,
+            requested_max_active,
+            max_active_source,
+            max_sequence_tokens: serving.max_sequence_tokens,
+            min_cached_tokens_per_active: DEFAULT_MIN_CACHED_TOKENS_PER_ACTIVE,
+            fixed_bytes,
+            embedding_host_ram_bytes,
+        },
+        plan,
+    })
+}
+
+fn topology_label(topology: DeviceMemoryTopology) -> &'static str {
+    match topology {
+        DeviceMemoryTopology::InteractiveUnified => "interactive_unified",
+        DeviceMemoryTopology::DedicatedUnified => "dedicated_unified",
+    }
+}
+
+fn format_plan_text(preview: &PlanPreview) -> String {
+    use std::fmt::Write as _;
+    let meta = &preview.meta;
+    let plan = &preview.plan;
+    let sizing = &plan.sizing;
+    let concurrency = &plan.concurrency;
+    let state_bytes = u64::from(sizing.total_state_rows).saturating_mul(sizing.state_row_bytes);
+    let total_kv_tokens = u64::from(sizing.total_kv_pages).saturating_mul(sizing.page_tokens);
+    let mut out = String::new();
+    let _ = writeln!(out, "Core:              {}", meta.core);
+    let _ = writeln!(out, "Deployment:        {}", meta.deployment_id);
+    let _ = writeln!(out, "Model ID:          {}", meta.model_id);
+    let _ = writeln!(out, "Identity:          {}", meta.identity);
+    let _ = writeln!(out, "Device:            {}", meta.device_name);
+    let _ = writeln!(
+        out,
+        "Host RAM:          {} ({} bytes)",
+        format_byte_count(meta.physical_memory_bytes),
+        meta.physical_memory_bytes
+    );
+    let _ = writeln!(
+        out,
+        "Working set:       {} ({} bytes)",
+        format_byte_count(meta.working_set_bytes),
+        meta.working_set_bytes
+    );
+    let _ = writeln!(
+        out,
+        "Topology:          {} [source: {}]",
+        topology_label(plan.topology),
+        meta.topology_source
+    );
+    let memory_limit = meta
+        .memory_limit
+        .map(|m| m.to_string())
+        .unwrap_or_else(|| "none".to_string());
+    let _ = writeln!(
+        out,
+        "Memory limit:      {} [source: {}]",
+        memory_limit, meta.memory_limit_source
+    );
+    let _ = writeln!(
+        out,
+        "KV cache limit:    {} [source: {}]",
+        meta.kv_cache_limit, meta.kv_cache_limit_source
+    );
+    let _ = writeln!(
+        out,
+        "Fixed bytes:       {} ({} bytes)",
+        format_byte_count(meta.fixed_bytes),
+        meta.fixed_bytes
+    );
+    let _ = writeln!(
+        out,
+        "Embedding RAM:     {} ({} bytes)",
+        format_byte_count(meta.embedding_host_ram_bytes),
+        meta.embedding_host_ram_bytes
+    );
+    let _ = writeln!(
+        out,
+        "Available memory:  {} ({} bytes)",
+        format_byte_count(plan.available_memory_bytes),
+        plan.available_memory_bytes
+    );
+    let _ = writeln!(
+        out,
+        "KV budget:         {} ({} bytes)",
+        format_byte_count(plan.kv_budget_bytes),
+        plan.kv_budget_bytes
+    );
+    let _ = writeln!(
+        out,
+        "State rows:        {} x {} B = {} ({} bytes)",
+        sizing.total_state_rows,
+        sizing.state_row_bytes,
+        format_byte_count(state_bytes),
+        state_bytes
+    );
+    let _ = writeln!(
+        out,
+        "KV pages:          {} pages x {} tokens = {} tokens ({} B/page)",
+        sizing.total_kv_pages,
+        sizing.page_tokens,
+        total_kv_tokens,
+        sizing.page_bytes_total
+    );
+    let shedding = match concurrency.shed_concurrency_from {
+        Some(from) => format!(
+            "shed concurrency from {from} to {} to preserve the {} token context floor",
+            sizing.effective_max_active, meta.min_cached_tokens_per_active
+        ),
+        None => format!(
+            "no concurrency shedding (requested {})",
+            meta.requested_max_active
+        ),
+    };
+    let _ = writeln!(
+        out,
+        "Max active:        {} [source: {}; {}]",
+        sizing.effective_max_active, meta.max_active_source, shedding
+    );
+    let _ = writeln!(
+        out,
+        "Effective context: {} tokens (max sequence: {})",
+        sizing.effective_max_context, meta.max_sequence_tokens
+    );
+    out
+}
+
+fn plan_to_json(preview: &PlanPreview) -> serde_json::Value {
+    let meta = &preview.meta;
+    let plan = &preview.plan;
+    let sizing = &plan.sizing;
+    serde_json::json!({
+        "core": meta.core,
+        "deployment_id": meta.deployment_id,
+        "model_id": meta.model_id,
+        "identity": meta.identity,
+        "device_name": meta.device_name,
+        "topology": topology_label(plan.topology),
+        "topology_source": meta.topology_source,
+        "physical_memory_bytes": meta.physical_memory_bytes,
+        "working_set_bytes": meta.working_set_bytes,
+        "memory_limit": meta.memory_limit.map(|m| m.to_string()),
+        "memory_limit_source": meta.memory_limit_source,
+        "kv_cache_limit": meta.kv_cache_limit.to_string(),
+        "kv_cache_limit_source": meta.kv_cache_limit_source,
+        "requested_max_active": meta.requested_max_active,
+        "effective_max_active": sizing.effective_max_active,
+        "max_active_source": meta.max_active_source,
+        "shed_concurrency_from": plan.concurrency.shed_concurrency_from,
+        "state_row_bytes": sizing.state_row_bytes,
+        "total_state_rows": sizing.total_state_rows,
+        "kv_pages": sizing.total_kv_pages,
+        "page_tokens": sizing.page_tokens,
+        "effective_context_tokens": sizing.effective_max_context,
+        "concurrency_context_tokens": plan.concurrency.effective_context_tokens,
+        "max_sequence_tokens": meta.max_sequence_tokens,
+        "min_cached_tokens_per_active": meta.min_cached_tokens_per_active,
+        "fixed_bytes": meta.fixed_bytes,
+        "embedding_host_ram_bytes": meta.embedding_host_ram_bytes,
+        "available_memory_bytes": plan.available_memory_bytes,
+        "kv_budget_bytes": plan.kv_budget_bytes,
+    })
+}
+
+fn format_models_search_table(entries: &[PublishedCoreEntry]) -> String {
+    let headers = ["REPO ID", "PLATFORMS", "TP", "DOWNLOADS", "LIKES"];
+    let rows: Vec<[String; 5]> = entries
+        .iter()
+        .map(|entry| {
+            let platforms = if entry.supported_platforms.is_empty() {
+                "-".to_string()
+            } else {
+                entry.supported_platforms.join(",")
+            };
+            let tp = if entry.available_tp_sizes.is_empty() {
+                "-".to_string()
+            } else {
+                entry
+                    .available_tp_sizes
+                    .iter()
+                    .map(u32::to_string)
+                    .collect::<Vec<_>>()
+                    .join(",")
+            };
+            [
+                entry.repo_id.clone(),
+                platforms,
+                tp,
+                entry.downloads.to_string(),
+                entry.likes.to_string(),
+            ]
+        })
+        .collect();
+    let mut widths = headers.map(|h| h.len());
+    for row in &rows {
+        for (idx, cell) in row.iter().enumerate() {
+            widths[idx] = widths[idx].max(cell.len());
+        }
+    }
+    let mut out = String::new();
+    let header_cells: Vec<String> = headers
+        .iter()
+        .enumerate()
+        .map(|(idx, h)| format!("{h:<width$}", width = widths[idx]))
+        .collect();
+    out.push_str(header_cells.join("  ").trim_end());
+    out.push('\n');
+    for row in &rows {
+        let cells: Vec<String> = row
+            .iter()
+            .enumerate()
+            .map(|(idx, cell)| format!("{cell:<width$}", width = widths[idx]))
+            .collect();
+        out.push_str(cells.join("  ").trim_end());
+        out.push('\n');
+    }
+    out
+}
+
+fn format_temper_banner(config: &BrokerConfig) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::new();
+    let _ = writeln!(out, "superalloy temper cache broker");
+    let _ = writeln!(out, "  pool:          {}", config.pool_name);
+    let _ = writeln!(out, "  socket:        {}", config.socket_path.display());
+    let _ = writeln!(out, "  NVMe disk dir: {}", config.root_dir.display());
+    let _ = writeln!(
+        out,
+        "  disk cap:      {} bytes ({})",
+        config.disk_limit_bytes,
+        format_byte_count(config.disk_limit_bytes)
+    );
+    let _ = writeln!(
+        out,
+        "  drain timeout: {}s",
+        config.shutdown_drain_timeout.as_secs()
+    );
+    let _ = writeln!(out, "  F_NOCACHE:     enabled (direct NVMe I/O)");
+    out
+}
+
+async fn wait_for_shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        if let Ok(mut sig) =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        {
+            sig.recv().await;
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        _ = ctrl_c => {},
+        _ = terminate => {},
+    }
+}
+
 #[tokio::main]
 async fn main() -> ExitCode {
     // Raise macOS soft RLIMIT_NOFILE (default 256 in Terminal) so directory ingots with
@@ -855,6 +1514,52 @@ async fn dispatch(cli: Cli) -> Result<(), SuperalloyError> {
             let session = ServingSession::start(cfg)?;
             eprintln!("{}", format_startup_summary(&session.engine().info, addr));
             session.serve(addr).await?;
+            Ok(())
+        }
+        Command::Plan(args) => {
+            let core_path = resolve_plan_core_path(&args.core, &file_cfg)?;
+            let trust_path = args
+                .trust_store
+                .clone()
+                .or_else(|| file_cfg.trust_file.clone())
+                .unwrap_or_else(default_trust_path);
+            let verified =
+                open_verified_for_plan(&core_path, &trust_path, args.allow_untrusted_dev)?;
+            let dep = verified.deployments.first().ok_or_else(|| {
+                SuperalloyError::Config("ingot contains zero deployments".to_string())
+            })?;
+            let serving = dep.deployment.contract.as_ref().ok_or_else(|| {
+                SuperalloyError::Config(format!(
+                    "deployment `{}` missing ServingContract",
+                    dep.deployment.deployment_id
+                ))
+            })?;
+            let rank = dep
+                .ranks
+                .iter()
+                .find(|rank| rank.rank == 0)
+                .or_else(|| dep.ranks.first())
+                .ok_or_else(|| {
+                    SuperalloyError::Config("deployment contains zero rank bodies".to_string())
+                })?;
+            let host = HostInfo::probe()?;
+            let doctor = run_doctor(0)?;
+            let core_label = core_path.display().to_string();
+            let preview = build_plan_preview(
+                &args,
+                &file_cfg,
+                &core_label,
+                &dep.deployment.deployment_id,
+                serving,
+                &rank.allocations,
+                &host,
+                &doctor,
+            )?;
+            if args.json {
+                println!("{}", serde_json::to_string_pretty(&plan_to_json(&preview))?);
+            } else {
+                print!("{}", format_plan_text(&preview));
+            }
             Ok(())
         }
         Command::Inspect(args) => {
@@ -1282,6 +1987,36 @@ async fn dispatch(cli: Cli) -> Result<(), SuperalloyError> {
                 }
                 Ok(())
             }
+            ModelsAction::Search(args) => {
+                let mut hub_cfg = HubConfig::default();
+                if let Some(url) = args.hub_url {
+                    hub_cfg.base_url = url;
+                }
+                let client = HubClient::new(hub_cfg);
+                let platform = args.platform.trim();
+                let platform = if platform.eq_ignore_ascii_case("all") {
+                    None
+                } else {
+                    Some(platform.to_ascii_lowercase())
+                };
+                let query = ModelSearchQuery {
+                    query: args
+                        .query
+                        .map(|q| q.trim().to_string())
+                        .filter(|q| !q.is_empty()),
+                    platform,
+                    limit: args.limit,
+                };
+                let entries = client.search_published_cores(&query)?;
+                if args.json {
+                    println!("{}", serde_json::to_string_pretty(&entries)?);
+                } else if entries.is_empty() {
+                    println!("No published cores matched.");
+                } else {
+                    print!("{}", format_models_search_table(&entries));
+                }
+                Ok(())
+            }
         },
         Command::Trust(args) => match args.action {
             TrustAction::List { trust_file, json } => {
@@ -1343,6 +2078,26 @@ async fn dispatch(cli: Cli) -> Result<(), SuperalloyError> {
                 Ok(())
             }
         },
+        Command::Temper(args) => {
+            let config = BrokerConfig {
+                pool_name: args.name,
+                root_dir: args.root_dir,
+                socket_path: args.socket,
+                disk_limit_bytes: args.disk_limit_bytes,
+                shutdown_drain_timeout: Duration::from_secs(args.drain_timeout_secs),
+            };
+            eprintln!("{}", format_temper_banner(&config));
+            let mut broker = TemperBroker::start(config).map_err(|e| {
+                SuperalloyError::Config(format!("temper broker failed to start: {e}"))
+            })?;
+            eprintln!("temper broker listening on {}", broker.socket_path().display());
+            wait_for_shutdown_signal().await;
+            broker.shutdown().map_err(|e| {
+                SuperalloyError::Config(format!("temper broker shutdown drain error: {e}"))
+            })?;
+            eprintln!("temper broker stopped cleanly");
+            Ok(())
+        }
     }
 }
 
@@ -1350,6 +2105,72 @@ async fn dispatch(cli: Cli) -> Result<(), SuperalloyError> {
 mod tests {
     use super::*;
     use superalloy_ingot::PublisherTrustStore;
+
+    #[test]
+    fn dedicated_host_flag_forces_dedicated_unified_topology_on_small_hosts() {
+        let cli = Cli::try_parse_from([
+            "superalloy",
+            "plan",
+            "/tmp/core.safetensors",
+            "--dedicated-host",
+        ])
+        .expect("parse dedicated plan");
+        let Command::Plan(args) = cli.command else {
+            panic!("expected Plan");
+        };
+        assert!(args.dedicated_host);
+
+        // 16 GiB physical memory would auto-classify as InteractiveUnified, but the explicit
+        // --dedicated-host flag must override topology to DedicatedUnified.
+        let physical = 16u64 << 30;
+        let working_set = 12u64 << 30;
+        assert_eq!(
+            classify_apple_silicon_topology(physical, working_set, false),
+            DeviceMemoryTopology::InteractiveUnified
+        );
+        assert_eq!(
+            resolve_plan_topology(
+                args.dedicated_host,
+                args.interactive_workstation,
+                physical,
+                working_set,
+            ),
+            DeviceMemoryTopology::DedicatedUnified
+        );
+        assert_eq!(
+            resolve_plan_topology(false, true, physical, working_set),
+            DeviceMemoryTopology::InteractiveUnified
+        );
+    }
+
+    #[test]
+    fn cli_parses_repeatable_allow_origin_flags() {
+        let cli = Cli::try_parse_from([
+            "superalloy",
+            "run",
+            "/tmp/core.safetensors",
+            "--allow-origin",
+            "https://app.example",
+            "--allow-origin",
+            "https://admin.example",
+        ])
+        .expect("parse repeatable allow-origin");
+        let Command::Run(run) = cli.command else {
+            panic!("expected Run");
+        };
+        assert_eq!(
+            run.allowed_origins,
+            vec!["https://app.example".to_string(), "https://admin.example".to_string()]
+        );
+
+        let (cfg, _addr) = resolve_run_config(
+            &run,
+            &SuperalloyConfig::default(),
+            PublisherTrustStore::default(),
+        )
+        .expect("resolve run config");
+        assert_eq!(cfg.allowed_origins, run.allowed_origins);
+    }
 
     #[test]
     fn cli_parses_all_tier1_and_tier2_flags_cleanly() {
@@ -1688,6 +2509,554 @@ mod tests {
                 "expected `{bad}` to be rejected"
             );
         }
+    }
+
+    #[test]
+    fn cli_parses_plan_models_search_discover_and_temper_aliases() {
+        let cli = Cli::try_parse_from([
+            "superalloy",
+            "plan",
+            "/tmp/core.safetensors",
+            "--memory-limit",
+            "-12G",
+            "--kv-cache-limit",
+            "context",
+            "--max-active",
+            "4",
+            "--dedicated-host",
+            "--trust-store",
+            "/tmp/publisher.json",
+            "--allow-untrusted-dev",
+            "--json",
+        ])
+        .expect("parse plan command");
+        let Command::Plan(plan) = cli.command else {
+            panic!("expected Plan");
+        };
+        assert_eq!(plan.core, PathBuf::from("/tmp/core.safetensors"));
+        assert_eq!(plan.memory_limit, Some(MemoryLimit::Reserve(12 << 30)));
+        assert_eq!(plan.kv_cache_limit, Some(KvCacheLimit::Context));
+        assert_eq!(plan.max_active.map(NonZeroU32::get), Some(4));
+        assert!(plan.dedicated_host);
+        assert!(!plan.interactive_workstation);
+        assert_eq!(plan.trust_store, Some(PathBuf::from("/tmp/publisher.json")));
+        assert!(plan.allow_untrusted_dev);
+        assert!(plan.json);
+        assert!(Cli::try_parse_from([
+            "superalloy",
+            "plan",
+            "/tmp/core.safetensors",
+            "--interactive-workstation",
+            "--dedicated-host",
+        ])
+        .is_err());
+
+        let cli_search = Cli::try_parse_from([
+            "superalloy",
+            "models",
+            "search",
+            "demo",
+            "--platform",
+            "all",
+            "--limit",
+            "7",
+            "--hub-url",
+            "https://example.invalid",
+            "--json",
+        ])
+        .expect("parse models search");
+        let Command::Models(models) = cli_search.command else {
+            panic!("expected Models");
+        };
+        let ModelsAction::Search(search) = models.action else {
+            panic!("expected Search");
+        };
+        assert_eq!(search.query.as_deref(), Some("demo"));
+        assert_eq!(search.platform, "all");
+        assert_eq!(search.limit, 7);
+        assert_eq!(search.hub_url.as_deref(), Some("https://example.invalid"));
+        assert!(search.json);
+
+        let cli_discover = Cli::try_parse_from(["superalloy", "models", "discover", "demo"])
+            .expect("parse models discover alias");
+        let Command::Models(models) = cli_discover.command else {
+            panic!("expected Models");
+        };
+        let ModelsAction::Search(search) = models.action else {
+            panic!("expected Search");
+        };
+        assert_eq!(search.query.as_deref(), Some("demo"));
+        assert_eq!(search.platform, "apple_silicon");
+        assert_eq!(search.limit, DEFAULT_SEARCH_LIMIT);
+        assert!(!search.json);
+
+        let cli_temper = Cli::try_parse_from([
+            "superalloy",
+            "temper",
+            "--name",
+            "studio-pool",
+            "--socket",
+            "/tmp/temper.sock",
+            "--disk-dir",
+            "/tmp/temper-disk",
+            "--max-disk-bytes",
+            "32G",
+            "--drain-timeout-secs",
+            "45",
+        ])
+        .expect("parse temper command");
+        let Command::Temper(temper) = cli_temper.command else {
+            panic!("expected Temper");
+        };
+        assert_eq!(temper.name, "studio-pool");
+        assert_eq!(temper.socket, PathBuf::from("/tmp/temper.sock"));
+        assert_eq!(temper.root_dir, PathBuf::from("/tmp/temper-disk"));
+        assert_eq!(temper.disk_limit_bytes, 32 << 30);
+        assert_eq!(temper.drain_timeout_secs, 45);
+
+        let cli_cache_server = Cli::try_parse_from([
+            "superalloy",
+            "cache-server",
+            "--root",
+            "/tmp/temper-root",
+            "--socket",
+            "/tmp/cache.sock",
+            "--disk-limit",
+            "8GiB",
+        ])
+        .expect("parse cache-server alias");
+        let Command::Temper(temper) = cli_cache_server.command else {
+            panic!("expected Temper");
+        };
+        assert_eq!(temper.name, "default");
+        assert_eq!(temper.root_dir, PathBuf::from("/tmp/temper-root"));
+        assert_eq!(temper.disk_limit_bytes, 8 << 30);
+        assert_eq!(temper.drain_timeout_secs, 30);
+
+        // The unsupported `--max-age` flag is no longer accepted on `temper`.
+        assert!(
+            Cli::try_parse_from([
+                "superalloy",
+                "temper",
+                "--root",
+                "/tmp/temper-root",
+                "--socket",
+                "/tmp/cache.sock",
+                "--max-age",
+                "1h",
+            ])
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn plan_formatting_outputs_topology_shedding_and_exact_json_keys() {
+        let plan = ServingCapacityPlan {
+            sizing: superalloy_forge::model::DynamicCacheSizing {
+                effective_max_active: 4,
+                total_state_rows: 128,
+                execution_state_rows: 48,
+                first_snapshot_row: 49,
+                snapshot_rows: 79,
+                state_row_bytes: 1 << 20,
+                total_kv_pages: 512,
+                page_tokens: 64,
+                page_bytes_total: 4 << 20,
+                effective_max_context: 8_192,
+                kv_cache_limit: KvCacheLimit::Memory,
+            },
+            concurrency: superalloy_forge::limits::ConcurrencyContextPlan {
+                effective_max_active: 4,
+                effective_kv_pages: 512,
+                effective_context_tokens: 8_192,
+                shed_concurrency_from: Some(16),
+                topology: DeviceMemoryTopology::DedicatedUnified,
+            },
+            available_memory_bytes: 6 << 30,
+            kv_budget_bytes: 5 << 30,
+            topology: DeviceMemoryTopology::DedicatedUnified,
+        };
+        let preview = PlanPreview {
+            meta: PlanMetadata {
+                core: "/tmp/core.safetensors".to_string(),
+                deployment_id: "dep-0".to_string(),
+                model_id: "org/test".to_string(),
+                identity: "test".to_string(),
+                device_name: "Apple M5 Pro".to_string(),
+                topology_source: "cli-dedicated",
+                physical_memory_bytes: 96 << 30,
+                working_set_bytes: 72 << 30,
+                memory_limit: Some(MemoryLimit::Bytes(48 << 30)),
+                memory_limit_source: "cli",
+                kv_cache_limit: KvCacheLimit::Memory,
+                kv_cache_limit_source: "default",
+                requested_max_active: 16,
+                max_active_source: "cli",
+                max_sequence_tokens: 131_072,
+                min_cached_tokens_per_active: 8_192,
+                fixed_bytes: 40 << 30,
+                embedding_host_ram_bytes: 0,
+            },
+            plan,
+        };
+
+        let text = format_plan_text(&preview);
+        assert!(text.contains("Topology:          dedicated_unified [source: cli-dedicated]"));
+        assert!(text.contains(
+            "Max active:        4 [source: cli; shed concurrency from 16 to 4 to preserve the 8192 token context floor]"
+        ));
+        assert!(text.contains("KV pages:          512 pages x 64 tokens = 32768 tokens (4194304 B/page)"));
+        assert!(text.contains("Effective context: 8192 tokens (max sequence: 131072)"));
+        assert!(!text.contains("Fit:"));
+
+        let json = plan_to_json(&preview);
+        let object = json.as_object().expect("JSON object");
+        let mut keys: Vec<&str> = object.keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        let expected_keys = [
+            "available_memory_bytes",
+            "concurrency_context_tokens",
+            "core",
+            "deployment_id",
+            "device_name",
+            "effective_context_tokens",
+            "effective_max_active",
+            "embedding_host_ram_bytes",
+            "fixed_bytes",
+            "identity",
+            "kv_budget_bytes",
+            "kv_cache_limit",
+            "kv_cache_limit_source",
+            "kv_pages",
+            "max_active_source",
+            "max_sequence_tokens",
+            "memory_limit",
+            "memory_limit_source",
+            "min_cached_tokens_per_active",
+            "model_id",
+            "page_tokens",
+            "physical_memory_bytes",
+            "requested_max_active",
+            "shed_concurrency_from",
+            "state_row_bytes",
+            "topology",
+            "topology_source",
+            "total_state_rows",
+            "working_set_bytes",
+        ];
+        assert_eq!(keys, expected_keys);
+        assert_eq!(json["core"], "/tmp/core.safetensors");
+        assert_eq!(json["deployment_id"], "dep-0");
+        assert_eq!(json["model_id"], "org/test");
+        assert_eq!(json["topology"], "dedicated_unified");
+        assert_eq!(json["topology_source"], "cli-dedicated");
+        assert_eq!(json["memory_limit"], "48GiB");
+        assert_eq!(json["memory_limit_source"], "cli");
+        assert_eq!(json["kv_cache_limit"], "memory");
+        assert_eq!(json["kv_cache_limit_source"], "default");
+        assert_eq!(json["requested_max_active"], 16);
+        assert_eq!(json["effective_max_active"], 4);
+        assert_eq!(json["max_active_source"], "cli");
+        assert_eq!(json["shed_concurrency_from"], 16);
+        assert_eq!(json["kv_pages"], 512);
+        assert_eq!(json["page_tokens"], 64);
+        assert_eq!(json["effective_context_tokens"], 8_192);
+        assert_eq!(json["concurrency_context_tokens"], 8_192);
+        assert_eq!(json["fixed_bytes"], 40u64 << 30);
+        assert_eq!(json["available_memory_bytes"], 6u64 << 30);
+        assert_eq!(json["kv_budget_bytes"], 5u64 << 30);
+    }
+
+    #[test]
+    fn plan_capacity_calculation_and_formatting_shed_when_budget_is_tight() {
+        let cli = Cli::try_parse_from([
+            "superalloy",
+            "plan",
+            "/tmp/core.safetensors",
+            "--memory-limit",
+            "2G",
+            "--max-active",
+            "16",
+            "--interactive-workstation",
+            "--json",
+        ])
+        .expect("parse plan command");
+        let Command::Plan(args) = cli.command else {
+            panic!("expected Plan");
+        };
+        use superalloy_ingot::proto::{ContinuationLayout, DynamicCapacityGroup, DynamicSizing};
+        let serving = ServingContract {
+            model_id: "org/test".to_string(),
+            identity: "test".to_string(),
+            execution_abi: 6,
+            model_contract_version: 3,
+            payload_format_version: 2,
+            vocab: None,
+            sampling_defaults: None,
+            vision: None,
+            frontend: None,
+            cache_geometry: None,
+            continuation: Some(ContinuationLayout {
+                row_bytes: 1 << 20,
+                state_rows_per_request: 1,
+                regions: vec![],
+            }),
+            max_active: 16,
+            max_sequence_tokens: 131_072,
+            prefill_chunk_size: 512,
+            page_tokens: 64,
+            completion_token_capacity: 8,
+            reserve_bytes: None,
+            embedding_tables: vec![],
+            graphs: vec![],
+            startup_tuning: vec![],
+            tensors: vec![],
+            core_parameters: vec![],
+            speculative: None,
+        };
+        let kv_alloc = Allocation {
+            id: 1,
+            name: "dyn_kv".to_string(),
+            storage_class: StorageClass::RetainedStorage as i32,
+            nbytes: 0,
+            alignment: 16_384,
+            sizing: Some(DynamicSizing {
+                group: DynamicCapacityGroup::KvPages as i32,
+                unit_bytes: 4 << 20,
+                maximum: 0,
+            }),
+            relocations: vec![],
+        };
+        let state_alloc = Allocation {
+            id: 2,
+            name: "dyn_state".to_string(),
+            storage_class: StorageClass::RetainedStorage as i32,
+            nbytes: 0,
+            alignment: 16_384,
+            sizing: Some(DynamicSizing {
+                group: DynamicCapacityGroup::StateRows as i32,
+                unit_bytes: 1 << 20,
+                maximum: 0,
+            }),
+            relocations: vec![],
+        };
+        let host = HostInfo::probe().expect("host probe");
+        let doctor = run_doctor(0).expect("Metal 4 device probe");
+        let preview = build_plan_preview(
+            &args,
+            &SuperalloyConfig::default(),
+            "/tmp/core.safetensors",
+            "dep-0",
+            &serving,
+            &[kv_alloc, state_alloc],
+            &host,
+            &doctor,
+        )
+        .expect("capacity plan");
+
+        assert_eq!(preview.plan.topology, DeviceMemoryTopology::InteractiveUnified);
+        assert_eq!(preview.meta.topology_source, "cli-interactive");
+        assert_eq!(preview.plan.available_memory_bytes, 1 << 30);
+        assert_eq!(preview.plan.sizing.effective_max_active, 1);
+        assert_eq!(preview.plan.concurrency.shed_concurrency_from, Some(16));
+        assert_eq!(preview.plan.sizing.total_kv_pages, 253);
+        assert_eq!(preview.plan.concurrency.effective_context_tokens, 16_192);
+        assert_eq!(preview.plan.sizing.effective_max_context, 16_128);
+        assert_eq!(preview.plan.sizing.total_state_rows, 12);
+
+        let text = format_plan_text(&preview);
+        assert!(text.contains("Topology:          interactive_unified [source: cli-interactive]"));
+        assert!(text.contains(
+            "Max active:        1 [source: cli; shed concurrency from 16 to 1 to preserve the 8192 token context floor]"
+        ));
+        assert!(text.contains("KV pages:          253 pages x 64 tokens"));
+
+        let json = plan_to_json(&preview);
+        assert_eq!(json["effective_max_active"], 1);
+        assert_eq!(json["shed_concurrency_from"], 16);
+        assert_eq!(json["kv_pages"], 253);
+        assert_eq!(json["effective_context_tokens"], 16_128);
+        assert_eq!(json["concurrency_context_tokens"], 16_192);
+        assert_eq!(json["topology"], "interactive_unified");
+    }
+
+    #[test]
+    fn allow_untrusted_dev_rejects_revoked_publisher() {
+        use superalloy_ingot::proto::*;
+        use superalloy_ingot::{
+            sign_protected_core, sha256_bytes, write_packed_ingot, NamedPayload,
+            SUPPORTED_PAYLOAD_FORMAT_VERSION,
+        };
+
+        let dir = std::env::temp_dir().join(format!(
+            "superalloy_cli_revoked_dev_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let key = ed25519_dalek::SigningKey::from_bytes(&[0x5Au8; 32]);
+        let weights: Vec<u8> = (0..65_536).map(|i| ((i * 13 + 5) & 0xFF) as u8).collect();
+        let weight_id = sha256_bytes(&weights);
+        let serving = ServingContract {
+            model_id: "org/revoked-dev".to_string(),
+            identity: "revoked-dev-v1".to_string(),
+            execution_abi: 6,
+            model_contract_version: 3,
+            payload_format_version: SUPPORTED_PAYLOAD_FORMAT_VERSION,
+            vocab: Some(VocabContract {
+                vocabulary: 32_768,
+                input_vocabulary: 32_768,
+                eos_token_ids: vec![2],
+                rejected_tokens: vec![],
+            }),
+            sampling_defaults: Some(DefaultSamplingParameters {
+                seed: None,
+                temperature: 0.7,
+                top_k: 40,
+                top_p: 0.95,
+                min_p: 0.05,
+                repetition_penalty: 1.0,
+                presence_penalty: 0.0,
+                frequency_penalty: 0.0,
+                ranges: None,
+            }),
+            vision: Some(VisionCapacity::text_only()),
+            frontend: None,
+            cache_geometry: Some(CacheGeometry {
+                page_tokens: 64,
+                planes: vec![PagePlane {
+                    name: "kv.0.k".to_string(),
+                    unit_bytes: 4096,
+                }],
+                row_plane_name: "rows".to_string(),
+                row_bytes: 256,
+            }),
+            continuation: Some(ContinuationLayout {
+                row_bytes: 256,
+                regions: vec![StateRegion {
+                    name: "r0".to_string(),
+                    offset_bytes: 0,
+                    size_bytes: 256,
+                }],
+                state_rows_per_request: 1,
+            }),
+            max_active: 1,
+            max_sequence_tokens: 1024,
+            prefill_chunk_size: 128,
+            page_tokens: 64,
+            completion_token_capacity: 8,
+            reserve_bytes: None,
+            embedding_tables: vec![],
+            graphs: vec![],
+            startup_tuning: vec![],
+            tensors: vec![],
+            core_parameters: vec![],
+            speculative: None,
+        };
+        let allocations = vec![
+            Allocation {
+                id: 1,
+                name: "weights.layer0".to_string(),
+                storage_class: StorageClass::PersistentWeights as i32,
+                nbytes: 65_536,
+                alignment: 16_384,
+                sizing: None,
+                relocations: vec![],
+            },
+            Allocation {
+                id: 2,
+                name: "retained.inputs".to_string(),
+                storage_class: StorageClass::RetainedStorage as i32,
+                nbytes: 4096,
+                alignment: 256,
+                sizing: None,
+                relocations: vec![],
+            },
+            Allocation {
+                id: 3,
+                name: "scratch.arena".to_string(),
+                storage_class: StorageClass::ScratchArena as i32,
+                nbytes: 65_536,
+                alignment: 256,
+                sizing: None,
+                relocations: vec![],
+            },
+        ];
+        let rank_body = RankBody {
+            rank: 0,
+            deployment_id: "dep0".to_string(),
+            allocations,
+            initializers: vec![],
+            payloads: vec![PayloadDescriptor {
+                id: weight_id.to_vec(),
+                nbytes: weights.len() as u64,
+            }],
+            resources: vec![],
+        };
+        let dep_body = DeploymentBody {
+            deployment_id: "dep0".to_string(),
+            tensor_parallel: 1,
+            contract: Some(serving),
+            payloads: vec![],
+            ranks: vec![],
+        };
+        let core_body = CoreBody {
+            format_version: SUPPORTED_PAYLOAD_FORMAT_VERSION,
+            core_id: vec![0x44; 32],
+            model_identity: "revoked-dev-v1".to_string(),
+            hardware_identity: "apple10".to_string(),
+            publisher: Some(PublisherMetadata {
+                namespace: "claimed-ns".to_string(),
+                official_source: "https://example.invalid/revoked".to_string(),
+                development: true,
+                license_name: "Apache-2.0".to_string(),
+                license_link: "https://www.apache.org/licenses/LICENSE-2.0".to_string(),
+                ranks: 1,
+            }),
+            payloads: vec![],
+            assets: vec![],
+            deployments: vec![],
+        };
+        let protected = sign_protected_core(&key, core_body, vec![(dep_body, vec![rank_body])])
+            .expect("sign development core");
+        let named = [NamedPayload {
+            payload_id: weight_id,
+            directory_rel_path: "weights/layer-000.safetensors".to_string(),
+            packed_tensor_name: "weights.layer-000".to_string(),
+            bytes: &weights,
+        }];
+        let core_path = dir.join("dev-core.safetensors");
+        write_packed_ingot(&core_path, &protected, vec!["dep0".to_string()], &named).unwrap();
+
+        // Publisher profile is bound to a different namespace, so strict verification fails.
+        let trust_path = dir.join("publisher.json");
+        let trust = TrustManager::new(&trust_path);
+        let fp = trust
+            .add_publisher(PublisherProfile {
+                name: "Mismatched Publisher".to_string(),
+                namespace: "other-ns".to_string(),
+                public_key: key.verifying_key().to_bytes(),
+                development: false,
+            })
+            .expect("add publisher");
+        assert!(open_verified_for_plan(&core_path, &trust_path, false).is_err());
+
+        // Relaxed dev verification succeeds before revocation.
+        assert!(open_verified_for_plan(&core_path, &trust_path, true).is_ok());
+
+        // Revocation must still fail closed even with --allow-untrusted-dev.
+        trust.revoke_fingerprint(&fp).expect("revoke publisher");
+        let err = open_verified_for_plan(&core_path, &trust_path, true)
+            .err()
+            .expect("revoked publisher must be rejected even with allow_untrusted_dev");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("revoked"),
+            "expected revocation error, got: {msg}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

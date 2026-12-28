@@ -9,8 +9,9 @@ use std::time::Duration;
 use prost::Message;
 use superalloy_flux::{align_up, DirectFile};
 use superalloy_forge::frontend::{ChatTemplate, NativeTokenizer};
+use superalloy_forge::server::{serve_with_config, ServerTransportConfig};
 use superalloy_forge::{
-    parse_pool_address_kind, serve, EmbeddingTableRuntimeConfig, EmbeddingTableStorage,
+    parse_pool_address_kind, EmbeddingTableRuntimeConfig, EmbeddingTableStorage,
     EngineConfig, EngineHandle, KvCacheLimit, MemoryLimit, ModelLoadConfig, NativeModel,
     PolicyConfig, PolicyPreset, PoolAddress, DEFAULT_MIN_CACHED_TOKENS_PER_ACTIVE,
     DEFAULT_OPS_PER_CB_SPLIT,
@@ -75,6 +76,7 @@ pub struct SessionConfig {
     pub controller_key: Option<PathBuf>,
     pub stage_only: bool,
     pub api_key: Option<String>,
+    pub allowed_origins: Vec<String>,
     pub core_parameters: BTreeMap<String, f32>,
     pub queue_capacity: usize,
     pub drain_timeout: Duration,
@@ -120,6 +122,7 @@ impl SessionConfig {
             controller_key: None,
             stage_only: false,
             api_key: None,
+            allowed_origins: Vec::new(),
             core_parameters: BTreeMap::new(),
             queue_capacity: 64,
             drain_timeout: Duration::from_secs(5),
@@ -149,6 +152,7 @@ impl SessionConfig {
 /// Active serving session wrapping a live [`EngineHandle`].
 pub struct ServingSession {
     engine: EngineHandle,
+    allowed_origins: Vec<String>,
 }
 
 impl ServingSession {
@@ -379,7 +383,10 @@ impl ServingSession {
             },
         )?;
 
-        Ok(Self { engine })
+        Ok(Self {
+            engine,
+            allowed_origins: cfg.allowed_origins,
+        })
     }
 
     pub fn engine(&self) -> &EngineHandle {
@@ -387,7 +394,15 @@ impl ServingSession {
     }
 
     pub async fn serve(self, addr: SocketAddr) -> Result<(), SuperalloyError> {
-        serve(self.engine, addr).await?;
+        serve_with_config(
+            self.engine,
+            addr,
+            ServerTransportConfig {
+                allowed_origins: self.allowed_origins,
+                ..Default::default()
+            },
+        )
+        .await?;
         Ok(())
     }
 

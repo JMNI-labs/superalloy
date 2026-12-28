@@ -14,7 +14,11 @@ pub use cache::{CacheVerificationResult, CachedModelSummary, GcReport, ModelCach
 pub use config::{default_config_path, SuperalloyConfig};
 pub use doctor::{run_doctor, DoctorReport};
 pub use error::SuperalloyError;
-pub use hub::{DownloadPlan, HubClient, HubConfig, HubCoreRef};
+pub use hub::{
+    adopt_cached_blob, find_hf_cache_blob, format_byte_count, parse_hub_search_response,
+    AdoptedBlobReport, DownloadPlan, HubClient, HubConfig, HubCoreRef, HubReuseProgress,
+    ModelSearchQuery, PublishedCoreEntry, DEFAULT_SEARCH_LIMIT,
+};
 pub use session::{
     build_ingot_inspect_report, inspect_ingot_json, inspect_ingot_json_with_options,
     inspect_unverified_claim, sign_ingot_file, sign_ingot_file_with_passphrase, ServingSession,
