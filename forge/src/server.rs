@@ -1099,6 +1099,39 @@ fn contract_reasoning_close_marker(contract: Option<&FrontendContract>) -> Optio
     })
 }
 
+/// Expand selected canonical tool names with unambiguous bare suffixes accepted by
+/// `resolve_registered_tool_name`, mirroring the streaming parser's bare-name resolution so
+/// constrained DSML sampling never rejects a name the parser would accept, while ambiguous
+/// suffixes (two tools sharing a suffix) remain excluded. Also mirrors each canonical tool's
+/// parameter schema under its unique bare alias so schema validation is identical either way.
+fn expand_dsml_allowed_tool_names(
+    selected: &[String],
+    registered: &[String],
+    schemas: &mut serde_json::Map<String, Value>,
+) -> Vec<String> {
+    let mut expanded: Vec<String> = Vec::new();
+    for canonical in selected {
+        if !expanded.iter().any(|existing| existing == canonical) {
+            expanded.push(canonical.clone());
+        }
+        if let Some((_, bare)) = canonical.rsplit_once('.') {
+            if !bare.is_empty()
+                && !bare.contains(':')
+                && resolve_registered_tool_name(bare, registered).as_deref()
+                    == Some(canonical.as_str())
+            {
+                if !expanded.iter().any(|existing| existing == bare) {
+                    expanded.push(bare.to_string());
+                }
+                if let Some(schema) = schemas.get(canonical).cloned() {
+                    schemas.entry(bare.to_string()).or_insert(schema);
+                }
+            }
+        }
+    }
+    expanded
+}
+
 /// Compile a DSML tool-choice grammar when the loaded contract declares
 /// `ToolParserKind::Dsml` and the request asks for `required` or named tool choice (`#1164`).
 fn resolve_dsml_tool_choice_grammar(
@@ -1126,8 +1159,9 @@ fn resolve_dsml_tool_choice_grammar(
             if names.is_empty() {
                 return Ok(None);
             }
+            let expanded = expand_dsml_allowed_tool_names(&names, &names, &mut schemas);
             let grammar = compile_dsml_tool_choice_grammar(
-                DsmlToolChoiceMode::Required(&names),
+                DsmlToolChoiceMode::Required(&expanded),
                 close_marker,
                 Some(&schemas),
             )?;
@@ -1137,14 +1171,20 @@ fn resolve_dsml_tool_choice_grammar(
             let names = extract_registered_tool_names(effective_tools);
             let resolved =
                 resolve_registered_tool_name(target, &names).unwrap_or_else(|| target.clone());
-            if let Some(schema) = lookup_tool_schema(&schemas, target, &names).cloned() {
+            if let Some(schema) = lookup_tool_schema(&schemas, &resolved, &names).cloned() {
                 schemas.entry(resolved.clone()).or_insert(schema);
             }
-            let grammar = compile_dsml_tool_choice_grammar(
-                DsmlToolChoiceMode::Named(&resolved),
-                close_marker,
-                Some(&schemas),
-            )?;
+            let expanded = expand_dsml_allowed_tool_names(
+                std::slice::from_ref(&resolved),
+                &names,
+                &mut schemas,
+            );
+            let mode = if expanded.len() == 1 {
+                DsmlToolChoiceMode::Named(&expanded[0])
+            } else {
+                DsmlToolChoiceMode::Required(&expanded)
+            };
+            let grammar = compile_dsml_tool_choice_grammar(mode, close_marker, Some(&schemas))?;
             Ok(Some(grammar))
         }
     }
@@ -5616,6 +5656,154 @@ mod tests {
             Some(&ambiguous)
         )
         .is_err());
+    }
+
+    fn search_tool_with_required_query() -> Value {
+        json!([{
+            "type": "function",
+            "function": {
+                "name": "functions.search",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"query": {"type": "string"}},
+                    "required": ["query"],
+                    "additionalProperties": false
+                }
+            }
+        }])
+    }
+
+    fn assert_dsml_accepts(grammar: &mut CompiledGrammar, wire: &str) {
+        assert!(grammar.can_extend_with(wire.as_bytes()), "expected accept: {wire}");
+        assert!(grammar.advance_bytes(wire.as_bytes()).is_ok());
+        assert!(grammar.is_complete());
+    }
+
+    fn assert_dsml_rejects(grammar: &mut CompiledGrammar, wire: &str) {
+        assert!(
+            !grammar.can_extend_with(wire.as_bytes()),
+            "expected reject: {wire}"
+        );
+        assert!(grammar.advance_bytes(wire.as_bytes()).is_err());
+    }
+
+    #[test]
+    fn dsml_required_accepts_unique_bare_suffix_and_validates_schema() {
+        let contract = dsml_contract();
+        let tools = search_tool_with_required_query();
+        let build = || {
+            resolve_dsml_tool_choice_grammar(
+                Some(&contract),
+                &ParsedToolChoice::Required,
+                Some(&tools),
+            )
+            .unwrap()
+            .expect("DSML required grammar")
+        };
+
+        let canonical = r#"<dsml:invoke name="functions.search"><dsml:parameter name="query" string="true">metal</dsml:parameter></dsml:invoke>"#;
+        let bare = r#"<dsml:invoke name="search"><dsml:parameter name="query" string="true">metal</dsml:parameter></dsml:invoke>"#;
+        let bare_missing = r#"<dsml:invoke name="search"></dsml:invoke>"#;
+        let bare_wrong_type = r#"<dsml:invoke name="search"><dsml:parameter name="query" string="false">123</dsml:parameter></dsml:invoke>"#;
+        let bare_unknown_param = r#"<dsml:invoke name="search"><dsml:parameter name="query" string="true">metal</dsml:parameter><dsml:parameter name="extra" string="true">x</dsml:parameter></dsml:invoke>"#;
+
+        assert_dsml_accepts(&mut build(), canonical);
+        assert_dsml_accepts(&mut build(), bare);
+        assert_dsml_rejects(&mut build(), bare_missing);
+        assert_dsml_rejects(&mut build(), bare_wrong_type);
+        assert_dsml_rejects(&mut build(), bare_unknown_param);
+    }
+
+    #[test]
+    fn dsml_named_accepts_canonical_and_unique_bare_suffix() {
+        let contract = dsml_contract();
+        let tools = search_tool_with_required_query();
+        let canonical = r#"<dsml:invoke name="functions.search"><dsml:parameter name="query" string="true">metal</dsml:parameter></dsml:invoke>"#;
+        let bare = r#"<dsml:invoke name="search"><dsml:parameter name="query" string="true">metal</dsml:parameter></dsml:invoke>"#;
+        let bare_missing = r#"<dsml:invoke name="search"></dsml:invoke>"#;
+
+        for requested in ["functions.search", "search"] {
+            let build = || {
+                resolve_dsml_tool_choice_grammar(
+                    Some(&contract),
+                    &ParsedToolChoice::Named(requested.to_string()),
+                    Some(&tools),
+                )
+                .unwrap()
+                .expect("DSML named grammar")
+            };
+            assert_dsml_accepts(&mut build(), canonical);
+            assert_dsml_accepts(&mut build(), bare);
+            assert_dsml_rejects(&mut build(), bare_missing);
+        }
+    }
+
+    #[test]
+    fn dsml_ambiguous_bare_suffix_is_rejected() {
+        let contract = dsml_contract();
+        let tools = json!([
+            {
+                "type": "function",
+                "function": {
+                    "name": "functions.search",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"query": {"type": "string"}},
+                        "required": ["query"],
+                        "additionalProperties": false
+                    }
+                }
+            },
+            {
+                "type": "function",
+                "function": {
+                    "name": "mcp.search",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"query": {"type": "string"}},
+                        "required": ["query"],
+                        "additionalProperties": false
+                    }
+                }
+            }
+        ]);
+
+        let canonical = r#"<dsml:invoke name="functions.search"><dsml:parameter name="query" string="true">metal</dsml:parameter></dsml:invoke>"#;
+        let bare = r#"<dsml:invoke name="search"><dsml:parameter name="query" string="true">metal</dsml:parameter></dsml:invoke>"#;
+
+        let mut required = resolve_dsml_tool_choice_grammar(
+            Some(&contract),
+            &ParsedToolChoice::Required,
+            Some(&tools),
+        )
+        .unwrap()
+        .expect("DSML required grammar");
+        assert_dsml_accepts(&mut required, canonical);
+        let mut required_bare = resolve_dsml_tool_choice_grammar(
+            Some(&contract),
+            &ParsedToolChoice::Required,
+            Some(&tools),
+        )
+        .unwrap()
+        .expect("DSML required grammar");
+        assert_dsml_rejects(&mut required_bare, bare);
+
+        let mut named = resolve_dsml_tool_choice_grammar(
+            Some(&contract),
+            &ParsedToolChoice::Named("functions.search".to_string()),
+            Some(&tools),
+        )
+        .unwrap()
+        .expect("DSML named grammar");
+        assert_dsml_accepts(&mut named, canonical);
+        let mut named_bare = resolve_dsml_tool_choice_grammar(
+            Some(&contract),
+            &ParsedToolChoice::Named("functions.search".to_string()),
+            Some(&tools),
+        )
+        .unwrap()
+        .expect("DSML named grammar");
+        assert_dsml_rejects(&mut named_bare, bare);
     }
 
     #[test]
