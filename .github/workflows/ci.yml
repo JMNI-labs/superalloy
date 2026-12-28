@@ -43,7 +43,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        crate: [flux, ingot, temper, temper-mgr, lattice, clink]
+        crate: [flux, ingot, temper, temper-mgr, lattice, clink, pyrometer]
     steps:
       - uses: actions/checkout@v4
       - name: Setup Rust toolchain

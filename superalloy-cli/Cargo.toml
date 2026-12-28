@@ -6,7 +6,7 @@ rust-version = "1.85"
 license = "Apache-2.0"
 authors = ["superalloy contributors"]
 repository = "https://github.com/nero-/superalloy"
-description = "Zero-Python Metal 4 inference CLI (`superalloy` binary: run, plan, inspect, sign, doctor, models search, temper, trust)"
+description = "Zero-Python Metal 4 inference CLI (`superalloy` binary: run, plan, inspect, sign, doctor, models search, temper, trust, top)"
 
 [[bin]]
 name = "superalloy"
@@ -20,6 +20,7 @@ superalloy = { path = "../superalloy" }
 superalloy-flux = { path = "../flux" }
 superalloy-forge = { path = "../forge" }
 superalloy-ingot = { path = "../ingot" }
+superalloy-pyrometer = { path = "../pyrometer" }
 superalloy-temper-mgr = { path = "../temper-mgr" }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal"] }
 
