@@ -290,12 +290,15 @@ class HFSafetensorsLoader:
 
     def _index_shards(self) -> None:
         expected_weight_map: dict[str, Path] | None = None
+        declared_total_size: int | None = None
+        index_path: Path | None = None
 
         if self.root.is_file():
             self._shard_files = [self.root]
         else:
-            index_path = self.root / "model.safetensors.index.json"
-            if index_path.is_file():
+            candidate_index = self.root / "model.safetensors.index.json"
+            if candidate_index.is_file():
+                index_path = candidate_index
                 try:
                     index_data = json.loads(index_path.read_text(encoding="utf-8"))
                 except (UnicodeDecodeError, json.JSONDecodeError) as exc:
@@ -311,6 +314,11 @@ class HFSafetensorsLoader:
                 weight_map = index_data["weight_map"]
                 if not weight_map:
                     raise CheckpointContractError(f"{index_path}: empty weight_map")
+                meta_section = index_data.get("metadata")
+                if isinstance(meta_section, dict) and "total_size" in meta_section:
+                    raw_ts = meta_section["total_size"]
+                    if isinstance(raw_ts, int) and not isinstance(raw_ts, bool):
+                        declared_total_size = raw_ts
 
                 resolved_root = self.root.resolve()
                 expected_weight_map = {}
@@ -349,7 +357,18 @@ class HFSafetensorsLoader:
                 shard, max_header_bytes=self.max_header_bytes
             )
             self.metadata.update(shard_meta)
+            resolved_shard = shard.resolve()
             for name, meta in shard_tensors.items():
+                if expected_weight_map is not None:
+                    expected_shard = expected_weight_map.get(name)
+                    if expected_shard is None:
+                        raise CheckpointContractError(
+                            f"{index_path}: shard {shard.name} contains unindexed tensor "
+                            f"{name!r} not listed in weight_map"
+                        )
+                    if expected_shard != resolved_shard:
+                        # Shadowed copy: the index selects a different shard for this tensor.
+                        continue
                 if name in self._tensors:
                     raise CheckpointContractError(
                         f"Duplicate tensor {name!r} found across shards ({self._tensors[name].file_path} and {shard})"
@@ -368,6 +387,11 @@ class HFSafetensorsLoader:
                         f"Index maps tensor {tensor_name!r} to {expected_shard.name}, "
                         f"but it was found in {self._tensors[tensor_name].file_path.name}"
                     )
+            if declared_total_size is not None and declared_total_size < self.total_payload_bytes():
+                raise CheckpointContractError(
+                    f"{index_path}: declared total_size {declared_total_size} is smaller than "
+                    f"selected payload bytes {self.total_payload_bytes()}"
+                )
 
     def _get_mmap(self, shard_path: Path) -> mmap.mmap:
         if self._closed:

@@ -251,7 +251,18 @@ class MistralConsolidatedLoader:
                 shard, max_header_bytes=self.max_header_bytes
             )
             self.metadata.update(shard_meta)
+            resolved_shard = shard.resolve()
             for name, meta in shard_tensors.items():
+                if expected_weight_map is not None:
+                    expected_shard = expected_weight_map.get(name)
+                    if expected_shard is None:
+                        raise CheckpointContractError(
+                            f"{index_path}: shard {shard.name} contains unindexed tensor "
+                            f"{name!r} not listed in weight_map"
+                        )
+                    if expected_shard != resolved_shard:
+                        # Shadowed copy: the index selects a different shard for this tensor.
+                        continue
                 if name in self._tensors:
                     raise CheckpointContractError(
                         f"Duplicate tensor {name!r} found across shards "
@@ -271,17 +282,10 @@ class MistralConsolidatedLoader:
                         f"Index maps tensor {tensor_name!r} to {expected_shard.name}, "
                         f"but it was found in {self._tensors[tensor_name].file_path.name}"
                     )
-            extra_tensors = sorted(set(self._tensors.keys()) - set(expected_weight_map.keys()))
-            if extra_tensors:
-                sample = ", ".join(repr(name) for name in extra_tensors[:5])
-                raise CheckpointContractError(
-                    f"{index_path}: shard headers contain {len(extra_tensors)} unindexed tensor(s) "
-                    f"not listed in weight_map (e.g. {sample})"
-                )
             if declared_total_size is not None and declared_total_size < self.total_payload_bytes():
                 raise CheckpointContractError(
                     f"{index_path}: declared total_size {declared_total_size} is smaller than "
-                    f"actual payload bytes {self.total_payload_bytes()}"
+                    f"selected payload bytes {self.total_payload_bytes()}"
                 )
 
     def _get_mmap(self, shard_path: Path) -> mmap.mmap:

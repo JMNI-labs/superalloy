@@ -46,6 +46,50 @@ MODEL_CONTRACT_VERSION: int = 3
 SUPPORTED_MODEL_CONTRACT_VERSIONS: frozenset[int] = frozenset({1, 2, 3})
 PAYLOAD_FORMAT_VERSION: int = 2
 VALID_PAGE_TOKENS: frozenset[int] = frozenset({16, 32, 64, 128, 256})
+
+
+def minimum_pages_for_request(page_tokens: int, min_request_tokens: int = 8192) -> int:
+    """Return the canonical minimum KV pages for a request using ceiling division.
+
+    Matches ``forge/src/model.rs``'s ``div_ceil`` page rounding:
+    ``ceil(min_request_tokens / page_tokens)``. Never floor-divides, so a
+    request of ``min_request_tokens`` always fits in the returned page count.
+    """
+    if page_tokens <= 0:
+        raise ValueError(f"page_tokens must be > 0, got {page_tokens}")
+    if min_request_tokens < 0:
+        raise ValueError(f"min_request_tokens must be >= 0, got {min_request_tokens}")
+    return (min_request_tokens + page_tokens - 1) // page_tokens
+
+
+# ---------------------------------------------------------------------------
+# Wire-parity enum extensions (#1525). The shared enum classes live in
+# ``smelt.components.capacity`` / ``smelt.preparation.programs``; register the
+# new proto variants here so both modules remain single-source-of-truth.
+# ---------------------------------------------------------------------------
+
+
+def _register_enum_member(enum_cls: type[Any], name: str, value: Any) -> None:
+    if name in enum_cls._member_map_:  # type: ignore[attr-defined]
+        return
+    base_cls = str if issubclass(enum_cls, str) else (int if issubclass(enum_cls, int) else object)
+    member = base_cls.__new__(enum_cls, value)  # type: ignore[attr-defined]
+    member._name_ = name  # type: ignore[attr-defined]
+    member._value_ = value  # type: ignore[attr-defined]
+    setattr(enum_cls, name, member)
+    enum_cls._member_map_[name] = member  # type: ignore[attr-defined]
+    enum_cls._member_names_.append(name)  # type: ignore[attr-defined]
+    enum_cls._value2member_map_[value] = member  # type: ignore[attr-defined]
+
+
+_register_enum_member(ProgramKind, "ENCODE", "encode")
+_register_enum_member(ValueSourceKind, "SHARED_PREFIX_LENGTH", 48)
+_register_enum_member(ValueSourceKind, "EMBEDDING_F32", 49)
+_register_enum_member(ValueSourceKind, "SCORE_F32", 50)
+
+# Canonical proto-name alias for the value-source enum.
+ValueSource = ValueSourceKind
+
 TEXT_FORWARD_PROGRAM_KINDS: frozenset[ProgramKind] = frozenset(
     {
         ProgramKind.PREFILL,
@@ -114,6 +158,7 @@ _PROGRAM_KIND_TO_PROTO: dict[ProgramKind, int] = {
     ProgramKind.VISION: 11,
     ProgramKind.STARTUP_TUNING: 12,
     ProgramKind.SPECULATIVE_DRAFT: 13,
+    ProgramKind.ENCODE: 16,
 }
 
 _TENSOR_DTYPE_TO_PROTO: dict[str, int] = {
@@ -230,6 +275,15 @@ class ReasoningParserContract:
         }
 
 
+def _is_valid_reasoning_effort_token(entry: object) -> bool:
+    """Return True for a non-empty trimmed ASCII lowercase effort token."""
+    if not isinstance(entry, str) or not entry or entry.strip() != entry:
+        return False
+    return all(
+        ("a" <= ch <= "z") or ("0" <= ch <= "9") or ch in ("-", "_") for ch in entry
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class FrontendContract:
     """Four independent typed frontend selectors (enum 0 rejected whenever configured)."""
@@ -241,6 +295,8 @@ class FrontendContract:
     position_dimensions: int = 1
     assistant_marker: str = ""
     message_end_markers: tuple[str, ...] = ()
+    supported_reasoning_efforts: tuple[str, ...] = ()
+    default_reasoning_effort: str = ""
 
     def validate(self, *, vision_enabled: bool = False) -> None:
         if self.tools is not None:
@@ -260,6 +316,34 @@ class FrontendContract:
                 )
         if self.position_dimensions <= 0:
             raise ValueError("position_dimensions must be > 0")
+        seen_efforts: set[str] = set()
+        if self.supported_reasoning_efforts or self.default_reasoning_effort:
+            if not self.supported_reasoning_efforts:
+                raise ValueError(
+                    "FrontendContract.default_reasoning_effort requires non-empty "
+                    "supported_reasoning_efforts"
+                )
+        for effort in self.supported_reasoning_efforts:
+            if not _is_valid_reasoning_effort_token(effort):
+                raise ValueError(
+                    "supported_reasoning_efforts entry "
+                    f"{effort!r} must be non-empty trimmed ASCII lowercase "
+                    "(letters, digits, '-', '_')"
+                )
+            if effort in seen_efforts:
+                raise ValueError(f"Duplicate supported_reasoning_efforts entry {effort!r}")
+            seen_efforts.add(effort)
+        if self.default_reasoning_effort:
+            if not _is_valid_reasoning_effort_token(self.default_reasoning_effort):
+                raise ValueError(
+                    "default_reasoning_effort must be a non-empty trimmed ASCII lowercase "
+                    f"token, got {self.default_reasoning_effort!r}"
+                )
+            if self.default_reasoning_effort not in seen_efforts:
+                raise ValueError(
+                    f"default_reasoning_effort {self.default_reasoning_effort!r} must be one of "
+                    f"supported_reasoning_efforts {list(self.supported_reasoning_efforts)!r}"
+                )
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -272,6 +356,8 @@ class FrontendContract:
             "position_dimensions": self.position_dimensions,
             "assistant_marker": self.assistant_marker,
             "message_end_markers": list(self.message_end_markers),
+            "supported_reasoning_efforts": list(self.supported_reasoning_efforts),
+            "default_reasoning_effort": self.default_reasoning_effort,
         }
 
 
@@ -300,10 +386,15 @@ class CacheGeometryContract:
     row_plane_name: str = "continuation_pool"
     row_bytes: int = 256
 
-    def validate(self) -> None:
-        if self.page_tokens not in VALID_PAGE_TOKENS:
+    def validate(self, *, encode_only: bool = False) -> None:
+        if self.page_tokens == 0:
+            if not encode_only:
+                raise ValueError(
+                    f"page_tokens ({self.page_tokens}) not in {sorted(VALID_PAGE_TOKENS)}"
+                )
+        elif self.page_tokens not in VALID_PAGE_TOKENS:
             raise ValueError(f"page_tokens ({self.page_tokens}) not in {sorted(VALID_PAGE_TOKENS)}")
-        if not self.planes:
+        if not self.planes and not encode_only:
             raise ValueError("CacheGeometryContract requires at least one KV page plane")
         seen: set[str] = set()
         for plane in self.planes:
@@ -311,6 +402,8 @@ class CacheGeometryContract:
             if plane.name in seen:
                 raise ValueError(f"Duplicate KV page plane name: {plane.name!r}")
             seen.add(plane.name)
+        if encode_only and self.row_bytes == 0:
+            return
         if not self.row_plane_name:
             raise ValueError("row_plane_name must be non-empty")
         if self.row_bytes <= 0 or (self.row_bytes % STATE_ALIGN_BYTES) != 0:
@@ -544,6 +637,13 @@ class ServingContractSpec:
             else self.completion_token_capacity
         )
 
+    def is_encode_only(self) -> bool:
+        """Return True when the catalog has at least one program and every one is ENCODE."""
+        programs = self.catalog.programs
+        return bool(programs) and all(
+            prog.signature.kind is ProgramKind.ENCODE for prog in programs
+        )
+
     def validate(self, storage: CoreStorage | None = None) -> None:
         if not self.model_id or not self.identity:
             raise ValueError("ServingContractSpec requires non-empty model_id and identity")
@@ -557,24 +657,101 @@ class ServingContractSpec:
                 f"payload_format_version must be {PAYLOAD_FORMAT_VERSION}, "
                 f"got {self.payload_format_version}"
             )
+        encode_only = self.is_encode_only()
         if self.vision is None:  # type: ignore[comparison-overlap]
             raise ValueError("VisionCapacity must be non-null even for text-only cores")
         self.vision.validate()
-        self.vocab.validate()
-        self.sampling_defaults.validate()
+        if self.vocab is not None:
+            self.vocab.validate()
+        elif not encode_only:
+            raise ValueError("VocabContract is required for autoregressive ServingContract")
+        if self.sampling_defaults is not None:
+            self.sampling_defaults.validate()
+        elif not encode_only:
+            raise ValueError(
+                "DefaultSamplingParameters is required for autoregressive ServingContract"
+            )
         self.frontend.validate(vision_enabled=self.vision.max_images_per_request > 0)
-        self.cache_geometry.validate()
-        self.continuation.validate()
+        self.cache_geometry.validate(encode_only=encode_only)
+        if encode_only:
+            cont = self.continuation
+            if cont.row_bytes == 0:
+                if cont.regions:
+                    raise ValueError(
+                        "ContinuationPoolLayout regions must be empty when row_bytes == 0"
+                    )
+            else:
+                if cont.row_bytes <= 0 or (cont.row_bytes % STATE_ALIGN_BYTES) != 0:
+                    raise ValueError(
+                        f"row_bytes ({cont.row_bytes}) must be a positive multiple of "
+                        f"{STATE_ALIGN_BYTES}"
+                    )
+                seen_encode_regions: set[str] = set()
+                spans_encode: list[tuple[int, int, str]] = []
+                for region in cont.regions:
+                    region.validate()
+                    if region.name in seen_encode_regions:
+                        raise ValueError(f"duplicate StateRegion name `{region.name}`")
+                    seen_encode_regions.add(region.name)
+                    end = region.offset_bytes + region.size_bytes
+                    if end > cont.row_bytes:
+                        raise ValueError(
+                            f"StateRegion `{region.name}` end {end} exceeds row_bytes {cont.row_bytes}"
+                        )
+                    spans_encode.append((region.offset_bytes, end, region.name))
+                spans_encode.sort()
+                for idx in range(1, len(spans_encode)):
+                    prev_start, prev_end, prev_name = spans_encode[idx - 1]
+                    cur_start, _cur_end, cur_name = spans_encode[idx]
+                    if cur_start < prev_end:
+                        raise ValueError(
+                            f"StateRegions `{prev_name}` [{prev_start}, {prev_end}) and "
+                            f"`{cur_name}` [{cur_start}, {_cur_end}) overlap"
+                        )
+        else:
+            self.continuation.validate()
         self.rebuild_manifest.validate()
 
         if self.max_active <= 0:
             raise ValueError("max_active must be > 0")
-        if self.max_sequence_tokens < MIN_CACHED_TOKENS_PER_REQUEST:
+        if self.max_sequence_tokens <= 0:
             raise ValueError(
-                f"max_sequence_tokens ({self.max_sequence_tokens}) must be >= {MIN_CACHED_TOKENS_PER_REQUEST}"
+                f"max_sequence_tokens ({self.max_sequence_tokens}) must be > 0"
             )
-        if self.prefill_chunk_size <= 0:
-            raise ValueError("prefill_chunk_size must be > 0")
+        if not encode_only:
+            required_min_pages = minimum_pages_for_request(
+                self.page_tokens, MIN_CACHED_TOKENS_PER_REQUEST
+            )
+            capacity_pages = minimum_pages_for_request(
+                self.page_tokens, self.max_sequence_tokens
+            )
+            if capacity_pages < required_min_pages:
+                raise ValueError(
+                    f"max_sequence_tokens ({self.max_sequence_tokens}) provides "
+                    f"{capacity_pages} KV pages at page_tokens={self.page_tokens}, "
+                    f"below the {required_min_pages}-page minimum for "
+                    f"{MIN_CACHED_TOKENS_PER_REQUEST} tokens"
+                )
+        if encode_only:
+            if self.prefill_chunk_size < 0:
+                raise ValueError(
+                    f"prefill_chunk_size ({self.prefill_chunk_size}) must be >= 0"
+                )
+        else:
+            if self.prefill_chunk_size <= 0:
+                raise ValueError("prefill_chunk_size must be > 0")
+            if (
+                self.max_sequence_tokens > 0
+                and self.prefill_chunk_size > self.max_sequence_tokens
+            ):
+                raise ValueError(
+                    f"prefill_chunk_size ({self.prefill_chunk_size}) must be <= "
+                    f"max_sequence_tokens ({self.max_sequence_tokens})"
+                )
+        if not (encode_only and self.page_tokens == 0) and self.page_tokens not in VALID_PAGE_TOKENS:
+            raise ValueError(
+                f"page_tokens ({self.page_tokens}) not in {sorted(VALID_PAGE_TOKENS)}"
+            )
         if self.page_tokens != self.cache_geometry.page_tokens:
             raise ValueError(
                 f"page_tokens ({self.page_tokens}) != cache_geometry.page_tokens ({self.cache_geometry.page_tokens})"
@@ -720,24 +897,28 @@ class ServingContractSpec:
             "execution_abi": self.execution_abi,
             "model_contract_version": self.model_contract_version,
             "payload_format_version": self.payload_format_version,
-            "vocab": self.vocab.to_dict(),
-            "sampling_defaults": {
-                "temperature": self.sampling_defaults.temperature,
-                "top_p": self.sampling_defaults.top_p,
-                "top_k": self.sampling_defaults.top_k,
-                "min_p": self.sampling_defaults.min_p,
-                "repetition_penalty": self.sampling_defaults.repetition_penalty,
-                "presence_penalty": self.sampling_defaults.presence_penalty,
-                "frequency_penalty": self.sampling_defaults.frequency_penalty,
-                "temperature_bounds": (
-                    {
-                        "min": self.sampling_defaults.temperature_bounds.minimum,
-                        "max": self.sampling_defaults.temperature_bounds.maximum,
-                    }
-                    if self.sampling_defaults.temperature_bounds is not None
-                    else None
-                ),
-            },
+            "vocab": self.vocab.to_dict() if self.vocab is not None else None,
+            "sampling_defaults": (
+                {
+                    "temperature": self.sampling_defaults.temperature,
+                    "top_p": self.sampling_defaults.top_p,
+                    "top_k": self.sampling_defaults.top_k,
+                    "min_p": self.sampling_defaults.min_p,
+                    "repetition_penalty": self.sampling_defaults.repetition_penalty,
+                    "presence_penalty": self.sampling_defaults.presence_penalty,
+                    "frequency_penalty": self.sampling_defaults.frequency_penalty,
+                    "temperature_bounds": (
+                        {
+                            "min": self.sampling_defaults.temperature_bounds.minimum,
+                            "max": self.sampling_defaults.temperature_bounds.maximum,
+                        }
+                        if self.sampling_defaults.temperature_bounds is not None
+                        else None
+                    ),
+                }
+                if self.sampling_defaults is not None
+                else None
+            ),
             "vision": {
                 "feature_slots": self.vision_feature_slots,
                 "features_per_request": self.vision_features_per_request,
@@ -934,6 +1115,9 @@ def _encode_frontend_pb(fe: FrontendContract) -> bytes:
     buf += _pb_string(6, fe.assistant_marker)
     for marker in fe.message_end_markers:
         buf += _pb_string(7, marker)
+    for effort in fe.supported_reasoning_efforts:
+        buf += _pb_string(8, effort)
+    buf += _pb_string(9, fe.default_reasoning_effort)
     return bytes(buf)
 
 
@@ -1063,8 +1247,12 @@ def encode_serving_contract_pb(contract: ServingContractSpec) -> bytes:
     buf += _pb_uint(3, contract.execution_abi)
     buf += _pb_uint(4, contract.model_contract_version)
     buf += _pb_uint(5, contract.payload_format_version)
-    buf += _pb_bytes(6, _encode_vocab_pb(contract.vocab), emit_empty=True)
-    buf += _pb_bytes(7, _encode_sampling_pb(contract.sampling_defaults), emit_empty=True)
+    if contract.vocab is not None:
+        buf += _pb_bytes(6, _encode_vocab_pb(contract.vocab), emit_empty=True)
+    if contract.sampling_defaults is not None:
+        buf += _pb_bytes(
+            7, _encode_sampling_pb(contract.sampling_defaults), emit_empty=True
+        )
     # Field 8 (vision) MUST always be emitted non-null even when all zeros!
     buf += _pb_bytes(8, _encode_vision_pb(contract), emit_empty=True)
     buf += _pb_bytes(9, _encode_frontend_pb(contract.frontend), emit_empty=True)
@@ -1157,6 +1345,7 @@ __all__ = [
     "ImagePreprocessorKind",
     "MODEL_CONTRACT_VERSION",
     "PAYLOAD_FORMAT_VERSION",
+    "ProgramKind",
     "PagePlaneContract",
     "ReasoningParserContract",
     "ReasoningParserKind",
@@ -1167,6 +1356,9 @@ __all__ = [
     "ToolParserContract",
     "ToolParserKind",
     "VALID_PAGE_TOKENS",
+    "ValueSource",
+    "ValueSourceKind",
     "VocabContract",
     "encode_serving_contract_pb",
+    "minimum_pages_for_request",
 ]
