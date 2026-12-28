@@ -2251,16 +2251,23 @@ impl StoreTables {
         &self,
         reqs: &mut [MultiTableGatherRequest<'_>],
     ) -> Result<(), ForgeError> {
+        self.gather_multi_into_with_ready_hook(reqs, || Ok(()))
+    }
+
+    /// Unified cross-table parallel `F_NOCACHE` gather that invokes `on_ready` IMMEDIATELY once
+    /// every destination slice `req.dst` is fully populated (after `RowCache` hit copy, parallel
+    /// `pread`, and duplicate-miss scatter), and ONLY THEN inserts missed rows from `dst` into
+    /// `RowCache` off the GPU critical path.
+    pub fn gather_multi_into_with_ready_hook<F>(
+        &self,
+        reqs: &mut [MultiTableGatherRequest<'_>],
+        on_ready: F,
+    ) -> Result<(), ForgeError>
+    where
+        F: FnOnce() -> Result<(), ForgeError>,
+    {
         if reqs.is_empty() {
-            return Ok(());
-        }
-        if reqs.len() == 1 {
-            let r = &mut reqs[0];
-            if r.is_scales {
-                self.gather_scales_into(r.table_id, r.row_ids, r.dst)?;
-            } else {
-                self.gather_rows_into(r.table_id, r.row_ids, r.dst)?;
-            }
+            on_ready()?;
             return Ok(());
         }
 
@@ -2526,8 +2533,19 @@ impl StoreTables {
             ok_states
         };
 
-        // Phase 2: single unified cross-table lock-free parallel F_NOCACHE pread batch!
-        {
+        // Phase 2: single unified lock-free parallel F_NOCACHE pread batch directly into `dst`.
+        if states.len() == 1 {
+            let st = &mut states[0];
+            if !st.unique_misses.is_empty() {
+                self.parallel_direct_read_miss_slots(
+                    &st.shard.file,
+                    st.shard.file_len,
+                    st.unique_misses.as_mut_slice(),
+                    st.elem_bytes,
+                    &mut reqs[0].dst[..st.total_bytes],
+                )?;
+            }
+        } else {
             let mut batches: Vec<MultiFileMissBatch<'_>> = Vec::with_capacity(states.len());
             for (st, req) in states.iter_mut().zip(reqs.iter_mut()) {
                 if st.unique_misses.is_empty() {
@@ -2545,19 +2563,55 @@ impl StoreTables {
             self.dispatch_multi_file_misses(&mut batches)?;
         }
 
-        // Phase 3: account disk reads, insert unique rows into RowCache, and scatter duplicates
-        // (parallelized across tables when total_rows >= PAR_TABLE_MIN_ROWS).
         let total_disk_reads: u64 = states
             .iter()
             .map(|st| st.unique_misses.as_slice().len() as u64)
             .sum();
-        let finish_one = |st: &PreparedTableState<'_>, req: &mut MultiTableGatherRequest<'_>| {
-            let miss_slice = st.unique_misses.as_slice();
-            if miss_slice.is_empty() {
-                return;
+        if total_disk_reads > 0 {
+            self.disk_reads
+                .fetch_add(total_disk_reads, Ordering::Relaxed);
+
+            // Phase 2b: scatter duplicate misses inside `dst` BEFORE `on_ready()` so every byte
+            // in every destination slice is ready for immediate GPU consumption.
+            let scatter_one = |st: &PreparedTableState<'_>, req: &mut MultiTableGatherRequest<'_>| {
+                if st.dup_scatter.is_empty() {
+                    return;
+                }
+                let dst = &mut req.dst[..st.total_bytes];
+                for &(dst_slot_idx, src_slot_idx) in st.dup_scatter.as_slice() {
+                    let src_off = src_slot_idx * st.elem_bytes;
+                    let dst_off = dst_slot_idx * st.elem_bytes;
+                    dst.copy_within(src_off..src_off + st.elem_bytes, dst_off);
+                }
+            };
+            if parallelize_tables {
+                thread::scope(|scope| {
+                    for (st, req) in states.iter().zip(reqs.iter_mut()) {
+                        if !st.dup_scatter.is_empty() {
+                            scope.spawn(move || scatter_one(st, req));
+                        }
+                    }
+                });
+            } else {
+                for (st, req) in states.iter().zip(reqs.iter_mut()) {
+                    scatter_one(st, req);
+                }
             }
-            let dst = &mut req.dst[..st.total_bytes];
-            if st.insert_cache && !st.is_scales {
+        }
+
+        // Notify caller (e.g. `stage_guard.signal_next()`) IMMEDIATELY before deferred RowCache
+        // insertion/eviction so the GPU starts computing the layer concurrently with cache puts!
+        on_ready()?;
+
+        // Phase 3 (deferred off GPU critical path): insert unique missed rows from `dst` into
+        // `RowCache` while GPU is already executing the unblocked layer.
+        if total_disk_reads > 0 {
+            let insert_one = |st: &PreparedTableState<'_>, req: &MultiTableGatherRequest<'_>| {
+                let miss_slice = st.unique_misses.as_slice();
+                if miss_slice.is_empty() || !st.insert_cache || st.is_scales {
+                    return;
+                }
+                let dst = &req.dst[..st.total_bytes];
                 if let Some(rc_mutex) = self.row_caches.get(&st.table_id) {
                     let mut rc = rc_mutex.lock().unwrap_or_else(|e| e.into_inner());
                     for &(rid, _off, first_slot_idx) in miss_slice {
@@ -2565,30 +2619,20 @@ impl StoreTables {
                         rc.insert(st.table_id, rid, &dst[src_off..src_off + st.elem_bytes]);
                     }
                 }
-            }
-            for &(dst_slot_idx, src_slot_idx) in st.dup_scatter.as_slice() {
-                let src_off = src_slot_idx * st.elem_bytes;
-                let dst_off = dst_slot_idx * st.elem_bytes;
-                dst.copy_within(src_off..src_off + st.elem_bytes, dst_off);
-            }
-        };
-
-        if total_disk_reads > 0 {
+            };
             if parallelize_tables {
                 thread::scope(|scope| {
-                    for (st, req) in states.iter().zip(reqs.iter_mut()) {
-                        if !st.unique_misses.is_empty() {
-                            scope.spawn(move || finish_one(st, req));
+                    for (st, req) in states.iter().zip(reqs.iter()) {
+                        if st.insert_cache && !st.is_scales && !st.unique_misses.is_empty() {
+                            scope.spawn(move || insert_one(st, req));
                         }
                     }
                 });
             } else {
-                for (st, req) in states.iter().zip(reqs.iter_mut()) {
-                    finish_one(st, req);
+                for (st, req) in states.iter().zip(reqs.iter()) {
+                    insert_one(st, req);
                 }
             }
-            self.disk_reads
-                .fetch_add(total_disk_reads, Ordering::Relaxed);
         }
 
         Ok(())
@@ -3347,6 +3391,20 @@ impl EmbeddingTableStore {
         reqs: &mut [MultiTableGatherRequest<'_>],
     ) -> Result<(), ForgeError> {
         self.tables.gather_multi_into(reqs)
+    }
+
+    /// Unified cross-table parallel gather that invokes `on_ready` immediately once every
+    /// destination slice is populated (after `RowCache` hits, parallel `pread`, and duplicate
+    /// scatter), deferring `RowCache` insertion/eviction until after `on_ready` returns.
+    pub fn gather_multi_into_with_ready_hook<F>(
+        &self,
+        reqs: &mut [MultiTableGatherRequest<'_>],
+        on_ready: F,
+    ) -> Result<(), ForgeError>
+    where
+        F: FnOnce() -> Result<(), ForgeError>,
+    {
+        self.tables.gather_multi_into_with_ready_hook(reqs, on_ready)
     }
 
     /// Concurrent-safe (`&self`) gather of full rows for `row_ids` directly into caller-provided
@@ -5003,5 +5061,189 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn gather_multi_into_with_ready_hook_fires_before_row_cache_insert() {
+        let dir = std::env::temp_dir().join(format!(
+            "superalloy_ple_ready_hook_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(dir.clone());
+
+        let rows = 128usize;
+        let row_bytes = 128usize;
+        let mut ref_data = Vec::new();
+        let mut descs = Vec::new();
+        for t in 0..2u32 {
+            let mut data = vec![0u8; rows * row_bytes];
+            for r in 0..rows {
+                for b in 0..row_bytes {
+                    data[r * row_bytes + b] = ((r * 31 + b * 7 + t as usize * 53) & 0xFF) as u8;
+                }
+            }
+            let shard_name = format!("hook_t{t}.ple");
+            let hdr = write_ple_shard(&dir.join(&shard_name), rows as u64, row_bytes, &data).unwrap();
+            ref_data.push(data);
+            descs.push(EmbeddingTableDesc {
+                id: t,
+                name: format!("hook_t{t}"),
+                rows: rows as u64,
+                embedding_width: 64,
+                row_bytes: row_bytes as u32,
+                shard_filename: shard_name,
+                shard_sha256: hdr.sha256.to_vec(),
+                ..EmbeddingTableDesc::default()
+            });
+        }
+
+        let store = EmbeddingTableStore::open_from_dir(&descs, &dir, 64 * 1024, true)
+            .unwrap()
+            .with_runtime_config(EmbeddingTableRuntimeConfig {
+                storage: EmbeddingTableStorage::Disk,
+                cache_size_bytes: 2 * 64 * (row_bytes as u64 + 64),
+                resident_scales: false,
+                worker_threads: 4,
+            })
+            .unwrap();
+
+        // 0. Empty request slice must still invoke on_ready exactly once.
+        let mut empty_fired = 0usize;
+        store
+            .gather_multi_into_with_ready_hook(&mut [], || {
+                empty_fired += 1;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(empty_fired, 1);
+
+        // 1. Single-table stage (reqs.len() == 1, with duplicate row IDs):
+        //    on_ready MUST fire AFTER pread + dup scatter and BEFORE RowCache::insert!
+        let ids_t0 = [5u64, 17, 5, 42, 17, 99];
+        let mut dst_t0 = vec![0xAAu8; ids_t0.len() * row_bytes];
+        let mut hook_fired = 0usize;
+        let mut cache_misses_observed_in_hook = false;
+        {
+            let mut reqs = [MultiTableGatherRequest {
+                table_id: 0,
+                row_ids: &ids_t0,
+                is_scales: false,
+                dst: &mut dst_t0,
+            }];
+            store
+                .gather_multi_into_with_ready_hook(&mut reqs, || {
+                    hook_fired += 1;
+                    // RowCache lock MUST NOT be held during on_ready, and missed rows MUST NOT
+                    // be inserted yet (deferred until after on_ready returns!).
+                    let mut rc = store.row_cache(0).expect("row cache present");
+                    let mut probe = vec![0u8; row_bytes];
+                    assert!(
+                        !rc.get(0, 5, &mut probe),
+                        "row 5 must NOT be in RowCache before on_ready finishes"
+                    );
+                    assert!(
+                        !rc.get(0, 99, &mut probe),
+                        "row 99 must NOT be in RowCache before on_ready finishes"
+                    );
+                    cache_misses_observed_in_hook = true;
+                    // Disk reads are already complete when on_ready fires.
+                    assert_eq!(store.disk_reads(), 4);
+                    Ok(())
+                })
+                .unwrap();
+        }
+        assert_eq!(hook_fired, 1);
+        assert!(cache_misses_observed_in_hook);
+        for (i, &rid) in ids_t0.iter().enumerate() {
+            let r = rid as usize;
+            assert_eq!(
+                &dst_t0[i * row_bytes..(i + 1) * row_bytes],
+                &ref_data[0][r * row_bytes..(r + 1) * row_bytes],
+                "single-table ready-hook mismatch at slot {i} (row {rid})"
+            );
+        }
+
+        // Immediately after gather returns, all 4 unique rows MUST now reside in RowCache!
+        let reads_after_first = store.disk_reads();
+        let mut dst_t0_hit = vec![0u8; ids_t0.len() * row_bytes];
+        let mut second_fired = 0usize;
+        {
+            let mut reqs = [MultiTableGatherRequest {
+                table_id: 0,
+                row_ids: &ids_t0,
+                is_scales: false,
+                dst: &mut dst_t0_hit,
+            }];
+            store
+                .gather_multi_into_with_ready_hook(&mut reqs, || {
+                    second_fired += 1;
+                    Ok(())
+                })
+                .unwrap();
+        }
+        assert_eq!(second_fired, 1);
+        assert_eq!(
+            store.disk_reads(),
+            reads_after_first,
+            "second gather must hit deferred RowCache with 0 extra disk reads"
+        );
+        assert_eq!(dst_t0_hit, dst_t0);
+
+        // 2. Multi-table batch (reqs.len() == 2, with duplicates on table 1):
+        let ids_t1 = [3u64, 11, 3, 27];
+        let mut dst_t0_m = vec![0u8; ids_t0.len() * row_bytes];
+        let mut dst_t1_m = vec![0u8; ids_t1.len() * row_bytes];
+        let mut multi_fired = 0usize;
+        {
+            let mut reqs = [
+                MultiTableGatherRequest {
+                    table_id: 0,
+                    row_ids: &ids_t0,
+                    is_scales: false,
+                    dst: &mut dst_t0_m,
+                },
+                MultiTableGatherRequest {
+                    table_id: 1,
+                    row_ids: &ids_t1,
+                    is_scales: false,
+                    dst: &mut dst_t1_m,
+                },
+            ];
+            store
+                .gather_multi_into_with_ready_hook(&mut reqs, || {
+                    multi_fired += 1;
+                    let mut rc1 = store.row_cache(1).expect("table 1 cache");
+                    let mut probe = vec![0u8; row_bytes];
+                    assert!(
+                        !rc1.get(1, 3, &mut probe),
+                        "table 1 row 3 must not be inserted into RowCache before on_ready"
+                    );
+                    Ok(())
+                })
+                .unwrap();
+        }
+        assert_eq!(multi_fired, 1);
+        assert_eq!(dst_t0_m, dst_t0);
+        for (i, &rid) in ids_t1.iter().enumerate() {
+            let r = rid as usize;
+            assert_eq!(
+                &dst_t1_m[i * row_bytes..(i + 1) * row_bytes],
+                &ref_data[1][r * row_bytes..(r + 1) * row_bytes]
+            );
+        }
+        // Now table 1's rows MUST be cached!
+        let mut rc1 = store.row_cache(1).unwrap();
+        let mut probe = vec![0u8; row_bytes];
+        assert!(rc1.get(1, 3, &mut probe));
+        assert!(rc1.get(1, 11, &mut probe));
+        assert!(rc1.get(1, 27, &mut probe));
     }
 }

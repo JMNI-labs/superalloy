@@ -1091,6 +1091,7 @@ fn run_worker_loop(
                                 &mut page_table_written_pages,
                                 &mut staging_scratch,
                                 None,
+                                None,
                                 false,
                             ) {
                                 executor.inject_fault(format!("vision input upload failed: {e}"));
@@ -1128,7 +1129,7 @@ fn run_worker_loop(
                 // read `[batch_capacity, draft_k]` i32 drafted token IDs from UMA, gather Phase 1.5
                 // host SSD embeddings for all `K + 1` tokens in parallel, and attach combined timing
                 // to the Phase 2 verification submission.
-                let deferred_pipelined_embed = if let Some(draft_prog_idx) =
+                let (deferred_pipelined_embed, fused_mailbox) = if let Some(draft_prog_idx) =
                     executor.model().speculative_draft_program(plan.program_index)
                 {
                     let t0 = Instant::now();
@@ -1136,7 +1137,7 @@ fn run_worker_loop(
                         let verify_contract =
                             &executor.model().programs()[plan.program_index].contract;
                         let draft_contract = &executor.model().programs()[draft_prog_idx].contract;
-                        let dk = match resolve_paired_speculative_verify_draft_k(verify_contract) {
+                        let dk = match resolve_speculative_verify_draft_k(verify_contract) {
                             Ok(k) => k,
                             Err(e) => {
                                 executor.inject_fault(e.to_string());
@@ -1168,6 +1169,7 @@ fn run_worker_loop(
                         &mut grammar_mask_is_default,
                         &mut page_table_written_pages,
                         &mut staging_scratch,
+                        None,
                         None,
                         false,
                     ) {
@@ -1251,6 +1253,7 @@ fn run_worker_loop(
                         }
                     }
 
+                    let allow_defer = executor.is_strictly_idle();
                     let deferred = match upload_plan_inputs(
                         &mut executor,
                         plan.program_index,
@@ -1263,7 +1266,8 @@ fn run_worker_loop(
                         &mut page_table_written_pages,
                         &mut staging_scratch,
                         Some((draft_ids, draft_k)),
-                        true,
+                        None,
+                        allow_defer,
                     ) {
                         Ok(d) => d,
                         Err(e) => {
@@ -1273,9 +1277,30 @@ fn run_worker_loop(
                     };
                     let extra_wall_ns = t0.elapsed().as_nanos() as u64;
                     executor.add_pending_auxiliary_timing(draft_gpu_ns, extra_wall_ns);
-                    deferred
-                } else {
-                    match upload_plan_inputs(
+                    (deferred, None)
+                } else if let Some((draft_ready_op, (draft_alloc_id, draft_byte_offset))) =
+                    (plan.kind == ProgramKind::Speculative).then(|| {
+                        let prog = &executor.model().programs()[plan.program_index];
+                        prog.fused_draft_ready_op
+                            .zip(prog.fused_draft_tokens_binding)
+                    }).flatten()
+                {
+                    let (draft_k, spec_lanes) = {
+                        let verify_contract =
+                            &executor.model().programs()[plan.program_index].contract;
+                        let dk = match resolve_speculative_verify_draft_k(verify_contract) {
+                            Ok(k) => k,
+                            Err(e) => {
+                                executor.inject_fault(e.to_string());
+                                break;
+                            }
+                        };
+                        let lane_cap = executor.model().transport.lane_capacity;
+                        let sl = speculative_spec_lanes(verify_contract, &plan, lane_cap);
+                        (dk, sl)
+                    };
+                    let allow_defer = executor.is_strictly_idle();
+                    let deferred = match upload_plan_inputs(
                         &mut executor,
                         plan.program_index,
                         &plan,
@@ -1287,14 +1312,49 @@ fn run_worker_loop(
                         &mut page_table_written_pages,
                         &mut staging_scratch,
                         None,
-                        true,
+                        Some((spec_lanes, draft_k)),
+                        allow_defer,
+                    ) {
+                        Ok(d) => d,
+                        Err(e) => {
+                            executor.inject_fault(format!("fused speculative input upload failed: {e}"));
+                            break;
+                        }
+                    };
+                    (
+                        deferred,
+                        Some((
+                            draft_ready_op,
+                            draft_alloc_id,
+                            draft_byte_offset,
+                            spec_lanes,
+                            draft_k,
+                        )),
+                    )
+                } else {
+                    let allow_defer = executor.is_strictly_idle();
+                    let deferred = match upload_plan_inputs(
+                        &mut executor,
+                        plan.program_index,
+                        &plan,
+                        &scheduler,
+                        &streams,
+                        &tokenizer,
+                        &default_grammar_mask,
+                        &mut grammar_mask_is_default,
+                        &mut page_table_written_pages,
+                        &mut staging_scratch,
+                        None,
+                        None,
+                        allow_defer,
                     ) {
                         Ok(d) => d,
                         Err(e) => {
                             executor.inject_fault(format!("input upload failed: {e}"));
                             break;
                         }
-                    }
+                    };
+                    (deferred, None)
                 };
 
                 let cost_unknown_or_stale = plan.estimated_duration_ns == 0
@@ -1313,7 +1373,88 @@ fn run_worker_loop(
                     cost_unknown_or_stale,
                     is_phase_transition: false,
                 };
-                let submit_res = if let Some(deferred) = deferred_pipelined_embed {
+                let submit_res = if let (
+                    Some(deferred),
+                    Some((draft_ready_op, draft_alloc_id, draft_byte_offset, spec_lanes, draft_k)),
+                ) = (deferred_pipelined_embed.as_ref(), fused_mailbox)
+                {
+                    let lane_cap = executor.model().transport.lane_capacity;
+                    let lane_views: Vec<Option<ActiveRequestStageRef<'_>>> = plan
+                        .lanes
+                        .iter()
+                        .map(|l| {
+                            scheduler.active_request_stage_ref(l.slot, l.request_id, l.generation)
+                        })
+                        .collect();
+                    executor.submit_with_fused_draft_and_pipelined_embeddings(
+                        plan.program_index,
+                        pipe_ctx,
+                        draft_ready_op,
+                        &deferred.split_ops,
+                        |model, draft_done_event, draft_seq, stage_guard| {
+                            // 1. Overlap Segment 0 GPU Draft with CPU anchor-token (slot 0)
+                            //    SSD embedding prefetch into RowCache!
+                            if let Some(store) = model.embedding_store() {
+                                if store.has_row_cache() {
+                                    let verify_inputs =
+                                        &model.programs()[plan.program_index].contract.inputs;
+                                    let _ = prefetch_speculative_anchor_embeddings(
+                                        store,
+                                        verify_inputs,
+                                        &plan,
+                                        &lane_views,
+                                        lane_cap,
+                                    );
+                                }
+                            }
+                            // 2. Wait for Segment 0 GPU Draft to signal `draft_done_event`,
+                            //    while GPU immediately launches Segment 1 (Layer 0)!
+                            draft_done_event.wait(draft_seq, gpu_timeout_ms)?;
+                            std::sync::atomic::fence(Ordering::Acquire);
+
+                            // 3. Read `[spec_lanes, draft_k]` i32 drafted token IDs from UMA.
+                            let total_draft_elems = spec_lanes.saturating_mul(draft_k);
+                            let mut stack_draft_ids = [0i32; 128];
+                            let mut heap_draft_ids: Vec<i32>;
+                            let draft_ids: &mut [i32] = if total_draft_elems <= stack_draft_ids.len()
+                            {
+                                &mut stack_draft_ids[..total_draft_elems]
+                            } else {
+                                heap_draft_ids = vec![0i32; total_draft_elems];
+                                &mut heap_draft_ids[..total_draft_elems]
+                            };
+                            if total_draft_elems > 0 {
+                                let raw_bytes_len = total_draft_elems * 4;
+                                if staging_scratch.len() < raw_bytes_len {
+                                    staging_scratch.resize(raw_bytes_len, 0);
+                                }
+                                model.read_allocation_into(
+                                    draft_alloc_id,
+                                    draft_byte_offset,
+                                    &mut staging_scratch[..raw_bytes_len],
+                                )?;
+                                for (dst, chunk) in draft_ids
+                                    .iter_mut()
+                                    .zip(staging_scratch[..raw_bytes_len].chunks_exact(4))
+                                {
+                                    *dst = i32::from_le_bytes(chunk.try_into().unwrap());
+                                }
+                            }
+
+                            // 4. Gather each embedding table stage directly into UMA, signaling
+                            //    `stage_guard.signal_next()` before deferred `RowCache::put`!
+                            execute_pipelined_embedding_stages(
+                                model,
+                                deferred,
+                                Some((draft_ids, draft_k, spec_lanes)),
+                                &plan,
+                                &lane_views,
+                                lane_cap,
+                                stage_guard,
+                            )
+                        },
+                    )
+                } else if let Some(deferred) = deferred_pipelined_embed {
                     let lane_cap = executor.model().transport.lane_capacity;
                     let lane_views: Vec<Option<ActiveRequestStageRef<'_>>> = plan
                         .lanes
@@ -1330,6 +1471,7 @@ fn run_worker_loop(
                             execute_pipelined_embedding_stages(
                                 model,
                                 &deferred,
+                                None,
                                 &plan,
                                 &lane_views,
                                 lane_cap,
@@ -1809,19 +1951,35 @@ fn execute_next_chunk_embed_prefetch(tables: &StoreTables, job: &NextChunkPrefet
     let _ = tables.prefetch_multi(&reqs);
 }
 
-/// Resolve `draft_k = verify_tokens - 1` for a `ProgramKind::Speculative` verify program paired
-/// with a `ProgramKind::SpeculativeDraft` auxiliary program, failing closed on missing or `<= 1`
-/// `verify_tokens` instead of silently degrading to `draft_k = 0`.
-fn resolve_paired_speculative_verify_draft_k(
+/// Resolve `draft_k = verify_tokens - 1` for a `ProgramKind::Speculative` verify program
+/// (paired with a `ProgramKind::SpeculativeDraft` auxiliary program or using a fused single-CB
+/// Draft<->Verify mailbox), failing closed on missing or `<= 1` `verify_tokens` instead of
+/// silently degrading to `draft_k = 0`.
+fn resolve_speculative_verify_draft_k(
     verify_contract: &GraphContract,
 ) -> Result<usize, ForgeError> {
     match verify_contract.verify_tokens {
         Some(vt) if vt > 1 => Ok((vt - 1) as usize),
         other => Err(ForgeError::Contract(format!(
-            "SpeculativeDraft-paired verify program `{}` must declare verify_tokens > 1 (got {:?})",
+            "Speculative verify program `{}` must declare verify_tokens > 1 (got {:?})",
             verify_contract.name, other
         ))),
     }
+}
+
+/// Resolve the canonical speculative verify lane count shared across the fused single-CB
+/// `DraftTokens` mailbox readback path and speculative embedding gather planning so host-read
+/// draft slots and `[spec_lanes, draft_k + 1]` packed embedding buffers stay in lockstep.
+#[inline]
+fn speculative_spec_lanes(
+    contract: &GraphContract,
+    plan: &ScheduledPlan,
+    lane_cap: usize,
+) -> usize {
+    (contract.batch_capacity as usize)
+        .max(plan.lanes.len())
+        .max(1)
+        .min(lane_cap)
 }
 
 /// Warm `RowCache` for the anchor token (slot 0 = `view.last_token`) of every active lane across
@@ -2010,7 +2168,9 @@ fn plan_binds_host_decode_tokens(plan: &ScheduledPlan, model: &NativeModel) -> b
     model
         .programs()
         .get(plan.program_index)
-        .map(|prog| program_binds_host_decode_sync(&prog.contract))
+        .map(|prog| {
+            prog.fused_draft_ready_op.is_some() || program_binds_host_decode_sync(&prog.contract)
+        })
         .unwrap_or(false)
 }
 
@@ -2840,9 +3000,31 @@ fn compute_task_row_ids_into(
     Ok(())
 }
 
-/// Minimum total embedding rows gathered across all tables to activate recipe-free
-/// layer-pipelined `MTLSharedEvent` multi-table gather (keeps tiny decode single-CB zero-overhead
-/// while triggering cleanly on multi-table prefill chunks such as `prefill_512`/`2048`/`4096`).
+/// Recipe-free gating rule deciding whether `upload_plan_inputs` defers multi-table embedding
+/// gathering into `DeferredPipelinedEmbeddings` (for `submit_with_pipelined_embeddings` or
+/// `submit_with_fused_draft_and_pipelined_embeddings`):
+/// - Requires `allow_pipelined_defer && direct_uma` (strictly idle GPU, disjoint UMA targets);
+/// - Always activates for fused single-submission Draft<->Verify (`is_fused_spec_draft`);
+/// - Activates for non-fused steps only when `total_rows >= LAYER_PIPELINED_MIN_TOTAL_ROWS`
+///   (prefill chunks where SSD gather is 100+ ms; keeps small Decode / 2-phase Speculative on
+///   the zero-`waitForEvent` single-CB `gather_embedding_tasks_direct_uma` path!).
+#[inline]
+fn should_defer_pipelined_embeddings(
+    allow_pipelined_defer: bool,
+    direct_uma: bool,
+    total_rows: usize,
+    is_fused_spec_draft: bool,
+) -> bool {
+    allow_pipelined_defer
+        && direct_uma
+        && (is_fused_spec_draft || total_rows >= LAYER_PIPELINED_MIN_TOTAL_ROWS)
+}
+
+/// Minimum total embedding rows gathered across all tables to activate multi-stage
+/// layer-pipelined `MTLSharedEvent` gather (keeps small Decode / 2-phase Speculative on the
+/// fast single-CB direct-UMA path with zero `waitForEvent` cross-die command-processor drains,
+/// and collapses small fused Draft<->Verify into 1 single `waitForEvent` stage at table 0's
+/// `first_use_op`).
 const LAYER_PIPELINED_MIN_TOTAL_ROWS: usize = 4096;
 
 struct DeferredPipelinedStage {
@@ -2866,13 +3048,16 @@ struct ResolvedEmbeddingGatherPlan<'a> {
     total_bytes: usize,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn resolve_embedding_gather_plan<'a>(
     store: &EmbeddingTableStore,
     tasks: &[EmbeddingGatherTask],
+    contract: &GraphContract,
     plan: &ScheduledPlan,
     lane_views: &[Option<ActiveRequestStageRef<'_>>],
     lane_cap: usize,
     spec_draft_tokens: Option<(&'a [i32], usize)>,
+    fused_spec_draft_shape: Option<(usize, usize)>,
 ) -> Result<ResolvedEmbeddingGatherPlan<'a>, ForgeError> {
     let prefill_idx = if matches!(
         plan.kind,
@@ -2893,10 +3078,7 @@ fn resolve_embedding_gather_plan<'a>(
     let resolved_spec_draft: Option<(&[i32], usize, usize)> = if prefill_idx.is_none() {
         match spec_draft_tokens {
             Some((draft_ids, draft_k)) if draft_k > 0 => {
-                let spec_lanes = (plan.cost_key.batch_capacity as usize)
-                    .max(plan.lanes.len())
-                    .max(1)
-                    .min(lane_cap);
+                let spec_lanes = speculative_spec_lanes(contract, plan, lane_cap);
                 let needed_drafts = spec_lanes
                     .checked_mul(draft_k)
                     .ok_or_else(|| {
@@ -2930,6 +3112,12 @@ fn resolve_embedding_gather_plan<'a>(
             .checked_mul(draft_k + 1)
             .ok_or_else(|| {
                 ForgeError::Capacity("speculative embedding token count overflow".to_string())
+            })?
+    } else if let Some((spec_lanes, draft_k)) = fused_spec_draft_shape.filter(|&(_, k)| k > 0) {
+        spec_lanes
+            .checked_mul(draft_k + 1)
+            .ok_or_else(|| {
+                ForgeError::Capacity("fused speculative embedding token count overflow".to_string())
             })?
     } else {
         (0..plan.lanes.len().min(lane_cap))
@@ -3118,19 +3306,23 @@ fn gather_embedding_tasks_direct_uma(
 
 /// Sequentially gather each recipe-free pipelined embedding table stage `0..N` directly into its
 /// UMA `MTLBuffer`(s) using the full `GatherWorkerPool`, signaling `stage_guard.signal_next()`
-/// immediately after each table completes so GPU executes earlier layers concurrently!
+/// immediately once UMA writes complete (BEFORE deferred `RowCache::put`) so GPU executes earlier
+/// layers concurrently with both SSD reads and cache insertions!
 fn execute_pipelined_embedding_stages(
     model: &mut NativeModel,
     deferred: &DeferredPipelinedEmbeddings,
+    spec_draft_override: Option<(&[i32], usize, usize)>,
     plan: &ScheduledPlan,
     lane_views: &[Option<ActiveRequestStageRef<'_>>],
     lane_cap: usize,
     stage_guard: &mut crate::executor::EventStageGuard<'_>,
 ) -> Result<(), ForgeError> {
-    let spec_ref = deferred
-        .spec_draft
-        .as_ref()
-        .map(|(ids, k, lanes)| (ids.as_slice(), *k, *lanes));
+    let spec_ref = spec_draft_override.or_else(|| {
+        deferred
+            .spec_draft
+            .as_ref()
+            .map(|(ids, k, lanes)| (ids.as_slice(), *k, *lanes))
+    });
     let mut stage_ids: Vec<u64> = Vec::new();
     let mut uma_spans: Vec<(u32, u64, usize)> = Vec::new();
 
@@ -3176,11 +3368,12 @@ fn execute_pipelined_embedding_stages(
                             dst: dst_slice,
                         });
                     }
-                    store.gather_multi_into(&mut reqs)
+                    store.gather_multi_into_with_ready_hook(&mut reqs, || stage_guard.signal_next())
                 },
             )?;
+        } else {
+            stage_guard.signal_next()?;
         }
-        stage_guard.signal_next()?;
     }
     Ok(())
 }
@@ -3240,6 +3433,7 @@ fn embedding_tasks_can_direct_uma(
 fn gather_embedding_tasks_into_scratch(
     store: &EmbeddingTableStore,
     tasks: &[EmbeddingGatherTask],
+    contract: &GraphContract,
     plan: &ScheduledPlan,
     lane_views: &[Option<ActiveRequestStageRef<'_>>],
     lane_cap: usize,
@@ -3249,10 +3443,12 @@ fn gather_embedding_tasks_into_scratch(
     let resolved = resolve_embedding_gather_plan(
         store,
         tasks,
+        contract,
         plan,
         lane_views,
         lane_cap,
         spec_draft_tokens,
+        None,
     )?;
 
     if resolved.total_bytes == 0 {
@@ -3305,14 +3501,78 @@ fn gather_embedding_tasks_into_scratch(
     Ok(resolved.spans)
 }
 
+/// Encode `ValueSource::PromptPosition` with `InputIndexing::PackedToken` for `ProgramKind::Speculative`:
+/// - For fixed-grid `[batch_capacity, verify_tokens]` graphs (`max_elems >= batch_capacity * verify_tokens`),
+///   each active lane `i` occupies exact stride `[i * verify_tokens .. (i + 1) * verify_tokens)` with
+///   monotonic positions `base_pos + 0..verify_tokens` (staying aligned with `EmbeddingRows` and `DraftTokens`
+///   even if an individual lane's `SpeculativePrefixLimit` is smaller than `verify_tokens`).
+/// - For ragged `packed_token_capacity < batch_capacity * verify_tokens` graphs, lanes pack contiguously
+///   by each lane's planned `width`.
+/// - Trailing / inactive slots up to `max_elems` are padded with `-1i32`.
+fn encode_speculative_packed_positions_into(
+    verify_tokens: Option<u32>,
+    batch_capacity: u64,
+    avail_bytes: usize,
+    lane_cap: usize,
+    plan: &ScheduledPlan,
+    lane_views: &[Option<ActiveRequestStageRef<'_>>],
+    out: &mut Vec<u8>,
+) -> bool {
+    let max_elems = avail_bytes / 4;
+    out.clear();
+    if max_elems == 0 {
+        return false;
+    }
+    let fixed_stride = verify_tokens
+        .filter(|&vt| vt > 1)
+        .map(|vt| vt as usize)
+        .filter(|&vt| {
+            let bcap = (batch_capacity as usize).max(plan.lanes.len()).max(1);
+            bcap.checked_mul(vt).is_some_and(|need| max_elems >= need)
+        });
+
+    out.reserve(max_elems * 4);
+    let mut cursor = 0usize;
+    for (i, lane) in plan.lanes.iter().enumerate().take(lane_cap) {
+        let width = match lane.phase {
+            PlannedPhase::Decode { width } => width.max(1),
+            _ => 1,
+        };
+        let stride = fixed_stride.map_or(width, |vt| vt.max(width));
+        if let Some(view) = lane_views.get(i).and_then(|v| v.as_ref()) {
+            let base_pos = kv_consumed_before_step(view);
+            for k in 0..stride {
+                if cursor >= max_elems {
+                    break;
+                }
+                out.extend_from_slice(&((base_pos + k) as i32).to_le_bytes());
+                cursor += 1;
+            }
+        } else {
+            for _ in 0..stride {
+                if cursor >= max_elems {
+                    break;
+                }
+                out.extend_from_slice(&(-1i32).to_le_bytes());
+                cursor += 1;
+            }
+        }
+    }
+    for _ in cursor..max_elems {
+        out.extend_from_slice(&(-1i32).to_le_bytes());
+    }
+    !out.is_empty()
+}
+
 /// Stage per-lane host input bindings (`RequestSlot`, `RequestGeneration`, `QueryLength`,
 /// `PromptToken`, `PendingToken`, `PromptPosition`, `PageTable`, `ConsumedTokens`, `PrefillRow`,
 /// `SamplingSeed`, `SamplingParameters`, `GrammarMask`, `CoreParameter`, `EmbeddingRows`,
 /// `EmbeddingScales`) for `program_index` into the upcoming frame's disjoint staging buffer with
 /// zero per-step prompt/page-chain cloning and zero redundant full-table copies.
 ///
-/// Output-only `ValueSource::DraftTokens` bindings on `ProgramKind::SpeculativeDraft` graphs
-/// are skipped cleanly (the GPU writes drafted token IDs into that buffer for host readback).
+/// Output-only `ValueSource::DraftTokens` bindings on `ProgramKind::SpeculativeDraft` and fused
+/// `ProgramKind::Speculative` graphs are skipped cleanly (the GPU writes drafted token IDs into
+/// that buffer for host readback).
 ///
 /// Returns `Ok(Some(DeferredPipelinedEmbeddings))` when `allow_pipelined_defer` is true and the
 /// step qualifies for recipe-free layer-pipelined `MTLSharedEvent` multi-table gather.
@@ -3329,12 +3589,17 @@ fn upload_plan_inputs(
     page_table_written_pages: &mut HashMap<(u32, u64), Vec<usize>>,
     scratch_bytes: &mut Vec<u8>,
     spec_draft_tokens: Option<(&[i32], usize)>,
+    fused_spec_draft_shape: Option<(usize, usize)>,
     allow_pipelined_defer: bool,
 ) -> Result<Option<DeferredPipelinedEmbeddings>, ForgeError> {
-    let num_inputs = executor.model().programs()[program_index]
-        .contract
-        .inputs
-        .len();
+    let (num_inputs, contract_verify_tokens, contract_batch_cap) = {
+        let contract = &executor.model().programs()[program_index].contract;
+        (
+            contract.inputs.len(),
+            contract.verify_tokens,
+            contract.batch_capacity,
+        )
+    };
     let lane_cap = executor.model().transport.lane_capacity;
     let lane_views: Vec<Option<ActiveRequestStageRef<'_>>> = plan
         .lanes
@@ -3454,34 +3719,15 @@ fn upload_plan_inputs(
             && plan.kind == ProgramKind::Speculative
             && indexing == InputIndexing::PackedToken
         {
-            let max_elems = avail_bytes / 4;
-            scratch_bytes.clear();
-            if max_elems == 0 {
-                false
-            } else {
-                scratch_bytes.reserve(max_elems * 4);
-                let mut cursor = 0usize;
-                for (i, lane) in plan.lanes.iter().enumerate() {
-                    let width = match lane.phase {
-                        PlannedPhase::Decode { width } => width.max(1),
-                        _ => 1,
-                    };
-                    if let Some(view) = lane_views.get(i).and_then(|v| v.as_ref()) {
-                        let base_pos = kv_consumed_before_step(view);
-                        for k in 0..width {
-                            if cursor >= max_elems {
-                                break;
-                            }
-                            scratch_bytes.extend_from_slice(&((base_pos + k) as i32).to_le_bytes());
-                            cursor += 1;
-                        }
-                    }
-                }
-                for _ in cursor..max_elems {
-                    scratch_bytes.extend_from_slice(&(-1i32).to_le_bytes());
-                }
-                !scratch_bytes.is_empty()
-            }
+            encode_speculative_packed_positions_into(
+                contract_verify_tokens,
+                contract_batch_cap,
+                avail_bytes,
+                lane_cap,
+                plan,
+                &lane_views,
+                scratch_bytes,
+            )
         } else {
             encode_value_source_into(
                 src,
@@ -3507,20 +3753,24 @@ fn upload_plan_inputs(
 
     if !embedding_tasks.is_empty() {
         let resolved = {
-            let store = executor.model().embedding_store().ok_or_else(|| {
+            let model = executor.model();
+            let store = model.embedding_store().ok_or_else(|| {
                 let first = embedding_tasks[0];
                 ForgeError::Contract(format!(
                     "graph binds {:?} for embedding_table_id {}, but EmbeddingTableStore is not open",
                     first.src, first.table_id
                 ))
             })?;
+            let contract = &model.programs()[program_index].contract;
             resolve_embedding_gather_plan(
                 store,
                 &embedding_tasks,
+                contract,
                 plan,
                 &lane_views,
                 lane_cap,
                 spec_draft_tokens,
+                fused_spec_draft_shape,
             )?
         };
 
@@ -3528,51 +3778,87 @@ fn upload_plan_inputs(
             let direct_uma =
                 embedding_tasks_can_direct_uma(executor, &embedding_tasks, &resolved.spans);
 
-            // Recipe-free Layer-Pipelined `MTLSharedEvent` Multi-Table Gather:
-            // When GPU is strictly idle (`direct_uma == true`), program has >= 2 distinct embedding
-            // tables with strictly increasing `first_use_op`s, and total rows >= 4096, defer the
-            // gather to `ProgramExecutor::submit_with_pipelined_embeddings` so GPU Layer 0 runs
-            // immediately while CPU gathers Table 0..N-1 directly into UMA behind shared events!
-            if allow_pipelined_defer
-                && direct_uma
-                && resolved.total_rows >= LAYER_PIPELINED_MIN_TOTAL_ROWS
-            {
+            // Recipe-free Layer-Pipelined `MTLSharedEvent` Gather:
+            // - For small fused Draft<->Verify (`total_rows < LAYER_PIPELINED_MIN_TOTAL_ROWS`),
+            //   collapse ALL tables into 1 single `waitForEvent` stage at `stages[0].first_use_op`
+            //   (all tables gathered together in 1 parallel `GatherWorkerPool` batch during Layer 0,
+            //   signaling 1 `embed_ready` event before deferred `RowCache::put`, followed by ONE
+            //   uninterrupted CB for all remaining layers + commit!).
+            // - For large batches (`total_rows >= LAYER_PIPELINED_MIN_TOTAL_ROWS`, e.g. prefill),
+            //   keep full multi-stage `N >= 2` pipelining.
+            // - For small non-fused Decode / 2-phase Speculative (`total_rows < 4096`), stay on
+            //   the zero-`waitForEvent` single-CB `gather_embedding_tasks_direct_uma` path!
+            let is_fused_spec_draft = fused_spec_draft_shape.is_some();
+            let wants_pipelined_defer = should_defer_pipelined_embeddings(
+                allow_pipelined_defer,
+                direct_uma,
+                resolved.total_rows,
+                is_fused_spec_draft,
+            );
+            if wants_pipelined_defer {
                 let prog = &executor.model().programs()[program_index];
-                if !prog.quench_program.is_empty() && prog.embedding_pipeline_stages.len() >= 2 {
-                    let mut stage_buckets: Vec<DeferredPipelinedStage> =
-                        Vec::with_capacity(prog.embedding_pipeline_stages.len());
-                    let mut split_ops: Vec<usize> =
-                        Vec::with_capacity(prog.embedding_pipeline_stages.len());
-                    let mut matched_tasks = 0usize;
-                    let active_task_count = resolved.spans.iter().filter(|s| s.len > 0).count();
+                if !prog.quench_program.is_empty() && !prog.embedding_pipeline_stages.is_empty() {
+                    if is_fused_spec_draft && resolved.total_rows < LAYER_PIPELINED_MIN_TOTAL_ROWS {
+                        let all_active_tasks: Vec<(EmbeddingGatherTask, EmbeddingTaskSpan)> =
+                            embedding_tasks
+                                .iter()
+                                .zip(resolved.spans.iter())
+                                .filter(|(_, s)| s.len > 0)
+                                .map(|(&t, &s)| (t, s))
+                                .collect();
+                        if !all_active_tasks.is_empty() {
+                            return Ok(Some(DeferredPipelinedEmbeddings {
+                                stages: vec![DeferredPipelinedStage {
+                                    tasks: all_active_tasks,
+                                }],
+                                split_ops: vec![prog.embedding_pipeline_stages[0].first_use_op],
+                                prefill_idx: resolved.prefill_idx,
+                                spec_draft: None,
+                            }));
+                        }
+                    } else if prog.embedding_pipeline_stages.len() >= 2 {
+                        let mut stage_buckets: Vec<DeferredPipelinedStage> =
+                            Vec::with_capacity(prog.embedding_pipeline_stages.len());
+                        let mut split_ops: Vec<usize> =
+                            Vec::with_capacity(prog.embedding_pipeline_stages.len());
+                        let mut matched_tasks = 0usize;
+                        let active_task_count = resolved.spans.iter().filter(|s| s.len > 0).count();
 
-                    for st in &prog.embedding_pipeline_stages {
-                        let mut tasks_for_stage = Vec::new();
-                        for (task, span) in embedding_tasks.iter().zip(resolved.spans.iter()) {
-                            if span.len > 0 && task.table_id == st.table_id {
-                                tasks_for_stage.push((*task, *span));
-                                matched_tasks += 1;
+                        for st in &prog.embedding_pipeline_stages {
+                            let mut tasks_for_stage = Vec::new();
+                            for (task, span) in embedding_tasks.iter().zip(resolved.spans.iter()) {
+                                if span.len > 0 && task.table_id == st.table_id {
+                                    tasks_for_stage.push((*task, *span));
+                                    matched_tasks += 1;
+                                }
+                            }
+                            if !tasks_for_stage.is_empty() {
+                                stage_buckets.push(DeferredPipelinedStage {
+                                    tasks: tasks_for_stage,
+                                });
+                                split_ops.push(st.first_use_op);
                             }
                         }
-                        if !tasks_for_stage.is_empty() {
-                            stage_buckets.push(DeferredPipelinedStage {
-                                tasks: tasks_for_stage,
-                            });
-                            split_ops.push(st.first_use_op);
+
+                        if matched_tasks == active_task_count && stage_buckets.len() >= 2 {
+                            return Ok(Some(DeferredPipelinedEmbeddings {
+                                stages: stage_buckets,
+                                split_ops,
+                                prefill_idx: resolved.prefill_idx,
+                                spec_draft: resolved
+                                    .resolved_spec_draft
+                                    .map(|(ids, k, lanes)| (ids.to_vec(), k, lanes)),
+                            }));
                         }
                     }
-
-                    if matched_tasks == active_task_count && stage_buckets.len() >= 2 {
-                        return Ok(Some(DeferredPipelinedEmbeddings {
-                            stages: stage_buckets,
-                            split_ops,
-                            prefill_idx: resolved.prefill_idx,
-                            spec_draft: resolved
-                                .resolved_spec_draft
-                                .map(|(ids, k, lanes)| (ids.to_vec(), k, lanes)),
-                        }));
-                    }
                 }
+            }
+
+            if is_fused_spec_draft {
+                return Err(ForgeError::Contract(
+                    "fused Draft<->Verify speculative program requires idle direct-UMA layer-pipelined embedding deferral"
+                        .to_string(),
+                ));
             }
 
             if direct_uma {
@@ -3590,10 +3876,13 @@ fn upload_plan_inputs(
                 // Fallback staged path when GPU has in-flight frames or `--poison-scratch`
                 // targets a `ScratchArena` allocation.
                 let spans = {
-                    let store = executor.model().embedding_store().unwrap();
+                    let model = executor.model();
+                    let store = model.embedding_store().unwrap();
+                    let contract = &model.programs()[program_index].contract;
                     gather_embedding_tasks_into_scratch(
                         store,
                         &embedding_tasks,
+                        contract,
                         plan,
                         &lane_views,
                         lane_cap,
@@ -5666,10 +5955,12 @@ mod tests {
             .collect();
 
         // 1. Single-table inline path (tasks.len() == 1): zero extra threads, bit-exact.
+        let decode_contract = make_graph("decode_b1", ProgramKind::Decode, 1, 1);
         let mut scratch = Vec::new();
         let single_spans = gather_embedding_tasks_into_scratch(
             &par_store,
             &tasks_4[..1],
+            &decode_contract,
             &decode_plan,
             &decode_views,
             4,
@@ -5693,6 +5984,7 @@ mod tests {
         let spans_4 = gather_embedding_tasks_into_scratch(
             &par_store,
             &tasks_4,
+            &decode_contract,
             &decode_plan,
             &decode_views,
             4,
@@ -5742,10 +6034,13 @@ mod tests {
                 expected_tokens: prompt.len() as u32,
             }],
         );
+        let prefill_contract =
+            make_graph("prefill_b1", ProgramKind::Prefill, 1, prompt.len() as u64);
         let prefill_views = [Some(prefill_view)];
         let prefill_spans = gather_embedding_tasks_into_scratch(
             &par_store,
             &tasks_4,
+            &prefill_contract,
             &prefill_plan,
             &prefill_views,
             4,
@@ -5771,6 +6066,7 @@ mod tests {
             gather_embedding_tasks_into_scratch(
                 &par_store,
                 &tiny_tasks,
+                &decode_contract,
                 &decode_plan,
                 &decode_views,
                 4,
@@ -5781,6 +6077,7 @@ mod tests {
         ));
 
         // 5. Split-speculative 4-table parallel gather for [last_token, d0, d1, d2] with rolling n-grams!
+        let spec_contract_b1 = make_graph("spec_b1", ProgramKind::Speculative, 1, 4);
         let spec_plan_b1 = ScheduledPlan::test_stub(
             ProgramKind::Speculative,
             -1,
@@ -5796,6 +6093,7 @@ mod tests {
         let spec_spans = gather_embedding_tasks_into_scratch(
             &par_store,
             &tasks_4,
+            &spec_contract_b1,
             &spec_plan_b1,
             &decode_views,
             4,
@@ -5826,6 +6124,7 @@ mod tests {
         let neg_spans = gather_embedding_tasks_into_scratch(
             &par_store,
             &padded_tasks,
+            &spec_contract_b1,
             &spec_plan_b1,
             &decode_views,
             4,
@@ -5844,6 +6143,7 @@ mod tests {
 
         // 7. Batched (batch_capacity=2, 1 active lane + 1 inactive lane): lane 0 occupies [0..4],
         //    inactive lane 1 occupies [4..8] padded deterministically with pad_token_id!
+        let spec_contract_b2 = make_graph("spec_b2", ProgramKind::Speculative, 2, 4);
         let mut spec_plan_b2 = spec_plan_b1.clone();
         spec_plan_b2.cost_key.batch_capacity = 2;
         let decode_views_b2 = [Some(decode_view), None];
@@ -5851,6 +6151,7 @@ mod tests {
         let b2_spans = gather_embedding_tasks_into_scratch(
             &par_store,
             &padded_tasks,
+            &spec_contract_b2,
             &spec_plan_b2,
             &decode_views_b2,
             4,
@@ -5877,6 +6178,7 @@ mod tests {
             gather_embedding_tasks_into_scratch(
                 &par_store,
                 &padded_tasks,
+                &spec_contract_b2,
                 &spec_plan_b2,
                 &decode_views_b2,
                 4,
@@ -5908,13 +6210,13 @@ mod tests {
         let pairs = crate::model::pair_speculative_draft_contracts(&graphs).unwrap();
         assert_eq!(pairs, vec![None, None, Some(3), None, None]);
 
-        // R1-SF4: paired verify program with missing or <= 1 verify_tokens fails closed with Contract error.
+        // Speculative verify program with missing or <= 1 verify_tokens fails closed with Contract error.
         for bad_vt in [None, Some(0), Some(1)] {
             let mut bad_verify = make_graph("spec_bad", ProgramKind::Speculative, 1, 1);
             bad_verify.verify_tokens = bad_vt;
             assert!(
                 matches!(
-                    resolve_paired_speculative_verify_draft_k(&bad_verify),
+                    resolve_speculative_verify_draft_k(&bad_verify),
                     Err(ForgeError::Contract(_))
                 ),
                 "expected Contract error for verify_tokens={bad_vt:?}"
@@ -5922,7 +6224,7 @@ mod tests {
         }
         let mut ok_verify = make_graph("spec_ok", ProgramKind::Speculative, 1, 8);
         ok_verify.verify_tokens = Some(8);
-        assert_eq!(resolve_paired_speculative_verify_draft_k(&ok_verify).unwrap(), 7);
+        assert_eq!(resolve_speculative_verify_draft_k(&ok_verify).unwrap(), 7);
 
         // Scheduler must never schedule `ProgramKind::SpeculativeDraft` standalone.
         let mut sched = UsefulWorkScheduler::new(
@@ -6179,10 +6481,12 @@ mod tests {
             })
             .collect();
         let mut scratch = Vec::new();
+        let prefill_contract = make_graph("prefill_c1", ProgramKind::Prefill, 1, 4);
         let views_c1 = [Some(view_c1)];
         let spans = gather_embedding_tasks_into_scratch(
             &store,
             &tasks_4,
+            &prefill_contract,
             &plan_c0,
             &views_c1,
             4,
@@ -6540,10 +6844,12 @@ mod tests {
             })
             .collect();
         let draft_ids: [i32; 7] = [70, 71, 72, 73, 74, 75, 76];
+        let spec_contract = make_graph("spec_b1_d7", ProgramKind::Speculative, 1, 8);
         let mut scratch = Vec::new();
         let spans = gather_embedding_tasks_into_scratch(
             &store,
             &tasks_4,
+            &spec_contract,
             &plan,
             &views,
             1,
@@ -6571,5 +6877,415 @@ mod tests {
             let got = &scratch[spans[t as usize].offset..spans[t as usize].offset + spans[t as usize].len];
             assert_eq!(got, expected_bytes, "table {t} Phase 1.5 parity mismatch");
         }
+    }
+
+    #[test]
+    fn batched_speculative_b2_and_b4_draft_ids_embedding_gather_and_packed_positions_parity() {
+        use crate::limits::EmbeddingTableStorage;
+        use crate::ple_store::{write_ple_shard, EmbeddingTableRuntimeConfig};
+        use superalloy_ingot::proto::EmbeddingTableDesc;
+
+        let dir = std::env::temp_dir().join(format!(
+            "superalloy_runtime_batched_spec_b2_b4_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(dir.clone());
+
+        let rows = 512usize;
+        let row_bytes = 128usize;
+        let heads = 4usize;
+        let pad_tok = 3u32;
+        let mut descs = Vec::with_capacity(2);
+        for t in 0..2u32 {
+            let mut data = vec![0u8; rows * row_bytes];
+            for r in 0..rows {
+                for c in 0..row_bytes {
+                    data[r * row_bytes + c] =
+                        (((r * 73 + c * 19 + t as usize * 37) ^ (r >> 1)) & 0xFF) as u8;
+                }
+            }
+            let name = format!("batch_spec_t{t}");
+            let path = dir.join(format!("{name}.ple"));
+            let hdr = write_ple_shard(&path, rows as u64, row_bytes, &data).unwrap();
+            descs.push(EmbeddingTableDesc {
+                id: t,
+                name: name.clone(),
+                rows: rows as u64,
+                embedding_width: 64,
+                row_bytes: row_bytes as u32,
+                shard_filename: format!("{name}.ple"),
+                shard_sha256: hdr.sha256.to_vec(),
+                ngram_max_order: 3,
+                hash_multipliers: vec![101 + u64::from(t) * 13, 211 + u64::from(t) * 17, 307],
+                head_vocab_sizes: vec![128; heads],
+                head_offsets: (0..heads as u64).map(|k| k * 128).collect(),
+                ..EmbeddingTableDesc::default()
+            });
+        }
+
+        let store = EmbeddingTableStore::open_from_dir(&descs, &dir, 256 * 1024, true)
+            .unwrap()
+            .with_runtime_config(EmbeddingTableRuntimeConfig {
+                storage: EmbeddingTableStorage::Disk,
+                cache_size_bytes: 2 * 128 * row_bytes as u64,
+                resident_scales: false,
+                worker_threads: 4,
+            })
+            .unwrap();
+        let mut ref_store = EmbeddingTableStore::open_from_dir(&descs, &dir, 256 * 1024, true)
+            .unwrap()
+            .with_runtime_config(EmbeddingTableRuntimeConfig {
+                storage: EmbeddingTableStorage::Disk,
+                cache_size_bytes: 0,
+                resident_scales: false,
+                worker_threads: 1,
+            })
+            .unwrap();
+
+        let prompt0: [u32; 4] = [10, 11, 12, 13];
+        let gen0: [u32; 2] = [20, 21]; // last_token = 21, trailing = [13, 20], kv_consumed = 4 + 1 = 5
+        let prompt1: [u32; 3] = [30, 31, 32];
+        let gen1: [u32; 3] = [40, 41, 42]; // last_token = 42, trailing = [40, 41], kv_consumed = 3 + 2 = 5
+        let view0 = ActiveRequestStageRef {
+            prompt_tokens: &prompt0,
+            consumed_tokens: 4,
+            generated_tokens: &gen0,
+            generated_len: 2,
+            last_token: Some(21),
+            inflight_decode_tokens: 0,
+            pinned_pages: &[],
+            owned_pages: &[],
+            max_output_tokens: 16,
+            temperature: 1.0,
+            top_p: 1.0,
+            top_k: 0,
+            seed: 0,
+            core_parameters: &[],
+            max_ngram_order: 3,
+        };
+        let view1 = ActiveRequestStageRef {
+            prompt_tokens: &prompt1,
+            consumed_tokens: 3,
+            generated_tokens: &gen1,
+            generated_len: 3,
+            last_token: Some(42),
+            inflight_decode_tokens: 0,
+            pinned_pages: &[],
+            owned_pages: &[],
+            max_output_tokens: 16,
+            temperature: 1.0,
+            top_p: 1.0,
+            top_k: 0,
+            seed: 0,
+            core_parameters: &[],
+            max_ngram_order: 3,
+        };
+        let views = [Some(view0), Some(view1)];
+
+        let tasks: Vec<EmbeddingGatherTask> = (0..2u32)
+            .map(|t| EmbeddingGatherTask {
+                allocation_id: 400 + t,
+                byte_offset: 0,
+                avail_bytes: 256 * 1024,
+                table_id: t,
+                pad_token_id: pad_tok,
+                is_scales: false,
+                src: ValueSource::EmbeddingRows,
+            })
+            .collect();
+
+        // 1. B=2 full active cohort (batch_capacity=2, draft_k=3, verify_tokens=4).
+        let contract_b2 = make_graph("spec_b2_d3", ProgramKind::Speculative, 2, 4);
+        let mut plan_b2 = ScheduledPlan::test_stub(
+            ProgramKind::Speculative,
+            -1,
+            vec![
+                PlannedLane {
+                    slot: 1,
+                    request_id: 10,
+                    generation: 1,
+                    phase: PlannedPhase::Decode { width: 4 },
+                    expected_tokens: 4,
+                },
+                PlannedLane {
+                    slot: 2,
+                    request_id: 20,
+                    generation: 2,
+                    phase: PlannedPhase::Decode { width: 4 },
+                    expected_tokens: 4,
+                },
+            ],
+        );
+        plan_b2.cost_key.batch_capacity = 2;
+        assert_eq!(speculative_spec_lanes(&contract_b2, &plan_b2, 4), 2);
+        assert_eq!(speculative_spec_lanes(&contract_b2, &plan_b2, 1), 1);
+        let draft_ids_b2: [i32; 6] = [50, 51, 52, 60, 61, -1]; // lane 1's 3rd draft negative -> clamps to pad_tok!
+
+        // Fused pre-draft plan sizing MUST match known-draft plan sizing identically!
+        let resolved_known = resolve_embedding_gather_plan(
+            &store,
+            &tasks,
+            &contract_b2,
+            &plan_b2,
+            &views,
+            4,
+            Some((&draft_ids_b2, 3)),
+            None,
+        )
+        .unwrap();
+        let fused_lanes = speculative_spec_lanes(&contract_b2, &plan_b2, 4);
+        let resolved_fused = resolve_embedding_gather_plan(
+            &store,
+            &tasks,
+            &contract_b2,
+            &plan_b2,
+            &views,
+            4,
+            None,
+            Some((fused_lanes, 3)),
+        )
+        .unwrap();
+        assert_eq!(resolved_fused.total_rows, resolved_known.total_rows);
+        assert_eq!(resolved_fused.total_bytes, resolved_known.total_bytes);
+        assert_eq!(resolved_fused.total_rows, 2 * 2 * 4 * heads);
+
+        let mut scratch_b2 = Vec::new();
+        let spans_b2 = gather_embedding_tasks_into_scratch(
+            &store,
+            &tasks,
+            &contract_b2,
+            &plan_b2,
+            &views,
+            4,
+            Some((&draft_ids_b2, 3)),
+            &mut scratch_b2,
+        )
+        .unwrap();
+        for t in 0..2u32 {
+            let mut expected_ids = ref_store
+                .compute_row_ids(t, &[21, 50, 51, 52], &[13, 20], pad_tok, &[])
+                .unwrap();
+            expected_ids.extend(
+                ref_store
+                    .compute_row_ids(t, &[42, 60, 61, pad_tok], &[40, 41], pad_tok, &[])
+                    .unwrap(),
+            );
+            let expected = ref_store.gather_rows(t, &expected_ids).unwrap();
+            let span = spans_b2[t as usize];
+            assert_eq!(
+                &scratch_b2[span.offset..span.offset + span.len],
+                expected,
+                "B=2 table {t} embedding parity mismatch"
+            );
+        }
+
+        // 2. B=4 graph with 2 active lanes + 2 inactive lanes (padded cleanly with pad_token_id!).
+        let contract_b4 = make_graph("spec_b4_d3", ProgramKind::Speculative, 4, 4);
+        let mut plan_b4 = plan_b2.clone();
+        plan_b4.cost_key.batch_capacity = 4;
+        assert_eq!(speculative_spec_lanes(&contract_b4, &plan_b4, 4), 4);
+        assert_eq!(
+            speculative_spec_lanes(
+                &make_graph("spec_b0", ProgramKind::Speculative, 0, 4),
+                &plan_b2,
+                4,
+            ),
+            2
+        );
+        // Modify lane 0 width to 2 (e.g. near max_output_tokens) to test fixed-grid vs ragged PromptPosition!
+        plan_b4.lanes[0].phase = PlannedPhase::Decode { width: 2 };
+        let draft_ids_b4: [i32; 12] = [50, 51, 52, 60, 61, 62, 99, 99, 99, 99, 99, 99];
+        let mut scratch_b4 = Vec::new();
+        let spans_b4 = gather_embedding_tasks_into_scratch(
+            &store,
+            &tasks,
+            &contract_b4,
+            &plan_b4,
+            &views,
+            4,
+            Some((&draft_ids_b4, 3)),
+            &mut scratch_b4,
+        )
+        .unwrap();
+        for t in 0..2u32 {
+            let mut expected_ids = ref_store
+                .compute_row_ids(t, &[21, 50, 51, 52], &[13, 20], pad_tok, &[])
+                .unwrap();
+            expected_ids.extend(
+                ref_store
+                    .compute_row_ids(t, &[42, 60, 61, 62], &[40, 41], pad_tok, &[])
+                    .unwrap(),
+            );
+            let pad_lane = ref_store
+                .compute_row_ids(t, &[pad_tok, pad_tok, pad_tok, pad_tok], &[], pad_tok, &[])
+                .unwrap();
+            expected_ids.extend(&pad_lane);
+            expected_ids.extend(&pad_lane);
+            let expected = ref_store.gather_rows(t, &expected_ids).unwrap();
+            let span = spans_b4[t as usize];
+            assert_eq!(
+                &scratch_b4[span.offset..span.offset + span.len],
+                expected,
+                "B=4 padded inactive lanes table {t} parity mismatch"
+            );
+        }
+
+        // 3. Packed PromptPosition on fixed-grid [B=4, verify_tokens=4] keeps lane 1 aligned at
+        //    indices 4..8 even when lane 0 has width=2, and pads inactive lanes 8..16 with -1!
+        let mut pos_bytes = Vec::new();
+        assert!(encode_speculative_packed_positions_into(
+            Some(4),
+            4,
+            16 * 4,
+            4,
+            &plan_b4,
+            &views,
+            &mut pos_bytes,
+        ));
+        let pos_i32: Vec<i32> = pos_bytes
+            .chunks_exact(4)
+            .map(|c| i32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        assert_eq!(
+            pos_i32,
+            vec![5, 6, 7, 8, 5, 6, 7, 8, -1, -1, -1, -1, -1, -1, -1, -1]
+        );
+
+        // 4. Ragged packed PromptPosition (avail_bytes = 6 * 4 < B=4 * verify_tokens=4) packs by lane width!
+        assert!(encode_speculative_packed_positions_into(
+            Some(4),
+            4,
+            6 * 4,
+            4,
+            &plan_b4,
+            &views,
+            &mut pos_bytes,
+        ));
+        let ragged_i32: Vec<i32> = pos_bytes
+            .chunks_exact(4)
+            .map(|c| i32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        assert_eq!(ragged_i32, vec![5, 6, 5, 6, 7, 8]);
+
+        // 5. Verify RequestSlot, PendingToken, QueryLength staging on B=2 batched speculative.
+        let tok = NativeTokenizer::byte_fallback(256, vec![0]);
+        let default_mask = vec![0xFFu8; 32];
+        let streams = HashMap::new();
+        let mut enc_buf = Vec::new();
+        assert!(encode_value_source_into(
+            ValueSource::RequestSlot,
+            0,
+            16,
+            4,
+            &plan_b2,
+            &views,
+            &streams,
+            &tok,
+            &default_mask,
+            &mut enc_buf,
+        ));
+        let slots: Vec<i32> = enc_buf
+            .chunks_exact(4)
+            .map(|c| i32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        assert_eq!(slots, vec![1, 2, 0, 0]);
+
+        assert!(encode_value_source_into(
+            ValueSource::PendingToken,
+            0,
+            16,
+            4,
+            &plan_b2,
+            &views,
+            &streams,
+            &tok,
+            &default_mask,
+            &mut enc_buf,
+        ));
+        let pending: Vec<i32> = enc_buf
+            .chunks_exact(4)
+            .map(|c| i32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        assert_eq!(pending, vec![21, 42, 0, 0]);
+
+        assert!(encode_value_source_into(
+            ValueSource::QueryLength,
+            0,
+            16,
+            4,
+            &plan_b2,
+            &views,
+            &streams,
+            &tok,
+            &default_mask,
+            &mut enc_buf,
+        ));
+        let qlens: Vec<i32> = enc_buf
+            .chunks_exact(4)
+            .map(|c| i32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        assert_eq!(qlens, vec![4, 4, 0, 0]);
+    }
+
+    #[test]
+    fn should_defer_pipelined_embeddings_gates_prefill_decode_and_fused_cleanly() {
+        // Non-fused small Decode (32 rows) and 2-phase Speculative Verify (256 rows) MUST stay on
+        // the fast single-CB direct-UMA path (zero cross-die waitForEvent drains!).
+        assert!(!should_defer_pipelined_embeddings(true, true, 0, false));
+        assert!(!should_defer_pipelined_embeddings(true, true, 32, false));
+        assert!(!should_defer_pipelined_embeddings(true, true, 256, false));
+        assert!(!should_defer_pipelined_embeddings(
+            true,
+            true,
+            LAYER_PIPELINED_MIN_TOTAL_ROWS - 1,
+            false
+        ));
+
+        // Large non-fused prefill chunks (>= LAYER_PIPELINED_MIN_TOTAL_ROWS) activate multi-stage pipelining!
+        assert!(should_defer_pipelined_embeddings(
+            true,
+            true,
+            LAYER_PIPELINED_MIN_TOTAL_ROWS,
+            false
+        ));
+        assert!(should_defer_pipelined_embeddings(
+            true,
+            true,
+            LAYER_PIPELINED_MIN_TOTAL_ROWS * 4,
+            false
+        ));
+
+        // Fused single-CB Draft<->Verify MUST defer for ANY row count (1-stage collapsed when < 4096)!
+        assert!(should_defer_pipelined_embeddings(true, true, 32, true));
+        assert!(should_defer_pipelined_embeddings(true, true, 256, true));
+        assert!(should_defer_pipelined_embeddings(
+            true,
+            true,
+            LAYER_PIPELINED_MIN_TOTAL_ROWS,
+            true
+        ));
+
+        // Must never activate when not allowed or GPU is not strictly idle / direct-UMA ineligible.
+        assert!(!should_defer_pipelined_embeddings(
+            false,
+            true,
+            LAYER_PIPELINED_MIN_TOTAL_ROWS,
+            false
+        ));
+        assert!(!should_defer_pipelined_embeddings(
+            true,
+            false,
+            LAYER_PIPELINED_MIN_TOTAL_ROWS,
+            false
+        ));
+        assert!(!should_defer_pipelined_embeddings(true, false, 256, true));
     }
 }
