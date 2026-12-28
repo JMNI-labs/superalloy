@@ -1380,15 +1380,6 @@ pub struct StoreTables {
 }
 
 impl StoreTables {
-    /// Returns `true` if at least one opened table is backed by `EmbeddingTableStorage::Disk`
-    /// (i.e. not resident in host RAM via `ram_tables`).
-    #[inline]
-    pub fn is_disk_backed(&self) -> bool {
-        self.shards
-            .keys()
-            .any(|id| !self.ram_tables.contains_key(id))
-    }
-
     /// Returns `true` if at least one opened table has an active [`RowCache`].
     #[inline]
     pub fn has_row_cache(&self) -> bool {
@@ -3368,12 +3359,6 @@ impl EmbeddingTableStore {
         Arc::clone(&self.tables)
     }
 
-    /// Returns `true` if at least one opened table is backed by `EmbeddingTableStorage::Disk`.
-    #[inline]
-    pub fn is_disk_backed(&self) -> bool {
-        self.tables.is_disk_backed()
-    }
-
     /// Returns `true` if at least one opened table has an active [`RowCache`].
     #[inline]
     pub fn has_row_cache(&self) -> bool {
@@ -5076,63 +5061,6 @@ mod tests {
                 );
             }
         }
-    }
-
-    #[test]
-    fn embedding_store_is_disk_backed_tracks_storage_mode() {
-        let dir = std::env::temp_dir().join(format!(
-            "superalloy_ple_is_disk_backed_{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        struct Cleanup(PathBuf);
-        impl Drop for Cleanup {
-            fn drop(&mut self) {
-                let _ = std::fs::remove_dir_all(&self.0);
-            }
-        }
-        let _cleanup = Cleanup(dir.clone());
-
-        let empty = EmbeddingTableStore::open_from_dir(&[], &dir, 4096, true).unwrap();
-        assert!(!empty.is_disk_backed());
-
-        let rows = 32usize;
-        let row_bytes = 64usize;
-        let data = vec![0x5Au8; rows * row_bytes];
-        let hdr = write_ple_shard(&dir.join("t0.ple"), rows as u64, row_bytes, &data).unwrap();
-        let descs = vec![EmbeddingTableDesc {
-            id: 0,
-            name: "t0".to_string(),
-            rows: rows as u64,
-            embedding_width: 32,
-            row_bytes: row_bytes as u32,
-            shard_filename: "t0.ple".to_string(),
-            shard_sha256: hdr.sha256.to_vec(),
-            ..EmbeddingTableDesc::default()
-        }];
-
-        let disk_store = EmbeddingTableStore::open_from_dir(&descs, &dir, 4096, true)
-            .unwrap()
-            .with_runtime_config(EmbeddingTableRuntimeConfig {
-                storage: EmbeddingTableStorage::Disk,
-                cache_size_bytes: 0,
-                resident_scales: false,
-                worker_threads: 2,
-            })
-            .unwrap();
-        assert!(disk_store.is_disk_backed());
-
-        let ram_store = EmbeddingTableStore::open_from_dir(&descs, &dir, 4096, true)
-            .unwrap()
-            .with_runtime_config(EmbeddingTableRuntimeConfig {
-                storage: EmbeddingTableStorage::Ram,
-                cache_size_bytes: 0,
-                resident_scales: false,
-                worker_threads: 2,
-            })
-            .unwrap();
-        assert!(!ram_store.is_disk_backed());
     }
 
     #[test]

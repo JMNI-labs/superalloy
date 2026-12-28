@@ -1137,7 +1137,7 @@ fn run_worker_loop(
                         let verify_contract =
                             &executor.model().programs()[plan.program_index].contract;
                         let draft_contract = &executor.model().programs()[draft_prog_idx].contract;
-                        let dk = match resolve_paired_speculative_verify_draft_k(verify_contract) {
+                        let dk = match resolve_speculative_verify_draft_k(verify_contract) {
                             Ok(k) => k,
                             Err(e) => {
                                 executor.inject_fault(e.to_string());
@@ -1288,7 +1288,7 @@ fn run_worker_loop(
                     let (draft_k, spec_lanes) = {
                         let verify_contract =
                             &executor.model().programs()[plan.program_index].contract;
-                        let dk = match resolve_paired_speculative_verify_draft_k(verify_contract) {
+                        let dk = match resolve_speculative_verify_draft_k(verify_contract) {
                             Ok(k) => k,
                             Err(e) => {
                                 executor.inject_fault(e.to_string());
@@ -1296,11 +1296,7 @@ fn run_worker_loop(
                             }
                         };
                         let lane_cap = executor.model().transport.lane_capacity;
-                        let sl = (verify_contract.batch_capacity as usize)
-                            .max(plan.cost_key.batch_capacity as usize)
-                            .max(plan.lanes.len())
-                            .max(1)
-                            .min(lane_cap);
+                        let sl = speculative_spec_lanes(verify_contract, &plan, lane_cap);
                         (dk, sl)
                     };
                     let allow_defer = executor.is_strictly_idle();
@@ -1955,19 +1951,35 @@ fn execute_next_chunk_embed_prefetch(tables: &StoreTables, job: &NextChunkPrefet
     let _ = tables.prefetch_multi(&reqs);
 }
 
-/// Resolve `draft_k = verify_tokens - 1` for a `ProgramKind::Speculative` verify program paired
-/// with a `ProgramKind::SpeculativeDraft` auxiliary program, failing closed on missing or `<= 1`
-/// `verify_tokens` instead of silently degrading to `draft_k = 0`.
-fn resolve_paired_speculative_verify_draft_k(
+/// Resolve `draft_k = verify_tokens - 1` for a `ProgramKind::Speculative` verify program
+/// (paired with a `ProgramKind::SpeculativeDraft` auxiliary program or using a fused single-CB
+/// Draft<->Verify mailbox), failing closed on missing or `<= 1` `verify_tokens` instead of
+/// silently degrading to `draft_k = 0`.
+fn resolve_speculative_verify_draft_k(
     verify_contract: &GraphContract,
 ) -> Result<usize, ForgeError> {
     match verify_contract.verify_tokens {
         Some(vt) if vt > 1 => Ok((vt - 1) as usize),
         other => Err(ForgeError::Contract(format!(
-            "SpeculativeDraft-paired verify program `{}` must declare verify_tokens > 1 (got {:?})",
+            "Speculative verify program `{}` must declare verify_tokens > 1 (got {:?})",
             verify_contract.name, other
         ))),
     }
+}
+
+/// Resolve the canonical speculative verify lane count shared across the fused single-CB
+/// `DraftTokens` mailbox readback path and speculative embedding gather planning so host-read
+/// draft slots and `[spec_lanes, draft_k + 1]` packed embedding buffers stay in lockstep.
+#[inline]
+fn speculative_spec_lanes(
+    contract: &GraphContract,
+    plan: &ScheduledPlan,
+    lane_cap: usize,
+) -> usize {
+    (contract.batch_capacity as usize)
+        .max(plan.lanes.len())
+        .max(1)
+        .min(lane_cap)
 }
 
 /// Warm `RowCache` for the anchor token (slot 0 = `view.last_token`) of every active lane across
@@ -3036,9 +3048,11 @@ struct ResolvedEmbeddingGatherPlan<'a> {
     total_bytes: usize,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn resolve_embedding_gather_plan<'a>(
     store: &EmbeddingTableStore,
     tasks: &[EmbeddingGatherTask],
+    contract: &GraphContract,
     plan: &ScheduledPlan,
     lane_views: &[Option<ActiveRequestStageRef<'_>>],
     lane_cap: usize,
@@ -3064,10 +3078,7 @@ fn resolve_embedding_gather_plan<'a>(
     let resolved_spec_draft: Option<(&[i32], usize, usize)> = if prefill_idx.is_none() {
         match spec_draft_tokens {
             Some((draft_ids, draft_k)) if draft_k > 0 => {
-                let spec_lanes = (plan.cost_key.batch_capacity as usize)
-                    .max(plan.lanes.len())
-                    .max(1)
-                    .min(lane_cap);
+                let spec_lanes = speculative_spec_lanes(contract, plan, lane_cap);
                 let needed_drafts = spec_lanes
                     .checked_mul(draft_k)
                     .ok_or_else(|| {
@@ -3422,6 +3433,7 @@ fn embedding_tasks_can_direct_uma(
 fn gather_embedding_tasks_into_scratch(
     store: &EmbeddingTableStore,
     tasks: &[EmbeddingGatherTask],
+    contract: &GraphContract,
     plan: &ScheduledPlan,
     lane_views: &[Option<ActiveRequestStageRef<'_>>],
     lane_cap: usize,
@@ -3431,6 +3443,7 @@ fn gather_embedding_tasks_into_scratch(
     let resolved = resolve_embedding_gather_plan(
         store,
         tasks,
+        contract,
         plan,
         lane_views,
         lane_cap,
@@ -3740,16 +3753,19 @@ fn upload_plan_inputs(
 
     if !embedding_tasks.is_empty() {
         let resolved = {
-            let store = executor.model().embedding_store().ok_or_else(|| {
+            let model = executor.model();
+            let store = model.embedding_store().ok_or_else(|| {
                 let first = embedding_tasks[0];
                 ForgeError::Contract(format!(
                     "graph binds {:?} for embedding_table_id {}, but EmbeddingTableStore is not open",
                     first.src, first.table_id
                 ))
             })?;
+            let contract = &model.programs()[program_index].contract;
             resolve_embedding_gather_plan(
                 store,
                 &embedding_tasks,
+                contract,
                 plan,
                 &lane_views,
                 lane_cap,
@@ -3860,10 +3876,13 @@ fn upload_plan_inputs(
                 // Fallback staged path when GPU has in-flight frames or `--poison-scratch`
                 // targets a `ScratchArena` allocation.
                 let spans = {
-                    let store = executor.model().embedding_store().unwrap();
+                    let model = executor.model();
+                    let store = model.embedding_store().unwrap();
+                    let contract = &model.programs()[program_index].contract;
                     gather_embedding_tasks_into_scratch(
                         store,
                         &embedding_tasks,
+                        contract,
                         plan,
                         &lane_views,
                         lane_cap,
@@ -5936,10 +5955,12 @@ mod tests {
             .collect();
 
         // 1. Single-table inline path (tasks.len() == 1): zero extra threads, bit-exact.
+        let decode_contract = make_graph("decode_b1", ProgramKind::Decode, 1, 1);
         let mut scratch = Vec::new();
         let single_spans = gather_embedding_tasks_into_scratch(
             &par_store,
             &tasks_4[..1],
+            &decode_contract,
             &decode_plan,
             &decode_views,
             4,
@@ -5963,6 +5984,7 @@ mod tests {
         let spans_4 = gather_embedding_tasks_into_scratch(
             &par_store,
             &tasks_4,
+            &decode_contract,
             &decode_plan,
             &decode_views,
             4,
@@ -6012,10 +6034,13 @@ mod tests {
                 expected_tokens: prompt.len() as u32,
             }],
         );
+        let prefill_contract =
+            make_graph("prefill_b1", ProgramKind::Prefill, 1, prompt.len() as u64);
         let prefill_views = [Some(prefill_view)];
         let prefill_spans = gather_embedding_tasks_into_scratch(
             &par_store,
             &tasks_4,
+            &prefill_contract,
             &prefill_plan,
             &prefill_views,
             4,
@@ -6041,6 +6066,7 @@ mod tests {
             gather_embedding_tasks_into_scratch(
                 &par_store,
                 &tiny_tasks,
+                &decode_contract,
                 &decode_plan,
                 &decode_views,
                 4,
@@ -6051,6 +6077,7 @@ mod tests {
         ));
 
         // 5. Split-speculative 4-table parallel gather for [last_token, d0, d1, d2] with rolling n-grams!
+        let spec_contract_b1 = make_graph("spec_b1", ProgramKind::Speculative, 1, 4);
         let spec_plan_b1 = ScheduledPlan::test_stub(
             ProgramKind::Speculative,
             -1,
@@ -6066,6 +6093,7 @@ mod tests {
         let spec_spans = gather_embedding_tasks_into_scratch(
             &par_store,
             &tasks_4,
+            &spec_contract_b1,
             &spec_plan_b1,
             &decode_views,
             4,
@@ -6096,6 +6124,7 @@ mod tests {
         let neg_spans = gather_embedding_tasks_into_scratch(
             &par_store,
             &padded_tasks,
+            &spec_contract_b1,
             &spec_plan_b1,
             &decode_views,
             4,
@@ -6114,6 +6143,7 @@ mod tests {
 
         // 7. Batched (batch_capacity=2, 1 active lane + 1 inactive lane): lane 0 occupies [0..4],
         //    inactive lane 1 occupies [4..8] padded deterministically with pad_token_id!
+        let spec_contract_b2 = make_graph("spec_b2", ProgramKind::Speculative, 2, 4);
         let mut spec_plan_b2 = spec_plan_b1.clone();
         spec_plan_b2.cost_key.batch_capacity = 2;
         let decode_views_b2 = [Some(decode_view), None];
@@ -6121,6 +6151,7 @@ mod tests {
         let b2_spans = gather_embedding_tasks_into_scratch(
             &par_store,
             &padded_tasks,
+            &spec_contract_b2,
             &spec_plan_b2,
             &decode_views_b2,
             4,
@@ -6147,6 +6178,7 @@ mod tests {
             gather_embedding_tasks_into_scratch(
                 &par_store,
                 &padded_tasks,
+                &spec_contract_b2,
                 &spec_plan_b2,
                 &decode_views_b2,
                 4,
@@ -6178,13 +6210,13 @@ mod tests {
         let pairs = crate::model::pair_speculative_draft_contracts(&graphs).unwrap();
         assert_eq!(pairs, vec![None, None, Some(3), None, None]);
 
-        // R1-SF4: paired verify program with missing or <= 1 verify_tokens fails closed with Contract error.
+        // Speculative verify program with missing or <= 1 verify_tokens fails closed with Contract error.
         for bad_vt in [None, Some(0), Some(1)] {
             let mut bad_verify = make_graph("spec_bad", ProgramKind::Speculative, 1, 1);
             bad_verify.verify_tokens = bad_vt;
             assert!(
                 matches!(
-                    resolve_paired_speculative_verify_draft_k(&bad_verify),
+                    resolve_speculative_verify_draft_k(&bad_verify),
                     Err(ForgeError::Contract(_))
                 ),
                 "expected Contract error for verify_tokens={bad_vt:?}"
@@ -6192,7 +6224,7 @@ mod tests {
         }
         let mut ok_verify = make_graph("spec_ok", ProgramKind::Speculative, 1, 8);
         ok_verify.verify_tokens = Some(8);
-        assert_eq!(resolve_paired_speculative_verify_draft_k(&ok_verify).unwrap(), 7);
+        assert_eq!(resolve_speculative_verify_draft_k(&ok_verify).unwrap(), 7);
 
         // Scheduler must never schedule `ProgramKind::SpeculativeDraft` standalone.
         let mut sched = UsefulWorkScheduler::new(
@@ -6449,10 +6481,12 @@ mod tests {
             })
             .collect();
         let mut scratch = Vec::new();
+        let prefill_contract = make_graph("prefill_c1", ProgramKind::Prefill, 1, 4);
         let views_c1 = [Some(view_c1)];
         let spans = gather_embedding_tasks_into_scratch(
             &store,
             &tasks_4,
+            &prefill_contract,
             &plan_c0,
             &views_c1,
             4,
@@ -6810,10 +6844,12 @@ mod tests {
             })
             .collect();
         let draft_ids: [i32; 7] = [70, 71, 72, 73, 74, 75, 76];
+        let spec_contract = make_graph("spec_b1_d7", ProgramKind::Speculative, 1, 8);
         let mut scratch = Vec::new();
         let spans = gather_embedding_tasks_into_scratch(
             &store,
             &tasks_4,
+            &spec_contract,
             &plan,
             &views,
             1,
@@ -6967,6 +7003,7 @@ mod tests {
             .collect();
 
         // 1. B=2 full active cohort (batch_capacity=2, draft_k=3, verify_tokens=4).
+        let contract_b2 = make_graph("spec_b2_d3", ProgramKind::Speculative, 2, 4);
         let mut plan_b2 = ScheduledPlan::test_stub(
             ProgramKind::Speculative,
             -1,
@@ -6988,12 +7025,15 @@ mod tests {
             ],
         );
         plan_b2.cost_key.batch_capacity = 2;
+        assert_eq!(speculative_spec_lanes(&contract_b2, &plan_b2, 4), 2);
+        assert_eq!(speculative_spec_lanes(&contract_b2, &plan_b2, 1), 1);
         let draft_ids_b2: [i32; 6] = [50, 51, 52, 60, 61, -1]; // lane 1's 3rd draft negative -> clamps to pad_tok!
 
         // Fused pre-draft plan sizing MUST match known-draft plan sizing identically!
         let resolved_known = resolve_embedding_gather_plan(
             &store,
             &tasks,
+            &contract_b2,
             &plan_b2,
             &views,
             4,
@@ -7001,14 +7041,16 @@ mod tests {
             None,
         )
         .unwrap();
+        let fused_lanes = speculative_spec_lanes(&contract_b2, &plan_b2, 4);
         let resolved_fused = resolve_embedding_gather_plan(
             &store,
             &tasks,
+            &contract_b2,
             &plan_b2,
             &views,
             4,
             None,
-            Some((2, 3)),
+            Some((fused_lanes, 3)),
         )
         .unwrap();
         assert_eq!(resolved_fused.total_rows, resolved_known.total_rows);
@@ -7019,6 +7061,7 @@ mod tests {
         let spans_b2 = gather_embedding_tasks_into_scratch(
             &store,
             &tasks,
+            &contract_b2,
             &plan_b2,
             &views,
             4,
@@ -7045,8 +7088,18 @@ mod tests {
         }
 
         // 2. B=4 graph with 2 active lanes + 2 inactive lanes (padded cleanly with pad_token_id!).
+        let contract_b4 = make_graph("spec_b4_d3", ProgramKind::Speculative, 4, 4);
         let mut plan_b4 = plan_b2.clone();
         plan_b4.cost_key.batch_capacity = 4;
+        assert_eq!(speculative_spec_lanes(&contract_b4, &plan_b4, 4), 4);
+        assert_eq!(
+            speculative_spec_lanes(
+                &make_graph("spec_b0", ProgramKind::Speculative, 0, 4),
+                &plan_b2,
+                4,
+            ),
+            2
+        );
         // Modify lane 0 width to 2 (e.g. near max_output_tokens) to test fixed-grid vs ragged PromptPosition!
         plan_b4.lanes[0].phase = PlannedPhase::Decode { width: 2 };
         let draft_ids_b4: [i32; 12] = [50, 51, 52, 60, 61, 62, 99, 99, 99, 99, 99, 99];
@@ -7054,6 +7107,7 @@ mod tests {
         let spans_b4 = gather_embedding_tasks_into_scratch(
             &store,
             &tasks,
+            &contract_b4,
             &plan_b4,
             &views,
             4,

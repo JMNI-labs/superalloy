@@ -7526,6 +7526,340 @@ kernel void finalize_stage_and_complete(
     engine.shutdown_drain();
 }
 
+/// Shared helpers for Wave-6 Metal 4 E2E tests (`.ple` shard writing, `.mtl4archive` compilation,
+/// signed packed ingot packaging, and disk-backed `EngineHandle` execution).
+mod wave6_test_helpers {
+    use super::*;
+    use std::path::Path;
+    use superalloy_forge::ple_store::{write_ple_shard, EmbeddingTableRuntimeConfig};
+    use superalloy_forge::{EmbeddingTableStorage, InferenceRequest};
+    use superalloy_ingot::AuthorizedCore;
+
+    pub(super) fn compile_test_mtl4_archive(
+        dir: &Path,
+        archive_name: &str,
+        msl: &str,
+        fn_names: &[&str],
+    ) -> Vec<u8> {
+        let dev = Device::open(0).expect("Metal 4 device");
+        let comp = dev.create_compiler(true).expect("compiler");
+        let lib = comp.compile_library(msl, None).expect("compile MSL");
+        for &fn_name in fn_names {
+            let _ = comp
+                .build_pipeline(&lib, fn_name, fn_name, 0, false)
+                .unwrap();
+        }
+        let archive_tmp = dir.join(archive_name);
+        comp.flush_archive(&archive_tmp).unwrap();
+        fs::read(&archive_tmp).unwrap()
+    }
+
+    pub(super) fn write_test_ple_table(
+        dir: &Path,
+        table_id: u32,
+        name_prefix: &str,
+        rows: usize,
+        row_bytes: usize,
+        row_shift: u32,
+    ) -> (EmbeddingTableDesc, Vec<u8>) {
+        let mut table_data = vec![0u8; rows * row_bytes];
+        for r in 0..rows {
+            for w in 0..(row_bytes / 4) {
+                let val = ((table_id + 1) << 24)
+                    ^ ((r as u32) << row_shift)
+                    ^ ((w as u32).wrapping_mul(0x9E37_79B9));
+                let off = r * row_bytes + w * 4;
+                table_data[off..off + 4].copy_from_slice(&val.to_le_bytes());
+            }
+        }
+        let shard_name = format!("{name_prefix}_t{table_id}.ple");
+        let hdr = write_ple_shard(&dir.join(&shard_name), rows as u64, row_bytes, &table_data)
+            .unwrap();
+        let desc = EmbeddingTableDesc {
+            id: table_id,
+            name: format!("{name_prefix}_t{table_id}"),
+            rows: rows as u64,
+            embedding_width: 128,
+            row_bytes: row_bytes as u32,
+            shard_filename: shard_name,
+            shard_sha256: hdr.sha256.to_vec(),
+            ..EmbeddingTableDesc::default()
+        };
+        (desc, table_data)
+    }
+
+    pub(super) fn make_retained_alloc(id: u32, name: &str, nbytes: u64) -> Allocation {
+        Allocation {
+            id,
+            name: name.to_string(),
+            storage_class: StorageClass::RetainedStorage as i32,
+            nbytes,
+            alignment: 256,
+            sizing: None,
+            relocations: vec![],
+        }
+    }
+
+    pub(super) fn base_wave6_allocations() -> Vec<Allocation> {
+        vec![
+            make_retained_alloc(1, ALLOC_FRAME_INDEX, 256),
+            make_retained_alloc(2, ALLOC_SUBMISSION_SEQUENCE, 256),
+            make_retained_alloc(3, "abi.request_slots", 256),
+            make_retained_alloc(4, "abi.request_gens", 256),
+            make_retained_alloc(5, "abi.pending_tokens", 256),
+            make_retained_alloc(6, ALLOC_COMPLETION_RECORDS, 4096),
+            make_retained_alloc(7, "work.accum", 256),
+            make_retained_alloc(8, "work.checksum", 256),
+            Allocation {
+                id: 20,
+                name: "continuation.rows".to_string(),
+                storage_class: StorageClass::RetainedStorage as i32,
+                nbytes: 0,
+                alignment: 256,
+                sizing: Some(DynamicSizing {
+                    group: DynamicCapacityGroup::StateRows as i32,
+                    unit_bytes: 256,
+                    maximum: 8,
+                }),
+                relocations: vec![],
+            },
+            Allocation {
+                id: 21,
+                name: "kv.layer0.k".to_string(),
+                storage_class: StorageClass::RetainedStorage as i32,
+                nbytes: 0,
+                alignment: 16_384,
+                sizing: Some(DynamicSizing {
+                    group: DynamicCapacityGroup::KvPages as i32,
+                    unit_bytes: 4096,
+                    maximum: 64,
+                }),
+                relocations: vec![],
+            },
+        ]
+    }
+
+    pub(super) fn base_wave6_serving_contract(
+        model_id: &str,
+        identity: &str,
+        speculative: Option<SpeculativeContract>,
+        embedding_tables: Vec<EmbeddingTableDesc>,
+        graphs: Vec<GraphContract>,
+    ) -> ServingContract {
+        ServingContract {
+            model_id: model_id.to_string(),
+            identity: identity.to_string(),
+            execution_abi: 6,
+            model_contract_version: 3,
+            payload_format_version: SUPPORTED_PAYLOAD_FORMAT_VERSION,
+            vocab: Some(VocabContract {
+                vocabulary: 256,
+                input_vocabulary: 256,
+                eos_token_ids: vec![0],
+                rejected_tokens: vec![],
+            }),
+            sampling_defaults: Some(DefaultSamplingParameters {
+                seed: Some(1),
+                temperature: 0.7,
+                top_k: 40,
+                top_p: 0.95,
+                min_p: 0.0,
+                repetition_penalty: 1.0,
+                presence_penalty: 0.0,
+                frequency_penalty: 0.0,
+                ranges: None,
+            }),
+            vision: Some(VisionCapacity::text_only()),
+            cache_geometry: Some(CacheGeometry {
+                page_tokens: 64,
+                planes: vec![PagePlane {
+                    name: "kv.layer0.k".to_string(),
+                    unit_bytes: 4096,
+                }],
+                row_plane_name: "continuation.rows".to_string(),
+                row_bytes: 256,
+            }),
+            continuation: Some(ContinuationLayout {
+                row_bytes: 256,
+                state_rows_per_request: 1,
+                regions: vec![],
+            }),
+            speculative,
+            max_active: 2,
+            max_sequence_tokens: 256,
+            prefill_chunk_size: 4,
+            page_tokens: 64,
+            completion_token_capacity: 8,
+            reserve_bytes: Some(64 * 1024 * 1024),
+            embedding_tables,
+            graphs,
+            ..ServingContract::default()
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn sign_and_write_test_ingot(
+        dir: &Path,
+        ingot_filename: &str,
+        model_identity: &str,
+        official_source: &str,
+        core_id_byte: u8,
+        key_byte: u8,
+        serving: ServingContract,
+        allocs: Vec<Allocation>,
+        archive_bytes: &[u8],
+        prog_bytes: &[u8],
+    ) -> AuthorizedCore {
+        let enc_archive = encode_executable(1, ExecutableKind::Mtl4Archive, archive_bytes).unwrap();
+        let enc_prog = encode_executable(2, ExecutableKind::Program, prog_bytes).unwrap();
+        let rank_body = RankBody {
+            rank: 0,
+            deployment_id: "apple10-tp1".to_string(),
+            allocations: allocs,
+            initializers: vec![],
+            payloads: vec![
+                PayloadDescriptor {
+                    id: enc_archive.payload_id.to_vec(),
+                    nbytes: enc_archive.compressed_bytes.len() as u64,
+                },
+                PayloadDescriptor {
+                    id: enc_prog.payload_id.to_vec(),
+                    nbytes: enc_prog.compressed_bytes.len() as u64,
+                },
+            ],
+            resources: vec![enc_archive.resource, enc_prog.resource],
+        };
+        let dep_body = DeploymentBody {
+            deployment_id: "apple10-tp1".to_string(),
+            tensor_parallel: 1,
+            contract: Some(serving),
+            payloads: vec![],
+            ranks: vec![],
+        };
+        let namespace = "superalloy-test".to_string();
+        let core_body = CoreBody {
+            format_version: SUPPORTED_PAYLOAD_FORMAT_VERSION,
+            core_id: vec![core_id_byte; 32],
+            model_identity: model_identity.to_string(),
+            hardware_identity: "apple10".to_string(),
+            publisher: Some(PublisherMetadata {
+                namespace: namespace.clone(),
+                official_source: official_source.to_string(),
+                development: true,
+                license_name: "Apache-2.0".to_string(),
+                license_link: "https://www.apache.org/licenses/LICENSE-2.0".to_string(),
+                ranks: 1,
+            }),
+            payloads: vec![],
+            assets: vec![],
+            deployments: vec![],
+        };
+        let key = SigningKey::from_bytes(&[key_byte; 32]);
+        let protected =
+            sign_protected_core(&key, core_body, vec![(dep_body, vec![rank_body])]).unwrap();
+        let ingot_path = dir.join(ingot_filename);
+        write_packed_ingot(
+            &ingot_path,
+            &protected,
+            vec!["apple10-tp1".to_string()],
+            &[
+                NamedPayload {
+                    payload_id: enc_archive.payload_id,
+                    directory_rel_path: String::new(),
+                    packed_tensor_name: "exec.archive".to_string(),
+                    bytes: &enc_archive.compressed_bytes,
+                },
+                NamedPayload {
+                    payload_id: enc_prog.payload_id,
+                    directory_rel_path: String::new(),
+                    packed_tensor_name: "exec.program".to_string(),
+                    bytes: &enc_prog.compressed_bytes,
+                },
+            ],
+        )
+        .unwrap();
+
+        let mut trust = PublisherTrustStore::new();
+        trust
+            .add_profile(PublisherProfile {
+                name: "Local Test".to_string(),
+                namespace: namespace.clone(),
+                public_key: key.verifying_key().to_bytes(),
+                development: true,
+            })
+            .unwrap();
+        let verified = VerifiedCore::open(&ingot_path, &trust).unwrap();
+        verified.authorize(&namespace, true).unwrap()
+    }
+
+    pub(super) fn wave6_disk_load_config(dir: &Path, cache_size_bytes: u64) -> ModelLoadConfig {
+        ModelLoadConfig {
+            cache_dir: dir.join("verified_cache"),
+            min_cached_tokens_per_active: 64,
+            state_rows_override: Some(4),
+            kv_pages_override: Some(64),
+            embedding_shard_dir: Some(dir.to_path_buf()),
+            embedding_table_config: EmbeddingTableRuntimeConfig {
+                storage: EmbeddingTableStorage::Disk,
+                cache_size_bytes,
+                resident_scales: false,
+                worker_threads: 4,
+            },
+            ..ModelLoadConfig::default()
+        }
+    }
+
+    pub(super) async fn run_wave6_engine_prompt(
+        authorized: &AuthorizedCore,
+        load_cfg: ModelLoadConfig,
+        max_output_tokens: usize,
+        context_label: &str,
+    ) -> String {
+        let model = NativeModel::load(authorized, load_cfg).unwrap();
+        let tok = NativeTokenizer::byte_fallback(256, vec![0]);
+        let tmpl = ChatTemplate::from_authorized_core(authorized).unwrap();
+        let engine = EngineHandle::start(model, tok, tmpl, None, EngineConfig::default()).unwrap();
+        let sampling = engine
+            .resolve_sampling(None, None, None, None, None, None, None)
+            .unwrap();
+        let (_id, mut rx) = engine
+            .submit(InferenceRequest {
+                prompt_tokens: vec![10, 20, 30, 40],
+                message_cuts: Vec::new(),
+                initial_start: superalloy_forge::OutputStart::Content,
+                max_output_tokens,
+                sampling,
+                core_parameters: Vec::new(),
+                cache_salt: None,
+                skip_prefix_cache_write: true,
+                thinking_token_budget: None,
+                disable_tool_parsing: true,
+                registered_tool_names: Vec::new(),
+                initial_recipient: None,
+                seed: 1,
+                verbatim: true,
+                stops: superalloy_forge::StopConfig::default(),
+                grammar: None,
+                image_tensor_bytes: None,
+                vision_grid_thw: None,
+            })
+            .unwrap();
+        let mut out = String::new();
+        while let Some(ev) = rx.recv().await {
+            match ev {
+                superalloy_forge::StreamEvent::Delta { content, .. } => out.push_str(&content),
+                superalloy_forge::StreamEvent::Done { .. } => break,
+                superalloy_forge::StreamEvent::Error { message, .. } => {
+                    panic!("{context_label} failed: {message}");
+                }
+            }
+        }
+        assert!(!engine.is_poisoned());
+        engine.shutdown_drain();
+        out
+    }
+}
+
 /// Wave-6 Real Metal 4 E2E Test (a) + (b):
 /// - Verifies recipe-free `MTLSharedEvent` layer-pipelined multi-table SSD gather activates on
 ///   small (`16`-row / `4`-row << `4096`) disk-backed `Decode` steps (with `RowCache` enabled).
@@ -7534,34 +7868,16 @@ kernel void finalize_stage_and_complete(
 ///   next decode step and producing bit-exact Metal 4 GPU checksums!
 #[tokio::test]
 async fn e2e_metal4_wave6_small_disk_decode_layer_pipelining_and_deferred_row_cache() {
-    use superalloy_forge::ple_store::{
-        write_ple_shard, EmbeddingTableRuntimeConfig, MultiTableGatherRequest,
-    };
-    use superalloy_forge::{
-        EmbeddingTableStage, EmbeddingTableStorage, EngineConfig, EngineHandle, InferenceRequest,
-        ModelLoadConfig, NativeModel, NativeTokenizer, PipeliningContext, PoisonState,
-        ProgramExecutor,
-    };
-    use superalloy_ingot::proto::EmbeddingTableDesc;
-    use superalloy_quench::Device;
+    use superalloy_forge::ple_store::MultiTableGatherRequest;
+    use superalloy_forge::EmbeddingTableStage;
+    use wave6_test_helpers::*;
 
     const NUM_TABLES: usize = 4;
     const TABLE_ROWS: usize = 256;
     const ROW_BYTES: usize = 256; // 64 u32 words per row
 
-    let dir = std::env::temp_dir().join(format!(
-        "superalloy_e2e_wave6_small_decode_{}",
-        std::process::id()
-    ));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
-    struct Cleanup(std::path::PathBuf);
-    impl Drop for Cleanup {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
-    let _cleanup = Cleanup(dir.clone());
+    let dir = temp_dir("wave6_small_decode");
+    let _cleanup = TempCleanup(dir.clone());
 
     let msl = r#"
 #include <metal_stdlib>
@@ -7681,54 +7997,21 @@ kernel void decode_finalize(
 }
 "#;
 
-    let dev = Device::open(0).expect("Metal 4 device");
-    let comp = dev.create_compiler(true).expect("compiler");
-    let lib = comp.compile_library(msl, None).expect("compile MSL");
-    for fn_name in [
-        "prefill_emit_a",
-        "decode_layer0_seed",
-        "decode_fold_table",
-        "decode_finalize",
-    ] {
-        let _ = comp
-            .build_pipeline(&lib, fn_name, fn_name, 0, false)
-            .unwrap();
-    }
-    let archive_tmp = dir.join("small_decode_4t.mtl4archive");
-    comp.flush_archive(&archive_tmp).unwrap();
-    let archive_bytes = fs::read(&archive_tmp).unwrap();
+    let archive_bytes = compile_test_mtl4_archive(
+        &dir,
+        "small_decode_4t.mtl4archive",
+        msl,
+        &[
+            "prefill_emit_a",
+            "decode_layer0_seed",
+            "decode_fold_table",
+            "decode_finalize",
+        ],
+    );
 
-    let mut table_descs = Vec::with_capacity(NUM_TABLES);
-    for t in 0..NUM_TABLES {
-        let mut table_data = vec![0u8; TABLE_ROWS * ROW_BYTES];
-        for r in 0..TABLE_ROWS {
-            for w in 0..(ROW_BYTES / 4) {
-                let val = ((t as u32 + 1) << 24)
-                    ^ ((r as u32) << 10)
-                    ^ ((w as u32).wrapping_mul(0x9E37_79B9));
-                let off = r * ROW_BYTES + w * 4;
-                table_data[off..off + 4].copy_from_slice(&val.to_le_bytes());
-            }
-        }
-        let shard_name = format!("dec_emb_t{t}.ple");
-        let hdr = write_ple_shard(
-            &dir.join(&shard_name),
-            TABLE_ROWS as u64,
-            ROW_BYTES,
-            &table_data,
-        )
-        .unwrap();
-        table_descs.push(EmbeddingTableDesc {
-            id: t as u32,
-            name: format!("dec_emb_t{t}"),
-            rows: TABLE_ROWS as u64,
-            embedding_width: 128,
-            row_bytes: ROW_BYTES as u32,
-            shard_filename: shard_name,
-            shard_sha256: hdr.sha256.to_vec(),
-            ..EmbeddingTableDesc::default()
-        });
-    }
+    let table_descs: Vec<EmbeddingTableDesc> = (0..NUM_TABLES)
+        .map(|t| write_test_ple_table(&dir, t as u32, "dec_emb", TABLE_ROWS, ROW_BYTES, 10).0)
+        .collect();
 
     let sym_bundle = SerializedProgramBundle {
         version: PROGRAM_BUNDLE_VERSION,
@@ -7939,8 +8222,6 @@ kernel void decode_finalize(
         ],
     };
     let prog_bytes = sym_bundle.to_bytes().unwrap();
-    let enc_archive = encode_executable(1, ExecutableKind::Mtl4Archive, &archive_bytes).unwrap();
-    let enc_prog = encode_executable(2, ExecutableKind::Program, &prog_bytes).unwrap();
 
     let prefill_graph = GraphContract {
         name: "terminal_prefill_4".to_string(),
@@ -8032,209 +8313,42 @@ kernel void decode_finalize(
         ..GraphContract::default()
     };
 
-    let serving = ServingContract {
-        model_id: "superalloy-test/wave6-small-decode-4t".to_string(),
-        identity: "wave6-small-decode-4t-v1".to_string(),
-        execution_abi: 6,
-        model_contract_version: 3,
-        payload_format_version: SUPPORTED_PAYLOAD_FORMAT_VERSION,
-        vocab: Some(VocabContract {
-            vocabulary: 256,
-            input_vocabulary: 256,
-            eos_token_ids: vec![0],
-            rejected_tokens: vec![],
-        }),
-        sampling_defaults: Some(DefaultSamplingParameters {
-            seed: Some(1),
-            temperature: 0.7,
-            top_k: 40,
-            top_p: 0.95,
-            min_p: 0.0,
-            repetition_penalty: 1.0,
-            presence_penalty: 0.0,
-            frequency_penalty: 0.0,
-            ranges: None,
-        }),
-        vision: Some(VisionCapacity::text_only()),
-        cache_geometry: Some(CacheGeometry {
-            page_tokens: 64,
-            planes: vec![PagePlane {
-                name: "kv.layer0.k".to_string(),
-                unit_bytes: 4096,
-            }],
-            row_plane_name: "continuation.rows".to_string(),
-            row_bytes: 256,
-        }),
-        continuation: Some(ContinuationLayout {
-            row_bytes: 256,
-            state_rows_per_request: 1,
-            regions: vec![],
-        }),
-        max_active: 2,
-        max_sequence_tokens: 256,
-        prefill_chunk_size: 4,
-        page_tokens: 64,
-        completion_token_capacity: 8,
-        reserve_bytes: Some(64 * 1024 * 1024),
-        embedding_tables: table_descs,
-        graphs: vec![prefill_graph, decode_graph],
-        ..ServingContract::default()
-    };
+    let serving = base_wave6_serving_contract(
+        "superalloy-test/wave6-small-decode-4t",
+        "wave6-small-decode-4t-v1",
+        None,
+        table_descs,
+        vec![prefill_graph, decode_graph],
+    );
 
-    let make_ret = |id: u32, name: &str, nbytes: u64| Allocation {
-        id,
-        name: name.to_string(),
-        storage_class: StorageClass::RetainedStorage as i32,
-        nbytes,
-        alignment: 256,
-        sizing: None,
-        relocations: vec![],
-    };
-    let mut allocs = vec![
-        make_ret(1, ALLOC_FRAME_INDEX, 256),
-        make_ret(2, ALLOC_SUBMISSION_SEQUENCE, 256),
-        make_ret(3, "abi.request_slots", 256),
-        make_ret(4, "abi.request_gens", 256),
-        make_ret(5, "abi.pending_tokens", 256),
-        make_ret(6, ALLOC_COMPLETION_RECORDS, 4096),
-        make_ret(7, "work.accum", 256),
-        make_ret(8, "work.checksum", 256),
-        Allocation {
-            id: 20,
-            name: "continuation.rows".to_string(),
-            storage_class: StorageClass::RetainedStorage as i32,
-            nbytes: 0,
-            alignment: 256,
-            sizing: Some(DynamicSizing {
-                group: DynamicCapacityGroup::StateRows as i32,
-                unit_bytes: 256,
-                maximum: 8,
-            }),
-            relocations: vec![],
-        },
-        Allocation {
-            id: 21,
-            name: "kv.layer0.k".to_string(),
-            storage_class: StorageClass::RetainedStorage as i32,
-            nbytes: 0,
-            alignment: 16_384,
-            sizing: Some(DynamicSizing {
-                group: DynamicCapacityGroup::KvPages as i32,
-                unit_bytes: 4096,
-                maximum: 64,
-            }),
-            relocations: vec![],
-        },
-    ];
+    let mut allocs = base_wave6_allocations();
     for t in 0..NUM_TABLES {
-        allocs.push(make_ret(
+        allocs.push(make_retained_alloc(
             10 + t as u32,
             &format!("emb.table{t}"),
             ROW_BYTES as u64,
         ));
     }
 
-    let rank_body = RankBody {
-        rank: 0,
-        deployment_id: "apple10-tp1".to_string(),
-        allocations: allocs,
-        initializers: vec![],
-        payloads: vec![
-            PayloadDescriptor {
-                id: enc_archive.payload_id.to_vec(),
-                nbytes: enc_archive.compressed_bytes.len() as u64,
-            },
-            PayloadDescriptor {
-                id: enc_prog.payload_id.to_vec(),
-                nbytes: enc_prog.compressed_bytes.len() as u64,
-            },
-        ],
-        resources: vec![enc_archive.resource, enc_prog.resource],
-    };
-    let dep_body = DeploymentBody {
-        deployment_id: "apple10-tp1".to_string(),
-        tensor_parallel: 1,
-        contract: Some(serving),
-        payloads: vec![],
-        ranks: vec![],
-    };
-    let namespace = "superalloy-test".to_string();
-    let core_body = CoreBody {
-        format_version: SUPPORTED_PAYLOAD_FORMAT_VERSION,
-        core_id: vec![0x94; 32],
-        model_identity: "wave6-small-decode-4t-v1".to_string(),
-        hardware_identity: "apple10".to_string(),
-        publisher: Some(PublisherMetadata {
-            namespace: namespace.clone(),
-            official_source: "https://example.invalid/superalloy-test/wave6-small-decode-4t"
-                .to_string(),
-            development: true,
-            license_name: "Apache-2.0".to_string(),
-            license_link: "https://www.apache.org/licenses/LICENSE-2.0".to_string(),
-            ranks: 1,
-        }),
-        payloads: vec![],
-        assets: vec![],
-        deployments: vec![],
-    };
-    let key = SigningKey::from_bytes(&[0x73u8; 32]);
-    let protected =
-        sign_protected_core(&key, core_body, vec![(dep_body, vec![rank_body])]).unwrap();
-    let ingot_path = dir.join("wave6_small_decode_4t.safetensors");
-    write_packed_ingot(
-        &ingot_path,
-        &protected,
-        vec!["apple10-tp1".to_string()],
-        &[
-            NamedPayload {
-                payload_id: enc_archive.payload_id,
-                directory_rel_path: String::new(),
-                packed_tensor_name: "exec.archive".to_string(),
-                bytes: &enc_archive.compressed_bytes,
-            },
-            NamedPayload {
-                payload_id: enc_prog.payload_id,
-                directory_rel_path: String::new(),
-                packed_tensor_name: "exec.program".to_string(),
-                bytes: &enc_prog.compressed_bytes,
-            },
-        ],
-    )
-    .unwrap();
-
-    let mut trust = PublisherTrustStore::new();
-    trust
-        .add_profile(PublisherProfile {
-            name: "Local Test".to_string(),
-            namespace: namespace.clone(),
-            public_key: key.verifying_key().to_bytes(),
-            development: true,
-        })
-        .unwrap();
-
-    let verified = VerifiedCore::open(&ingot_path, &trust).unwrap();
-    let authorized = verified.authorize(&namespace, true).unwrap();
-    let load_cfg = ModelLoadConfig {
-        cache_dir: dir.join("verified_cache"),
-        min_cached_tokens_per_active: 64,
-        state_rows_override: Some(4),
-        kv_pages_override: Some(64),
-        embedding_shard_dir: Some(dir.clone()),
-        embedding_table_config: EmbeddingTableRuntimeConfig {
-            storage: EmbeddingTableStorage::Disk,
-            cache_size_bytes: 4 * 64 * (ROW_BYTES as u64 + 64),
-            resident_scales: false,
-            worker_threads: 4,
-        },
-        ..ModelLoadConfig::default()
-    };
+    let authorized = sign_and_write_test_ingot(
+        &dir,
+        "wave6_small_decode_4t.safetensors",
+        "wave6-small-decode-4t-v1",
+        "https://example.invalid/superalloy-test/wave6-small-decode-4t",
+        0x94,
+        0x73,
+        serving,
+        allocs,
+        &archive_bytes,
+        &prog_bytes,
+    );
+    let load_cfg = wave6_disk_load_config(&dir, 4 * 64 * (ROW_BYTES as u64 + 64));
 
     // 1. Direct executor check: small 4-row disk-backed Decode step using
     //    `gather_multi_into_with_ready_hook` signals BEFORE RowCache::put, populates RowCache,
     //    and hits RowCache with 0 extra disk reads on step 2!
     {
         let model = NativeModel::load(&authorized, load_cfg.clone()).unwrap();
-        assert!(model.embedding_store().unwrap().is_disk_backed());
         assert_eq!(
             model.programs()[1].embedding_pipeline_stages,
             vec![
@@ -8371,48 +8485,9 @@ kernel void decode_finalize(
     }
 
     // 2. Full EngineHandle E2E: TerminalPrefill ('A') + 3 disk-backed small Decode steps ('B','C','D')!
-    let model = NativeModel::load(&authorized, load_cfg).unwrap();
-    let tok = NativeTokenizer::byte_fallback(256, vec![0]);
-    let tmpl = ChatTemplate::from_authorized_core(&authorized).unwrap();
-    let engine = EngineHandle::start(model, tok, tmpl, None, EngineConfig::default()).unwrap();
-    let sampling = engine
-        .resolve_sampling(None, None, None, None, None, None, None)
-        .unwrap();
-    let (_id, mut rx) = engine
-        .submit(InferenceRequest {
-            prompt_tokens: vec![10, 20, 30, 40],
-            message_cuts: Vec::new(),
-            initial_start: superalloy_forge::OutputStart::Content,
-            max_output_tokens: 4,
-            sampling,
-            core_parameters: Vec::new(),
-            cache_salt: None,
-            skip_prefix_cache_write: true,
-            thinking_token_budget: None,
-            disable_tool_parsing: true,
-            registered_tool_names: Vec::new(),
-            initial_recipient: None,
-            seed: 1,
-            verbatim: true,
-            stops: superalloy_forge::StopConfig::default(),
-            grammar: None,
-            image_tensor_bytes: None,
-            vision_grid_thw: None,
-        })
-        .unwrap();
-    let mut out = String::new();
-    while let Some(ev) = rx.recv().await {
-        match ev {
-            superalloy_forge::StreamEvent::Delta { content, .. } => out.push_str(&content),
-            superalloy_forge::StreamEvent::Done { .. } => break,
-            superalloy_forge::StreamEvent::Error { message, .. } => {
-                panic!("small disk-backed decode E2E failed: {message}");
-            }
-        }
-    }
+    let out = run_wave6_engine_prompt(&authorized, load_cfg, 4, "small disk-backed decode E2E")
+        .await;
     assert_eq!(out, "ABCD");
-    assert!(!engine.is_poisoned());
-    engine.shutdown_drain();
 }
 
 /// Wave-6 Real Metal 4 E2E Test (c) + (d):
@@ -8429,16 +8504,9 @@ kernel void decode_finalize(
 /// - Verifies full `EngineHandle` E2E running `TerminalPrefill` -> fused `Speculative` automatically!
 #[tokio::test]
 async fn e2e_metal4_wave6_fused_single_cb_draft_verify_mailbox_and_b2_engine() {
-    use superalloy_forge::ple_store::{
-        write_ple_shard, EmbeddingTableRuntimeConfig, MultiTableGatherRequest,
-    };
-    use superalloy_forge::{
-        EmbeddingTableStage, EmbeddingTableStorage, EngineConfig, EngineHandle, InferenceRequest,
-        ModelLoadConfig, NativeModel, NativeTokenizer, PipeliningContext, PoisonState,
-        ProgramExecutor,
-    };
-    use superalloy_ingot::proto::{EmbeddingTableDesc, SpeculativeContract};
-    use superalloy_quench::Device;
+    use superalloy_forge::ple_store::MultiTableGatherRequest;
+    use superalloy_forge::EmbeddingTableStage;
+    use wave6_test_helpers::*;
 
     const TABLE_ROWS: usize = 256;
     const ROW_BYTES: usize = 256; // 64 u32 words
@@ -8449,19 +8517,8 @@ async fn e2e_metal4_wave6_fused_single_cb_draft_verify_mailbox_and_b2_engine() {
     const TABLE_BUF_BYTES: usize = TOTAL_TOKS * ROW_BYTES;
     const DRAFT_BYTE_OFFSET: u64 = 16;
 
-    let dir = std::env::temp_dir().join(format!(
-        "superalloy_e2e_wave6_fused_mailbox_{}",
-        std::process::id()
-    ));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
-    struct Cleanup(std::path::PathBuf);
-    impl Drop for Cleanup {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
-    let _cleanup = Cleanup(dir.clone());
+    let dir = temp_dir("wave6_fused_mailbox");
+    let _cleanup = TempCleanup(dir.clone());
 
     let msl = r#"
 #include <metal_stdlib>
@@ -8600,57 +8657,26 @@ kernel void fused_verify_t1_and_complete(
 }
 "#;
 
-    let dev = Device::open(0).expect("Metal 4 device");
-    let comp = dev.create_compiler(true).expect("compiler");
-    let lib = comp.compile_library(msl, None).expect("compile MSL");
-    for fn_name in [
-        "prefill_emit_anchor",
-        "fused_draft_write",
-        "fused_layer0_seed",
-        "fused_verify_t0",
-        "fused_verify_t1_and_complete",
-    ] {
-        let _ = comp
-            .build_pipeline(&lib, fn_name, fn_name, 0, false)
-            .unwrap();
-    }
-    let archive_tmp = dir.join("fused_mailbox.mtl4archive");
-    comp.flush_archive(&archive_tmp).unwrap();
-    let archive_bytes = fs::read(&archive_tmp).unwrap();
+    let archive_bytes = compile_test_mtl4_archive(
+        &dir,
+        "fused_mailbox.mtl4archive",
+        msl,
+        &[
+            "prefill_emit_anchor",
+            "fused_draft_write",
+            "fused_layer0_seed",
+            "fused_verify_t0",
+            "fused_verify_t1_and_complete",
+        ],
+    );
 
     // Write 2 distinct `.ple` tables.
     let mut table_data_all: Vec<Vec<u8>> = Vec::with_capacity(2);
     let mut table_descs = Vec::with_capacity(2);
-    for t in 0..2usize {
-        let mut table_data = vec![0u8; TABLE_ROWS * ROW_BYTES];
-        for r in 0..TABLE_ROWS {
-            for w in 0..(ROW_BYTES / 4) {
-                let val = ((t as u32 + 1) << 24)
-                    ^ ((r as u32) << 12)
-                    ^ ((w as u32).wrapping_mul(0x9E37_79B9));
-                let off = r * ROW_BYTES + w * 4;
-                table_data[off..off + 4].copy_from_slice(&val.to_le_bytes());
-            }
-        }
-        let shard_name = format!("fused_emb_t{t}.ple");
-        let hdr = write_ple_shard(
-            &dir.join(&shard_name),
-            TABLE_ROWS as u64,
-            ROW_BYTES,
-            &table_data,
-        )
-        .unwrap();
-        table_data_all.push(table_data);
-        table_descs.push(EmbeddingTableDesc {
-            id: t as u32,
-            name: format!("fused_emb_t{t}"),
-            rows: TABLE_ROWS as u64,
-            embedding_width: 128,
-            row_bytes: ROW_BYTES as u32,
-            shard_filename: shard_name,
-            shard_sha256: hdr.sha256.to_vec(),
-            ..EmbeddingTableDesc::default()
-        });
+    for t in 0..2u32 {
+        let (desc, data) = write_test_ple_table(&dir, t, "fused_emb", TABLE_ROWS, ROW_BYTES, 12);
+        table_descs.push(desc);
+        table_data_all.push(data);
     }
 
     let sym_bundle = SerializedProgramBundle {
@@ -8829,8 +8855,6 @@ kernel void fused_verify_t1_and_complete(
         ],
     };
     let prog_bytes = sym_bundle.to_bytes().unwrap();
-    let enc_archive = encode_executable(1, ExecutableKind::Mtl4Archive, &archive_bytes).unwrap();
-    let enc_prog = encode_executable(2, ExecutableKind::Program, &prog_bytes).unwrap();
 
     let prefill_graph = GraphContract {
         name: "terminal_prefill_4".to_string(),
@@ -8935,203 +8959,36 @@ kernel void fused_verify_t1_and_complete(
         ..GraphContract::default()
     };
 
-    let serving = ServingContract {
-        model_id: "superalloy-test/wave6-fused-mailbox".to_string(),
-        identity: "wave6-fused-mailbox-v1".to_string(),
-        execution_abi: 6,
-        model_contract_version: 3,
-        payload_format_version: SUPPORTED_PAYLOAD_FORMAT_VERSION,
-        vocab: Some(VocabContract {
-            vocabulary: 256,
-            input_vocabulary: 256,
-            eos_token_ids: vec![0],
-            rejected_tokens: vec![],
-        }),
-        sampling_defaults: Some(DefaultSamplingParameters {
-            seed: Some(1),
-            temperature: 0.7,
-            top_k: 40,
-            top_p: 0.95,
-            min_p: 0.0,
-            repetition_penalty: 1.0,
-            presence_penalty: 0.0,
-            frequency_penalty: 0.0,
-            ranges: None,
-        }),
-        vision: Some(VisionCapacity::text_only()),
-        cache_geometry: Some(CacheGeometry {
-            page_tokens: 64,
-            planes: vec![PagePlane {
-                name: "kv.layer0.k".to_string(),
-                unit_bytes: 4096,
-            }],
-            row_plane_name: "continuation.rows".to_string(),
-            row_bytes: 256,
-        }),
-        continuation: Some(ContinuationLayout {
-            row_bytes: 256,
-            state_rows_per_request: 1,
-            regions: vec![],
-        }),
-        speculative: Some(SpeculativeContract {
+    let serving = base_wave6_serving_contract(
+        "superalloy-test/wave6-fused-mailbox",
+        "wave6-fused-mailbox-v1",
+        Some(SpeculativeContract {
             method: "mtp".to_string(),
             draft_tokens: DRAFT_K as u32,
             ..SpeculativeContract::default()
         }),
-        max_active: 2,
-        max_sequence_tokens: 256,
-        prefill_chunk_size: 4,
-        page_tokens: 64,
-        completion_token_capacity: 8,
-        reserve_bytes: Some(64 * 1024 * 1024),
-        embedding_tables: table_descs,
-        graphs: vec![prefill_graph, spec_graph],
-        ..ServingContract::default()
-    };
+        table_descs,
+        vec![prefill_graph, spec_graph],
+    );
 
-    let make_ret = |id: u32, name: &str, nbytes: u64| Allocation {
-        id,
-        name: name.to_string(),
-        storage_class: StorageClass::RetainedStorage as i32,
-        nbytes,
-        alignment: 256,
-        sizing: None,
-        relocations: vec![],
-    };
-    let allocs = vec![
-        make_ret(1, ALLOC_FRAME_INDEX, 256),
-        make_ret(2, ALLOC_SUBMISSION_SEQUENCE, 256),
-        make_ret(3, "abi.request_slots", 256),
-        make_ret(4, "abi.request_gens", 256),
-        make_ret(5, "abi.pending_tokens", 256),
-        make_ret(6, ALLOC_COMPLETION_RECORDS, 4096),
-        make_ret(7, "work.accum", 256),
-        make_ret(8, "work.checksum", 256),
-        make_ret(9, "abi.draft_tokens", 256),
-        make_ret(10, "emb.table0", TABLE_BUF_BYTES as u64),
-        make_ret(11, "emb.table1", TABLE_BUF_BYTES as u64),
-        Allocation {
-            id: 20,
-            name: "continuation.rows".to_string(),
-            storage_class: StorageClass::RetainedStorage as i32,
-            nbytes: 0,
-            alignment: 256,
-            sizing: Some(DynamicSizing {
-                group: DynamicCapacityGroup::StateRows as i32,
-                unit_bytes: 256,
-                maximum: 8,
-            }),
-            relocations: vec![],
-        },
-        Allocation {
-            id: 21,
-            name: "kv.layer0.k".to_string(),
-            storage_class: StorageClass::RetainedStorage as i32,
-            nbytes: 0,
-            alignment: 16_384,
-            sizing: Some(DynamicSizing {
-                group: DynamicCapacityGroup::KvPages as i32,
-                unit_bytes: 4096,
-                maximum: 64,
-            }),
-            relocations: vec![],
-        },
-    ];
+    let mut allocs = base_wave6_allocations();
+    allocs.push(make_retained_alloc(9, "abi.draft_tokens", 256));
+    allocs.push(make_retained_alloc(10, "emb.table0", TABLE_BUF_BYTES as u64));
+    allocs.push(make_retained_alloc(11, "emb.table1", TABLE_BUF_BYTES as u64));
 
-    let rank_body = RankBody {
-        rank: 0,
-        deployment_id: "apple10-tp1".to_string(),
-        allocations: allocs,
-        initializers: vec![],
-        payloads: vec![
-            PayloadDescriptor {
-                id: enc_archive.payload_id.to_vec(),
-                nbytes: enc_archive.compressed_bytes.len() as u64,
-            },
-            PayloadDescriptor {
-                id: enc_prog.payload_id.to_vec(),
-                nbytes: enc_prog.compressed_bytes.len() as u64,
-            },
-        ],
-        resources: vec![enc_archive.resource, enc_prog.resource],
-    };
-    let dep_body = DeploymentBody {
-        deployment_id: "apple10-tp1".to_string(),
-        tensor_parallel: 1,
-        contract: Some(serving),
-        payloads: vec![],
-        ranks: vec![],
-    };
-    let namespace = "superalloy-test".to_string();
-    let core_body = CoreBody {
-        format_version: SUPPORTED_PAYLOAD_FORMAT_VERSION,
-        core_id: vec![0x95; 32],
-        model_identity: "wave6-fused-mailbox-v1".to_string(),
-        hardware_identity: "apple10".to_string(),
-        publisher: Some(PublisherMetadata {
-            namespace: namespace.clone(),
-            official_source: "https://example.invalid/superalloy-test/wave6-fused-mailbox"
-                .to_string(),
-            development: true,
-            license_name: "Apache-2.0".to_string(),
-            license_link: "https://www.apache.org/licenses/LICENSE-2.0".to_string(),
-            ranks: 1,
-        }),
-        payloads: vec![],
-        assets: vec![],
-        deployments: vec![],
-    };
-    let key = SigningKey::from_bytes(&[0x75u8; 32]);
-    let protected =
-        sign_protected_core(&key, core_body, vec![(dep_body, vec![rank_body])]).unwrap();
-    let ingot_path = dir.join("wave6_fused_mailbox.safetensors");
-    write_packed_ingot(
-        &ingot_path,
-        &protected,
-        vec!["apple10-tp1".to_string()],
-        &[
-            NamedPayload {
-                payload_id: enc_archive.payload_id,
-                directory_rel_path: String::new(),
-                packed_tensor_name: "exec.archive".to_string(),
-                bytes: &enc_archive.compressed_bytes,
-            },
-            NamedPayload {
-                payload_id: enc_prog.payload_id,
-                directory_rel_path: String::new(),
-                packed_tensor_name: "exec.program".to_string(),
-                bytes: &enc_prog.compressed_bytes,
-            },
-        ],
-    )
-    .unwrap();
-
-    let mut trust = PublisherTrustStore::new();
-    trust
-        .add_profile(PublisherProfile {
-            name: "Local Test".to_string(),
-            namespace: namespace.clone(),
-            public_key: key.verifying_key().to_bytes(),
-            development: true,
-        })
-        .unwrap();
-
-    let verified = VerifiedCore::open(&ingot_path, &trust).unwrap();
-    let authorized = verified.authorize(&namespace, true).unwrap();
-    let load_cfg = ModelLoadConfig {
-        cache_dir: dir.join("verified_cache"),
-        min_cached_tokens_per_active: 64,
-        state_rows_override: Some(4),
-        kv_pages_override: Some(64),
-        embedding_shard_dir: Some(dir.clone()),
-        embedding_table_config: EmbeddingTableRuntimeConfig {
-            storage: EmbeddingTableStorage::Disk,
-            cache_size_bytes: 2 * 64 * (ROW_BYTES as u64 + 64),
-            resident_scales: false,
-            worker_threads: 4,
-        },
-        ..ModelLoadConfig::default()
-    };
+    let authorized = sign_and_write_test_ingot(
+        &dir,
+        "wave6_fused_mailbox.safetensors",
+        "wave6-fused-mailbox-v1",
+        "https://example.invalid/superalloy-test/wave6-fused-mailbox",
+        0x95,
+        0x75,
+        serving,
+        allocs,
+        &archive_bytes,
+        &prog_bytes,
+    );
+    let load_cfg = wave6_disk_load_config(&dir, 2 * 64 * (ROW_BYTES as u64 + 64));
 
     // Expected CPU checksum for B=2 lanes:
     // lane 0 tokens = [65, 41, 42, 43], lane 1 tokens = [75, 51, 52, 53].
@@ -9416,46 +9273,12 @@ kernel void fused_verify_t1_and_complete(
 
     // 2. Full EngineHandle E2E: runtime automatically drives TerminalPrefill ('A') ->
     //    fused single-CB Draft<->Verify ('B','C','D','E') with zero poison!
-    let model = NativeModel::load(&authorized, load_cfg).unwrap();
-    let tok = NativeTokenizer::byte_fallback(256, vec![0]);
-    let tmpl = ChatTemplate::from_authorized_core(&authorized).unwrap();
-    let engine = EngineHandle::start(model, tok, tmpl, None, EngineConfig::default()).unwrap();
-    let sampling = engine
-        .resolve_sampling(None, None, None, None, None, None, None)
-        .unwrap();
-    let (_id, mut rx) = engine
-        .submit(InferenceRequest {
-            prompt_tokens: vec![10, 20, 30, 40],
-            message_cuts: Vec::new(),
-            initial_start: superalloy_forge::OutputStart::Content,
-            max_output_tokens: 5,
-            sampling,
-            core_parameters: Vec::new(),
-            cache_salt: None,
-            skip_prefix_cache_write: true,
-            thinking_token_budget: None,
-            disable_tool_parsing: true,
-            registered_tool_names: Vec::new(),
-            initial_recipient: None,
-            seed: 1,
-            verbatim: true,
-            stops: superalloy_forge::StopConfig::default(),
-            grammar: None,
-            image_tensor_bytes: None,
-            vision_grid_thw: None,
-        })
-        .unwrap();
-    let mut out = String::new();
-    while let Some(ev) = rx.recv().await {
-        match ev {
-            superalloy_forge::StreamEvent::Delta { content, .. } => out.push_str(&content),
-            superalloy_forge::StreamEvent::Done { .. } => break,
-            superalloy_forge::StreamEvent::Error { message, .. } => {
-                panic!("fused Draft<->Verify EngineHandle E2E failed: {message}");
-            }
-        }
-    }
+    let out = run_wave6_engine_prompt(
+        &authorized,
+        load_cfg,
+        5,
+        "fused Draft<->Verify EngineHandle E2E",
+    )
+    .await;
     assert_eq!(out, "ABCDE");
-    assert!(!engine.is_poisoned());
-    engine.shutdown_drain();
 }
