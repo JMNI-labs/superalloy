@@ -1,0 +1,23 @@
+[package]
+name = "superalloy-pyrometer"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "Apache-2.0"
+repository = "https://github.com/nero-/superalloy"
+description = "Pure-Rust, Apple Silicon-first terminal telemetry monitor for superalloy serving nodes"
+authors = ["superalloy contributors"]
+
+[lib]
+name = "superalloy_pyrometer"
+path = "src/lib.rs"
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+crossterm = "0.28"
+parking_lot = "0.12"
+ratatui = "0.29"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"

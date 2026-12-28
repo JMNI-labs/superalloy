@@ -158,6 +158,69 @@ enum Command {
     /// Run the shared `F_NOCACHE` NVMe prefix-cache record broker.
     #[command(visible_alias = "cache-server")]
     Temper(TemperArgs),
+    /// Live Apple Silicon and serving telemetry dashboard (local Mac zero-config or multi-Mac SSH fleet).
+    #[command(visible_alias = "monitor")]
+    Top(TopArgs),
+}
+
+#[derive(Debug, Args)]
+struct TopArgs {
+    /// Serving metrics base URL when running zero-config on the local Mac.
+    #[arg(long, default_value = "http://127.0.0.1:8080", value_name = "URL")]
+    url: String,
+
+    /// Optional multi-Mac fleet TOML config (`./superalloy-top.toml` or `~/.config/superalloy/top.toml` checked automatically when omitted).
+    #[arg(long, value_name = "PATH")]
+    config: Option<PathBuf>,
+
+    /// Poll interval in seconds (`0.5..=10.0`).
+    #[arg(long, value_name = "SECS")]
+    interval: Option<f64>,
+
+    /// Initial cluster/serving group filter.
+    #[arg(long, value_name = "GROUP")]
+    cluster: Option<String>,
+
+    /// Color theme (`gruvbox`, `catppuccin`, `tokyonight`, `nord`, `dracula`).
+    #[arg(long, value_name = "THEME")]
+    theme: Option<String>,
+
+    /// Starting page (`serve`, `node`, `cluster`).
+    #[arg(long, value_enum)]
+    page: Option<CliTopPage>,
+
+    /// Poll once, print snapshot, and exit.
+    #[arg(long, default_value_t = false)]
+    once: bool,
+
+    /// Emit JSON snapshot (implies `--once`).
+    #[arg(long, default_value_t = false)]
+    json: bool,
+
+    /// Ignore saved UI preferences.
+    #[arg(long, default_value_t = false)]
+    fresh: bool,
+
+    /// Disable terminal mouse capture (preserves native text selection).
+    #[arg(long, default_value_t = false)]
+    no_mouse: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum CliTopPage {
+    Serve,
+    Node,
+    Cluster,
+}
+
+impl From<CliTopPage> for superalloy_pyrometer::Page {
+    fn from(page: CliTopPage) -> Self {
+        match page {
+            CliTopPage::Serve => superalloy_pyrometer::Page::Serve,
+            CliTopPage::Node => superalloy_pyrometer::Page::Node,
+            CliTopPage::Cluster => superalloy_pyrometer::Page::Cluster,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -2090,6 +2153,29 @@ async fn dispatch(cli: Cli) -> Result<(), SuperalloyError> {
             eprintln!("temper broker stopped cleanly");
             Ok(())
         }
+        Command::Top(args) => {
+            let opts = superalloy_pyrometer::TopOptions {
+                config_path: args.config,
+                metrics_url: args.url,
+                interval: args.interval,
+                cluster: args.cluster,
+                theme: args.theme,
+                initial_page: args.page.map(Into::into),
+                once: args.once,
+                json: args.json,
+                fresh: args.fresh,
+                no_mouse: args.no_mouse,
+            };
+            if opts.once || opts.json {
+                let out = superalloy_pyrometer::run_once(opts)
+                    .map_err(|err| SuperalloyError::Config(err.to_string()))?;
+                print!("{out}");
+            } else {
+                superalloy_pyrometer::run_tui(opts)
+                    .map_err(|err| SuperalloyError::Config(err.to_string()))?;
+            }
+            Ok(())
+        }
     }
 }
 
@@ -2439,6 +2525,56 @@ mod tests {
         assert!(Cli::try_parse_from(["superalloy", "doctor", "--json"]).is_ok());
         assert!(Cli::try_parse_from(["superalloy", "models", "gc"]).is_ok());
         assert!(Cli::try_parse_from(["superalloy", "trust", "list"]).is_ok());
+    }
+
+    #[test]
+    fn cli_top_parses_zero_config_defaults() {
+        let cli = Cli::try_parse_from(["superalloy", "top"]).expect("parse top defaults");
+        let Command::Top(args) = cli.command else {
+            panic!("expected Top");
+        };
+        assert_eq!(args.url, "http://127.0.0.1:8080");
+        assert!(args.config.is_none());
+        assert!(args.interval.is_none());
+        assert!(args.cluster.is_none());
+        assert!(args.theme.is_none());
+        assert!(args.page.is_none());
+        assert!(!args.once);
+        assert!(!args.json);
+        assert!(!args.fresh);
+        assert!(!args.no_mouse);
+    }
+
+    #[test]
+    fn cli_monitor_alias_parses_every_top_flag() {
+        let cli = Cli::try_parse_from([
+            "superalloy",
+            "monitor",
+            "--url",
+            "http://127.0.0.1:9000",
+            "--interval",
+            "0.5",
+            "--theme",
+            "nord",
+            "--page",
+            "serve",
+            "--once",
+            "--json",
+            "--fresh",
+            "--no-mouse",
+        ])
+        .expect("parse monitor alias");
+        let Command::Top(args) = cli.command else {
+            panic!("expected Top");
+        };
+        assert_eq!(args.url, "http://127.0.0.1:9000");
+        assert_eq!(args.interval, Some(0.5));
+        assert_eq!(args.theme.as_deref(), Some("nord"));
+        assert_eq!(args.page, Some(CliTopPage::Serve));
+        assert!(args.once);
+        assert!(args.json);
+        assert!(args.fresh);
+        assert!(args.no_mouse);
     }
 
     #[test]
