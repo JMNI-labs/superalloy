@@ -132,6 +132,13 @@ pub struct PreparedProgram {
     /// `MTLSharedEvent` multi-table SSD gather (empty unless `>= 2` distinct embedding tables
     /// have strictly increasing `first_use_op`s).
     pub embedding_pipeline_stages: Vec<EmbeddingTableStage>,
+    /// Op index immediately after the last op referencing `ValueSource::DraftTokens` in a fused
+    /// single-submission `ProgramKind::Speculative` program (only when no paired `<name>__draft`
+    /// auxiliary program exists and `draft_ready_op <= embedding_pipeline_stages[0].first_use_op`).
+    pub fused_draft_ready_op: Option<usize>,
+    /// `(allocation_id, byte_offset)` of the `ValueSource::DraftTokens` UMA mailbox buffer
+    /// written by Segment 0 (`[0..fused_draft_ready_op)`) before GPU signals `draft_done_event`.
+    pub fused_draft_tokens_binding: Option<(u32, u64)>,
 }
 
 /// Resolved dynamic cache capacities sized once at `NativeModel::load`.
@@ -545,18 +552,32 @@ impl NativeModel {
                     graph.name, graph.kind
                 ))
             })?;
-            let (quench_program, embedding_pipeline_stages) =
-                if let Some(sym_prog) = serialized_by_name.get(graph.name.as_str()) {
-                    let qp =
-                        rebase_symbolic_program(sym_prog, &allocations, &tensors, pipelines.len())?;
-                    let stages =
-                        compute_embedding_pipeline_stages(graph, sym_prog, &serving.tensors);
-                    (qp, stages)
-                } else {
-                    // Rebase any graph-level symbolic arg bindings (validated contract metadata).
-                    validate_graph_arg_bindings(graph, &allocations, &tensors)?;
-                    (Program::new(), Vec::new())
+            let (
+                quench_program,
+                embedding_pipeline_stages,
+                fused_draft_ready_op,
+                fused_draft_tokens_binding,
+            ) = if let Some(sym_prog) = serialized_by_name.get(graph.name.as_str()) {
+                let qp =
+                    rebase_symbolic_program(sym_prog, &allocations, &tensors, pipelines.len())?;
+                let stages =
+                    compute_embedding_pipeline_stages(graph, sym_prog, &serving.tensors);
+                let fused = compute_fused_draft_ready_op(
+                    graph,
+                    sym_prog,
+                    &serving.tensors,
+                    &stages,
+                );
+                let (ready_op, dt_binding) = match fused {
+                    Some((op, binding)) => (Some(op), Some(binding)),
+                    None => (None, None),
                 };
+                (qp, stages, ready_op, dt_binding)
+            } else {
+                // Rebase any graph-level symbolic arg bindings (validated contract metadata).
+                validate_graph_arg_bindings(graph, &allocations, &tensors)?;
+                (Program::new(), Vec::new(), None, None)
+            };
             let idx = programs.len();
             program_index_by_name.insert(graph.name.clone(), idx);
             programs.push(PreparedProgram {
@@ -564,10 +585,20 @@ impl NativeModel {
                 kind,
                 quench_program,
                 embedding_pipeline_stages,
+                fused_draft_ready_op,
+                fused_draft_tokens_binding,
             });
         }
         let speculative_draft_pair =
             pair_speculative_draft_programs(&programs, &program_index_by_name)?;
+        // Paired Wave-5 `<name>__draft` + `<name>` programs keep 2-phase auxiliary draft execution;
+        // clear fused mailbox metadata if a paired verify program also declared DraftTokens.
+        for (prog, paired_draft) in programs.iter_mut().zip(speculative_draft_pair.iter()) {
+            if paired_draft.is_some() {
+                prog.fused_draft_ready_op = None;
+                prog.fused_draft_tokens_binding = None;
+            }
+        }
         let vision_program_index = programs.iter().position(|p| p.kind == ProgramKind::Vision);
 
         let mut draft_kv_ring_state_rows: u32 = sizing.total_state_rows;
@@ -2307,6 +2338,92 @@ pub(crate) fn compute_embedding_pipeline_stages(
     stages
 }
 
+/// Recipe-free inspection of a `ProgramKind::Speculative` serialized program to discover a fused
+/// single-submission Draft<->Verify `MTLSharedEvent` mailbox boundary.
+///
+/// Returns `Some((draft_ready_op, (draft_alloc_id, draft_byte_offset)))` ONLY when:
+/// - `graph.kind == ProgramKind::Speculative`,
+/// - `embedding_pipeline_stages` is non-empty (at least 2 strictly increasing table stages),
+/// - `graph.inputs` declares a `ValueSource::DraftTokens` binding `(draft_alloc_id, draft_byte_offset)`,
+/// - at least one op in `sym_prog.ops` references `draft_alloc_id`, and
+/// - `draft_ready_op = last_draft_op + 1` satisfies
+///   `0 < draft_ready_op <= embedding_pipeline_stages[0].first_use_op`.
+pub(crate) fn compute_fused_draft_ready_op(
+    graph: &GraphContract,
+    sym_prog: &SerializedProgram,
+    serving_tensors: &[TensorDescriptor],
+    embedding_pipeline_stages: &[EmbeddingTableStage],
+) -> Option<(usize, (u32, u64))> {
+    if ProgramKind::try_from(graph.kind) != Ok(ProgramKind::Speculative)
+        || sym_prog.ops.is_empty()
+        || embedding_pipeline_stages.is_empty()
+    {
+        return None;
+    }
+
+    let dt_binding = graph.inputs.iter().find(|inp| {
+        ValueSource::try_from(inp.source).unwrap_or(ValueSource::Unspecified)
+            == ValueSource::DraftTokens
+    })?;
+    let draft_alloc_id = dt_binding.allocation_id;
+    let draft_byte_offset = dt_binding.byte_offset;
+
+    let tensor_allocs: HashMap<u32, (u32, Option<u32>)> = serving_tensors
+        .iter()
+        .map(|t| {
+            (
+                t.id,
+                (
+                    t.data_allocation_id,
+                    t.scale_plane.as_ref().map(|sp| sp.scale_allocation_id),
+                ),
+            )
+        })
+        .collect();
+
+    let arg_refs_draft = |arg: &SymbolicArg| -> bool {
+        match *arg {
+            SymbolicArg::BufferOffset { allocation_id, .. } => allocation_id == draft_alloc_id,
+            SymbolicArg::TensorDesc { tensor_desc_id, .. } => tensor_allocs
+                .get(&tensor_desc_id)
+                .is_some_and(|&(data_aid, scale_aid)| {
+                    data_aid == draft_alloc_id || scale_aid == Some(draft_alloc_id)
+                }),
+        }
+    };
+
+    let mut last_draft_op: Option<usize> = None;
+    for (op_idx, op) in sym_prog.ops.iter().enumerate() {
+        let touches = match op {
+            SymbolicOp::ComputeDispatch { bindings, .. } => bindings.iter().any(arg_refs_draft),
+            SymbolicOp::ComputeDispatchIndirect {
+                indirect_allocation_id,
+                bindings,
+                ..
+            } => *indirect_allocation_id == draft_alloc_id || bindings.iter().any(arg_refs_draft),
+            SymbolicOp::BufferCopy {
+                src_allocation_id,
+                dst_allocation_id,
+                ..
+            } => *src_allocation_id == draft_alloc_id || *dst_allocation_id == draft_alloc_id,
+            SymbolicOp::BufferFill {
+                dst_allocation_id, ..
+            } => *dst_allocation_id == draft_alloc_id,
+        };
+        if touches {
+            last_draft_op = Some(op_idx);
+        }
+    }
+
+    let draft_ready_op = last_draft_op?.checked_add(1)?;
+    let first_embed_op = embedding_pipeline_stages[0].first_use_op;
+    if draft_ready_op > 0 && draft_ready_op <= first_embed_op {
+        Some((draft_ready_op, (draft_alloc_id, draft_byte_offset)))
+    } else {
+        None
+    }
+}
+
 fn validate_graph_arg_bindings(
     graph: &GraphContract,
     allocations: &HashMap<u32, LiveAllocation>,
@@ -2998,5 +3115,114 @@ mod tests {
             ..GraphContract::default()
         };
         assert!(compute_embedding_pipeline_stages(&graph_single, &sym, &[]).is_empty());
+    }
+
+    #[test]
+    fn compute_fused_draft_ready_op_discovers_mailbox_boundary_and_rejects_invalid() {
+        use superalloy_ingot::proto::{InputIndexing, ValueBinding};
+
+        let make_binding =
+            |alloc_id: u32, byte_offset: u64, table_id: u32, src: ValueSource| ValueBinding {
+                source: src as i32,
+                allocation_id: alloc_id,
+                byte_offset,
+                indexing: InputIndexing::Unspecified as i32,
+                value_offset: 0,
+                padding: 0,
+                core_parameter_index: 0,
+                embedding_table_id: table_id,
+            };
+        let make_dispatch = |allocs: &[u32]| SymbolicOp::ComputeDispatch {
+            pipeline_idx: 0,
+            grid: [1, 1, 1],
+            tg: [1, 1, 1],
+            tg_mem_bytes: 0,
+            barrier_before: 0,
+            bindings: allocs
+                .iter()
+                .enumerate()
+                .map(|(s, &aid)| SymbolicArg::BufferOffset {
+                    slot: s as u8,
+                    allocation_id: aid,
+                    byte_offset: 0,
+                })
+                .collect(),
+        };
+
+        let spec_graph = GraphContract {
+            name: "spec_b2_d3".to_string(),
+            kind: ProgramKind::Speculative as i32,
+            verify_tokens: Some(4),
+            inputs: vec![
+                make_binding(50, 16, 0, ValueSource::DraftTokens),
+                make_binding(10, 0, 0, ValueSource::EmbeddingRows),
+                make_binding(20, 0, 1, ValueSource::EmbeddingRows),
+            ],
+            ..GraphContract::default()
+        };
+
+        // 1. Draft touches alloc 50 in ops 0..=1, Layer 0 runs in ops 2..=3, Table 0 first used
+        //    at op 4, Table 1 first used at op 6 -> draft_ready_op == 2 <= 4!
+        let sym_with_layer0 = SerializedProgram {
+            name: "spec_b2_d3".to_string(),
+            ops: vec![
+                make_dispatch(&[1, 50]), // op 0: draft step 0
+                make_dispatch(&[1, 50]), // op 1: draft finish / verify-prepare
+                make_dispatch(&[1]),     // op 2: Layer 0 op A (no wait!)
+                make_dispatch(&[1]),     // op 3: Layer 0 op B (no wait!)
+                make_dispatch(&[1, 10]), // op 4: Table 0 first use
+                make_dispatch(&[1]),     // op 5
+                make_dispatch(&[1, 20]), // op 6: Table 1 first use
+            ],
+        };
+        let stages = compute_embedding_pipeline_stages(&spec_graph, &sym_with_layer0, &[]);
+        assert_eq!(stages.len(), 2);
+        assert_eq!(
+            compute_fused_draft_ready_op(&spec_graph, &sym_with_layer0, &[], &stages),
+            Some((2, (50, 16)))
+        );
+
+        // 2. Boundary case: draft_ready_op == stages[0].first_use_op (no Layer 0 gap) is valid!
+        let sym_tight = SerializedProgram {
+            name: "spec_b2_d3".to_string(),
+            ops: vec![
+                make_dispatch(&[1, 50]), // op 0: draft
+                make_dispatch(&[1, 10]), // op 1: Table 0 first use (draft_ready_op == 1 == first_use_op)
+                make_dispatch(&[1, 20]), // op 2: Table 1 first use
+            ],
+        };
+        let stages_tight = compute_embedding_pipeline_stages(&spec_graph, &sym_tight, &[]);
+        assert_eq!(
+            compute_fused_draft_ready_op(&spec_graph, &sym_tight, &[], &stages_tight),
+            Some((1, (50, 16)))
+        );
+
+        // 3. Reject when DraftTokens alloc 50 is referenced AFTER Table 0's first_use_op!
+        let sym_late_draft = SerializedProgram {
+            name: "spec_b2_d3".to_string(),
+            ops: vec![
+                make_dispatch(&[1, 50]), // op 0
+                make_dispatch(&[1, 10]), // op 1: Table 0
+                make_dispatch(&[1, 50]), // op 2: touches alloc 50 late -> draft_ready_op = 3 > 1!
+                make_dispatch(&[1, 20]), // op 3: Table 1
+            ],
+        };
+        let stages_late = compute_embedding_pipeline_stages(&spec_graph, &sym_late_draft, &[]);
+        assert_eq!(
+            compute_fused_draft_ready_op(&spec_graph, &sym_late_draft, &[], &stages_late),
+            None
+        );
+
+        // 4. Reject non-Speculative kinds, empty stages, or missing DraftTokens binding.
+        let mut decode_graph = spec_graph.clone();
+        decode_graph.kind = ProgramKind::Decode as i32;
+        assert_eq!(
+            compute_fused_draft_ready_op(&decode_graph, &sym_with_layer0, &[], &stages),
+            None
+        );
+        assert_eq!(
+            compute_fused_draft_ready_op(&spec_graph, &sym_with_layer0, &[], &[]),
+            None
+        );
     }
 }
