@@ -24,7 +24,7 @@ use superalloy::{
     DEFAULT_SEARCH_LIMIT,
 };
 use superalloy_flux::{align_up, HostInfo, PAGE_SIZE_BYTES};
-use superalloy_forge::limits::{classify_apple_silicon_topology, DeviceMemoryTopology};
+use superalloy_forge::limits::DeviceMemoryTopology;
 use superalloy_forge::model::{plan_serving_capacity, ModelLoadConfig, ServingCapacityPlan};
 use superalloy_forge::{
     parse_drain_on_shutdown, parse_duration, parse_pool_address, parse_size,
@@ -1097,19 +1097,11 @@ fn open_verified_for_plan(
 fn resolve_plan_topology(
     dedicated_host: bool,
     interactive_workstation: bool,
-    physical_memory_bytes: u64,
-    working_set_bytes: u64,
 ) -> DeviceMemoryTopology {
-    if interactive_workstation {
-        DeviceMemoryTopology::InteractiveUnified
-    } else if dedicated_host {
+    if dedicated_host && !interactive_workstation {
         DeviceMemoryTopology::DedicatedUnified
     } else {
-        classify_apple_silicon_topology(
-            physical_memory_bytes,
-            working_set_bytes,
-            interactive_workstation,
-        )
+        DeviceMemoryTopology::InteractiveUnified
     }
 }
 
@@ -1174,16 +1166,11 @@ fn build_plan_preview(
     } else if args.dedicated_host {
         "cli-dedicated"
     } else {
-        "host-ram"
+        "default"
     };
 
     let working_set_bytes = doctor.metal_device.recommended_max_working_set_bytes;
-    let topology = resolve_plan_topology(
-        args.dedicated_host,
-        args.interactive_workstation,
-        host.physical_memory_bytes,
-        working_set_bytes,
-    );
+    let topology = resolve_plan_topology(args.dedicated_host, args.interactive_workstation);
     let embedding_cfg = embedding_runtime_config_from_file(file_cfg);
     let embedding_host_ram_bytes =
         superalloy_forge::estimate_embedding_host_ram_bytes(serving, allocations, &embedding_cfg);
@@ -2113,6 +2100,8 @@ mod tests {
 
     #[test]
     fn dedicated_host_flag_forces_dedicated_unified_topology_on_small_hosts() {
+        use superalloy_forge::limits::classify_apple_silicon_topology;
+
         let cli = Cli::try_parse_from([
             "superalloy",
             "plan",
@@ -2134,18 +2123,45 @@ mod tests {
             DeviceMemoryTopology::InteractiveUnified
         );
         assert_eq!(
-            resolve_plan_topology(
-                args.dedicated_host,
-                args.interactive_workstation,
-                physical,
-                working_set,
-            ),
+            resolve_plan_topology(args.dedicated_host, args.interactive_workstation),
             DeviceMemoryTopology::DedicatedUnified
         );
         assert_eq!(
-            resolve_plan_topology(false, true, physical, working_set),
+            resolve_plan_topology(false, true),
             DeviceMemoryTopology::InteractiveUnified
         );
+    }
+
+    #[test]
+    fn plan_default_topology_matches_run_even_on_large_hosts() {
+        use superalloy_forge::limits::classify_apple_silicon_topology;
+
+        // 64/96/256 GiB hosts with >=20% working-set headroom auto-classify as dedicated
+        // under the raw classifier, but `plan` with no topology flags must stay
+        // fail-closed (InteractiveUnified) to match `superalloy run`.
+        for physical_gib in [64u64, 96, 256] {
+            let physical = physical_gib << 30;
+            // recommendedMaxWorkingSetBytes for unified memory is roughly 75% of RAM,
+            // leaving 25% headroom.
+            let working_set = physical * 3 / 4;
+            assert_eq!(
+                classify_apple_silicon_topology(physical, working_set, false),
+                DeviceMemoryTopology::DedicatedUnified,
+                "expected classifier to treat {physical_gib} GiB host as dedicated"
+            );
+            assert_eq!(
+                resolve_plan_topology(false, false),
+                DeviceMemoryTopology::InteractiveUnified
+            );
+            assert_eq!(
+                resolve_plan_topology(false, true),
+                DeviceMemoryTopology::InteractiveUnified
+            );
+            assert_eq!(
+                resolve_plan_topology(true, false),
+                DeviceMemoryTopology::DedicatedUnified
+            );
+        }
     }
 
     #[test]
@@ -2883,13 +2899,14 @@ mod tests {
         };
         let host = HostInfo::probe().expect("host probe");
         let doctor = run_doctor(0).expect("Metal 4 device probe");
+        let allocations = [kv_alloc, state_alloc];
         let preview = build_plan_preview(
             &args,
             &SuperalloyConfig::default(),
             "/tmp/core.safetensors",
             "dep-0",
             &serving,
-            &[kv_alloc, state_alloc],
+            &allocations,
             &host,
             &doctor,
         )
@@ -2919,6 +2936,71 @@ mod tests {
         assert_eq!(json["effective_context_tokens"], 16_128);
         assert_eq!(json["concurrency_context_tokens"], 16_192);
         assert_eq!(json["topology"], "interactive_unified");
+
+        let default_cli = Cli::try_parse_from([
+            "superalloy",
+            "plan",
+            "/tmp/core.safetensors",
+            "--memory-limit",
+            "2G",
+            "--max-active",
+            "16",
+            "--json",
+        ])
+        .expect("parse default plan command");
+        let Command::Plan(default_args) = default_cli.command else {
+            panic!("expected Plan");
+        };
+        assert!(!default_args.dedicated_host);
+        assert!(!default_args.interactive_workstation);
+        let default_preview = build_plan_preview(
+            &default_args,
+            &SuperalloyConfig::default(),
+            "/tmp/core.safetensors",
+            "dep-0",
+            &serving,
+            &allocations,
+            &host,
+            &doctor,
+        )
+        .expect("default capacity plan");
+        assert_eq!(
+            default_preview.plan.topology,
+            DeviceMemoryTopology::InteractiveUnified
+        );
+        assert_eq!(default_preview.meta.topology_source, "default");
+
+        let dedicated_cli = Cli::try_parse_from([
+            "superalloy",
+            "plan",
+            "/tmp/core.safetensors",
+            "--memory-limit",
+            "2G",
+            "--max-active",
+            "16",
+            "--dedicated-host",
+            "--json",
+        ])
+        .expect("parse dedicated plan command");
+        let Command::Plan(dedicated_args) = dedicated_cli.command else {
+            panic!("expected Plan");
+        };
+        let dedicated_preview = build_plan_preview(
+            &dedicated_args,
+            &SuperalloyConfig::default(),
+            "/tmp/core.safetensors",
+            "dep-0",
+            &serving,
+            &allocations,
+            &host,
+            &doctor,
+        )
+        .expect("dedicated capacity plan");
+        assert_eq!(
+            dedicated_preview.plan.topology,
+            DeviceMemoryTopology::DedicatedUnified
+        );
+        assert_eq!(dedicated_preview.meta.topology_source, "cli-dedicated");
     }
 
     #[test]
