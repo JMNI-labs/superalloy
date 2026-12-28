@@ -259,6 +259,10 @@ struct RunArgs {
     #[arg(long, default_value_t = DEFAULT_MIN_CACHED_TOKENS_PER_ACTIVE, help_heading = "Serving options")]
     min_cached_tokens_per_active: u64,
 
+    /// Treat this machine as a dedicated inference host (allows clamping the single-request KV floor instead of failing closed under tight UMA budgets).
+    #[arg(long, default_value_t = false, help_heading = "Serving options")]
+    dedicated_host: bool,
+
     /// Metal device ordinal (`0` = system default GPU).
     #[arg(long, value_name = "N", help_heading = "Serving options")]
     device: Option<u32>,
@@ -790,6 +794,7 @@ fn resolve_run_config(
     cfg.poison_scratch = args.poison_scratch;
     cfg.max_context_override = args.max_context.or(file_cfg.max_context);
     cfg.min_cached_tokens_per_active = args.min_cached_tokens_per_active;
+    cfg.dedicated_host = args.dedicated_host;
 
     cfg.scheduler_policy = args
         .scheduler_policy
@@ -2170,6 +2175,42 @@ mod tests {
         )
         .expect("resolve run config");
         assert_eq!(cfg.allowed_origins, run.allowed_origins);
+    }
+
+    #[test]
+    fn run_dedicated_host_flag_defaults_false_and_parses_true() {
+        let cli = Cli::try_parse_from(["superalloy", "run", "model.safetensors"])
+            .expect("parse run without dedicated host");
+        let Command::Run(run) = cli.command else {
+            panic!("expected Run");
+        };
+        assert!(!run.dedicated_host);
+        let (cfg, _addr) = resolve_run_config(
+            &run,
+            &SuperalloyConfig::default(),
+            PublisherTrustStore::default(),
+        )
+        .expect("resolve run config");
+        assert!(!cfg.dedicated_host);
+
+        let cli = Cli::try_parse_from([
+            "superalloy",
+            "run",
+            "--dedicated-host",
+            "model.safetensors",
+        ])
+        .expect("parse run with dedicated host");
+        let Command::Run(run) = cli.command else {
+            panic!("expected Run");
+        };
+        assert!(run.dedicated_host);
+        let (cfg, _addr) = resolve_run_config(
+            &run,
+            &SuperalloyConfig::default(),
+            PublisherTrustStore::default(),
+        )
+        .expect("resolve run config");
+        assert!(cfg.dedicated_host);
     }
 
     #[test]

@@ -58,6 +58,9 @@ pub struct SessionConfig {
     pub poison_scratch: bool,
     pub max_context_override: Option<u64>,
     pub min_cached_tokens_per_active: u64,
+    /// Opt into `DedicatedUnified` memory topology on a dedicated headless inference host
+    /// (defaults to `false`, which uses fail-closed `InteractiveUnified` semantics).
+    pub dedicated_host: bool,
     pub scheduler_policy: PolicyPreset,
     pub scheduler_terminal_value: Option<f64>,
     pub scheduler_terminal_age_price: Option<f64>,
@@ -104,6 +107,7 @@ impl SessionConfig {
             poison_scratch: false,
             max_context_override: None,
             min_cached_tokens_per_active: DEFAULT_MIN_CACHED_TOKENS_PER_ACTIVE,
+            dedicated_host: false,
             scheduler_policy: PolicyPreset::Balanced,
             scheduler_terminal_value: None,
             scheduler_terminal_age_price: None,
@@ -265,6 +269,7 @@ impl ServingSession {
             verify_weights: cfg.verify_weights,
             max_context_override: cfg.max_context_override,
             min_cached_tokens_per_active: cfg.min_cached_tokens_per_active,
+            dedicated_host: cfg.dedicated_host,
             kv_pages_override: None,
             state_rows_override: None,
             ops_per_cb_split: cfg.ops_per_cb_split,
