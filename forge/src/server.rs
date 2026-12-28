@@ -12,17 +12,17 @@
 //! - `POST /v1/responses` (JSON + SSE) & `GET /v1/responses` (WebSocket `#899`)
 //! - `POST /v1/messages` & `POST /v1/messages/count_tokens`
 
-use std::collections::hash_map::RandomState;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::convert::Infallible;
-use std::hash::{BuildHasher, Hasher};
+use std::future::IntoFuture;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::extract::ws::{Message as WsMessage, WebSocket, WebSocketUpgrade};
-use axum::extract::{DefaultBodyLimit, Path, State};
+use axum::extract::{DefaultBodyLimit, Extension, Path, Request, State};
 use axum::http::{header, HeaderMap, StatusCode};
+use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -30,21 +30,40 @@ use axum::{Json, Router};
 use futures_util::stream::Stream;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use tokio::sync::watch;
+use tokio::net::TcpListener;
+use blake2::digest::consts::U16;
+use blake2::{Blake2b, Digest};
+
+pub use crate::server_transport::ServerTransportConfig;
+
+use crate::server_transport as transport;
+use crate::server_transport::{ServerState, TrackedListener, generated_id};
 
 use crate::error::ForgeError;
 use crate::frontend::{
-    detect_output_start, detect_recipient_start_name, expand_vision_placeholder_tokens_with_cuts,
-    pack_image_data_uris, ChatMessage, CompiledGrammar, OutputStart, ParsedToolCall, StopConfig,
+    compile_dsml_tool_choice_grammar, detect_output_start, detect_recipient_start_name,
+    expand_vision_placeholder_tokens_with_cuts, pack_image_data_uris,
+    resolve_registered_tool_name, ChatMessage, CompiledGrammar, DsmlToolChoiceMode, OutputStart,
+    ParsedToolCall, StopConfig,
 };
 use crate::runtime::{EngineHandle, InferenceRequest, StreamEvent};
 use crate::scheduler::FinishReason;
-use superalloy_ingot::proto::{ImageLayoutKind, ImagePreprocessorKind};
+use superalloy_ingot::proto::{
+    FrontendContract, ImageLayoutKind, ImagePreprocessorKind, ReasoningParserKind, ToolParserKind,
+};
 
 /// Maximum HTTP request body size (64 MiB, M4).
 const MAX_HTTP_BODY_BYTES: usize = 64 * 1024 * 1024;
 
 /// Build the complete Axum [`Router`] backed by [`EngineHandle`].
 pub fn build_router(engine: EngineHandle) -> Router {
+    let state = Arc::new(ServerState::new(ServerTransportConfig::default()));
+    build_router_with_state(engine, state)
+}
+
+/// Build the router with shared transport state (origin policy, WS cap, shutdown watch).
+fn build_router_with_state(engine: EngineHandle, state: Arc<ServerState>) -> Router {
     Router::new()
         .route("/health", get(health_handler))
         .route("/metrics", get(metrics_handler))
@@ -62,22 +81,87 @@ pub fn build_router(engine: EngineHandle) -> Router {
         .route("/v1/messages", post(messages_handler))
         .route("/v1/messages/count_tokens", post(messages_count_tokens_handler))
         .layer(DefaultBodyLimit::max(MAX_HTTP_BODY_BYTES))
+        .layer(Extension(Arc::clone(&state)))
+        .layer(middleware::from_fn_with_state(state, browser_origin_guard))
         .with_state(engine)
 }
 
 /// Bind and serve the Axum HTTP/SSE/WS server until `SIGTERM` or `SIGINT`, draining active
 /// GPU fences and `temper` disk writes cleanly before returning.
 pub async fn serve(engine: EngineHandle, addr: SocketAddr) -> Result<(), ForgeError> {
-    let router = build_router(engine.clone());
-    let listener = tokio::net::TcpListener::bind(addr).await?;
-    let drain_handle = engine.clone();
+    serve_with_config(engine, addr, ServerTransportConfig::default()).await
+}
 
-    axum::serve(listener, router)
+/// Bind and serve with explicit [`ServerTransportConfig`]: connection caps, TCP keepalive,
+/// write-progress timeouts, WebSocket caps/idle timeout, and bounded shutdown drain.
+pub async fn serve_with_config(
+    engine: EngineHandle,
+    addr: SocketAddr,
+    config: ServerTransportConfig,
+) -> Result<(), ForgeError> {
+    let state = Arc::new(ServerState::new(config));
+    let router = build_router_with_state(engine.clone(), Arc::clone(&state));
+    let listener = TcpListener::bind(addr).await?;
+    serve_router_with_listener(router, listener, state, Some(engine)).await
+}
+
+/// Serve a pre-built router over a bound listener with the shared transport state.
+///
+/// On shutdown (OS signal or programmatic `ServerState::trigger_shutdown`):
+/// 1. the shutdown `watch` broadcasts `true` and the listener stops accepting,
+/// 2. `axum::serve` drops/closes the listening socket before waiting for the in-flight drain,
+/// 3. the drain is bounded by `config.shutdown_grace`,
+/// 4. `engine.shutdown_drain()` runs.
+pub(crate) async fn serve_router_with_listener(
+    router: Router,
+    listener: TcpListener,
+    state: Arc<ServerState>,
+    engine_for_drain: Option<EngineHandle>,
+) -> Result<(), ForgeError> {
+    let tracked = TrackedListener::new(
+        listener,
+        state.connection_semaphore(),
+        state.config.clone(),
+    );
+    let mut signal_watch = state.subscribe_shutdown();
+    let signal_state = Arc::clone(&state);
+    let (shutdown_started_tx, mut shutdown_started_rx) = tokio::sync::oneshot::channel::<()>();
+
+    let serve = axum::serve(tracked, router)
         .with_graceful_shutdown(async move {
-            wait_for_shutdown_signal().await;
-            drain_handle.shutdown_drain();
+            tokio::select! {
+                _ = wait_for_shutdown_signal() => {},
+                _ = wait_for_shutdown_watch(&mut signal_watch) => {},
+            }
+            signal_state.trigger_shutdown();
+            if let Some(engine) = engine_for_drain {
+                engine.shutdown_drain();
+            }
+            let _ = shutdown_started_tx.send(());
         })
-        .await?;
+        .into_future();
+    tokio::pin!(serve);
+
+    tokio::select! {
+        res = &mut serve => {
+            res?;
+            return Ok(());
+        }
+        _ = &mut shutdown_started_rx => {}
+    }
+
+    // Bounded drain: axum has stopped accepting, dropped the listening socket, and is waiting
+    // for in-flight connections; cap that wait so open SSE/WS streams cannot hang exit.
+    let grace = state.config.shutdown_grace;
+    match tokio::time::timeout(grace, &mut serve).await {
+        Ok(res) => {
+            res?;
+        }
+        Err(_) => {
+            // Grace expired: drop the serve future (listener already closed) so open
+            // SSE/WS connections cannot extend shutdown indefinitely.
+        }
+    }
     Ok(())
 }
 
@@ -100,6 +184,115 @@ async fn wait_for_shutdown_signal() {
         _ = ctrl_c => {},
         _ = terminate => {},
     }
+}
+
+// ============================================================================
+// Browser Origin Guard (#1326, fail-closed CSRF / DNS-rebinding defense)
+// ============================================================================
+
+/// Returns `Some(reason)` when a browser-origin request must be rejected with `403 Forbidden`.
+///
+/// - Non-browser API clients (no `Origin` and no cross-site `Sec-Fetch-Site`) pass untouched.
+/// - `Sec-Fetch-Site: cross-site` is always rejected (fail closed).
+/// - A present `Origin` must be a loopback same-origin origin (`http(s)://127.0.0.1[:port]`,
+///   `http(s)://localhost[:port]`, `http(s)://[::1][:port]`) or an explicit allowlist entry.
+fn browser_origin_rejection(headers: &HeaderMap, allowed_origins: &[String]) -> Option<&'static str> {
+    if let Some(site) = headers.get("sec-fetch-site") {
+        let Ok(site) = site.to_str() else {
+            return Some("invalid Sec-Fetch-Site header");
+        };
+        let site = site.trim();
+        if site.eq_ignore_ascii_case("cross-site") {
+            return Some("cross-site browser requests are forbidden");
+        }
+    }
+    let Some(origin_val) = headers.get(header::ORIGIN) else {
+        return None;
+    };
+    let Ok(origin) = origin_val.to_str() else {
+        return Some("invalid Origin header");
+    };
+    let origin = origin.trim();
+    if is_loopback_origin(origin) || is_allowlisted_origin(origin, allowed_origins) {
+        return None;
+    }
+    Some("cross-origin browser requests are forbidden")
+}
+
+fn is_allowlisted_origin(origin: &str, allowed_origins: &[String]) -> bool {
+    allowed_origins.iter().any(|allowed| {
+        let allowed = allowed.trim().trim_end_matches('/');
+        !allowed.is_empty() && origin.trim_end_matches('/').eq_ignore_ascii_case(allowed)
+    })
+}
+
+/// True for `http(s)://127.0.0.1[:port]`, `http(s)://localhost[:port]`, and
+/// `http(s)://[::1][:port]` (no path, credentials, query, or fragment).
+fn is_loopback_origin(origin: &str) -> bool {
+    let Some((scheme, rest)) = origin.split_once("://") else {
+        return false;
+    };
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+        return false;
+    }
+    if rest.is_empty()
+        || rest.contains('/')
+        || rest.contains('?')
+        || rest.contains('#')
+        || rest.contains('@')
+        || rest.contains('\\')
+    {
+        return false;
+    }
+    let (host, port) = if let Some(after_bracket) = rest.strip_prefix('[') {
+        let Some((ipv6, tail)) = after_bracket.split_once(']') else {
+            return false;
+        };
+        let host = format!("[{ipv6}]");
+        let port = match tail {
+            "" => None,
+            _ => match tail.strip_prefix(':') {
+                Some(p) => Some(p),
+                None => return false,
+            },
+        };
+        (host, port)
+    } else {
+        match rest.split_once(':') {
+            Some((host, port)) => (host.to_string(), Some(port)),
+            None => (rest.to_string(), None),
+        }
+    };
+    if let Some(port) = port {
+        if port.is_empty() || !port.chars().all(|c| c.is_ascii_digit()) {
+            return false;
+        }
+    }
+    matches!(
+        host.to_ascii_lowercase().as_str(),
+        "127.0.0.1" | "localhost" | "[::1]"
+    )
+}
+
+async fn browser_origin_guard(
+    State(state): State<Arc<ServerState>>,
+    request: Request,
+    next: Next,
+) -> Response {
+    if let Some(reason) = browser_origin_rejection(request.headers(), &state.config.allowed_origins)
+    {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({
+                "error": {
+                    "message": reason,
+                    "type": "forbidden",
+                }
+            })),
+        )
+            .into_response();
+    }
+    next.run(request).await
 }
 
 // ============================================================================
@@ -148,15 +341,9 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
-/// Per-request random entropy seed when `seed` is omitted (`M4`, replaces hardcoded `42`).
+/// Per-request CSPRNG entropy seed when `seed` is omitted (`M4`, replaces hardcoded `42`).
 fn default_request_seed() -> u64 {
-    static COUNTER: AtomicU64 = AtomicU64::new(1);
-    let mut hasher = RandomState::new().build_hasher();
-    hasher.write_u64(COUNTER.fetch_add(1, Ordering::Relaxed));
-    if let Ok(d) = SystemTime::now().duration_since(UNIX_EPOCH) {
-        hasher.write_u128(d.as_nanos());
-    }
-    hasher.finish()
+    transport::random_u64()
 }
 
 /// RFC 9111 `Cache-Control: no-store` header check (`#1198`): suppresses writing new prefix
@@ -211,6 +398,52 @@ fn error_response(err: ForgeError) -> Response {
         }
     });
     (status, Json(body)).into_response()
+}
+
+fn unsupported_feature_response(message: impl Into<String>) -> Response {
+    let message = message.into();
+    (
+        StatusCode::BAD_REQUEST,
+        Json(json!({
+            "error": {
+                "message": message,
+                "type": "unsupported_feature",
+                "code": "unsupported_feature",
+            }
+        })),
+    )
+        .into_response()
+}
+
+/// Typed rejection reason for OpenAI-compatible `logit_bias` validation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum LogitBiasError {
+    InvalidFormat(String),
+    UnsupportedFeature(String),
+}
+
+/// Validate OpenAI-compatible `logit_bias`: only an absent/null or empty object `{}` is accepted.
+fn validate_logit_bias(logit_bias: Option<&Value>) -> Result<(), LogitBiasError> {
+    match logit_bias {
+        None | Some(Value::Null) => Ok(()),
+        Some(Value::Object(map)) if map.is_empty() => Ok(()),
+        Some(Value::Object(_)) => Err(LogitBiasError::UnsupportedFeature(
+            "logit_bias is not supported; only an empty object `{}` is accepted".to_string(),
+        )),
+        Some(_) => Err(LogitBiasError::InvalidFormat(
+            "logit_bias must be a JSON object or null".to_string(),
+        )),
+    }
+}
+
+fn logit_bias_rejection(logit_bias: Option<&Value>) -> Option<Response> {
+    match validate_logit_bias(logit_bias) {
+        Ok(()) => None,
+        Err(LogitBiasError::UnsupportedFeature(msg)) => Some(unsupported_feature_response(msg)),
+        Err(LogitBiasError::InvalidFormat(msg)) => {
+            Some(error_response(ForgeError::InvalidRequest(msg)))
+        }
+    }
 }
 
 fn resolve_requested_model(
@@ -310,6 +543,8 @@ async fn get_model_handler(
         )
             .into_response();
     }
+    let (supported_reasoning_efforts, default_reasoning_effort) =
+        reasoning_effort_metadata(engine.info.frontend_contract.as_ref());
     Json(json!({
         "id": engine.info.primary_model_id(),
         "canonical_model_id": engine.info.model_id,
@@ -322,6 +557,8 @@ async fn get_model_handler(
         "page_tokens": engine.info.page_tokens,
         "speculative_method": engine.info.speculative_method,
         "draft_tokens": engine.info.draft_tokens,
+        "supported_reasoning_efforts": supported_reasoning_efforts,
+        "default_reasoning_effort": default_reasoning_effort,
     }))
     .into_response()
 }
@@ -371,6 +608,8 @@ async fn ollama_show_handler(
         )
             .into_response();
     }
+    let (supported_reasoning_efforts, default_reasoning_effort) =
+        reasoning_effort_metadata(engine.info.frontend_contract.as_ref());
     Json(json!({
         "modelfile": format!("FROM {}", engine.info.primary_model_id()),
         "details": {
@@ -382,6 +621,8 @@ async fn ollama_show_handler(
             "context_length": engine.info.effective_max_context,
             "vocab_size": engine.info.vocab_size,
             "page_tokens": engine.info.page_tokens,
+            "supported_reasoning_efforts": supported_reasoning_efforts,
+            "default_reasoning_effort": default_reasoning_effort,
         }
     }))
     .into_response()
@@ -571,6 +812,8 @@ struct ChatCompletionsRequest {
     thinking_token_budget: Option<usize>,
     #[serde(default)]
     chat_template_kwargs: Option<BTreeMap<String, Value>>,
+    #[serde(default)]
+    logit_bias: Option<Value>,
 }
 
 /// Normalized `tool_choice` parsed across OpenAI, Responses, and Anthropic formats (`C4 + #1281`).
@@ -599,6 +842,45 @@ fn extract_registered_tool_names(tools: Option<&Value>) -> Vec<String> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+/// Extract the parameter JSON schema from an OpenAI-compatible, Responses, or Anthropic tool
+/// definition.
+fn tool_parameter_schema(tool: &Value) -> Option<&Value> {
+    tool.get("function")
+        .and_then(|f| f.get("parameters"))
+        .or_else(|| tool.get("parameters"))
+        .or_else(|| tool.get("input_schema"))
+        .or_else(|| tool.get("schema"))
+}
+
+/// Build a tool-name -> parameter-schema map for grammar compilation.
+fn build_tool_schema_map(tools: Option<&Value>) -> serde_json::Map<String, Value> {
+    let mut map = serde_json::Map::new();
+    if let Some(arr) = tools.and_then(Value::as_array) {
+        for tool in arr {
+            if let Some(name) = tool_name_from_def(tool) {
+                if let Some(schema) = tool_parameter_schema(tool) {
+                    map.insert(name.to_string(), schema.clone());
+                }
+            }
+        }
+    }
+    map
+}
+
+/// Resolve a possibly bare tool name against registered names and look up its parameter schema
+/// (`#1384`). Exact matches win; a unique namespaced suffix match resolves cleanly.
+fn lookup_tool_schema<'a>(
+    schemas: &'a serde_json::Map<String, Value>,
+    requested: &str,
+    registered_tools: &[String],
+) -> Option<&'a Value> {
+    if let Some(schema) = schemas.get(requested) {
+        return Some(schema);
+    }
+    let resolved = resolve_registered_tool_name(requested, registered_tools)?;
+    schemas.get(&resolved)
 }
 
 fn parse_and_resolve_tool_choice(
@@ -680,9 +962,19 @@ fn parse_and_resolve_tool_choice(
                         "tool_choice requested tool `{target}` but `tools` is missing or empty"
                     ))
                 })?;
+            let registered = extract_registered_tool_names(tools);
+            let canonical = if registered.iter().any(|name| name == target) {
+                target.clone()
+            } else {
+                resolve_registered_tool_name(target, &registered).ok_or_else(|| {
+                    ForgeError::InvalidRequest(format!(
+                        "tool_choice requested unknown tool `{target}`"
+                    ))
+                })?
+            };
             let matched: Vec<Value> = arr
                 .iter()
-                .filter(|t| tool_name_from_def(t) == Some(target.as_str()))
+                .filter(|t| tool_name_from_def(t) == Some(canonical.as_str()))
                 .cloned()
                 .collect();
             if matched.is_empty() {
@@ -690,7 +982,10 @@ fn parse_and_resolve_tool_choice(
                     "tool_choice requested unknown tool `{target}`"
                 )));
             }
-            Ok((parsed, Some(Value::Array(matched))))
+            Ok((
+                ParsedToolChoice::Named(canonical),
+                Some(Value::Array(matched)),
+            ))
         }
     }
 }
@@ -712,7 +1007,7 @@ fn enforce_tool_choice_compliance(
             if serde_json::from_str::<Value>(trimmed).is_ok() {
                 tool_calls.push(ParsedToolCall {
                     index: 0,
-                    id: "call_0".to_string(),
+                    id: generated_id("call_"),
                     name: target.clone(),
                     arguments: trimmed.to_string(),
                 });
@@ -751,6 +1046,147 @@ fn validate_reasoning_effort(effort: Option<String>) -> Result<Option<String>, F
         Err(ForgeError::InvalidRequest(format!(
             "unsupported reasoning_effort `{raw}` (expected one of: none, minimal, low, medium, high, xhigh, max)"
         )))
+    }
+}
+
+/// Resolve `reasoning_effort` using the loaded contract's declared vocabulary when present,
+/// falling back to the legacy `none..max` vocabulary for pre-declaration contracts (`#1336`).
+fn resolve_reasoning_effort(
+    contract: Option<&FrontendContract>,
+    effort: Option<String>,
+) -> Result<Option<String>, ForgeError> {
+    if let Some(fc) = contract {
+        if !fc.supported_reasoning_efforts.is_empty() {
+            let normalized = effort
+                .as_deref()
+                .map(|raw| raw.trim().to_ascii_lowercase())
+                .filter(|raw| !raw.is_empty());
+            return fc
+                .resolve_reasoning_effort(normalized.as_deref())
+                .map_err(ForgeError::InvalidRequest);
+        }
+    }
+    validate_reasoning_effort(effort)
+}
+
+/// Declared reasoning-effort metadata for `/v1/models/{model}` and `/api/show`.
+fn reasoning_effort_metadata(contract: Option<&FrontendContract>) -> (Vec<String>, String) {
+    match contract {
+        Some(fc) if !fc.supported_reasoning_efforts.is_empty() => (
+            fc.supported_reasoning_efforts.clone(),
+            fc.default_reasoning_effort.clone(),
+        ),
+        _ => (Vec::new(), String::new()),
+    }
+}
+
+/// Extract the contract's configured reasoning close marker (empty string means "default").
+///
+/// Mirrors `detect_output_start` in the frontend parser: an enabled reasoning parser with an
+/// empty `close` resolves to the default `</think>` marker rather than no marker at all, so a
+/// DSML tool-choice grammar still accepts thinking text terminated by `</think>`.
+fn contract_reasoning_close_marker(contract: Option<&FrontendContract>) -> Option<&str> {
+    let reasoning = contract.and_then(|fc| fc.reasoning.as_ref())?;
+    let kind =
+        ReasoningParserKind::try_from(reasoning.kind).unwrap_or(ReasoningParserKind::Unspecified);
+    if kind == ReasoningParserKind::Unspecified {
+        return None;
+    }
+    Some(if reasoning.close.is_empty() {
+        "</think>"
+    } else {
+        reasoning.close.as_str()
+    })
+}
+
+/// Expand selected canonical tool names with unambiguous bare suffixes accepted by
+/// `resolve_registered_tool_name`, mirroring the streaming parser's bare-name resolution so
+/// constrained DSML sampling never rejects a name the parser would accept, while ambiguous
+/// suffixes (two tools sharing a suffix) remain excluded. Also mirrors each canonical tool's
+/// parameter schema under its unique bare alias so schema validation is identical either way.
+fn expand_dsml_allowed_tool_names(
+    selected: &[String],
+    registered: &[String],
+    schemas: &mut serde_json::Map<String, Value>,
+) -> Vec<String> {
+    let mut expanded: Vec<String> = Vec::new();
+    for canonical in selected {
+        if !expanded.iter().any(|existing| existing == canonical) {
+            expanded.push(canonical.clone());
+        }
+        if let Some((_, bare)) = canonical.rsplit_once('.') {
+            if !bare.is_empty()
+                && !bare.contains(':')
+                && resolve_registered_tool_name(bare, registered).as_deref()
+                    == Some(canonical.as_str())
+            {
+                if !expanded.iter().any(|existing| existing == bare) {
+                    expanded.push(bare.to_string());
+                }
+                if let Some(schema) = schemas.get(canonical).cloned() {
+                    schemas.entry(bare.to_string()).or_insert(schema);
+                }
+            }
+        }
+    }
+    expanded
+}
+
+/// Compile a DSML tool-choice grammar when the loaded contract declares
+/// `ToolParserKind::Dsml` and the request asks for `required` or named tool choice (`#1164`).
+fn resolve_dsml_tool_choice_grammar(
+    contract: Option<&FrontendContract>,
+    choice: &ParsedToolChoice,
+    effective_tools: Option<&Value>,
+) -> Result<Option<CompiledGrammar>, ForgeError> {
+    let Some(fc) = contract else {
+        return Ok(None);
+    };
+    let is_dsml = fc
+        .tools
+        .as_ref()
+        .and_then(|t| ToolParserKind::try_from(t.kind).ok())
+        == Some(ToolParserKind::Dsml);
+    if !is_dsml {
+        return Ok(None);
+    }
+    let close_marker = contract_reasoning_close_marker(contract);
+    let mut schemas = build_tool_schema_map(effective_tools);
+    match choice {
+        ParsedToolChoice::None | ParsedToolChoice::Auto => Ok(None),
+        ParsedToolChoice::Required => {
+            let names = extract_registered_tool_names(effective_tools);
+            if names.is_empty() {
+                return Ok(None);
+            }
+            let expanded = expand_dsml_allowed_tool_names(&names, &names, &mut schemas);
+            let grammar = compile_dsml_tool_choice_grammar(
+                DsmlToolChoiceMode::Required(&expanded),
+                close_marker,
+                Some(&schemas),
+            )?;
+            Ok(Some(grammar))
+        }
+        ParsedToolChoice::Named(target) => {
+            let names = extract_registered_tool_names(effective_tools);
+            let resolved =
+                resolve_registered_tool_name(target, &names).unwrap_or_else(|| target.clone());
+            if let Some(schema) = lookup_tool_schema(&schemas, &resolved, &names).cloned() {
+                schemas.entry(resolved.clone()).or_insert(schema);
+            }
+            let expanded = expand_dsml_allowed_tool_names(
+                std::slice::from_ref(&resolved),
+                &names,
+                &mut schemas,
+            );
+            let mode = if expanded.len() == 1 {
+                DsmlToolChoiceMode::Named(&expanded[0])
+            } else {
+                DsmlToolChoiceMode::Required(&expanded)
+            };
+            let grammar = compile_dsml_tool_choice_grammar(mode, close_marker, Some(&schemas))?;
+            Ok(Some(grammar))
+        }
     }
 }
 
@@ -938,7 +1374,10 @@ async fn tokenize_handler(
                     Ok(p) => p,
                     Err(e) => return error_response(e),
                 };
-            let validated_effort = match validate_reasoning_effort(req.reasoning_effort) {
+            let validated_effort = match resolve_reasoning_effort(
+                engine.info.frontend_contract.as_ref(),
+                req.reasoning_effort,
+            ) {
                 Ok(e) => e,
                 Err(e) => return error_response(e),
             };
@@ -991,6 +1430,9 @@ async fn chat_completions_handler(
     if let Err(e) = check_auth(&engine, &headers) {
         return error_response(e);
     }
+    if let Some(resp) = logit_bias_rejection(req.logit_bias.as_ref()) {
+        return resp;
+    }
     let skip_prefix_cache_write = has_cache_control_no_store(&headers);
     let sampling = match engine.resolve_sampling(
         req.temperature,
@@ -1039,18 +1481,32 @@ async fn chat_completions_handler(
             Err(e) => return error_response(e),
         }
     };
-    let grammar = match extract_grammar(req.response_format.as_ref()) {
+    let response_format_grammar = match extract_grammar(req.response_format.as_ref()) {
         Ok(g) => g,
         Err(e) => return error_response(e),
     };
+    let has_response_format_grammar = response_format_grammar.is_some();
+    let tool_choice_grammar = match resolve_dsml_tool_choice_grammar(
+        engine.info.frontend_contract.as_ref(),
+        &parsed_tool_choice,
+        effective_tools.as_ref(),
+    ) {
+        Ok(g) => g,
+        Err(e) => return error_response(e),
+    };
+    let grammar = response_format_grammar.or(tool_choice_grammar);
     let thinking_token_budget =
         extract_thinking_budget(req.thinking_token_budget, req.thinking.as_ref());
-    let effective_enable_thinking = if grammar.is_some() && req.enable_thinking.is_none() {
-        Some(false)
-    } else {
-        req.enable_thinking
-    };
-    let validated_effort = match validate_reasoning_effort(req.reasoning_effort) {
+    let effective_enable_thinking =
+        if has_response_format_grammar && req.enable_thinking.is_none() {
+            Some(false)
+        } else {
+            req.enable_thinking
+        };
+    let validated_effort = match resolve_reasoning_effort(
+        engine.info.frontend_contract.as_ref(),
+        req.reasoning_effort,
+    ) {
         Ok(e) => e,
         Err(e) => return error_response(e),
     };
@@ -1160,7 +1616,7 @@ async fn chat_completions_handler(
         Ok(pair) => pair,
         Err(e) => return error_response(e),
     };
-    let id = format!("chatcmpl-{req_id}");
+    let id = generated_id("chatcmpl-");
     let created = unix_timestamp_s();
     let return_ids = req.return_token_ids;
     let return_ts = req.return_token_timestamps;
@@ -1542,6 +1998,8 @@ struct CompletionsRequest {
     core_parameters: Option<BTreeMap<String, f32>>,
     #[serde(default)]
     cache_salt: Option<String>,
+    #[serde(default)]
+    logit_bias: Option<Value>,
 }
 
 async fn completions_handler(
@@ -1551,6 +2009,9 @@ async fn completions_handler(
 ) -> Response {
     if let Err(e) = check_auth(&engine, &headers) {
         return error_response(e);
+    }
+    if let Some(resp) = logit_bias_rejection(req.logit_bias.as_ref()) {
+        return resp;
     }
     let skip_prefix_cache_write = has_cache_control_no_store(&headers);
     let sampling = match engine.resolve_sampling(
@@ -1603,7 +2064,7 @@ async fn completions_handler(
         Ok(pair) => pair,
         Err(e) => return error_response(e),
     };
-    let id = format!("cmpl-{req_id}");
+    let id = generated_id("cmpl-");
     let created = unix_timestamp_s();
 
     if req.stream {
@@ -1804,6 +2265,389 @@ struct ResponsesRequest {
     core_parameters: Option<BTreeMap<String, f32>>,
 }
 
+// ============================================================================
+// Responses Remote Compaction V2 codec & input resolution (#1518)
+// ============================================================================
+
+const COMPACTION_BLOB_PREFIX: &str = "cmp1:";
+
+/// Encode a compacted continuation payload as `cmp1:<base64(payload_json || blake2b128_tag)>`.
+fn encode_compaction_blob(payload: &Value) -> Result<String, ForgeError> {
+    let payload_bytes = serde_json::to_vec(payload).map_err(|e| {
+        ForgeError::InvalidRequest(format!("failed to serialize compaction payload: {e}"))
+    })?;
+    let tag = compaction_integrity_tag(&payload_bytes);
+    let mut combined = Vec::with_capacity(payload_bytes.len() + tag.len());
+    combined.extend_from_slice(&payload_bytes);
+    combined.extend_from_slice(&tag);
+    Ok(format!(
+        "{COMPACTION_BLOB_PREFIX}{}",
+        base64_encode(&combined)
+    ))
+}
+
+/// Decode and integrity-verify a compacted continuation blob. Fails closed on malformed input.
+fn decode_compaction_blob(blob: &str) -> Result<Value, ForgeError> {
+    let encoded = blob.strip_prefix(COMPACTION_BLOB_PREFIX).ok_or_else(|| {
+        ForgeError::InvalidRequest(
+            "malformed compaction `encrypted_content` (missing `cmp1:` prefix)".to_string(),
+        )
+    })?;
+    let combined = base64_decode(encoded)?;
+    if combined.len() <= 16 {
+        return Err(ForgeError::InvalidRequest(
+            "malformed compaction `encrypted_content` (truncated payload)".to_string(),
+        ));
+    }
+    let split = combined.len() - 16;
+    let (payload_bytes, tag) = combined.split_at(split);
+    let expected = compaction_integrity_tag(payload_bytes);
+    if !constant_time_eq(tag, &expected) {
+        return Err(ForgeError::InvalidRequest(
+            "compaction `encrypted_content` integrity check failed".to_string(),
+        ));
+    }
+    serde_json::from_slice(payload_bytes).map_err(|e| {
+        ForgeError::InvalidRequest(format!(
+            "malformed compaction `encrypted_content` payload: {e}"
+        ))
+    })
+}
+
+fn compaction_integrity_tag(payload: &[u8]) -> [u8; 16] {
+    let mut hasher = Blake2b::<U16>::new();
+    hasher.update(b"superalloy-compaction-v2\0");
+    hasher.update(payload);
+    let digest = hasher.finalize();
+    let mut out = [0u8; 16];
+    out.copy_from_slice(&digest);
+    out
+}
+
+fn base64_encode(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] =
+        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = *chunk.get(1).unwrap_or(&0) as u32;
+        let b2 = *chunk.get(2).unwrap_or(&0) as u32;
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((triple >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3f) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[((triple >> 6) & 0x3f) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(triple & 0x3f) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+fn base64_decode(input: &str) -> Result<Vec<u8>, ForgeError> {
+    let bytes = input.as_bytes();
+    if bytes.is_empty() {
+        return Ok(Vec::new());
+    }
+    if bytes.len() % 4 != 0 {
+        return Err(ForgeError::InvalidRequest(
+            "malformed compaction `encrypted_content` base64 length".to_string(),
+        ));
+    }
+    let chunk_count = bytes.len() / 4;
+    let mut out = Vec::with_capacity(chunk_count * 3);
+    for (ci, chunk) in bytes.chunks(4).enumerate() {
+        let is_last = ci + 1 == chunk_count;
+        let mut vals = [0u32; 4];
+        let mut pad = 0usize;
+        for (i, &b) in chunk.iter().enumerate() {
+            if b == b'=' {
+                if !is_last || i < 2 {
+                    return Err(ForgeError::InvalidRequest(
+                        "malformed compaction `encrypted_content` base64 padding".to_string(),
+                    ));
+                }
+                pad += 1;
+                vals[i] = 0;
+                continue;
+            }
+            if pad > 0 {
+                return Err(ForgeError::InvalidRequest(
+                    "malformed compaction `encrypted_content` base64 padding".to_string(),
+                ));
+            }
+            vals[i] = match b {
+                b'A'..=b'Z' => u32::from(b - b'A'),
+                b'a'..=b'z' => u32::from(b - b'a') + 26,
+                b'0'..=b'9' => u32::from(b - b'0') + 52,
+                b'+' => 62,
+                b'/' => 63,
+                _ => {
+                    return Err(ForgeError::InvalidRequest(
+                        "malformed compaction `encrypted_content` base64 alphabet".to_string(),
+                    ));
+                }
+            };
+        }
+        if pad > 2 {
+            return Err(ForgeError::InvalidRequest(
+                "malformed compaction `encrypted_content` base64 padding".to_string(),
+            ));
+        }
+        let triple = (vals[0] << 18) | (vals[1] << 12) | (vals[2] << 6) | vals[3];
+        out.push((triple >> 16) as u8);
+        if pad < 2 {
+            out.push((triple >> 8) as u8);
+        }
+        if pad < 1 {
+            out.push(triple as u8);
+        }
+    }
+    Ok(out)
+}
+
+fn merge_tool_definitions(out: &mut Vec<Value>, additions: &[Value]) {
+    for tool in additions {
+        if let Some(name) = tool_name_from_def(tool) {
+            if let Some(existing) = out
+                .iter_mut()
+                .find(|candidate| tool_name_from_def(candidate) == Some(name))
+            {
+                *existing = tool.clone();
+            } else {
+                out.push(tool.clone());
+            }
+        } else {
+            out.push(tool.clone());
+        }
+    }
+}
+
+fn collect_tool_definitions(value: Option<&Value>, out: &mut Vec<Value>) -> Result<(), ForgeError> {
+    let Some(value) = value else {
+        return Ok(());
+    };
+    if value.is_null() {
+        return Ok(());
+    }
+    let arr = value.as_array().ok_or_else(|| {
+        ForgeError::InvalidRequest("`tools` must be an array of tool definitions".to_string())
+    })?;
+    merge_tool_definitions(out, arr);
+    Ok(())
+}
+
+#[derive(Debug, Clone)]
+struct ResponsesInputResolution {
+    input: Value,
+    tools: Option<Value>,
+    compaction_trigger: bool,
+}
+
+/// Resolve Responses `input` items: replay prior `compaction` blobs, merge
+/// `additional_tools`, and detect a terminal `compaction_trigger`.
+///
+/// Tool definition precedence is compacted base < `additional_tools` < current request
+/// top-level `tools`, so a replayed compaction blob can never clobber a newer schema
+/// supplied by the caller's current request.
+fn resolve_responses_input(
+    input: &Value,
+    request_tools: Option<&Value>,
+) -> Result<ResponsesInputResolution, ForgeError> {
+    let Some(arr) = input.as_array() else {
+        let mut tools_vec: Vec<Value> = Vec::new();
+        collect_tool_definitions(request_tools, &mut tools_vec)?;
+        let tools = if tools_vec.is_empty() {
+            request_tools.cloned()
+        } else {
+            Some(Value::Array(tools_vec))
+        };
+        return Ok(ResponsesInputResolution {
+            input: input.clone(),
+            tools,
+            compaction_trigger: false,
+        });
+    };
+
+    let mut compacted_tools: Vec<Value> = Vec::new();
+    let mut additional_tools: Vec<Value> = Vec::new();
+    let mut items: Vec<Value> = Vec::with_capacity(arr.len());
+    let mut compaction_trigger = false;
+    for (idx, item) in arr.iter().enumerate() {
+        let item_type = item.get("type").and_then(Value::as_str).unwrap_or("");
+        match item_type {
+            "compaction_trigger" => {
+                if idx + 1 != arr.len() {
+                    return Err(ForgeError::InvalidRequest(
+                        "`compaction_trigger` must be the final input item".to_string(),
+                    ));
+                }
+                compaction_trigger = true;
+            }
+            "compaction" => {
+                let blob = item
+                    .get("encrypted_content")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| {
+                        ForgeError::InvalidRequest(
+                            "compaction input item missing string `encrypted_content`".to_string(),
+                        )
+                    })?;
+                let payload = decode_compaction_blob(blob)?;
+                let payload_obj = payload.as_object().ok_or_else(|| {
+                    ForgeError::InvalidRequest(
+                        "compaction payload must be a JSON object".to_string(),
+                    )
+                })?;
+                if payload_obj.get("version").and_then(Value::as_u64) != Some(1) {
+                    return Err(ForgeError::InvalidRequest(
+                        "unsupported compaction payload version".to_string(),
+                    ));
+                }
+                let stored_input = payload_obj
+                    .get("input")
+                    .and_then(Value::as_array)
+                    .ok_or_else(|| {
+                        ForgeError::InvalidRequest(
+                            "compaction payload missing `input` array".to_string(),
+                        )
+                    })?;
+                items.extend(stored_input.iter().cloned());
+                if let Some(stored_tools) = payload_obj.get("tools") {
+                    collect_tool_definitions(Some(stored_tools), &mut compacted_tools)?;
+                }
+            }
+            "additional_tools" => {
+                let additional = item.get("tools").ok_or_else(|| {
+                    ForgeError::InvalidRequest(
+                        "`additional_tools` input item missing `tools` array".to_string(),
+                    )
+                })?;
+                collect_tool_definitions(Some(additional), &mut additional_tools)?;
+            }
+            _ => items.push(item.clone()),
+        }
+    }
+
+    let mut tools_vec: Vec<Value> = Vec::new();
+    merge_tool_definitions(&mut tools_vec, &compacted_tools);
+    merge_tool_definitions(&mut tools_vec, &additional_tools);
+    collect_tool_definitions(request_tools, &mut tools_vec)?;
+    let tools = if tools_vec.is_empty() {
+        None
+    } else {
+        Some(Value::Array(tools_vec))
+    };
+    Ok(ResponsesInputResolution {
+        input: Value::Array(items),
+        tools,
+        compaction_trigger,
+    })
+}
+
+fn build_compaction_payload(input: &Value, tools: Option<&Value>) -> Value {
+    let mut payload = json!({
+        "version": 1,
+        "input": input.clone(),
+    });
+    if let Some(tools) = tools {
+        if !tools.is_null() {
+            payload["tools"] = tools.clone();
+        }
+    }
+    payload
+}
+
+fn build_compaction_output_item(payload: &Value) -> Result<Value, ForgeError> {
+    let encrypted_content = encode_compaction_blob(payload)?;
+    Ok(json!({
+        "type": "compaction",
+        "id": generated_id("cmp_"),
+        "encrypted_content": encrypted_content,
+    }))
+}
+
+fn compaction_response_events(resp_id: &str, model_name: &str, item: &Value) -> Vec<Event> {
+    let usage = json!({
+        "input_tokens": 0,
+        "output_tokens": 0,
+        "total_tokens": 0,
+        "input_tokens_details": { "cached_tokens": 0 }
+    });
+    vec![
+        Event::default().event("response.created").data(
+            json!({
+                "type": "response.created",
+                "response": {"id": resp_id, "model": model_name, "status": "in_progress"}
+            })
+            .to_string(),
+        ),
+        Event::default().event("response.output_item.added").data(
+            json!({
+                "type": "response.output_item.added",
+                "response_id": resp_id,
+                "output_index": 0,
+                "item": item,
+            })
+            .to_string(),
+        ),
+        Event::default().event("response.output_item.done").data(
+            json!({
+                "type": "response.output_item.done",
+                "response_id": resp_id,
+                "output_index": 0,
+                "item": item,
+            })
+            .to_string(),
+        ),
+        Event::default().event("response.completed").data(
+            json!({
+                "type": "response.completed",
+                "response": {
+                    "id": resp_id,
+                    "model": model_name,
+                    "status": "completed",
+                    "output_text": "",
+                    "output": [item],
+                    "usage": usage,
+                }
+            })
+            .to_string(),
+        ),
+    ]
+}
+
+fn compaction_json_response(resp_id: &str, model_name: &str, item: &Value) -> Response {
+    Json(json!({
+        "id": resp_id,
+        "object": "response",
+        "status": "completed",
+        "model": model_name,
+        "output_text": "",
+        "output": [item],
+        "usage": {
+            "input_tokens": 0,
+            "output_tokens": 0,
+            "total_tokens": 0,
+            "input_tokens_details": { "cached_tokens": 0 }
+        }
+    }))
+    .into_response()
+}
+
+fn compaction_sse_response(resp_id: String, model_name: String, item: Value) -> Response {
+    let events = compaction_response_events(&resp_id, &model_name, &item);
+    let stream = futures_util::stream::iter(events.into_iter().map(Ok::<Event, Infallible>));
+    Sse::new(stream)
+        .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
+        .into_response()
+}
+
 fn extract_responses_content(
     content_val: &Value,
     next_image_index: &mut usize,
@@ -1864,6 +2708,13 @@ fn input_value_to_messages(input: &Value) -> Vec<ChatMessage> {
         let mut msgs = Vec::with_capacity(arr.len());
         let mut next_image_index = 0usize;
         for item in arr {
+            let item_type = item.get("type").and_then(Value::as_str).unwrap_or("");
+            if matches!(
+                item_type,
+                "compaction_trigger" | "compaction" | "additional_tools"
+            ) {
+                continue;
+            }
             let role = item
                 .get("role")
                 .and_then(Value::as_str)
@@ -1917,6 +2768,26 @@ async fn responses_http_handler(
     if let Err(e) = check_auth(&engine, &headers) {
         return error_response(e);
     }
+    let resolved_input = match resolve_responses_input(&req.input, req.tools.as_ref()) {
+        Ok(r) => r,
+        Err(e) => return error_response(e),
+    };
+    if resolved_input.compaction_trigger {
+        let model_name = match resolve_requested_model(&engine, req.model.as_deref()) {
+            Ok(m) => m,
+            Err(e) => return error_response(e),
+        };
+        let payload = build_compaction_payload(&resolved_input.input, resolved_input.tools.as_ref());
+        let item = match build_compaction_output_item(&payload) {
+            Ok(item) => item,
+            Err(e) => return error_response(e),
+        };
+        let resp_id = generated_id("resp_");
+        if req.stream {
+            return compaction_sse_response(resp_id, model_name, item);
+        }
+        return compaction_json_response(&resp_id, &model_name, &item);
+    }
     let skip_prefix_cache_write = has_cache_control_no_store(&headers);
     let sampling = match engine.resolve_sampling(
         req.temperature,
@@ -1935,14 +2806,15 @@ async fn responses_http_handler(
         Err(e) => return error_response(e),
     };
     let (parsed_tc, effective_tools) =
-        match parse_and_resolve_tool_choice(req.tool_choice.as_ref(), req.tools.as_ref()) {
+        match parse_and_resolve_tool_choice(req.tool_choice.as_ref(), resolved_input.tools.as_ref())
+        {
             Ok(pair) => pair,
             Err(e) => return error_response(e),
         };
     // H8: compile grammar BEFORE template rendering so structured `text.format.schema` disables
     // thinking and forces `OutputStart::Content`!
     let normalized_response_format = normalize_responses_text_format(req.text.as_ref());
-    let grammar = match normalized_response_format.as_ref() {
+    let response_format_grammar = match normalized_response_format.as_ref() {
         Some(fmt) => {
             if let Some(schema) = fmt
                 .get("json_schema")
@@ -1964,6 +2836,16 @@ async fn responses_http_handler(
         }
         None => None,
     };
+    let has_response_format_grammar = response_format_grammar.is_some();
+    let tool_choice_grammar = match resolve_dsml_tool_choice_grammar(
+        engine.info.frontend_contract.as_ref(),
+        &parsed_tc,
+        effective_tools.as_ref(),
+    ) {
+        Ok(g) => g,
+        Err(e) => return error_response(e),
+    };
+    let grammar = response_format_grammar.or(tool_choice_grammar);
     let thinking_token_budget =
         extract_thinking_budget(req.thinking_token_budget, req.thinking.as_ref());
     let raw_effort = req.reasoning_effort.or_else(|| {
@@ -1973,11 +2855,16 @@ async fn responses_http_handler(
             .and_then(Value::as_str)
             .map(str::to_string)
     });
-    let validated_effort = match validate_reasoning_effort(raw_effort) {
-        Ok(e) => e,
-        Err(e) => return error_response(e),
+    let validated_effort =
+        match resolve_reasoning_effort(engine.info.frontend_contract.as_ref(), raw_effort) {
+            Ok(e) => e,
+            Err(e) => return error_response(e),
+        };
+    let enable_thinking = if has_response_format_grammar {
+        Some(false)
+    } else {
+        None
     };
-    let enable_thinking = if grammar.is_some() { Some(false) } else { None };
     let template_kwargs = build_template_kwargs(
         validated_effort,
         enable_thinking,
@@ -1987,7 +2874,7 @@ async fn responses_http_handler(
         normalized_response_format.as_ref(),
         None,
     );
-    let msgs = input_value_to_messages(&req.input);
+    let msgs = input_value_to_messages(&resolved_input.input);
     let rendered = match engine.chat_template.render_with_cuts_and_kwargs(
         &msgs,
         effective_tools.as_ref(),
@@ -2044,7 +2931,7 @@ async fn responses_http_handler(
         Ok(pair) => pair,
         Err(e) => return error_response(e),
     };
-    let resp_id = format!("resp_{req_id}");
+    let resp_id = generated_id("resp_");
 
     if req.stream {
         let guard = CancelGuard::new(req_id, engine.clone());
@@ -2286,17 +3173,81 @@ async fn responses_http_handler(
 
 async fn responses_ws_handler(
     State(engine): State<EngineHandle>,
+    Extension(state): Extension<Arc<ServerState>>,
     headers: HeaderMap,
     ws: WebSocketUpgrade,
 ) -> Response {
     if let Err(e) = check_auth(&engine, &headers) {
         return error_response(e);
     }
-    ws.on_upgrade(move |socket| handle_responses_websocket(socket, engine))
+    if state.is_shutdown() {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"error": {"message": "server shutting down", "type": "service_unavailable"}})),
+        )
+            .into_response();
+    }
+    let Ok(permit) = state.try_acquire_ws() else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({
+                "error": {
+                    "message": "WebSocket connection limit reached",
+                    "type": "service_unavailable",
+                }
+            })),
+        )
+            .into_response();
+    };
+    let idle_timeout = state.config.ws_idle_timeout;
+    let shutdown_rx = state.subscribe_shutdown();
+    ws.on_upgrade(move |socket| async move {
+        let _permit = permit;
+        handle_responses_websocket(socket, engine, idle_timeout, shutdown_rx).await;
+    })
 }
 
-async fn handle_responses_websocket(mut socket: WebSocket, engine: EngineHandle) {
-    while let Some(Ok(msg)) = socket.recv().await {
+async fn wait_for_shutdown_watch(rx: &mut watch::Receiver<bool>) {
+    let _ = rx.wait_for(|v| *v).await;
+}
+
+enum WsRecvOutcome {
+    Message(WsMessage),
+    Closed,
+    IdleTimeout,
+    Shutdown,
+}
+
+async fn ws_recv_with_guards(
+    socket: &mut WebSocket,
+    idle_timeout: Duration,
+    shutdown: &mut watch::Receiver<bool>,
+) -> WsRecvOutcome {
+    tokio::select! {
+        biased;
+        _ = wait_for_shutdown_watch(shutdown) => WsRecvOutcome::Shutdown,
+        res = tokio::time::timeout(idle_timeout, socket.recv()) => match res {
+            Ok(Some(Ok(msg))) => WsRecvOutcome::Message(msg),
+            Ok(Some(Err(_))) | Ok(None) => WsRecvOutcome::Closed,
+            Err(_) => WsRecvOutcome::IdleTimeout,
+        },
+    }
+}
+
+async fn handle_responses_websocket(
+    mut socket: WebSocket,
+    engine: EngineHandle,
+    idle_timeout: Duration,
+    mut shutdown_rx: watch::Receiver<bool>,
+) {
+    loop {
+        let msg = match ws_recv_with_guards(&mut socket, idle_timeout, &mut shutdown_rx).await {
+            WsRecvOutcome::Message(msg) => msg,
+            WsRecvOutcome::Closed | WsRecvOutcome::IdleTimeout | WsRecvOutcome::Shutdown => {
+                let _ = socket.send(WsMessage::Close(None)).await;
+                break;
+            }
+        };
         let text = match msg {
             WsMessage::Text(t) => t.to_string(),
             WsMessage::Close(_) => break,
@@ -2317,6 +3268,96 @@ async fn handle_responses_websocket(mut socket: WebSocket, engine: EngineHandle)
         };
         let payload = parsed.get("response").unwrap_or(&parsed);
         let input = payload.get("input").cloned().unwrap_or(json!(""));
+        let ws_resolution = match resolve_responses_input(&input, payload.get("tools")) {
+            Ok(r) => r,
+            Err(e) => {
+                let _ = socket
+                    .send(WsMessage::Text(
+                        json!({"type": "error", "message": e.to_string()})
+                            .to_string()
+                            .into(),
+                    ))
+                    .await;
+                continue;
+            }
+        };
+        if ws_resolution.compaction_trigger {
+            let ws_model_name = match resolve_requested_model(
+                &engine,
+                payload.get("model").and_then(Value::as_str),
+            ) {
+                Ok(m) => m,
+                Err(e) => {
+                    let _ = socket
+                        .send(WsMessage::Text(
+                            json!({"type": "error", "message": e.to_string()})
+                                .to_string()
+                                .into(),
+                        ))
+                        .await;
+                    continue;
+                }
+            };
+            let payload_json =
+                build_compaction_payload(&ws_resolution.input, ws_resolution.tools.as_ref());
+            let item = match build_compaction_output_item(&payload_json) {
+                Ok(item) => item,
+                Err(e) => {
+                    let _ = socket
+                        .send(WsMessage::Text(
+                            json!({"type": "error", "message": e.to_string()})
+                                .to_string()
+                                .into(),
+                        ))
+                        .await;
+                    continue;
+                }
+            };
+            let resp_id = generated_id("resp_ws_");
+            for msg in [
+                json!({
+                    "type": "response.created",
+                    "response": {"id": resp_id, "model": ws_model_name, "status": "in_progress"}
+                }),
+                json!({
+                    "type": "response.output_item.added",
+                    "response_id": resp_id,
+                    "output_index": 0,
+                    "item": item,
+                }),
+                json!({
+                    "type": "response.output_item.done",
+                    "response_id": resp_id,
+                    "output_index": 0,
+                    "item": item,
+                }),
+                json!({
+                    "type": "response.completed",
+                    "response": {
+                        "id": resp_id,
+                        "model": ws_model_name,
+                        "status": "completed",
+                        "output_text": "",
+                        "output": [item],
+                        "usage": {
+                            "input_tokens": 0,
+                            "output_tokens": 0,
+                            "total_tokens": 0,
+                            "input_tokens_details": { "cached_tokens": 0 }
+                        }
+                    }
+                }),
+            ] {
+                if socket
+                    .send(WsMessage::Text(msg.to_string().into()))
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+            }
+            continue;
+        }
         let temp = payload
             .get("temperature")
             .and_then(Value::as_f64)
@@ -2365,7 +3406,7 @@ async fn handle_responses_websocket(mut socket: WebSocket, engine: EngineHandle)
         };
         let (ws_parsed_tc, ws_effective_tools) = match parse_and_resolve_tool_choice(
             payload.get("tool_choice"),
-            payload.get("tools"),
+            ws_resolution.tools.as_ref(),
         ) {
             Ok(pair) => pair,
             Err(e) => {
@@ -2379,11 +3420,63 @@ async fn handle_responses_websocket(mut socket: WebSocket, engine: EngineHandle)
                 continue;
             }
         };
-        let msgs = input_value_to_messages(&input);
-        let rendered = match engine.chat_template.render_with_cuts(
+        let raw_ws_effort = payload
+            .get("reasoning_effort")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .or_else(|| {
+                payload
+                    .get("reasoning")
+                    .and_then(|r| r.get("effort"))
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+            });
+        let ws_effort =
+            match resolve_reasoning_effort(engine.info.frontend_contract.as_ref(), raw_ws_effort) {
+                Ok(e) => e,
+                Err(e) => {
+                    let _ = socket
+                        .send(WsMessage::Text(
+                            json!({"type": "error", "message": e.to_string()})
+                                .to_string()
+                                .into(),
+                        ))
+                        .await;
+                    continue;
+                }
+            };
+        let ws_template_kwargs = build_template_kwargs(
+            ws_effort,
+            None,
+            None,
+            payload.get("thinking").cloned(),
+            payload.get("tool_choice"),
+            None,
+            None,
+        );
+        let ws_grammar = match resolve_dsml_tool_choice_grammar(
+            engine.info.frontend_contract.as_ref(),
+            &ws_parsed_tc,
+            ws_effective_tools.as_ref(),
+        ) {
+            Ok(g) => g,
+            Err(e) => {
+                let _ = socket
+                    .send(WsMessage::Text(
+                        json!({"type": "error", "message": e.to_string()})
+                            .to_string()
+                            .into(),
+                    ))
+                    .await;
+                continue;
+            }
+        };
+        let msgs = input_value_to_messages(&ws_resolution.input);
+        let rendered = match engine.chat_template.render_with_cuts_and_kwargs(
             &msgs,
             ws_effective_tools.as_ref(),
             true,
+            ws_template_kwargs.as_ref(),
             &engine.tokenizer,
         ) {
             Ok(r) => r,
@@ -2398,18 +3491,25 @@ async fn handle_responses_websocket(mut socket: WebSocket, engine: EngineHandle)
                 continue;
             }
         };
-        let initial_start = detect_output_start(
-            engine.info.frontend_contract.as_ref(),
-            &rendered.text,
-            &rendered.tokens,
-            &engine.tokenizer,
-        );
+        let initial_start = if ws_grammar.is_some() {
+            OutputStart::Content
+        } else {
+            detect_output_start(
+                engine.info.frontend_contract.as_ref(),
+                &rendered.text,
+                &rendered.tokens,
+                &engine.tokenizer,
+            )
+        };
         let max_out = payload
             .get("max_output_tokens")
             .and_then(Value::as_u64)
             .unwrap_or(128) as usize;
-        let initial_recipient =
-            detect_recipient_start_name(engine.info.frontend_contract.as_ref(), &rendered.text);
+        let initial_recipient = if ws_grammar.is_some() {
+            None
+        } else {
+            detect_recipient_start_name(engine.info.frontend_contract.as_ref(), &rendered.text)
+        };
         let registered_tool_names = extract_registered_tool_names(ws_effective_tools.as_ref());
         let infer = InferenceRequest {
             prompt_tokens: rendered.tokens,
@@ -2436,7 +3536,7 @@ async fn handle_responses_websocket(mut socket: WebSocket, engine: EngineHandle)
                 .unwrap_or_else(default_request_seed),
             verbatim: false,
             stops: StopConfig::default(),
-            grammar: None,
+            grammar: ws_grammar,
             image_tensor_bytes: None,
             vision_grid_thw: None,
         };
@@ -2469,7 +3569,7 @@ async fn handle_responses_websocket(mut socket: WebSocket, engine: EngineHandle)
                 continue;
             }
         };
-        let resp_id = format!("resp_ws_{req_id}");
+        let resp_id = generated_id("resp_ws_");
         let _ = socket
             .send(WsMessage::Text(
                 json!({
@@ -2483,7 +3583,16 @@ async fn handle_responses_websocket(mut socket: WebSocket, engine: EngineHandle)
 
         let mut ws_guard = CancelGuard::new(req_id, engine.clone());
         let mut acc = String::new();
-        while let Some(ev) = rx.recv().await {
+        loop {
+            let ev = tokio::select! {
+                biased;
+                _ = wait_for_shutdown_watch(&mut shutdown_rx) => {
+                    let _ = socket.send(WsMessage::Close(None)).await;
+                    return;
+                }
+                ev = rx.recv() => ev,
+            };
+            let Some(ev) = ev else { break };
             match ev {
                 StreamEvent::Delta {
                     content, reasoning, ..
@@ -2617,7 +3726,181 @@ struct AnthropicMessagesRequest {
     core_parameters: Option<BTreeMap<String, f32>>,
 }
 
-fn extract_anthropic_system(system: Option<&Value>) -> Result<Option<String>, ForgeError> {
+/// Deferred tool loading state for Anthropic Messages requests (`#1363`).
+#[derive(Default)]
+struct AnthropicToolActivation {
+    /// Tools declared with `defer_loading: true`, withheld until referenced by history.
+    deferred: HashMap<String, Value>,
+    /// Deferred tool names activated by `tool_reference` / `tool_addition` blocks.
+    activated: HashSet<String>,
+    /// Tools injected via `tool_addition` blocks that were not declared in `tools`.
+    injected: Vec<Value>,
+}
+
+fn anthropic_tool_name(def: &Value) -> Option<&str> {
+    def.get("name")
+        .and_then(Value::as_str)
+        .or_else(|| def.get("tool_name").and_then(Value::as_str))
+        .or_else(|| {
+            def.get("function")
+                .and_then(|f| f.get("name"))
+                .and_then(Value::as_str)
+        })
+}
+
+fn anthropic_reference_name(block: &Value) -> Option<&str> {
+    block
+        .get("tool_name")
+        .and_then(Value::as_str)
+        .or_else(|| block.get("name").and_then(Value::as_str))
+}
+
+fn anthropic_addition_tool_def(block: &Value) -> Option<&Value> {
+    for key in ["tool", "tool_definition", "definition"] {
+        if let Some(def) = block.get(key) {
+            if def.is_object() && anthropic_tool_name(def).is_some() {
+                return Some(def);
+            }
+        }
+    }
+    let has_schema = block.get("input_schema").is_some()
+        || block.get("parameters").is_some()
+        || block.get("schema").is_some()
+        || block
+            .get("function")
+            .is_some_and(|f| f.get("parameters").is_some());
+    (has_schema && anthropic_tool_name(block).is_some()).then_some(block)
+}
+
+fn anthropic_addition_name(block: &Value) -> Option<&str> {
+    anthropic_addition_tool_def(block)
+        .and_then(anthropic_tool_name)
+        .or_else(|| block.get("tool_name").and_then(Value::as_str))
+        .or_else(|| block.get("name").and_then(Value::as_str))
+}
+
+impl AnthropicToolActivation {
+    fn from_tools(tools: Option<&Value>) -> Self {
+        let mut deferred = HashMap::new();
+        if let Some(arr) = tools.and_then(Value::as_array) {
+            for tool in arr {
+                if tool
+                    .get("defer_loading")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+                {
+                    if let Some(name) = anthropic_tool_name(tool) {
+                        deferred.insert(name.to_string(), tool.clone());
+                    }
+                }
+            }
+        }
+        Self {
+            deferred,
+            activated: HashSet::new(),
+            injected: Vec::new(),
+        }
+    }
+
+    fn resolve_deferred_name(&self, name: &str) -> Option<String> {
+        if self.deferred.contains_key(name) {
+            return Some(name.to_string());
+        }
+        let names: Vec<String> = self.deferred.keys().cloned().collect();
+        resolve_registered_tool_name(name, &names)
+    }
+
+    fn note_reference(&mut self, name: &str) {
+        if let Some(resolved) = self.resolve_deferred_name(name) {
+            self.activated.insert(resolved);
+        }
+    }
+
+    fn inject_tool(&mut self, def: Value) {
+        if let Some(name) = anthropic_tool_name(&def).map(str::to_string) {
+            if let Some(existing) = self
+                .injected
+                .iter_mut()
+                .find(|candidate| anthropic_tool_name(candidate) == Some(name.as_str()))
+            {
+                *existing = def;
+                return;
+            }
+        }
+        self.injected.push(def);
+    }
+
+    fn note_addition_block(&mut self, block: &Value) {
+        if let Some(def) = anthropic_addition_tool_def(block) {
+            if let Some(name) = anthropic_tool_name(def) {
+                if self.resolve_deferred_name(name).is_some() {
+                    self.note_reference(name);
+                } else {
+                    self.inject_tool(def.clone());
+                }
+            }
+        } else if let Some(name) = anthropic_reference_name(block) {
+            self.note_reference(name);
+        }
+    }
+
+    fn is_active_deferred(&self, tool: &Value) -> bool {
+        let Some(name) = anthropic_tool_name(tool) else {
+            return false;
+        };
+        self.activated.contains(name)
+            || self
+                .injected
+                .iter()
+                .any(|injected| anthropic_tool_name(injected) == Some(name))
+    }
+
+    fn effective_tools(&self, tools: Option<&Value>) -> Option<Value> {
+        match tools {
+            None | Some(Value::Null) => {
+                if self.injected.is_empty() {
+                    None
+                } else {
+                    Some(Value::Array(self.injected.clone()))
+                }
+            }
+            Some(tools) => {
+                let Some(arr) = tools.as_array() else {
+                    return Some(tools.clone());
+                };
+                let mut out = Vec::with_capacity(arr.len() + self.injected.len());
+                let mut seen: HashSet<String> = HashSet::new();
+                for tool in arr {
+                    let deferred = tool
+                        .get("defer_loading")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    if deferred && !self.is_active_deferred(tool) {
+                        continue;
+                    }
+                    if let Some(name) = anthropic_tool_name(tool) {
+                        seen.insert(name.to_string());
+                    }
+                    out.push(tool.clone());
+                }
+                for injected in &self.injected {
+                    if let Some(name) = anthropic_tool_name(injected) {
+                        if !seen.insert(name.to_string()) {
+                            continue;
+                        }
+                    }
+                    out.push(injected.clone());
+                }
+                Some(Value::Array(out))
+            }
+        }
+    }
+}
+
+fn extract_anthropic_system_with_activation(
+    system: Option<&Value>,
+    activation: &mut AnthropicToolActivation,
+) -> Result<Option<String>, ForgeError> {
     match system {
         None | Some(Value::Null) => Ok(None),
         Some(Value::String(s)) => Ok(Some(s.clone())),
@@ -2626,7 +3909,26 @@ fn extract_anthropic_system(system: Option<&Value>) -> Result<Option<String>, Fo
             for b in blocks {
                 if let Some(s) = b.as_str() {
                     buf.push_str(s);
-                } else if let Some(t) = b.get("text").and_then(Value::as_str) {
+                    continue;
+                }
+                let btype = b.get("type").and_then(Value::as_str).unwrap_or("");
+                if btype == "tool_addition" {
+                    activation.note_addition_block(b);
+                    if let Some(name) = anthropic_addition_name(b) {
+                        buf.push_str(&format!("[tool_addition: {name}]"));
+                    } else if let Some(t) = b.get("text").and_then(Value::as_str) {
+                        buf.push_str(t);
+                    }
+                    continue;
+                }
+                if btype == "tool_reference" {
+                    if let Some(name) = anthropic_reference_name(b) {
+                        activation.note_reference(name);
+                        buf.push_str(&format!("[tool_reference: {name}]"));
+                    }
+                    continue;
+                }
+                if let Some(t) = b.get("text").and_then(Value::as_str) {
                     buf.push_str(t);
                 }
             }
@@ -2638,9 +3940,63 @@ fn extract_anthropic_system(system: Option<&Value>) -> Result<Option<String>, Fo
     }
 }
 
-fn anthropic_to_chat_messages(
+fn append_anthropic_block_text(
+    block: &Value,
+    activation: &mut AnthropicToolActivation,
+    text_buf: &mut String,
+    reasoning_buf: &mut String,
+) {
+    if let Some(s) = block.as_str() {
+        text_buf.push_str(s);
+        return;
+    }
+    let btype = block.get("type").and_then(Value::as_str).unwrap_or("");
+    match btype {
+        "thinking" => {
+            if let Some(t) = block.get("thinking").and_then(Value::as_str) {
+                reasoning_buf.push_str(t);
+            }
+        }
+        "tool_reference" => {
+            if let Some(name) = anthropic_reference_name(block) {
+                activation.note_reference(name);
+                text_buf.push_str(&format!("[tool_reference: {name}]"));
+            }
+        }
+        "tool_result" => match block.get("content") {
+            Some(Value::String(s)) => text_buf.push_str(s),
+            Some(Value::Array(inner)) => {
+                for b in inner {
+                    append_anthropic_block_text(b, activation, text_buf, reasoning_buf);
+                }
+            }
+            Some(Value::Null) | None => {}
+            Some(other) => {
+                if let Some(t) = other.get("text").and_then(Value::as_str) {
+                    text_buf.push_str(t);
+                } else {
+                    text_buf.push_str(&other.to_string());
+                }
+            }
+        },
+        "tool_addition" => {
+            activation.note_addition_block(block);
+            if let Some(name) = anthropic_addition_name(block) {
+                text_buf.push_str(&format!("[tool_addition: {name}]"));
+            }
+        }
+        _ => {
+            if let Some(t) = block.get("text").and_then(Value::as_str) {
+                text_buf.push_str(t);
+            }
+        }
+    }
+}
+
+fn anthropic_to_chat_messages_with_activation(
     system: Option<&str>,
     messages: &[AnthropicMessage],
+    activation: &mut AnthropicToolActivation,
 ) -> Vec<ChatMessage> {
     let mut out = Vec::with_capacity(messages.len() + usize::from(system.is_some()));
     if let Some(sys) = system {
@@ -2661,13 +4017,12 @@ fn anthropic_to_chat_messages(
             Value::Array(blocks) => {
                 let mut text_buf = String::new();
                 for b in blocks {
-                    if b.get("type").and_then(Value::as_str) == Some("thinking") {
-                        if let Some(t) = b.get("thinking").and_then(Value::as_str) {
-                            reasoning_parts.push_str(t);
-                        }
-                    } else if let Some(t) = b.get("text").and_then(Value::as_str) {
-                        text_buf.push_str(t);
-                    }
+                    append_anthropic_block_text(
+                        b,
+                        activation,
+                        &mut text_buf,
+                        &mut reasoning_parts,
+                    );
                 }
                 text_buf
             }
@@ -2686,6 +4041,40 @@ fn anthropic_to_chat_messages(
     out
 }
 
+/// Resolve deferred tool activation and convert an Anthropic Messages request into chat messages
+/// plus the effective active tool list, shared by `/v1/messages` and `/v1/messages/count_tokens`.
+fn prepare_anthropic_input(
+    system: Option<&Value>,
+    messages: &[AnthropicMessage],
+    tools: Option<&Value>,
+) -> Result<(Option<String>, Vec<ChatMessage>, Option<Value>), ForgeError> {
+    let mut activation = AnthropicToolActivation::from_tools(tools);
+    let system_text = extract_anthropic_system_with_activation(system, &mut activation)?;
+    let chat =
+        anthropic_to_chat_messages_with_activation(system_text.as_deref(), messages, &mut activation);
+    let effective_tools = activation.effective_tools(tools);
+    Ok((system_text, chat, effective_tools))
+}
+
+/// Build template kwargs for Anthropic Messages requests, applying the contract's declared
+/// `default_reasoning_effort` identically to `/v1/chat/completions`.
+fn resolve_anthropic_template_kwargs(
+    contract: Option<&FrontendContract>,
+    thinking: Option<Value>,
+    tool_choice: Option<&Value>,
+) -> Result<Option<BTreeMap<String, Value>>, ForgeError> {
+    let reasoning_effort = resolve_reasoning_effort(contract, None)?;
+    Ok(build_template_kwargs(
+        reasoning_effort,
+        None,
+        None,
+        thinking,
+        tool_choice,
+        None,
+        None,
+    ))
+}
+
 async fn messages_count_tokens_handler(
     State(engine): State<EngineHandle>,
     headers: HeaderMap,
@@ -2694,25 +4083,24 @@ async fn messages_count_tokens_handler(
     if let Err(e) = check_auth(&engine, &headers) {
         return error_response(e);
     }
+    let (_system_text, chat, filtered_tools) =
+        match prepare_anthropic_input(req.system.as_ref(), &req.messages, req.tools.as_ref()) {
+            Ok(v) => v,
+            Err(e) => return error_response(e),
+        };
     let (_parsed_tc, effective_tools) =
-        match parse_and_resolve_tool_choice(req.tool_choice.as_ref(), req.tools.as_ref()) {
+        match parse_and_resolve_tool_choice(req.tool_choice.as_ref(), filtered_tools.as_ref()) {
             Ok(pair) => pair,
             Err(e) => return error_response(e),
         };
-    let system_text = match extract_anthropic_system(req.system.as_ref()) {
-        Ok(s) => s,
-        Err(e) => return error_response(e),
-    };
-    let template_kwargs = build_template_kwargs(
-        None,
-        None,
-        None,
+    let template_kwargs = match resolve_anthropic_template_kwargs(
+        engine.info.frontend_contract.as_ref(),
         req.thinking,
         req.tool_choice.as_ref(),
-        None,
-        None,
-    );
-    let chat = anthropic_to_chat_messages(system_text.as_deref(), &req.messages);
+    ) {
+        Ok(k) => k,
+        Err(e) => return error_response(e),
+    };
     let rendered = match engine.chat_template.render_with_cuts_and_kwargs(
         &chat,
         effective_tools.as_ref(),
@@ -2761,31 +4149,38 @@ async fn messages_handler(
         Ok(cp) => cp,
         Err(e) => return error_response(e),
     };
+    let (_system_text, chat, filtered_tools) =
+        match prepare_anthropic_input(req.system.as_ref(), &req.messages, req.tools.as_ref()) {
+            Ok(v) => v,
+            Err(e) => return error_response(e),
+        };
     let (parsed_tc, effective_tools) =
-        match parse_and_resolve_tool_choice(req.tool_choice.as_ref(), req.tools.as_ref()) {
+        match parse_and_resolve_tool_choice(req.tool_choice.as_ref(), filtered_tools.as_ref()) {
             Ok(pair) => pair,
             Err(e) => return error_response(e),
         };
-    let system_text = match extract_anthropic_system(req.system.as_ref()) {
-        Ok(s) => s,
-        Err(e) => return error_response(e),
-    };
     let stops = match StopConfig::new(vec![], req.stop_sequences.unwrap_or_default()) {
         Ok(s) => s,
         Err(e) => return error_response(e),
     };
     let thinking_token_budget =
         extract_thinking_budget(req.thinking_token_budget, req.thinking.as_ref());
-    let template_kwargs = build_template_kwargs(
-        None,
-        None,
-        None,
+    let template_kwargs = match resolve_anthropic_template_kwargs(
+        engine.info.frontend_contract.as_ref(),
         req.thinking,
         req.tool_choice.as_ref(),
-        None,
-        None,
-    );
-    let chat = anthropic_to_chat_messages(system_text.as_deref(), &req.messages);
+    ) {
+        Ok(k) => k,
+        Err(e) => return error_response(e),
+    };
+    let grammar = match resolve_dsml_tool_choice_grammar(
+        engine.info.frontend_contract.as_ref(),
+        &parsed_tc,
+        effective_tools.as_ref(),
+    ) {
+        Ok(g) => g,
+        Err(e) => return error_response(e),
+    };
     let rendered = match engine.chat_template.render_with_cuts_and_kwargs(
         &chat,
         effective_tools.as_ref(),
@@ -2800,15 +4195,22 @@ async fn messages_handler(
         Ok(m) => m,
         Err(e) => return error_response(e),
     };
-    let initial_start = detect_output_start(
-        engine.info.frontend_contract.as_ref(),
-        &rendered.text,
-        &rendered.tokens,
-        &engine.tokenizer,
-    );
+    let initial_start = if grammar.is_some() {
+        OutputStart::Content
+    } else {
+        detect_output_start(
+            engine.info.frontend_contract.as_ref(),
+            &rendered.text,
+            &rendered.tokens,
+            &engine.tokenizer,
+        )
+    };
     let input_token_count = rendered.tokens.len();
-    let initial_recipient =
-        detect_recipient_start_name(engine.info.frontend_contract.as_ref(), &rendered.text);
+    let initial_recipient = if grammar.is_some() {
+        None
+    } else {
+        detect_recipient_start_name(engine.info.frontend_contract.as_ref(), &rendered.text)
+    };
     let registered_tool_names = extract_registered_tool_names(effective_tools.as_ref());
     let infer = InferenceRequest {
         prompt_tokens: rendered.tokens,
@@ -2826,7 +4228,7 @@ async fn messages_handler(
         seed: req.seed.unwrap_or_else(default_request_seed),
         verbatim: false,
         stops,
-        grammar: None,
+        grammar,
         image_tensor_bytes: None,
         vision_grid_thw: None,
     };
@@ -2834,7 +4236,7 @@ async fn messages_handler(
         Ok(p) => p,
         Err(e) => return error_response(e),
     };
-    let msg_id = format!("msg_{req_id}");
+    let msg_id = generated_id("msg_");
 
     if req.stream {
         let guard = CancelGuard::new(req_id, engine.clone());
@@ -3294,6 +4696,8 @@ fn unix_timestamp_s() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::frontend::{ChatTemplate, NativeTokenizer};
+    use tower::ServiceExt as _;
 
     #[test]
     fn c4_strict_tools_do_not_compile_raw_json_root_grammar_and_tool_choice_parses() {
@@ -3353,15 +4757,23 @@ mod tests {
         assert!(has_cache_control_no_store(&h));
 
         // Anthropic system string and array-of-blocks
+        let mut system_activation = AnthropicToolActivation::default();
         assert_eq!(
-            extract_anthropic_system(Some(&json!("Be concise."))).unwrap(),
+            extract_anthropic_system_with_activation(
+                Some(&json!("Be concise.")),
+                &mut system_activation
+            )
+            .unwrap(),
             Some("Be concise.".to_string())
         );
         assert_eq!(
-            extract_anthropic_system(Some(&json!([
-                {"type": "text", "text": "Part 1. "},
-                {"type": "text", "text": "Part 2."}
-            ])))
+            extract_anthropic_system_with_activation(
+                Some(&json!([
+                    {"type": "text", "text": "Part 1. "},
+                    {"type": "text", "text": "Part 2."}
+                ])),
+                &mut system_activation
+            )
             .unwrap(),
             Some("Part 1. Part 2.".to_string())
         );
@@ -3498,4 +4910,1062 @@ mod tests {
             ]
         );
     }
+
+    async fn test_ws_capped_handler(
+        Extension(state): Extension<Arc<ServerState>>,
+        ws: WebSocketUpgrade,
+    ) -> Response {
+        let Ok(permit) = state.try_acquire_ws() else {
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        };
+        ws.on_upgrade(move |mut socket| async move {
+            let _permit = permit;
+            while let Some(Ok(msg)) = socket.recv().await {
+                if matches!(msg, WsMessage::Close(_)) {
+                    break;
+                }
+            }
+        })
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn server_websocket_concurrency_cap_returns_503_and_releases_on_disconnect() {
+        let state = Arc::new(ServerState::new(ServerTransportConfig {
+            max_ws_connections: 1,
+            ..Default::default()
+        }));
+        let app = Router::new()
+            .route("/ws", get(test_ws_capped_handler))
+            .layer(Extension(Arc::clone(&state)));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let url = format!("ws://{addr}/ws");
+        let first =
+            tokio::time::timeout(Duration::from_secs(3), tokio_tungstenite::connect_async(&url))
+                .await
+                .expect("connect timeout")
+                .expect("first websocket connects");
+        assert_eq!(state.ws_available_permits(), 0);
+
+        let second =
+            tokio::time::timeout(Duration::from_secs(3), tokio_tungstenite::connect_async(&url))
+                .await
+                .expect("second connect timeout");
+        match second {
+            Err(tokio_tungstenite::tungstenite::Error::Http(resp)) => {
+                assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+            }
+            _ => panic!("expected 503 handshake rejection"),
+        }
+
+        drop(first);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            if state.ws_available_permits() == 1 {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "WS permit not released after disconnect"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let third =
+            tokio::time::timeout(Duration::from_secs(3), tokio_tungstenite::connect_async(&url))
+                .await
+                .expect("third connect timeout");
+        assert!(third.is_ok(), "slot should be reusable after disconnect");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn server_browser_origin_guard_allows_api_clients_and_rejects_cross_origin() {
+        let state = Arc::new(ServerState::new(ServerTransportConfig {
+            allowed_origins: vec!["https://trusted.example".to_string()],
+            ..Default::default()
+        }));
+        let app = Router::new()
+            .route("/", get(|| async { "ok" }))
+            .layer(middleware::from_fn_with_state(
+                Arc::clone(&state),
+                browser_origin_guard,
+            ));
+
+        async fn status(
+            app: &Router,
+            origin: Option<&str>,
+            sec_fetch_site: Option<&str>,
+        ) -> StatusCode {
+            let mut builder = axum::http::Request::builder().uri("/");
+            if let Some(o) = origin {
+                builder = builder.header(header::ORIGIN, o);
+            }
+            if let Some(s) = sec_fetch_site {
+                builder = builder.header("sec-fetch-site", s);
+            }
+            let req = builder.body(axum::body::Body::empty()).unwrap();
+            app.clone().oneshot(req).await.unwrap().status()
+        }
+
+        // Non-browser API clients (curl/SDKs) pass through untouched.
+        assert_eq!(status(&app, None, None).await, StatusCode::OK);
+        assert_eq!(status(&app, None, Some("same-origin")).await, StatusCode::OK);
+        // Same-origin loopback origins are allowed.
+        assert_eq!(status(&app, Some("http://localhost:3000"), None).await, StatusCode::OK);
+        assert_eq!(status(&app, Some("http://127.0.0.1:8080"), None).await, StatusCode::OK);
+        assert_eq!(status(&app, Some("http://[::1]:8080"), None).await, StatusCode::OK);
+        assert_eq!(status(&app, Some("http://localhost"), None).await, StatusCode::OK);
+        // Explicit allowlist entry is honored.
+        assert_eq!(status(&app, Some("https://trusted.example"), None).await, StatusCode::OK);
+        // Cross-site browser requests fail closed.
+        assert_eq!(
+            status(&app, None, Some("cross-site")).await,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            status(&app, Some("https://evil.example"), None).await,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            status(&app, Some("http://127.0.0.1.evil.example"), None).await,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            status(&app, Some("https://evil.example"), Some("same-origin")).await,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            status(&app, Some("http://localhost:3000/path"), None).await,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(status(&app, Some("null"), None).await, StatusCode::FORBIDDEN);
+    }
+
+    #[test]
+    fn server_csprng_ids_and_fallback_tool_call_ids_are_opaque() {
+        let mut ids = std::collections::HashSet::new();
+        for _ in 0..256 {
+            let id = generated_id("chatcmpl-");
+            assert!(id.starts_with("chatcmpl-"));
+            assert!(ids.insert(id));
+        }
+        let mut content = r#"{"x":1}"#.to_string();
+        let mut calls: Vec<ParsedToolCall> = Vec::new();
+        enforce_tool_choice_compliance(
+            &ParsedToolChoice::Named("tool".to_string()),
+            &mut content,
+            &mut calls,
+        );
+        assert_eq!(calls.len(), 1);
+        assert!(calls[0].id.starts_with("call_"));
+        assert_ne!(calls[0].id, "call_0");
+        assert_eq!(calls[0].id.len(), "call_".len() + 32);
+        assert!(content.is_empty());
+        assert_ne!(default_request_seed(), default_request_seed());
+    }
+
+    #[tokio::test]
+    async fn server_retained_shutdown_watch_notifies_late_subscribers() {
+        let state = ServerState::new(ServerTransportConfig::default());
+        assert!(!state.is_shutdown());
+        let mut early = state.subscribe_shutdown();
+        state.trigger_shutdown();
+        assert!(state.is_shutdown());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), wait_for_shutdown_watch(&mut early))
+                .await
+                .is_ok()
+        );
+        // A subscriber created after shutdown still observes the retained `true` value.
+        let mut late = state.subscribe_shutdown();
+        assert!(*late.borrow());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), wait_for_shutdown_watch(&mut late))
+                .await
+                .is_ok()
+        );
+        state.trigger_shutdown();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn server_shutdown_closes_listener_before_drain_and_bounds_grace() {
+        use futures_util::StreamExt as _;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let grace = Duration::from_millis(600);
+        let state = Arc::new(ServerState::new(ServerTransportConfig {
+            shutdown_grace: grace,
+            ..Default::default()
+        }));
+        let app = Router::new().route(
+            "/sse",
+            get(|| async {
+                let first = futures_util::stream::iter(vec![Ok::<_, Infallible>(
+                    Event::default().data("hello"),
+                )]);
+                let pending = futures_util::stream::pending::<Result<Event, Infallible>>();
+                Sse::new(first.chain(pending)).into_response()
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let task_state = Arc::clone(&state);
+        let server_task =
+            tokio::spawn(async move { serve_router_with_listener(app, listener, task_state, None).await });
+
+        // Open a streaming SSE connection that will keep the drain busy.
+        let mut client =
+            tokio::time::timeout(Duration::from_secs(3), tokio::net::TcpStream::connect(addr))
+                .await
+                .unwrap()
+                .unwrap();
+        client
+            .write_all(
+                b"GET /sse HTTP/1.1\r\nHost: localhost\r\nAccept: text/event-stream\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        let mut seen = Vec::new();
+        let mut chunk = [0u8; 1024];
+        let head_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while !String::from_utf8_lossy(&seen).contains("\r\n\r\n") {
+            let n = tokio::time::timeout_at(head_deadline, client.read(&mut chunk))
+                .await
+                .expect("SSE headers timeout")
+                .unwrap();
+            assert!(n > 0, "SSE connection closed before headers");
+            seen.extend_from_slice(&chunk[..n]);
+        }
+        assert!(
+            String::from_utf8_lossy(&seen).contains("200"),
+            "unexpected SSE head: {}",
+            String::from_utf8_lossy(&seen)
+        );
+
+        let start = std::time::Instant::now();
+        state.trigger_shutdown();
+
+        // The listening socket closes before the drain completes.
+        let mut closed_at = None;
+        while start.elapsed() < Duration::from_millis(450) {
+            match tokio::time::timeout(
+                Duration::from_millis(50),
+                tokio::net::TcpStream::connect(addr),
+            )
+            .await
+            {
+                Ok(Err(_)) | Err(_) => {
+                    closed_at = Some(start.elapsed());
+                    break;
+                }
+                Ok(Ok(stream)) => {
+                    drop(stream);
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }
+        }
+        let closed_at = closed_at.expect("listener did not stop accepting after shutdown");
+        assert!(
+            closed_at < grace,
+            "listener closed only after {closed_at:?}"
+        );
+        assert!(
+            !server_task.is_finished(),
+            "drain finished before grace with an open SSE connection"
+        );
+
+        let result = tokio::time::timeout(Duration::from_secs(5), server_task)
+            .await
+            .expect("server did not exit within bounded drain");
+        let elapsed = start.elapsed();
+        assert!(
+            result.expect("server task panicked").is_ok(),
+            "serve returned error"
+        );
+        assert!(
+            elapsed >= grace - Duration::from_millis(100),
+            "bounded drain returned early at {elapsed:?}"
+        );
+        assert!(
+            elapsed <= grace + Duration::from_secs(2),
+            "bounded drain exceeded grace: {elapsed:?}"
+        );
+        drop(client);
+    }
+
+    fn anthropic_tools_with_deferred() -> Value {
+        json!([
+            {
+                "name": "get_time",
+                "description": "Return current time",
+                "input_schema": {"type": "object", "properties": {}}
+            },
+            {
+                "name": "fetch_doc",
+                "description": "Fetch a deferred document",
+                "defer_loading": true,
+                "input_schema": {
+                    "type": "object",
+                    "properties": {"doc_id": {"type": "string"}},
+                    "required": ["doc_id"]
+                }
+            }
+        ])
+    }
+
+    fn test_anthropic_messages(content: Value) -> Vec<AnthropicMessage> {
+        vec![AnthropicMessage {
+            role: "user".to_string(),
+            content,
+        }]
+    }
+
+    #[test]
+    fn anthropic_deferred_tools_activate_via_tool_reference_and_tool_addition_and_match_count_tokens()
+    {
+        let tools = anthropic_tools_with_deferred();
+        let tokenizer = NativeTokenizer::byte_fallback(300, vec![256]);
+        let tmpl = ChatTemplate::new(
+            "{% if tools %}TOOLS={{ tools | tojson }}{% endif %}{% for m in messages %}|{{ m.role }}:{{ m.content }}{% endfor %}"
+                .to_string(),
+        )
+        .unwrap();
+
+        // Unreferenced deferred tool is withheld from the active tool list and rendered prompt.
+        let system = json!([{"type": "text", "text": "System prompt."}]);
+        let messages = test_anthropic_messages(json!("hello"));
+        let (_sys, chat, effective_tools) =
+            prepare_anthropic_input(Some(&system), &messages, Some(&tools)).unwrap();
+        let effective = effective_tools.as_ref().unwrap().as_array().unwrap().clone();
+        assert_eq!(effective.len(), 1);
+        assert_eq!(effective[0]["name"], json!("get_time"));
+        let rendered_inactive = tmpl
+            .render_with_cuts(&chat, effective_tools.as_ref(), true, &tokenizer)
+            .unwrap();
+        assert!(!rendered_inactive.text.contains("fetch_doc"));
+
+        // `tool_reference` nested inside a `tool_result` activates the deferred tool.
+        let messages_ref = test_anthropic_messages(json!([
+            {
+                "type": "tool_result",
+                "tool_use_id": "toolu_1",
+                "content": [
+                    {"type": "text", "text": "loaded "},
+                    {"type": "tool_reference", "tool_name": "fetch_doc"}
+                ]
+            }
+        ]));
+        let (_sys_ref, chat_ref, tools_ref) =
+            prepare_anthropic_input(Some(&system), &messages_ref, Some(&tools)).unwrap();
+        let effective_ref = tools_ref.as_ref().unwrap().as_array().unwrap().clone();
+        assert_eq!(effective_ref.len(), 2);
+        assert!(effective_ref.iter().any(|t| t["name"] == json!("fetch_doc")));
+        assert!(chat_ref[1].content.contains("[tool_reference: fetch_doc]"));
+        let rendered_active = tmpl
+            .render_with_cuts(&chat_ref, tools_ref.as_ref(), true, &tokenizer)
+            .unwrap();
+        assert!(rendered_active.text.contains("fetch_doc"));
+
+        // Both `/v1/messages` and `/v1/messages/count_tokens` share `prepare_anthropic_input`,
+        // so re-running the same request produces byte-identical rendered prompts/token counts.
+        let (_sys2, chat2, tools2) =
+            prepare_anthropic_input(Some(&system), &messages_ref, Some(&tools)).unwrap();
+        assert_eq!(chat2, chat_ref);
+        assert_eq!(tools2, tools_ref);
+        let rendered_count = tmpl
+            .render_with_cuts(&chat2, tools2.as_ref(), true, &tokenizer)
+            .unwrap();
+        assert_eq!(rendered_count.tokens, rendered_active.tokens);
+
+        // `tool_addition` in a system block activates a deferred tool (or injects a declared schema).
+        let system_addition = json!([
+            {"type": "text", "text": "System prompt."},
+            {"type": "tool_addition", "tool_name": "fetch_doc"}
+        ]);
+        let messages_plain = test_anthropic_messages(json!("hello"));
+        let (_sys_add, chat_add, tools_add) =
+            prepare_anthropic_input(Some(&system_addition), &messages_plain, Some(&tools)).unwrap();
+        assert_eq!(tools_add.as_ref().unwrap().as_array().unwrap().len(), 2);
+        assert!(chat_add[0].content.contains("[tool_addition: fetch_doc]"));
+
+        // Injected schema not declared in `tools` is appended cleanly.
+        let system_inject = json!([
+            {"type": "tool_addition", "tool": {
+                "name": "added_tool",
+                "description": "Injected schema",
+                "input_schema": {"type": "object", "properties": {"x": {"type": "integer"}}}
+            }}
+        ]);
+        let (_sys_inj, _chat_inj, tools_inj) =
+            prepare_anthropic_input(Some(&system_inject), &messages_plain, Some(&tools)).unwrap();
+        let inj_arr = tools_inj.as_ref().unwrap().as_array().unwrap();
+        assert_eq!(inj_arr.len(), 2);
+        assert!(inj_arr.iter().any(|t| t["name"] == json!("added_tool")));
+    }
+
+    #[test]
+    fn anthropic_system_tool_addition_without_tools_activates_injected_tool_for_messages_and_count_tokens()
+    {
+        let tokenizer = NativeTokenizer::byte_fallback(300, vec![256]);
+        let tmpl = ChatTemplate::new(
+            "{% if tools %}TOOLS={{ tools | tojson }}{% endif %}{% for m in messages %}|{{ m.role }}:{{ m.content }}{% endfor %}"
+                .to_string(),
+        )
+        .unwrap();
+        let system = json!([
+            {"type": "tool_addition", "tool": {
+                "name": "added_tool",
+                "description": "Injected schema",
+                "input_schema": {"type": "object", "properties": {"x": {"type": "integer"}}}
+            }}
+        ]);
+        let messages = test_anthropic_messages(json!("hello"));
+
+        // Both `/v1/messages` and `/v1/messages/count_tokens` call `prepare_anthropic_input`
+        // with the request's optional `tools`; an absent `tools` must not drop injected schemas.
+        let (_system_text, chat, tools) =
+            prepare_anthropic_input(Some(&system), &messages, None).unwrap();
+        let tools = tools.expect("injected tool must survive absent `tools`");
+        let arr = tools.as_array().unwrap();
+        assert_eq!(arr.len(), 1);
+        assert_eq!(arr[0]["name"], json!("added_tool"));
+        assert!(chat[0].content.contains("[tool_addition: added_tool]"));
+
+        let rendered = tmpl
+            .render_with_cuts(&chat, Some(&tools), true, &tokenizer)
+            .unwrap();
+        assert!(rendered.text.contains("added_tool"));
+
+        // Absent tools with no injected schemas still yields no tools.
+        let (_sys, _chat, none_tools) =
+            prepare_anthropic_input(Some(&json!([{"type": "text", "text": "x"}])), &messages, None)
+                .unwrap();
+        assert!(none_tools.is_none());
+    }
+
+    #[test]
+    fn responses_compaction_blob_roundtrip_trigger_replay_and_tamper_rejection() {
+        let conversations = json!([
+            {"role": "user", "content": "summarize the thread"},
+            {"role": "assistant", "content": "working summary"}
+        ]);
+        let tools = json!([{
+            "type": "function",
+            "function": {"name": "lookup", "parameters": {"type": "object"}}
+        }]);
+        let trigger_input = json!([
+            {"role": "user", "content": "summarize the thread"},
+            {"role": "assistant", "content": "working summary"},
+            {"type": "compaction_trigger"}
+        ]);
+        let resolved = resolve_responses_input(&trigger_input, Some(&tools)).unwrap();
+        assert!(resolved.compaction_trigger);
+        assert_eq!(resolved.input, conversations);
+        let payload = build_compaction_payload(&resolved.input, resolved.tools.as_ref());
+        let item = build_compaction_output_item(&payload).unwrap();
+        assert_eq!(item["type"], json!("compaction"));
+        assert!(item["id"].as_str().unwrap().starts_with("cmp_"));
+        let blob = item["encrypted_content"].as_str().unwrap();
+        assert!(blob.starts_with("cmp1:"));
+        let decoded = decode_compaction_blob(blob).unwrap();
+        assert_eq!(decoded, payload);
+
+        // Replay the compaction item with a new user turn: prefix is reconstructed and stored
+        // tool definitions are preserved alongside newly supplied tools.
+        let replay_input = json!([
+            {"type": "compaction", "encrypted_content": blob},
+            {"role": "user", "content": "next question"},
+            {"type": "additional_tools", "tools": [{
+                "type": "function",
+                "function": {"name": "extra", "parameters": {"type": "object"}}
+            }]}
+        ]);
+        let replay = resolve_responses_input(&replay_input, None).unwrap();
+        assert!(!replay.compaction_trigger);
+        assert_eq!(replay.input.as_array().unwrap().len(), 3);
+        assert_eq!(replay.input[0]["content"], json!("summarize the thread"));
+        assert_eq!(replay.input[2]["content"], json!("next question"));
+        let replay_tools = replay.tools.unwrap();
+        let replay_names: Vec<&str> = replay_tools
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t.get("function").and_then(|f| f.get("name")).and_then(Value::as_str))
+            .collect();
+        assert_eq!(replay_names, vec!["lookup", "extra"]);
+
+        // Tampering with the encrypted blob fails closed.
+        let mut tampered = blob.to_string();
+        let last = tampered.pop().unwrap();
+        tampered.push(if last == 'A' { 'B' } else { 'A' });
+        assert!(decode_compaction_blob(&tampered).is_err());
+        let tamper_input = json!([{"type": "compaction", "encrypted_content": tampered}]);
+        assert!(resolve_responses_input(&tamper_input, None).is_err());
+        assert!(decode_compaction_blob("not-a-compaction-blob").is_err());
+        assert!(resolve_responses_input(
+            &json!([{"type": "compaction"}, {"role": "user", "content": "x"}]),
+            None
+        )
+        .is_err());
+
+        // `compaction_trigger` must be terminal.
+        assert!(resolve_responses_input(
+            &json!([{"type": "compaction_trigger"}, {"role": "user", "content": "x"}]),
+            None
+        )
+        .is_err());
+
+        // SSE event set contains added/done/completed events for the compaction item.
+        let events = compaction_response_events("resp_test", "model-a", &item);
+        assert_eq!(events.len(), 4);
+    }
+
+    #[test]
+    fn logit_bias_empty_accepted_and_non_empty_rejected_unsupported_feature() {
+        assert!(validate_logit_bias(None).is_ok());
+        assert!(validate_logit_bias(Some(&Value::Null)).is_ok());
+        assert!(validate_logit_bias(Some(&json!({}))).is_ok());
+        let err = validate_logit_bias(Some(&json!({"1": 1.0}))).unwrap_err();
+        assert!(matches!(err, LogitBiasError::UnsupportedFeature(_)));
+        assert!(matches!(
+            validate_logit_bias(Some(&json!([1.0]))).unwrap_err(),
+            LogitBiasError::InvalidFormat(_)
+        ));
+
+        let resp = logit_bias_rejection(Some(&json!({"1": 1.0}))).unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let resp_empty = logit_bias_rejection(Some(&json!({})));
+        assert!(resp_empty.is_none());
+    }
+
+    #[tokio::test]
+    async fn logit_bias_rejection_response_has_unsupported_feature_type() {
+        let resp = logit_bias_rejection(Some(&json!({"7": -100.0}))).unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["error"]["type"], json!("unsupported_feature"));
+        assert_eq!(body["error"]["code"], json!("unsupported_feature"));
+    }
+
+    #[test]
+    fn responses_additional_tools_input_item_merges_into_effective_tools() {
+        let request_tools = json!([{
+            "type": "function",
+            "function": {
+                "name": "base_tool",
+                "parameters": {"type": "object", "properties": {"x": {"type": "integer"}}}
+            }
+        }]);
+        let input = json!([
+            {"role": "user", "content": "hi"},
+            {"type": "additional_tools", "tools": [{
+                "type": "function",
+                "function": {"name": "base_tool", "parameters": {"type": "object"}}
+            }, {
+                "type": "function",
+                "function": {"name": "added_tool", "parameters": {"type": "object"}}
+            }]}
+        ]);
+        let resolved = resolve_responses_input(&input, Some(&request_tools)).unwrap();
+        assert_eq!(resolved.input.as_array().unwrap().len(), 1);
+        let names: Vec<&str> = resolved
+            .tools
+            .as_ref()
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t.get("function").and_then(|f| f.get("name")).and_then(Value::as_str))
+            .collect();
+        assert_eq!(names, vec!["base_tool", "added_tool"]);
+        // Request top-level tool definition takes precedence over the older additional_tools schema.
+        assert!(resolved.tools.as_ref().unwrap()[0]["function"]["parameters"]
+            .get("properties")
+            .is_some());
+        assert!(resolve_responses_input(
+            &json!([{"type": "additional_tools"}]),
+            None
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn contract_declared_reasoning_effort_enforces_subset_and_legacy_falls_back() {
+        let contract = FrontendContract {
+            supported_reasoning_efforts: vec!["low".to_string(), "high".to_string()],
+            default_reasoning_effort: "low".to_string(),
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_reasoning_effort(Some(&contract), None).unwrap(),
+            Some("low".to_string())
+        );
+        assert_eq!(
+            resolve_reasoning_effort(Some(&contract), Some(" HIGH ".to_string())).unwrap(),
+            Some("high".to_string())
+        );
+        assert!(resolve_reasoning_effort(Some(&contract), Some("medium".to_string())).is_err());
+        assert!(resolve_reasoning_effort(Some(&contract), Some("max".to_string())).is_err());
+
+        let (supported, default) = reasoning_effort_metadata(Some(&contract));
+        assert_eq!(supported, vec!["low".to_string(), "high".to_string()]);
+        assert_eq!(default, "low");
+
+        let legacy = FrontendContract::default();
+        assert_eq!(resolve_reasoning_effort(Some(&legacy), None).unwrap(), None);
+        assert_eq!(
+            resolve_reasoning_effort(Some(&legacy), Some("xhigh".to_string())).unwrap(),
+            Some("xhigh".to_string())
+        );
+        assert!(resolve_reasoning_effort(Some(&legacy), Some("turbo".to_string())).is_err());
+        assert_eq!(
+            validate_reasoning_effort(Some("max".to_string())).unwrap(),
+            Some("max".to_string())
+        );
+        let (legacy_supported, legacy_default) = reasoning_effort_metadata(None);
+        assert!(legacy_supported.is_empty());
+        assert!(legacy_default.is_empty());
+    }
+
+    fn dsml_contract() -> FrontendContract {
+        FrontendContract {
+            tools: Some(superalloy_ingot::proto::ToolParser {
+                kind: ToolParserKind::Dsml as i32,
+                ..Default::default()
+            }),
+            reasoning: Some(superalloy_ingot::proto::ReasoningParser {
+                kind: ReasoningParserKind::ThinkTags as i32,
+                close: "</think>".to_string(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    fn weather_tools() -> Value {
+        json!([
+            {
+                "type": "function",
+                "function": {
+                    "name": "functions.get_weather",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"city": {"type": "string"}},
+                        "required": ["city"],
+                        "additionalProperties": false
+                    }
+                }
+            },
+            {
+                "type": "function",
+                "function": {
+                    "name": "functions.search",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"q": {"type": "string"}},
+                        "additionalProperties": false
+                    }
+                }
+            }
+        ])
+    }
+
+    #[test]
+    fn dsml_required_and_named_helper_builds_grammar_with_contract_close_marker() {
+        let contract = dsml_contract();
+        let tools = weather_tools();
+
+        let mut required = resolve_dsml_tool_choice_grammar(
+            Some(&contract),
+            &ParsedToolChoice::Required,
+            Some(&tools),
+        )
+        .unwrap()
+        .expect("DSML required grammar");
+        let good_required = r#"<think>choose</think><dsml:invoke name="functions.get_weather"><dsml:parameter name="city" string="true">Paris</dsml:parameter></dsml:invoke>"#;
+        assert!(required.advance_bytes(good_required.as_bytes()).is_ok());
+        assert!(required.is_complete());
+
+        let mut named = resolve_dsml_tool_choice_grammar(
+            Some(&contract),
+            &ParsedToolChoice::Named("functions.get_weather".to_string()),
+            Some(&tools),
+        )
+        .unwrap()
+        .expect("DSML named grammar");
+        let good_named = r#"<dsml:invoke name="functions.get_weather"><dsml:parameter name="city" string="true">Paris</dsml:parameter></dsml:invoke>"#;
+        assert!(named.advance_bytes(good_named.as_bytes()).is_ok());
+        assert!(named.is_complete());
+        assert!(!named.can_extend_with(
+            r#"<dsml:invoke name="functions.search"></dsml:invoke>"#.as_bytes()
+        ));
+
+        // Non-DSML contracts do not attach a wire grammar.
+        let mut other = dsml_contract();
+        other.tools.as_mut().unwrap().kind = ToolParserKind::XmlFunctionCall as i32;
+        assert!(resolve_dsml_tool_choice_grammar(
+            Some(&other),
+            &ParsedToolChoice::Required,
+            Some(&tools)
+        )
+        .unwrap()
+        .is_none());
+    }
+
+    #[test]
+    fn bare_tool_name_resolves_to_unique_namespaced_tool_for_choice_and_schema() {
+        let tools = weather_tools();
+        let (choice, filtered) = parse_and_resolve_tool_choice(
+            Some(&json!({"type": "function", "function": {"name": "search"}})),
+            Some(&tools),
+        )
+        .unwrap();
+        assert_eq!(
+            choice,
+            ParsedToolChoice::Named("functions.search".to_string())
+        );
+        let filtered = filtered.unwrap();
+        assert_eq!(filtered.as_array().unwrap().len(), 1);
+        assert_eq!(
+            filtered[0]["function"]["name"],
+            json!("functions.search")
+        );
+
+        let registered = extract_registered_tool_names(Some(&tools));
+        let schemas = build_tool_schema_map(Some(&tools));
+        let schema = lookup_tool_schema(&schemas, "get_weather", &registered).unwrap();
+        assert_eq!(
+            schema,
+            &tools[0]["function"]["parameters"]
+        );
+
+        // Ambiguous bare names still reject cleanly.
+        let ambiguous = json!([
+            {"type": "function", "function": {"name": "a.tool"}},
+            {"type": "function", "function": {"name": "b.tool"}}
+        ]);
+        assert!(parse_and_resolve_tool_choice(
+            Some(&json!({"type": "function", "function": {"name": "tool"}})),
+            Some(&ambiguous)
+        )
+        .is_err());
+    }
+
+    fn search_tool_with_required_query() -> Value {
+        json!([{
+            "type": "function",
+            "function": {
+                "name": "functions.search",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"query": {"type": "string"}},
+                    "required": ["query"],
+                    "additionalProperties": false
+                }
+            }
+        }])
+    }
+
+    fn assert_dsml_accepts(grammar: &mut CompiledGrammar, wire: &str) {
+        assert!(grammar.can_extend_with(wire.as_bytes()), "expected accept: {wire}");
+        assert!(grammar.advance_bytes(wire.as_bytes()).is_ok());
+        assert!(grammar.is_complete());
+    }
+
+    fn assert_dsml_rejects(grammar: &mut CompiledGrammar, wire: &str) {
+        assert!(
+            !grammar.can_extend_with(wire.as_bytes()),
+            "expected reject: {wire}"
+        );
+        assert!(grammar.advance_bytes(wire.as_bytes()).is_err());
+    }
+
+    #[test]
+    fn dsml_required_accepts_unique_bare_suffix_and_validates_schema() {
+        let contract = dsml_contract();
+        let tools = search_tool_with_required_query();
+        let build = || {
+            resolve_dsml_tool_choice_grammar(
+                Some(&contract),
+                &ParsedToolChoice::Required,
+                Some(&tools),
+            )
+            .unwrap()
+            .expect("DSML required grammar")
+        };
+
+        let canonical = r#"<dsml:invoke name="functions.search"><dsml:parameter name="query" string="true">metal</dsml:parameter></dsml:invoke>"#;
+        let bare = r#"<dsml:invoke name="search"><dsml:parameter name="query" string="true">metal</dsml:parameter></dsml:invoke>"#;
+        let bare_missing = r#"<dsml:invoke name="search"></dsml:invoke>"#;
+        let bare_wrong_type = r#"<dsml:invoke name="search"><dsml:parameter name="query" string="false">123</dsml:parameter></dsml:invoke>"#;
+        let bare_unknown_param = r#"<dsml:invoke name="search"><dsml:parameter name="query" string="true">metal</dsml:parameter><dsml:parameter name="extra" string="true">x</dsml:parameter></dsml:invoke>"#;
+
+        assert_dsml_accepts(&mut build(), canonical);
+        assert_dsml_accepts(&mut build(), bare);
+        assert_dsml_rejects(&mut build(), bare_missing);
+        assert_dsml_rejects(&mut build(), bare_wrong_type);
+        assert_dsml_rejects(&mut build(), bare_unknown_param);
+    }
+
+    #[test]
+    fn dsml_named_accepts_canonical_and_unique_bare_suffix() {
+        let contract = dsml_contract();
+        let tools = search_tool_with_required_query();
+        let canonical = r#"<dsml:invoke name="functions.search"><dsml:parameter name="query" string="true">metal</dsml:parameter></dsml:invoke>"#;
+        let bare = r#"<dsml:invoke name="search"><dsml:parameter name="query" string="true">metal</dsml:parameter></dsml:invoke>"#;
+        let bare_missing = r#"<dsml:invoke name="search"></dsml:invoke>"#;
+
+        for requested in ["functions.search", "search"] {
+            let build = || {
+                resolve_dsml_tool_choice_grammar(
+                    Some(&contract),
+                    &ParsedToolChoice::Named(requested.to_string()),
+                    Some(&tools),
+                )
+                .unwrap()
+                .expect("DSML named grammar")
+            };
+            assert_dsml_accepts(&mut build(), canonical);
+            assert_dsml_accepts(&mut build(), bare);
+            assert_dsml_rejects(&mut build(), bare_missing);
+        }
+    }
+
+    #[test]
+    fn dsml_ambiguous_bare_suffix_is_rejected() {
+        let contract = dsml_contract();
+        let tools = json!([
+            {
+                "type": "function",
+                "function": {
+                    "name": "functions.search",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"query": {"type": "string"}},
+                        "required": ["query"],
+                        "additionalProperties": false
+                    }
+                }
+            },
+            {
+                "type": "function",
+                "function": {
+                    "name": "mcp.search",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"query": {"type": "string"}},
+                        "required": ["query"],
+                        "additionalProperties": false
+                    }
+                }
+            }
+        ]);
+
+        let canonical = r#"<dsml:invoke name="functions.search"><dsml:parameter name="query" string="true">metal</dsml:parameter></dsml:invoke>"#;
+        let bare = r#"<dsml:invoke name="search"><dsml:parameter name="query" string="true">metal</dsml:parameter></dsml:invoke>"#;
+
+        let mut required = resolve_dsml_tool_choice_grammar(
+            Some(&contract),
+            &ParsedToolChoice::Required,
+            Some(&tools),
+        )
+        .unwrap()
+        .expect("DSML required grammar");
+        assert_dsml_accepts(&mut required, canonical);
+        let mut required_bare = resolve_dsml_tool_choice_grammar(
+            Some(&contract),
+            &ParsedToolChoice::Required,
+            Some(&tools),
+        )
+        .unwrap()
+        .expect("DSML required grammar");
+        assert_dsml_rejects(&mut required_bare, bare);
+
+        let mut named = resolve_dsml_tool_choice_grammar(
+            Some(&contract),
+            &ParsedToolChoice::Named("functions.search".to_string()),
+            Some(&tools),
+        )
+        .unwrap()
+        .expect("DSML named grammar");
+        assert_dsml_accepts(&mut named, canonical);
+        let mut named_bare = resolve_dsml_tool_choice_grammar(
+            Some(&contract),
+            &ParsedToolChoice::Named("functions.search".to_string()),
+            Some(&tools),
+        )
+        .unwrap()
+        .expect("DSML named grammar");
+        assert_dsml_rejects(&mut named_bare, bare);
+    }
+
+    #[test]
+    fn empty_reasoning_close_marker_resolves_to_default_think_close_for_dsml_grammar() {
+        let contract = FrontendContract {
+            tools: Some(superalloy_ingot::proto::ToolParser {
+                kind: ToolParserKind::Dsml as i32,
+                ..Default::default()
+            }),
+            reasoning: Some(superalloy_ingot::proto::ReasoningParser {
+                kind: ReasoningParserKind::ThinkTags as i32,
+                close: String::new(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert_eq!(
+            contract_reasoning_close_marker(Some(&contract)),
+            Some("</think>")
+        );
+
+        let tools = weather_tools();
+        let mut grammar = resolve_dsml_tool_choice_grammar(
+            Some(&contract),
+            &ParsedToolChoice::Required,
+            Some(&tools),
+        )
+        .unwrap()
+        .expect("DSML required grammar");
+        let good_required = r#"<think>choose</think><dsml:invoke name="functions.get_weather"><dsml:parameter name="city" string="true">Paris</dsml:parameter></dsml:invoke>"#;
+        assert!(grammar.advance_bytes(good_required.as_bytes()).is_ok());
+        assert!(grammar.is_complete());
+
+        // Disabled or absent reasoning parsers contribute no close marker.
+        let mut unspecified = contract.clone();
+        unspecified.reasoning.as_mut().unwrap().kind = ReasoningParserKind::Unspecified as i32;
+        assert_eq!(contract_reasoning_close_marker(Some(&unspecified)), None);
+        let mut no_reasoning = contract.clone();
+        no_reasoning.reasoning = None;
+        assert_eq!(contract_reasoning_close_marker(Some(&no_reasoning)), None);
+        assert_eq!(contract_reasoning_close_marker(None), None);
+    }
+
+    #[test]
+    fn responses_request_tools_override_stale_compacted_tool_schemas() {
+        let conversations = json!([{"role": "user", "content": "weather?"}]);
+        let stale_tools = json!([
+            {
+                "type": "function",
+                "function": {
+                    "name": "get_weather",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"city": {"type": "string", "description": "stale"}}
+                    }
+                }
+            },
+            {
+                "type": "function",
+                "function": {"name": "lookup", "parameters": {"type": "object"}}
+            }
+        ]);
+        let payload = build_compaction_payload(&conversations, Some(&stale_tools));
+        let item = build_compaction_output_item(&payload).unwrap();
+        let blob = item["encrypted_content"].as_str().unwrap();
+
+        let additional_schema = json!({
+            "type": "object",
+            "properties": {"city": {"type": "string", "description": "additional"}}
+        });
+        let request_schema = json!({
+            "type": "object",
+            "properties": {
+                "city": {"type": "string", "description": "current"},
+                "units": {"type": "string", "enum": ["c", "f"]}
+            },
+            "required": ["city"]
+        });
+        let request_tools = json!([{
+            "type": "function",
+            "function": {"name": "get_weather", "parameters": request_schema.clone()}
+        }]);
+        let input = json!([
+            {"type": "compaction", "encrypted_content": blob},
+            {"role": "user", "content": "next"},
+            {"type": "additional_tools", "tools": [
+                {
+                    "type": "function",
+                    "function": {"name": "get_weather", "parameters": additional_schema}
+                },
+                {
+                    "type": "function",
+                    "function": {"name": "added_tool", "parameters": {"type": "object"}}
+                }
+            ]}
+        ]);
+        let resolved = resolve_responses_input(&input, Some(&request_tools)).unwrap();
+        let tools = resolved.tools.expect("effective tools");
+        let arr = tools.as_array().unwrap();
+        let weather = arr
+            .iter()
+            .find(|t| t["function"]["name"] == json!("get_weather"))
+            .expect("get_weather tool");
+        assert_eq!(weather["function"]["parameters"], request_schema);
+        assert_eq!(
+            weather["function"]["parameters"]["properties"]["units"]["enum"],
+            json!(["c", "f"])
+        );
+        let names: Vec<&str> = arr
+            .iter()
+            .filter_map(|t| t["function"]["name"].as_str())
+            .collect();
+        assert!(names.contains(&"lookup"));
+        assert!(names.contains(&"added_tool"));
+    }
+
+    #[test]
+    fn anthropic_messages_resolve_contract_default_reasoning_effort_like_chat_completions() {
+        let contract = FrontendContract {
+            supported_reasoning_efforts: vec!["low".to_string(), "high".to_string()],
+            default_reasoning_effort: "low".to_string(),
+            ..Default::default()
+        };
+        let chat_kwargs = build_template_kwargs(
+            resolve_reasoning_effort(Some(&contract), None).unwrap(),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let messages_kwargs =
+            resolve_anthropic_template_kwargs(Some(&contract), None, None).unwrap();
+        let count_tokens_kwargs =
+            resolve_anthropic_template_kwargs(Some(&contract), None, None).unwrap();
+        assert_eq!(messages_kwargs, count_tokens_kwargs);
+        assert_eq!(messages_kwargs, Some(chat_kwargs.clone()));
+        assert_eq!(
+            messages_kwargs
+                .as_ref()
+                .and_then(|kw| kw.get("reasoning_effort")),
+            Some(&json!("low"))
+        );
+
+        let legacy = FrontendContract::default();
+        let legacy_messages =
+            resolve_anthropic_template_kwargs(Some(&legacy), None, None).unwrap();
+        let legacy_chat = build_template_kwargs(
+            resolve_reasoning_effort(Some(&legacy), None).unwrap(),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
+        assert_eq!(legacy_messages, legacy_chat);
+        assert!(legacy_messages
+            .as_ref()
+            .map_or(true, |kw| !kw.contains_key("reasoning_effort")));
+    }
+
 }

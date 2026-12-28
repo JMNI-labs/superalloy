@@ -14,6 +14,7 @@ pub mod program_format;
 pub mod runtime;
 pub mod scheduler;
 pub mod server;
+pub(crate) mod server_transport;
 
 pub use error::ForgeError;
 pub use executor::{
@@ -34,19 +35,20 @@ pub use frontend::{
 pub use limits::{
     parse_drain_on_shutdown, parse_duration, parse_pool_address, parse_pool_address_kind,
     parse_size, EmbeddingTableStorage, KvCacheLimit, MemoryLimit, PoolAddress,
-    DEFAULT_DRAIN_ON_SHUTDOWN,
+    DEFAULT_DRAIN_ON_SHUTDOWN, DEFAULT_MIN_CACHED_TOKENS_PER_ACTIVE,
 };
 pub use metrics::{AtomicHistogram, ForgeMetrics};
 pub use ple_store::{
-    fast_range_index, write_ple_shard, EmbeddingTableRuntimeConfig, EmbeddingTableShard,
-    EmbeddingTableStore, PleHeader, PleShardWriter, RowCache, StoreTables, MAX_PLE_STAGING_BYTES,
-    PLE_ALIGNMENT_BYTES, PLE_FORMAT_VERSION, PLE_MAGIC, ROW_CACHE_SET_WAYS,
+    estimate_embedding_host_ram_bytes, fast_range_index, write_ple_shard,
+    EmbeddingTableRuntimeConfig, EmbeddingTableShard, EmbeddingTableStore, PleHeader,
+    PleShardWriter, RowCache, StoreTables, MAX_PLE_STAGING_BYTES, PLE_ALIGNMENT_BYTES,
+    PLE_FORMAT_VERSION, PLE_MAGIC, ROW_CACHE_SET_WAYS,
 };
 pub use model::{
     plan_dynamic_sizing, DynamicCacheSizing, EmbeddingTableStage, LiveAllocation, ModelLoadConfig,
     NativeModel, PreparedProgram, TransportLayout, ALLOC_COMPLETION_RECORDS, ALLOC_FRAME_INDEX,
-    ALLOC_SUBMISSION_SEQUENCE, DEFAULT_MIN_CACHED_TOKENS_PER_ACTIVE, DEFAULT_OPS_PER_CB_SPLIT,
-    METAL_DRIVER_MARGIN_BYTES, UMA_RUNTIME_HEADROOM_BYTES,
+    ALLOC_SUBMISSION_SEQUENCE, DEFAULT_OPS_PER_CB_SPLIT, METAL_DRIVER_MARGIN_BYTES,
+    UMA_RUNTIME_HEADROOM_BYTES,
 };
 pub use program_format::{
     PipelineSpec, SerializedProgram, SerializedProgramBundle, SymbolicArg, SymbolicOp,
@@ -64,3 +66,4 @@ pub use scheduler::{
     RequestHandle, SchedulerRequest, UsefulWorkScheduler,
 };
 pub use server::{build_router, serve};
+pub use server_transport::ServerTransportConfig;
