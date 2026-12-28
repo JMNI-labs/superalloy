@@ -584,10 +584,6 @@ fn inspect_ingot_weights(
     let mut val = serde_json::to_value(&catalog).map_err(CrucibleError::from)?;
     if let Some(map) = val.as_object_mut() {
         map.insert(
-            "max_sequence_tokens".to_string(),
-            Value::from(catalog.max_sequence_tokens),
-        );
-        map.insert(
             "signature_verified".to_string(),
             Value::Bool(catalog.signer_fingerprint_hex.is_some()),
         );

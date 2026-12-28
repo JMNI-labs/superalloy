@@ -11,6 +11,10 @@ use superalloy_ingot::{
 };
 
 use crate::error::SuperalloyError;
+use crate::hub::{
+    adopt_cached_blob, find_hf_cache_blob, normalize_sha256_hex, AdoptedBlobReport,
+    HubReuseProgress,
+};
 
 #[derive(Debug, Clone, Serialize)]
 pub struct CachedModelSummary {
@@ -186,5 +190,177 @@ impl ModelCacheManager {
         }
 
         Ok(report)
+    }
+
+    /// Content-addressed blob destination (`<cache>/blobs/<sha256>.safetensors`) for a payload.
+    pub fn blob_path_for_sha256(&self, sha256_hex: &str) -> Result<PathBuf, SuperalloyError> {
+        let sha = normalize_sha256_hex(sha256_hex).ok_or_else(|| {
+            SuperalloyError::Hub(format!(
+                "SHA-256 `{sha256_hex}` must be exactly 64 hexadecimal characters"
+            ))
+        })?;
+        Ok(self.cache.blobs_dir().join(format!("{sha}.safetensors")))
+    }
+
+    /// Adopt a shard from an existing Hugging Face cache into this cache's `blobs/` directory,
+    /// preferring an APFS CoW `clonefile(2)` clone with atomic-copy fallback and streaming
+    /// SHA-256 verification before publication. When `progress` is provided, reuse accounting
+    /// for an adopted shard is accumulated into it.
+    ///
+    /// Returns `Ok(None)` when no matching blob exists in `hf_cache_root`.
+    pub fn adopt_hf_cached_shard(
+        &self,
+        hf_cache_root: &Path,
+        repo_id: &str,
+        sha256_hex: &str,
+        progress: Option<&mut HubReuseProgress>,
+    ) -> Result<Option<AdoptedBlobReport>, SuperalloyError> {
+        let Some(blob_path) = find_hf_cache_blob(hf_cache_root, repo_id, sha256_hex) else {
+            return Ok(None);
+        };
+        let dest = self.blob_path_for_sha256(sha256_hex)?;
+        let report = adopt_cached_blob(&blob_path, &dest, sha256_hex)?;
+        if let Some(progress) = progress {
+            progress.record_adopted(report.bytes, report.cow_cloned);
+        }
+        Ok(Some(report))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let id = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "superalloy_cache_test_{}_{}_{}",
+            std::process::id(),
+            tag,
+            id
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp dir");
+        dir
+    }
+
+    struct Cleanup(PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn sha_hex(bytes: &[u8]) -> String {
+        hex::encode(superalloy_ingot::sha256_bytes(bytes))
+    }
+
+    #[test]
+    fn cache_manager_adopts_hf_cached_shards_with_cow_and_progress() {
+        let root = temp_dir("hf_adopt");
+        let _c = Cleanup(root.clone());
+        let hf_root = root.join("hf_cache");
+        let cache_root = root.join("verified_cache");
+
+        let shard_a: Vec<u8> = (0..(4 * 1024 * 1024 + 19))
+            .map(|i| ((i * 41 + 7) & 0xFF) as u8)
+            .collect();
+        let shard_b = b"second unchanged shard payload".to_vec();
+        let sha_a = sha_hex(&shard_a);
+        let sha_b = sha_hex(&shard_b);
+
+        // Shard A lives under <hf_root>/hub/models--org--repo/blobs/<sha>;
+        // shard B lives under <hf_root>/models--org--repo/blobs/<sha>.
+        let blob_a = hf_root
+            .join("hub")
+            .join("models--org--repo")
+            .join("blobs")
+            .join(&sha_a);
+        fs::create_dir_all(blob_a.parent().unwrap()).unwrap();
+        fs::write(&blob_a, &shard_a).unwrap();
+        let blob_b = hf_root
+            .join("models--org--repo")
+            .join("blobs")
+            .join(&sha_b);
+        fs::create_dir_all(blob_b.parent().unwrap()).unwrap();
+        fs::write(&blob_b, &shard_b).unwrap();
+
+        let mgr = ModelCacheManager::open(&cache_root).expect("open cache");
+        assert_eq!(
+            mgr.blob_path_for_sha256(&sha_a).unwrap(),
+            cache_root.join("blobs").join(format!("{sha_a}.safetensors"))
+        );
+        assert!(mgr.blob_path_for_sha256("not-a-digest").is_err());
+
+        let mut progress = HubReuseProgress::new();
+        let report_a = mgr
+            .adopt_hf_cached_shard(&hf_root, "org/repo", &sha_a, Some(&mut progress))
+            .expect("adopt shard a")
+            .expect("shard a cached");
+        assert_eq!(report_a.bytes, shard_a.len() as u64);
+        assert_eq!(report_a.cow_cloned, cfg!(target_os = "macos"));
+        let dest_a = mgr.blob_path_for_sha256(&sha_a).unwrap();
+        assert_eq!(fs::read(&dest_a).unwrap(), shard_a);
+
+        // Second revision reuses shard B from the flat layout; re-adopting shard A with the
+        // hub/ directory itself as cache root exercises that layout too.
+        let report_b = mgr
+            .adopt_hf_cached_shard(&hf_root, "org/repo", &sha_b, Some(&mut progress))
+            .expect("adopt shard b")
+            .expect("shard b cached");
+        assert_eq!(report_b.bytes, shard_b.len() as u64);
+        let dest_b = mgr.blob_path_for_sha256(&sha_b).unwrap();
+        assert_eq!(fs::read(&dest_b).unwrap(), shard_b);
+
+        // Re-adopting the same blob (another commit/revision) accumulates progress.
+        let report_a2 = mgr
+            .adopt_hf_cached_shard(
+                &hf_root.join("hub"),
+                "org/repo",
+                &sha_a,
+                Some(&mut progress),
+            )
+            .expect("re-adopt shard a")
+            .expect("shard a cached");
+        assert_eq!(report_a2.bytes, report_a.bytes);
+
+        let expected_total = (shard_a.len() + shard_b.len() + shard_a.len()) as u64;
+        assert_eq!(progress.reused_bytes, expected_total);
+        assert_eq!(progress.downloaded_bytes, 0);
+        assert_eq!(progress.total_bytes, expected_total);
+        let cow_files = [report_a.cow_cloned, report_b.cow_cloned, report_a2.cow_cloned]
+            .iter()
+            .filter(|&&c| c)
+            .count();
+        assert_eq!(progress.cloned_files, cow_files);
+        assert_eq!(progress.copied_files, 3 - cow_files);
+        let summary = progress.summary();
+        assert!(summary.contains("from local cache"), "{summary}");
+        assert!(summary.contains("downloaded 0 B"), "{summary}");
+        assert!(!mgr.list_models().unwrap().iter().any(|m| m.model_key == "org/repo"));
+
+        // Missing blob returns None and does not alter progress.
+        let before = progress;
+        let absent = mgr
+            .adopt_hf_cached_shard(&hf_root, "org/repo", &sha_hex(b"missing"), Some(&mut progress))
+            .expect("missing is not an error");
+        assert!(absent.is_none());
+        assert_eq!(progress, before);
+
+        // Without progress, adoption still succeeds and reports bytes.
+        let report_no_progress = mgr
+            .adopt_hf_cached_shard(&hf_root, "org/repo", &sha_b, None)
+            .expect("adopt without progress")
+            .expect("shard b cached");
+        assert_eq!(report_no_progress.bytes, shard_b.len() as u64);
+
+        // Invalid repo IDs never escape the cache root.
+        assert!(mgr
+            .adopt_hf_cached_shard(&hf_root, "../escape", &sha_a, None)
+            .unwrap()
+            .is_none());
     }
 }
