@@ -4,6 +4,7 @@
 //! direct I/O (`pread`/`preadv`/`pwrite`), advisory `flock`, `mlock`, P-core QoS thread
 //! pinning, and `sysctl` / Mach RSS probing.
 
+pub mod clonefile;
 pub mod direct_io;
 pub mod error;
 pub mod lock;
@@ -12,9 +13,10 @@ pub mod mmap;
 pub mod qos;
 pub mod sysinfo;
 
+pub use clonefile::{adopt_file_cow_or_copy, clone_file_cow, CloneOutcome};
 pub use direct_io::DirectFile;
 pub use error::FluxError;
-pub use lock::{FlockGuard, FlockMode};
+pub use lock::{FileLock, FlockGuard, FlockMode};
 pub use mlock::{mlock_raw, munlock_raw, MlockGuard};
 pub use mmap::{
     align_up, munmap_raw, system_page_size, verify_arm64_page_size, MappedRegion, PAGE_SIZE_BYTES,
@@ -24,6 +26,19 @@ pub use qos::{
     ThreadQosClass,
 };
 pub use sysinfo::{process_rss_bytes, sysctl_string, sysctl_u32, sysctl_u64, HostInfo};
+
+/// Convert a filesystem path into a NUL-terminated C string for POSIX syscalls.
+pub(crate) fn path_to_cstring(
+    path: &std::path::Path,
+    op: &'static str,
+) -> Result<std::ffi::CString, FluxError> {
+    use std::os::unix::ffi::OsStrExt;
+
+    std::ffi::CString::new(path.as_os_str().as_bytes()).map_err(|_| FluxError::InvalidArg {
+        op,
+        detail: format!("path contains interior NUL: {}", path.display()),
+    })
+}
 
 #[cfg(test)]
 mod tests {

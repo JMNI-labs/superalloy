@@ -18,10 +18,10 @@ use std::time::Duration;
 use superalloy_ingot::proto::{CoreParameterSpec, GraphContract, ProgramKind};
 use superalloy_ingot::ResolvedSamplingRequest;
 use superalloy_temper::{
-    CheckpointId, CheckpointPayload, Fence, HostHit, HostStore, OffloadIdentity, PageId,
-    PrefixCheckpointTree, PrefixHistory, RequestId as TemperRequestId, RestoreTicketPool,
-    RetentionRole, SnapshotId, StateMode, StoreEvent, StoreOffer, TicketAttach, TicketId,
-    WaitBudgetPolicy,
+    CheckpointId, CheckpointPayload, CompactedBranchMatch, Fence, HostHit, HostStore,
+    OffloadIdentity, PageId, PrefixCheckpointTree, PrefixHistory, PrefixKey,
+    RequestId as TemperRequestId, RestoreTicketPool, RetentionRole, SnapshotId, StateMode,
+    StoreEvent, StoreOffer, TicketAttach, TicketId, WaitBudgetPolicy,
 };
 
 use crate::error::ForgeError;
@@ -59,6 +59,15 @@ pub struct SchedulerRequest {
     pub constrained: bool,
     pub has_host_stops: bool,
     pub arrival_ns: u64,
+}
+
+/// Pending zero-copy compacted-ancestor split tied to an in-flight row-only restore ticket.
+#[derive(Debug, Clone, Copy)]
+struct CompactedSplitPlan {
+    key: PrefixKey,
+    heir_id: CheckpointId,
+    consumed_tokens: u64,
+    retention_role: RetentionRole,
 }
 
 /// Fetched NVMe `temper` restore payload awaiting UMA buffer writes (`write_kv_page_bytes` /
@@ -311,6 +320,7 @@ pub struct SchedulerMetricsSnapshot {
     pub temper_restores_total: u64,
     pub temper_spills_total: u64,
     pub preemptions_total: u64,
+    pub zero_copy_prefix_splits: u64,
 }
 
 /// Complete useful-work-per-second scheduler integrating `superalloy-temper` prefix cache,
@@ -333,6 +343,7 @@ pub struct UsefulWorkScheduler {
     max_sequence_tokens: usize,
     page_tokens: usize,
     page_bytes: u64,
+    row_bytes: u64,
     max_decode_step_tokens: usize,
     queue_capacity: usize,
     next_generation: u64,
@@ -361,8 +372,12 @@ pub struct UsefulWorkScheduler {
     temper_restores_total: u64,
     temper_spills_total: u64,
     preemptions_total: u64,
+    zero_copy_prefix_splits: u64,
     /// Map of pending restore ticket -> prefix history metadata needed to publish on completion.
     ticket_meta: HashMap<TicketId, ([u8; 16], Option<CheckpointId>)>,
+    /// Map of pending row-only restore ticket -> compacted-ancestor split to execute once the
+    /// runtime has materialized the continuation row into UMA `ContinuationPool`.
+    pending_split_restores: HashMap<TicketId, CompactedSplitPlan>,
 }
 
 impl UsefulWorkScheduler {
@@ -447,6 +462,7 @@ impl UsefulWorkScheduler {
             max_sequence_tokens,
             page_tokens: page_tokens.max(1),
             page_bytes,
+            row_bytes: row_bytes.max(1),
             max_decode_step_tokens,
             queue_capacity,
             next_generation: 1,
@@ -472,7 +488,9 @@ impl UsefulWorkScheduler {
             temper_restores_total: 0,
             temper_spills_total: 0,
             preemptions_total: 0,
+            zero_copy_prefix_splits: 0,
             ticket_meta: HashMap::new(),
+            pending_split_restores: HashMap::new(),
         })
     }
 
@@ -691,7 +709,13 @@ impl UsefulWorkScheduler {
             temper_restores_total: self.temper_restores_total,
             temper_spills_total: self.temper_spills_total,
             preemptions_total: self.preemptions_total,
+            zero_copy_prefix_splits: self.zero_copy_prefix_splits,
         }
+    }
+
+    /// Total zero-copy compacted-ancestor prefix splits completed in place.
+    pub fn zero_copy_prefix_splits(&self) -> u64 {
+        self.zero_copy_prefix_splits
     }
 
     /// Enqueue a new incoming request, validating capacity bounds upfront.
@@ -757,8 +781,31 @@ impl UsefulWorkScheduler {
         write_ok: bool,
     ) -> bool {
         let fence = Fence(self.last_completed_fence);
+        let split_plan = self.pending_split_restores.remove(&restore.ticket_id);
         let mut published = false;
-        if write_ok {
+        if let Some(plan) = split_plan {
+            // Zero-copy compacted-ancestor split: pages were conserved on the heir; only the
+            // continuation row was restored into UMA `ContinuationPool`. Split in place once the
+            // row write succeeded, or retire the allocated `SnapshotId` with zero leaks on any
+            // write / heir-eviction / split error so the waiter falls back to normal restore/prefill.
+            if write_ok && restore.pages.is_empty() {
+                if self
+                    .prefix_tree
+                    .split_compacted_ancestor(
+                        plan.key,
+                        plan.heir_id,
+                        plan.consumed_tokens,
+                        restore.snapshot,
+                        plan.retention_role,
+                    )
+                    .is_ok()
+                {
+                    self.zero_copy_prefix_splits += 1;
+                    self.temper_restores_total += 1;
+                    published = true;
+                }
+            }
+        } else if write_ok {
             if let Some(bucket_digest) = restore.bucket_digest {
                 // Only publish if not concurrently published and ancestor (if any) is still live.
                 let already_present = self.prefix_tree.id_for_key(&restore.key).is_some();
@@ -788,7 +835,7 @@ impl UsefulWorkScheduler {
         }
         if !published {
             // Retire pages + snapshot cleanly with zero leaks on write error, missing metadata,
-            // duplicate key, or mid-fetch ancestor eviction.
+            // duplicate key, mid-fetch ancestor eviction, or failed zero-copy split.
             self.prefix_tree
                 .enqueue_retired(superalloy_temper::RetiredResources {
                     pages: restore.pages,
@@ -848,6 +895,7 @@ impl UsefulWorkScheduler {
                             }
                             Err(_) => {
                                 let fence = Fence(self.last_completed_fence);
+                                self.pending_split_restores.remove(&ticket_id);
                                 self.prefix_tree.enqueue_retired(
                                     superalloy_temper::RetiredResources {
                                         pages: completed.ticket.destination_pages,
@@ -869,6 +917,7 @@ impl UsefulWorkScheduler {
                     ticket_id, error, ..
                 } => {
                     let _ = self.ticket_meta.remove(&ticket_id);
+                    self.pending_split_restores.remove(&ticket_id);
                     if let Ok(completed) = self.restore_tickets.complete(ticket_id, Err(error)) {
                         let fence = Fence(self.last_completed_fence);
                         self.prefix_tree.enqueue_retired(
@@ -934,24 +983,98 @@ impl UsefulWorkScheduler {
 
             // 2. If `temper` NVMe store has a deeper prefix that passes WaitBudgetPolicy,
             //    attach/create a coalesced RestoreTicket instead of recomputing!
+            //    Before paying KV page I/O, check whether a deeper compacted ancestor's KV pages
+            //    are already resident inside a live heir: then restore ONLY the continuation row
+            //    (zero KV page allocation, zero KV page I/O) and split the ancestor in place!
             if self.prefix_cache_enabled && max_lookup > 0 {
-                let host_hit = if let (Some(store), Some(history)) = (
-                    self.host_store.as_mut(),
-                    self.waiting[idx].prefix_history.as_ref(),
-                ) {
-                    store.lookup(history, resident_consumed).filter(|hit| {
-                        (hit.consumed_tokens as usize) <= max_lookup
-                            && self
-                                .wait_budget
-                                .evaluate(
-                                    hit.transfer_bytes,
-                                    hit.consumed_tokens.saturating_sub(resident_consumed),
-                                )
-                                .allowed
-                    })
+                // 2a. Find deepest compacted ancestor matching this prompt prefix, capped to
+                //     `max_lookup` and strictly deeper than any direct GPU checkpoint hit.
+                let split_match = if self.host_store.is_some() {
+                    if let Some(history) = self.waiting[idx].prefix_history.as_ref() {
+                        self.lookup_compacted_for_prefix(history, max_lookup, resident_consumed)
+                    } else {
+                        None
+                    }
                 } else {
                     None
                 };
+                // 2b. Raw host-store lookup (deepest record > resident_consumed, <= max_lookup).
+                let raw_host_hit = if let (Some(store), Some(history)) = (
+                    self.host_store.as_mut(),
+                    self.waiting[idx].prefix_history.as_ref(),
+                ) {
+                    store
+                        .lookup(history, resident_consumed)
+                        .filter(|hit| (hit.consumed_tokens as usize) <= max_lookup)
+                } else {
+                    None
+                };
+
+                // 2c. Zero-copy compacted-ancestor split path.
+                //
+                // Cost tradeoff: a strictly deeper host record (`split_hit.consumed_tokens >
+                // m.consumed_tokens`) recovers more prefix tokens than the compacted ancestor,
+                // avoiding prefill of `m.consumed_tokens..split_hit.consumed_tokens`; that saved
+                // compute outweighs the KV page I/O of a full host restore, so we fall through to
+                // 2d. When the deepest host record IS the compacted ancestor (same key/depth),
+                // restore only its continuation row and split it in place with zero KV page
+                // allocation/I/O. A shallower host record cannot supply the ancestor's row, so it
+                // also falls through to the normal restore path.
+                if let (Some(m), Some(mut split_hit)) = (split_match, raw_host_hit.clone()) {
+                    let host_is_strictly_deeper =
+                        split_hit.consumed_tokens > m.consumed_tokens;
+                    let host_is_the_compacted_ancestor =
+                        split_hit.key == m.key && split_hit.consumed_tokens == m.consumed_tokens;
+                    if m.consumed_tokens > resident_consumed
+                        && !host_is_strictly_deeper
+                        && host_is_the_compacted_ancestor
+                    {
+                        split_hit.restore_pages = 0;
+                        split_hit.transfer_bytes = self.row_bytes;
+                        let allowed = self
+                            .wait_budget
+                            .evaluate(
+                                split_hit.transfer_bytes,
+                                split_hit.consumed_tokens.saturating_sub(resident_consumed),
+                            )
+                            .allowed;
+                        if allowed {
+                            let req_id = self.waiting[idx].req.id;
+                            let history = self
+                                .waiting[idx]
+                                .prefix_history
+                                .clone()
+                                .expect("cached prefix history");
+                            let plan = CompactedSplitPlan {
+                                key: m.key,
+                                heir_id: m.heir_id,
+                                consumed_tokens: m.consumed_tokens,
+                                retention_role: m.retention_role,
+                            };
+                            if let Some(tid) = self.initiate_temper_restore(
+                                req_id,
+                                &history,
+                                &split_hit,
+                                gpu_match.as_ref().map(|m| m.id),
+                                Some(plan),
+                            )? {
+                                self.waiting[idx].waiting_ticket = Some(tid);
+                                idx += 1;
+                                continue;
+                            }
+                        }
+                    }
+                }
+
+                // 2d. Normal restore path (or transparent fallback after split failure).
+                let host_hit = raw_host_hit.filter(|hit| {
+                    self.wait_budget
+                        .evaluate(
+                            hit.transfer_bytes,
+                            hit.consumed_tokens.saturating_sub(resident_consumed),
+                        )
+                        .allowed
+                });
                 if let Some(hit) = host_hit {
                     let req_id = self.waiting[idx].req.id;
                     let history = self
@@ -964,6 +1087,7 @@ impl UsefulWorkScheduler {
                         &history,
                         &hit,
                         gpu_match.as_ref().map(|m| m.id),
+                        None,
                     )? {
                         self.waiting[idx].waiting_ticket = Some(tid);
                         idx += 1;
@@ -1080,12 +1204,42 @@ impl UsefulWorkScheduler {
         Ok(())
     }
 
+    /// Find the deepest compacted ancestor for `history` up to `max_lookup` tokens that is
+    /// strictly deeper than `deeper_than` and whose KV pages remain resident on a live heir.
+    fn lookup_compacted_for_prefix(
+        &self,
+        history: &PrefixHistory,
+        max_lookup: usize,
+        deeper_than: u64,
+    ) -> Option<CompactedBranchMatch> {
+        if max_lookup < self.page_tokens {
+            return None;
+        }
+        let max_tokens = max_lookup as u64;
+        let mut boundary =
+            ((max_lookup / self.page_tokens) * self.page_tokens) as u64;
+        while boundary > 0 && boundary > deeper_than {
+            if boundary <= max_tokens {
+                if let Some(key) = history.key_at(boundary) {
+                    if let Some(m) = self.prefix_tree.lookup_compacted_ancestor(&[key]) {
+                        if m.consumed_tokens <= max_tokens {
+                            return Some(m);
+                        }
+                    }
+                }
+            }
+            boundary = boundary.saturating_sub(self.page_tokens as u64);
+        }
+        None
+    }
+
     fn initiate_temper_restore(
         &mut self,
         request_id: u64,
         history: &PrefixHistory,
         hit: &HostHit,
         gpu_ancestor: Option<CheckpointId>,
+        split: Option<CompactedSplitPlan>,
     ) -> Result<Option<TicketId>, ForgeError> {
         let req_id = TemperRequestId(request_id);
         let needed_pages = hit.restore_pages;
@@ -1125,12 +1279,48 @@ impl UsefulWorkScheduler {
                 if let Some(bucket) = history.bucket_digest_at(hit.consumed_tokens) {
                     self.ticket_meta.insert(tid, (bucket, gpu_ancestor));
                 }
-                if let Some(store) = self.host_store.as_mut() {
-                    store.fetch(hit, tid)?;
+                if let Some(plan) = split {
+                    self.pending_split_restores.insert(tid, plan);
+                }
+                let fetch_result = match self.host_store.as_mut() {
+                    Some(store) => store.fetch(hit, tid),
+                    None => Ok(()),
+                };
+                if fetch_result.is_err() {
+                    // Roll back the freshly created ticket's resources with zero leaks.
+                    self.pending_split_restores.remove(&tid);
+                    let _ = self.ticket_meta.remove(&tid);
+                    if let Ok(completed) = self
+                        .restore_tickets
+                        .complete(tid, Err("host store fetch submission failed".to_string()))
+                    {
+                        let fence = Fence(self.last_completed_fence);
+                        self.prefix_tree.enqueue_retired(
+                            superalloy_temper::RetiredResources {
+                                pages: completed.ticket.destination_pages,
+                                snapshot: Some(completed.ticket.destination_snapshot),
+                                retire_after: fence,
+                            },
+                        );
+                        self.prefix_tree.advance_completed(fence);
+                    }
+                    return Ok(None);
                 }
                 Ok(Some(tid))
             }
-            Ok(TicketAttach::JoinedExisting(tid)) => Ok(Some(tid)),
+            Ok(TicketAttach::JoinedExisting(tid)) => {
+                if let Some(plan) = split {
+                    let has_pages = self
+                        .restore_tickets
+                        .get_by_id(tid)
+                        .map(|t| !t.destination_pages.is_empty())
+                        .unwrap_or(true);
+                    if !has_pages && !self.pending_split_restores.contains_key(&tid) {
+                        self.pending_split_restores.insert(tid, plan);
+                    }
+                }
+                Ok(Some(tid))
+            }
             Err(_) => Ok(None),
         }
     }
@@ -2523,6 +2713,8 @@ impl ResidentRequest {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::{Arc, Mutex};
+
     use superalloy_temper::{StoreOutcome, TemperError};
 
     fn simple_graphs() -> Vec<GraphContract> {
@@ -2830,6 +3022,456 @@ mod tests {
         assert!(!ok_fail);
         assert_eq!(sched2.prefix_tree.pages.free_count(), 3);
         assert_eq!(sched2.prefix_tree.snapshots.free_count(), 2);
+    }
+
+    struct RowOnlyStoreState {
+        records: HashMap<PrefixKey, (Vec<u8>, usize)>,
+        fetch_restore_pages: Vec<usize>,
+        lookup_calls: usize,
+        page_tokens: u64,
+        page_bytes: u64,
+        row_bytes: u64,
+    }
+
+    struct RowOnlyMockHostStore {
+        state: Arc<Mutex<RowOnlyStoreState>>,
+        pending_events: Vec<StoreEvent>,
+    }
+
+    impl HostStore for RowOnlyMockHostStore {
+        fn lookup(&mut self, history: &PrefixHistory, resident_consumed: u64) -> Option<HostHit> {
+            let mut st = self.state.lock().unwrap();
+            st.lookup_calls += 1;
+            let mut best_key: Option<PrefixKey> = None;
+            for &key in st.records.keys() {
+                if key.consumed_tokens <= resident_consumed
+                    || key.consumed_tokens > history.len()
+                    || history.key_at(key.consumed_tokens) != Some(key)
+                {
+                    continue;
+                }
+                if best_key.map_or(true, |b| key.consumed_tokens > b.consumed_tokens) {
+                    best_key = Some(key);
+                }
+            }
+            let key = best_key?;
+            let pages =
+                ((key.consumed_tokens - resident_consumed) / st.page_tokens.max(1)) as usize;
+            let transfer_bytes = (pages as u64) * st.page_bytes + st.row_bytes;
+            Some(HostHit {
+                key,
+                consumed_tokens: key.consumed_tokens,
+                restore_pages: pages,
+                transfer_bytes,
+                disk_hit: None,
+            })
+        }
+        fn store(&mut self, offer: StoreOffer) -> Result<StoreOutcome, TemperError> {
+            let mut st = self.state.lock().unwrap();
+            st.records
+                .insert(offer.key, (offer.row, offer.full_pages.len()));
+            self.pending_events.push(StoreEvent::Stored {
+                key: offer.key,
+                file_len: st.row_bytes,
+            });
+            Ok(StoreOutcome::Queued)
+        }
+        fn fetch(&mut self, hit: &HostHit, ticket_id: TicketId) -> Result<(), TemperError> {
+            let mut st = self.state.lock().unwrap();
+            st.fetch_restore_pages.push(hit.restore_pages);
+            let row = st
+                .records
+                .get(&hit.key)
+                .map(|(r, _)| r.clone())
+                .ok_or_else(|| TemperError::DiskStore("missing mock host record".to_string()))?;
+            let pages = if hit.restore_pages == 0 {
+                Vec::new()
+            } else {
+                vec![vec![0xABu8; st.page_bytes as usize]; hit.restore_pages]
+            };
+            self.pending_events.push(StoreEvent::Fetched {
+                ticket_id,
+                key: hit.key,
+                payload: CheckpointPayload {
+                    pages,
+                    row: Some(row),
+                },
+            });
+            Ok(())
+        }
+        fn poll(&mut self, events: &mut Vec<StoreEvent>) -> Result<(), TemperError> {
+            events.append(&mut self.pending_events);
+            Ok(())
+        }
+        fn stats(&self) -> superalloy_temper::StoreStats {
+            superalloy_temper::StoreStats::default()
+        }
+        fn close_with_drain(&mut self, _timeout: Duration) -> Result<(), TemperError> {
+            Ok(())
+        }
+    }
+
+    struct SplitFixture {
+        sched: UsefulWorkScheduler,
+        state: Arc<Mutex<RowOnlyStoreState>>,
+        tokens_a: Vec<u32>,
+        key_a: PrefixKey,
+        cid_b: CheckpointId,
+        pages_a: Vec<PageId>,
+        pages_b: Vec<PageId>,
+    }
+
+    fn make_split_fixture(
+        model_id: &str,
+        total_pages: u32,
+        total_snaps: u32,
+    ) -> SplitFixture {
+        let graphs = simple_graphs();
+        let state = Arc::new(Mutex::new(RowOnlyStoreState {
+            records: HashMap::new(),
+            fetch_restore_pages: Vec::new(),
+            lookup_calls: 0,
+            page_tokens: 64,
+            page_bytes: 1024,
+            row_bytes: 256,
+        }));
+        let store = Box::new(RowOnlyMockHostStore {
+            state: Arc::clone(&state),
+            pending_events: Vec::new(),
+        });
+        let mut sched = UsefulWorkScheduler::new(
+            model_id,
+            &graphs,
+            2,
+            512,
+            64,
+            1024,
+            256,
+            total_pages,
+            5,
+            total_snaps,
+            8,
+            PolicyConfig::balanced(),
+            Some(store),
+        )
+        .unwrap();
+
+        let tokens_b: Vec<u32> = (1..=256).collect();
+        let tokens_a = tokens_b[..128].to_vec();
+        let hist_a = PrefixHistory::new(sched.offload_identity(), &tokens_a);
+        let key_a = hist_a.key_at(128).unwrap();
+
+        // 1. Publish checkpoint A (128 tokens, 2 KV pages).
+        let pages_a = sched.prefix_tree.pages.alloc(2).unwrap();
+        let snap_a = sched.prefix_tree.snapshots.alloc().unwrap();
+        let cid_a = sched
+            .publish_checkpoint(
+                None,
+                &tokens_a,
+                &[],
+                pages_a.clone(),
+                snap_a,
+                RetentionRole::Endpoint,
+            )
+            .unwrap();
+
+        // 2. Spill A to the HostStore.
+        assert!(sched
+            .offer_checkpoint_to_host(
+                &tokens_a,
+                vec![vec![0xAAu8; 1024]; 2],
+                vec![0xCDu8; 256],
+            )
+            .unwrap());
+        sched.poll_temper().unwrap();
+        assert_eq!(sched.temper_spills_total, 1);
+        assert!(state.lock().unwrap().records.contains_key(&key_a));
+
+        // 3. Publish child B (256 tokens, +2 KV pages) and compact A into B.
+        let pages_b = sched.prefix_tree.pages.alloc(2).unwrap();
+        let snap_b = sched.prefix_tree.snapshots.alloc().unwrap();
+        let cid_b = sched
+            .publish_checkpoint(
+                Some(cid_a),
+                &tokens_b,
+                &[],
+                pages_b.clone(),
+                snap_b,
+                RetentionRole::Message,
+            )
+            .unwrap();
+        let action = sched.prefix_tree.compact_ancestor(cid_a, Fence(0)).unwrap();
+        assert!(matches!(
+            action,
+            superalloy_temper::EvictionAction::AncestorCompacted {
+                transferred_pages: 2,
+                ..
+            }
+        ));
+        assert!(sched.prefix_tree.id_for_key(&key_a).is_none());
+        assert_eq!(
+            sched.prefix_tree.get(cid_b).unwrap().tail_pages,
+            [pages_a.clone(), pages_b.clone()].concat()
+        );
+
+        SplitFixture {
+            sched,
+            state,
+            tokens_a,
+            key_a,
+            cid_b,
+            pages_a,
+            pages_b,
+        }
+    }
+
+    #[test]
+    fn zero_copy_compacted_ancestor_split_full_lifecycle() {
+        let SplitFixture {
+            mut sched,
+            state,
+            tokens_a,
+            key_a,
+            cid_b,
+            pages_a,
+            pages_b,
+        } = make_split_fixture("test-split-lifecycle", 8, 4);
+        let free_pages_before = sched.prefix_tree.pages.free_count();
+        let free_snaps_before = sched.prefix_tree.snapshots.free_count();
+        assert_eq!(free_pages_before, 4);
+        assert_eq!(free_snaps_before, 3);
+
+        // 4. Admit new request C sharing A's 128-token prefix, diverging at token 128.
+        let mut c_tokens = tokens_a.clone();
+        c_tokens.extend(5000..5064);
+        sched.enqueue_request(make_req(3, c_tokens)).unwrap();
+        sched.advance_to(1_000).unwrap();
+
+        assert_eq!(sched.active_count(), 0);
+        assert_eq!(sched.queued_count(), 1);
+        assert!(sched.waiting[0].waiting_ticket.is_some());
+        assert_eq!(
+            sched.prefix_tree.pages.free_count(),
+            free_pages_before,
+            "zero-copy split must allocate zero KV pages"
+        );
+        assert_eq!(
+            sched.prefix_tree.snapshots.free_count(),
+            free_snaps_before - 1,
+            "zero-copy split must allocate exactly one SnapshotId"
+        );
+        assert_eq!(sched.zero_copy_prefix_splits(), 0);
+        assert!(sched.prefix_tree.id_for_key(&key_a).is_none());
+        {
+            let st = state.lock().unwrap();
+            assert_eq!(
+                st.fetch_restore_pages,
+                vec![0],
+                "row-only restore must request restore_pages == 0"
+            );
+            assert_eq!(st.lookup_calls, 1);
+        }
+
+        // Fetch completes: payload carries ONLY continuation row bytes (zero page bytes read).
+        sched.poll_temper().unwrap();
+        assert!(sched.prefix_tree.id_for_key(&key_a).is_none());
+        let pending = sched.drain_pending_temper_restores();
+        assert_eq!(pending.len(), 1);
+        let restore = pending.into_iter().next().unwrap();
+        assert!(restore.pages.is_empty());
+        assert!(restore.payload.pages.is_empty());
+        let expected_row = vec![0xCDu8; 256];
+        assert_eq!(restore.payload.row.as_deref(), Some(expected_row.as_slice()));
+        let restored_snapshot = restore.snapshot;
+
+        // Runtime UMA row write completed -> scheduler splits A out of B in place.
+        assert!(sched.finish_temper_restore(restore, true));
+        assert_eq!(sched.zero_copy_prefix_splits(), 1);
+        let metrics = sched.metrics_snapshot();
+        assert_eq!(metrics.zero_copy_prefix_splits, 1);
+        assert_eq!(metrics.temper_restores_total, 1);
+
+        let restored_id = sched
+            .prefix_tree
+            .id_for_key(&key_a)
+            .expect("A must be restored into the prefix tree");
+        let node_a = sched.prefix_tree.get(restored_id).unwrap();
+        assert_eq!(node_a.tail_pages, pages_a);
+        assert_eq!(node_a.snapshot, restored_snapshot);
+        assert!(node_a.parent.is_none());
+        let node_b = sched.prefix_tree.get(cid_b).unwrap();
+        assert_eq!(node_b.tail_pages, pages_b);
+        assert_eq!(node_b.parent, Some(restored_id));
+        assert_eq!(
+            sched.prefix_tree.pages.free_count(),
+            free_pages_before,
+            "split conserves all KV pages in place"
+        );
+        assert_eq!(
+            sched.prefix_tree.snapshots.free_count(),
+            free_snaps_before - 1,
+            "no snapshot leak after split"
+        );
+
+        // C attaches to restored A with prefix_hit == 128.
+        sched.try_admit_waiting().unwrap();
+        assert_eq!(sched.active_count(), 1);
+        assert_eq!(sched.queued_count(), 0);
+        let c_req = sched.resident.values().next().unwrap();
+        assert_eq!(c_req.handle.id, 3);
+        assert_eq!(c_req.cached_prompt_tokens, 128);
+        assert_eq!(c_req.pinned_checkpoint, Some(restored_id));
+        assert_eq!(
+            c_req.pinned_pages,
+            pages_a.iter().map(|p| p.0).collect::<Vec<_>>()
+        );
+        assert_eq!(sched.prefix_hits_total, 1);
+        assert_eq!(sched.prefix_cache_reused_tokens_total, 128);
+        assert_eq!(
+            &state.lock().unwrap().fetch_restore_pages,
+            &vec![0],
+            "split must not trigger any additional page restore"
+        );
+    }
+
+    #[test]
+    fn zero_copy_split_defers_to_strictly_deeper_host_record() {
+        let SplitFixture {
+            mut sched,
+            state,
+            key_a,
+            ..
+        } = make_split_fixture("test-split-deeper-host", 8, 4);
+        let tokens_b: Vec<u32> = (1..=256).collect();
+        let hist_b = PrefixHistory::new(sched.offload_identity(), &tokens_b);
+        let key_192 = hist_b.key_at(192).unwrap();
+
+        // Host store holds a strictly deeper record (192 tokens) than compacted ancestor A (128).
+        state
+            .lock()
+            .unwrap()
+            .records
+            .insert(key_192, (vec![0xEEu8; 256], 3));
+
+        // Prompt shares 192 tokens with the host record and is 200 tokens long, so
+        // `max_lookup == 199`: GPU heir B (256) is out of range and A (128) is the compacted match.
+        let prompt = tokens_b[..200].to_vec();
+        sched.enqueue_request(make_req(3, prompt)).unwrap();
+        sched.advance_to(1_000).unwrap();
+
+        assert_eq!(sched.active_count(), 0);
+        assert_eq!(sched.queued_count(), 1);
+        assert!(sched.waiting[0].waiting_ticket.is_some());
+        // Full host restore of the deeper 192-token record wins over a zero-copy 128-token split.
+        assert_eq!(
+            state.lock().unwrap().fetch_restore_pages,
+            vec![3],
+            "deeper host record must take full page restore, not row-only split"
+        );
+
+        sched.poll_temper().unwrap();
+        let pending = sched.drain_pending_temper_restores();
+        assert_eq!(pending.len(), 1);
+        let restore = pending.into_iter().next().unwrap();
+        assert_eq!(restore.key, key_192);
+        assert_eq!(restore.pages.len(), 3);
+        assert_eq!(restore.payload.pages.len(), 3);
+        assert!(
+            sched.finish_temper_restore(restore, true),
+            "full host restore must publish the deeper checkpoint"
+        );
+        assert_eq!(sched.zero_copy_prefix_splits(), 0);
+        assert!(sched.prefix_tree.id_for_key(&key_192).is_some());
+        assert!(sched.prefix_tree.id_for_key(&key_a).is_none());
+    }
+
+    #[test]
+    fn zero_copy_split_heir_evicted_releases_snapshot_and_falls_back() {
+        let SplitFixture {
+            mut sched,
+            state,
+            tokens_a,
+            key_a,
+            cid_b,
+            ..
+        } = make_split_fixture("test-split-race", 8, 4);
+        let total_pages = sched.prefix_tree.pages.total_pages() as usize;
+        let total_snaps = sched.prefix_tree.snapshots.total_count() as usize;
+
+        let mut c_tokens = tokens_a.clone();
+        c_tokens.extend(6000..6064);
+        sched.enqueue_request(make_req(3, c_tokens)).unwrap();
+        sched.advance_to(1_000).unwrap();
+        assert!(sched.waiting[0].waiting_ticket.is_some());
+        assert_eq!(sched.prefix_tree.pages.free_count(), total_pages - 4);
+        assert_eq!(sched.prefix_tree.snapshots.free_count(), total_snaps - 2);
+
+        // Evict heir B BEFORE the row-only restore completes.
+        let ev = sched.prefix_tree.evict_one(Fence(0)).unwrap();
+        assert!(matches!(
+            ev,
+            Some(superalloy_temper::EvictionAction::LeafRemoved { evicted, .. }) if evicted == cid_b
+        ));
+        sched.prefix_tree.advance_completed(Fence(0));
+        assert!(sched.prefix_tree.get(cid_b).is_none());
+        assert_eq!(sched.prefix_tree.pages.free_count(), total_pages);
+        assert_eq!(
+            sched.prefix_tree.snapshots.free_count(),
+            total_snaps - 1,
+            "only the in-flight split ticket SnapshotId remains allocated"
+        );
+
+        sched.poll_temper().unwrap();
+        let pending = sched.drain_pending_temper_restores();
+        assert_eq!(pending.len(), 1);
+        let restore = pending.into_iter().next().unwrap();
+        assert!(restore.pages.is_empty());
+        assert!(restore.payload.pages.is_empty());
+        assert!(
+            !sched.finish_temper_restore(restore, true),
+            "split must fail cleanly when heir was evicted"
+        );
+        assert_eq!(sched.zero_copy_prefix_splits(), 0);
+        assert_eq!(
+            sched.prefix_tree.snapshots.free_count(),
+            total_snaps,
+            "split SnapshotId must be released with zero leaks"
+        );
+        assert_eq!(sched.prefix_tree.pages.free_count(), total_pages);
+        assert_eq!(sched.queued_count(), 1);
+        assert!(sched.waiting[0].waiting_ticket.is_none());
+
+        // Transparent fallback to normal restore: host still has A's record.
+        sched.advance_to(2_000).unwrap();
+        assert!(sched.waiting[0].waiting_ticket.is_some());
+        assert_eq!(&state.lock().unwrap().fetch_restore_pages, &vec![0, 2]);
+        assert_eq!(sched.prefix_tree.pages.free_count(), total_pages - 2);
+        assert_eq!(sched.prefix_tree.snapshots.free_count(), total_snaps - 1);
+
+        sched.poll_temper().unwrap();
+        let pending = sched.drain_pending_temper_restores();
+        assert_eq!(pending.len(), 1);
+        let restore = pending.into_iter().next().unwrap();
+        assert_eq!(restore.pages.len(), 2);
+        assert_eq!(restore.payload.pages.len(), 2);
+        assert!(sched.finish_temper_restore(restore, true));
+        assert_eq!(sched.zero_copy_prefix_splits(), 0);
+        assert_eq!(sched.temper_restores_total, 1);
+        let restored_id = sched
+            .prefix_tree
+            .id_for_key(&key_a)
+            .expect("normal restore must publish A");
+        assert_eq!(sched.prefix_tree.get(restored_id).unwrap().tail_pages.len(), 2);
+        assert_eq!(sched.prefix_tree.pages.free_count(), total_pages - 2);
+        assert_eq!(sched.prefix_tree.snapshots.free_count(), total_snaps - 1);
+
+        sched.try_admit_waiting().unwrap();
+        assert_eq!(sched.active_count(), 1);
+        let c_req = sched.resident.values().next().unwrap();
+        assert_eq!(c_req.handle.id, 3);
+        assert_eq!(c_req.cached_prompt_tokens, 128);
+        assert_eq!(c_req.pinned_pages.len(), 2);
+        assert_eq!(sched.prefix_hits_total, 1);
     }
 
     #[test]

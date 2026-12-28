@@ -279,8 +279,37 @@ pub struct CheckpointMatch {
     pub trailing_tokens: Vec<u32>,
 }
 
+/// Match returned when a request's prefix key chain hits a compacted ancestor whose
+/// KV pages are still resident inside a live descendant's `tail_pages` (#1482).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompactedBranchMatch {
+    /// Prefix key of the compacted ancestor.
+    pub key: PrefixKey,
+    /// Live descendant checkpoint currently owning the ancestor's pages.
+    pub heir_id: CheckpointId,
+    /// Token boundary of the compacted ancestor.
+    pub consumed_tokens: u64,
+    /// Number of leading pages in the heir's `tail_pages` that belong to the ancestor.
+    pub pages_to_split: usize,
+    /// Original retention role of the compacted ancestor.
+    pub retention_role: RetentionRole,
+}
+
+/// Internal reverse-index entry from a compacted ancestor key to its live heir.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CompactedAncestorEntry {
+    key: PrefixKey,
+    heir_id: CheckpointId,
+    consumed_tokens: u64,
+    split_pages: usize,
+    retention_role: RetentionRole,
+    bucket_digest: [u8; 16],
+    trailing_tokens: Vec<u32>,
+}
+
 /// Offload-aware GDSF-clock prefix checkpoint tree managing GPU UMA checkpoints,
-/// 4-page contiguous page allocation, `compact_ancestor`, and fence-gated physical ID retirement.
+/// 4-page contiguous page allocation, `compact_ancestor`, zero-copy prefix split, and
+/// fence-gated physical ID retirement.
 #[derive(Debug)]
 pub struct PrefixCheckpointTree {
     page_tokens: u64,
@@ -294,6 +323,8 @@ pub struct PrefixCheckpointTree {
     by_key: HashMap<PrefixKey, CheckpointId>,
     /// O(1) lookup buckets keyed by aligned 64-token boundary digest.
     buckets: HashMap<[u8; 16], Vec<CheckpointId>>,
+    /// Reverse index from compacted ancestor `PrefixKey` -> live heir carrying its pages.
+    compacted: HashMap<PrefixKey, CompactedAncestorEntry>,
     pub pages: ContiguousPageAllocator,
     pub snapshots: SnapshotAllocator,
     retired: VecDeque<RetiredResources>,
@@ -325,6 +356,7 @@ impl PrefixCheckpointTree {
             nodes: HashMap::new(),
             by_key: HashMap::new(),
             buckets: HashMap::new(),
+            compacted: HashMap::new(),
             pages: ContiguousPageAllocator::new(total_pages),
             snapshots,
             retired: VecDeque::new(),
@@ -443,6 +475,8 @@ impl PrefixCheckpointTree {
         }
         self.by_key.insert(key, id);
         self.buckets.entry(bucket_digest).or_default().push(id);
+        // A live node supersedes any compacted reverse-index entry for the same prefix key.
+        self.compacted.remove(&key);
         self.nodes.insert(id, node);
         Ok(id)
     }
@@ -597,6 +631,223 @@ impl PrefixCheckpointTree {
         None
     }
 
+    /// Find the deepest compacted ancestor among `prefix_keys` whose heir is still live in the tree.
+    ///
+    /// `prefix_keys` may contain a request's prefix key chain in any order; ordering does not
+    /// affect selection because the deepest matching `consumed_tokens` wins.
+    pub fn lookup_compacted_ancestor(
+        &self,
+        prefix_keys: &[PrefixKey],
+    ) -> Option<CompactedBranchMatch> {
+        let mut best: Option<&CompactedAncestorEntry> = None;
+        for key in prefix_keys {
+            let Some(entry) = self.compacted.get(key) else {
+                continue;
+            };
+            if !self.nodes.contains_key(&entry.heir_id) {
+                continue;
+            }
+            if entry.split_pages == 0 {
+                continue;
+            }
+            let deeper = match best {
+                None => true,
+                Some(cur) => entry.consumed_tokens > cur.consumed_tokens,
+            };
+            if deeper {
+                best = Some(entry);
+            }
+        }
+        best.map(|entry| CompactedBranchMatch {
+            key: entry.key,
+            heir_id: entry.heir_id,
+            consumed_tokens: entry.consumed_tokens,
+            pages_to_split: entry.split_pages,
+            retention_role: entry.retention_role,
+        })
+    }
+
+    /// Zero-copy split a previously compacted ancestor back out of its live heir (#1482).
+    ///
+    /// Drains the ancestor's leading `split_pages` out of `heir.tail_pages` in place (zero KV page
+    /// allocation or payload copy), re-inserts the ancestor node between the heir's old parent and
+    /// the heir, attaches `restored_snapshot`, and removes `key` from the compacted reverse index.
+    pub fn split_compacted_ancestor(
+        &mut self,
+        key: PrefixKey,
+        heir_id: CheckpointId,
+        consumed_tokens: u64,
+        restored_snapshot: SnapshotId,
+        retention_role: RetentionRole,
+    ) -> Result<CheckpointId, TemperError> {
+        if restored_snapshot.0 == 0 {
+            return Err(TemperError::Checkpoint(
+                "cannot split ancestor with null SnapshotId(0)".to_string(),
+            ));
+        }
+        if key.consumed_tokens != consumed_tokens {
+            return Err(TemperError::Checkpoint(format!(
+                "split key consumed_tokens ({}) != consumed_tokens argument ({consumed_tokens})",
+                key.consumed_tokens
+            )));
+        }
+        let entry = self.compacted.get(&key).cloned().ok_or_else(|| {
+            TemperError::Checkpoint(format!(
+                "prefix key {key:?} is not a tracked compacted ancestor"
+            ))
+        })?;
+        if entry.heir_id != heir_id || entry.consumed_tokens != consumed_tokens {
+            return Err(TemperError::Checkpoint(format!(
+                "compacted ancestor index mismatch for {key:?}: expected heir {:?} at consumed {}, got heir {heir_id:?} at consumed {consumed_tokens}",
+                entry.heir_id, entry.consumed_tokens
+            )));
+        }
+
+        let (heir_consumed, old_parent, parent_consumed, heir_ready_after, heir_len) = {
+            let heir = self.nodes.get(&heir_id).ok_or_else(|| {
+                TemperError::Checkpoint(format!("heir checkpoint {heir_id:?} is not live"))
+            })?;
+            let parent_consumed = match heir.parent {
+                None => 0,
+                Some(pid) => self
+                    .nodes
+                    .get(&pid)
+                    .ok_or_else(|| {
+                        TemperError::Checkpoint(format!(
+                            "broken parent link {pid:?} for heir {heir_id:?}"
+                        ))
+                    })?
+                    .key
+                    .consumed_tokens,
+            };
+            (
+                heir.key.consumed_tokens,
+                heir.parent,
+                parent_consumed,
+                heir.ready_after,
+                heir.tail_pages.len(),
+            )
+        };
+
+        if consumed_tokens <= parent_consumed || consumed_tokens >= heir_consumed {
+            return Err(TemperError::Checkpoint(format!(
+                "split consumed_tokens ({consumed_tokens}) must lie strictly between parent consumed ({parent_consumed}) and heir consumed ({heir_consumed})"
+            )));
+        }
+        let split_pages = ((consumed_tokens / self.page_tokens)
+            - (parent_consumed / self.page_tokens)) as usize;
+        if split_pages == 0 || split_pages > heir_len {
+            return Err(TemperError::Checkpoint(format!(
+                "split_pages ({split_pages}) must be in 1..={heir_len} for heir {heir_id:?}"
+            )));
+        }
+        if split_pages != entry.split_pages {
+            return Err(TemperError::Checkpoint(format!(
+                "split_pages ({split_pages}) disagrees with compacted index ({}) for key {key:?}",
+                entry.split_pages
+            )));
+        }
+
+        // Validate checkpoint-id space BEFORE mutating any tree state so an exhausted id
+        // cannot drain `heir.tail_pages`, bump `tick`, or leave the tree partially modified.
+        let id = CheckpointId(self.next_id);
+        let next_id = self
+            .next_id
+            .checked_add(1)
+            .ok_or_else(|| TemperError::Checkpoint("checkpoint id space exhausted".to_string()))?;
+
+        // Drain the ancestor's leading pages out of the heir in place (zero KV page allocation).
+        let ancestor_pages: Vec<PageId> = {
+            let heir = self
+                .nodes
+                .get_mut(&heir_id)
+                .expect("heir checkpoint liveness validated above");
+            heir.tail_pages.drain(..split_pages).collect()
+        };
+        debug_assert_eq!(ancestor_pages.len(), split_pages);
+
+        self.next_id = next_id;
+        self.tick += 1;
+
+        let ancestor_size_units = self.node_size_units(ancestor_pages.len());
+        let ancestor_priority =
+            self.gdsf_clock + retention_role.gdsf_weight() / ancestor_size_units;
+        let ancestor_node = CheckpointNode {
+            id,
+            key,
+            bucket_digest: entry.bucket_digest,
+            parent: old_parent,
+            children: vec![heir_id],
+            tail_pages: ancestor_pages,
+            snapshot: restored_snapshot,
+            role: retention_role,
+            direct_pins: 0,
+            access_count: 1,
+            last_touch_tick: self.tick,
+            gdsf_priority: ancestor_priority,
+            ready_after: heir_ready_after,
+            trailing_tokens: entry.trailing_tokens.clone(),
+        };
+
+        // Re-link old parent -> new ancestor.
+        if let Some(pid) = old_parent {
+            if let Some(parent) = self.nodes.get_mut(&pid) {
+                if let Some(slot) = parent.children.iter_mut().find(|c| **c == heir_id) {
+                    *slot = id;
+                }
+            }
+        }
+
+        // Update heir parent link and recompute its GDSF size/priority after shrinking tail_pages.
+        let clock = self.gdsf_clock;
+        let page_bytes = self.page_bytes;
+        let row_bytes = self.row_bytes;
+        {
+            let heir = self
+                .nodes
+                .get_mut(&heir_id)
+                .expect("heir checkpoint liveness validated above");
+            heir.parent = Some(id);
+            let bytes = (heir.tail_pages.len() as u64)
+                .saturating_mul(page_bytes)
+                .saturating_add(row_bytes);
+            let size_units = (bytes as f64 / row_bytes as f64).max(1.0);
+            heir.gdsf_priority =
+                clock + (heir.role.gdsf_weight() * (heir.access_count as f64)) / size_units;
+        }
+
+        self.by_key.insert(key, id);
+        self.buckets.entry(entry.bucket_digest).or_default().push(id);
+        self.nodes.insert(id, ancestor_node);
+
+        // Remove the split key from the compacted reverse index and repair every remaining entry
+        // pointing at the same heir:
+        //  - shallower prefixes (consumed < split point) now live inside the new ancestor;
+        //  - deeper prefixes (consumed > split point) shift left by `split_pages`.
+        self.compacted.remove(&key);
+        let mut drop_keys = Vec::new();
+        for (entry_key, e) in self.compacted.iter_mut() {
+            if e.heir_id != heir_id {
+                continue;
+            }
+            if e.consumed_tokens < consumed_tokens {
+                e.heir_id = id;
+            } else if e.consumed_tokens > consumed_tokens {
+                match e.split_pages.checked_sub(split_pages) {
+                    Some(remaining) if remaining > 0 => e.split_pages = remaining,
+                    _ => drop_keys.push(*entry_key),
+                }
+            } else {
+                drop_keys.push(*entry_key);
+            }
+        }
+        for k in drop_keys {
+            self.compacted.remove(&k);
+        }
+
+        Ok(id)
+    }
+
     /// Compact a single-child unpinned ancestor (`direct_pins == 0 && child_count == 1`),
     /// transferring all of its `tail_pages` to its sole `heir` and retiring ONLY its `SnapshotId`
     /// behind `retire_after`.
@@ -605,7 +856,18 @@ impl PrefixCheckpointTree {
         ancestor_id: CheckpointId,
         retire_after: Fence,
     ) -> Result<EvictionAction, TemperError> {
-        let (key, bucket_digest, parent_id, heir_id, ancestor_pages, ancestor_snapshot, priority) = {
+        let (
+            key,
+            bucket_digest,
+            parent_id,
+            heir_id,
+            ancestor_pages,
+            ancestor_snapshot,
+            priority,
+            ancestor_role,
+            ancestor_trailing,
+            ancestor_consumed,
+        ) = {
             let node = self.nodes.get(&ancestor_id).ok_or_else(|| {
                 TemperError::Checkpoint(format!("unknown ancestor {ancestor_id:?}"))
             })?;
@@ -628,6 +890,9 @@ impl PrefixCheckpointTree {
                 node.tail_pages.clone(),
                 node.snapshot,
                 node.gdsf_priority,
+                node.role,
+                node.trailing_tokens.clone(),
+                node.key.consumed_tokens,
             )
         };
 
@@ -660,6 +925,30 @@ impl PrefixCheckpointTree {
         self.by_key.remove(&key);
         self.remove_from_bucket(bucket_digest, ancestor_id);
         self.gdsf_clock = self.gdsf_clock.max(priority);
+
+        // Update the compacted reverse index (#1482):
+        //  - entries whose heir was this ancestor now point at the new heir;
+        //  - entries already pointing at the heir at deeper boundaries shift right by the
+        //    transferred prefix pages.
+        for entry in self.compacted.values_mut() {
+            if entry.heir_id == ancestor_id {
+                entry.heir_id = heir_id;
+            } else if entry.heir_id == heir_id && entry.consumed_tokens > ancestor_consumed {
+                entry.split_pages = entry.split_pages.saturating_add(transferred_pages);
+            }
+        }
+        self.compacted.insert(
+            key,
+            CompactedAncestorEntry {
+                key,
+                heir_id,
+                consumed_tokens: ancestor_consumed,
+                split_pages: transferred_pages,
+                retention_role: ancestor_role,
+                bucket_digest,
+                trailing_tokens: ancestor_trailing,
+            },
+        );
 
         // Fence-gate ONLY the ancestor's SnapshotId (pages were conserved on heir!).
         self.enqueue_retired(RetiredResources {
@@ -712,6 +1001,7 @@ impl PrefixCheckpointTree {
         }
         self.by_key.remove(&node.key);
         self.remove_from_bucket(node.bucket_digest, vid);
+        self.compacted.retain(|_, e| e.heir_id != vid);
         self.gdsf_clock = self.gdsf_clock.max(node.gdsf_priority);
 
         let retired_pages = node.tail_pages.len();
@@ -856,5 +1146,74 @@ mod lookup_up_to_tests {
         assert_eq!(tree.lookup_up_to(&hist, 32).unwrap().id, cp32);
         assert!(tree.lookup_up_to(&hist, 31).is_none());
         assert!(tree.lookup_up_to(&hist, 0).is_none());
+    }
+
+    #[test]
+    fn split_compacted_ancestor_exhausted_checkpoint_id_leaves_heir_intact() {
+        let mut tree = PrefixCheckpointTree::new(16, 4096, 1024, 32, 5, 8).unwrap();
+        let id = OffloadIdentity::derive("test-model-id-exhausted", StateMode::Ordinary);
+        let tokens: Vec<u32> = (0..256).collect();
+        let hist = PrefixHistory::new(id, &tokens);
+        let key_a = hist.key_at(64).unwrap();
+
+        let pages_a = tree.pages.alloc(4).unwrap();
+        let snap_a = tree.snapshots.alloc().unwrap();
+        let cp_a = tree
+            .publish(
+                None,
+                key_a,
+                hist.bucket_digest_at(64).unwrap(),
+                pages_a.clone(),
+                snap_a,
+                RetentionRole::Endpoint,
+                Fence(0),
+            )
+            .unwrap();
+
+        let pages_b = tree.pages.alloc(4).unwrap();
+        let snap_b = tree.snapshots.alloc().unwrap();
+        let cp_b = tree
+            .publish(
+                Some(cp_a),
+                hist.key_at(128).unwrap(),
+                hist.bucket_digest_at(128).unwrap(),
+                pages_b,
+                snap_b,
+                RetentionRole::Message,
+                Fence(0),
+            )
+            .unwrap();
+        tree.compact_ancestor(cp_a, Fence(0)).unwrap();
+
+        let heir_pages_before = tree.get(cp_b).unwrap().tail_pages.clone();
+        assert_eq!(heir_pages_before.len(), 8);
+        let free_pages_before = tree.pages.free_count();
+        let len_before = tree.len();
+        let tick_before = tree.tick;
+
+        // Force the next checkpoint id to be the last representable value.
+        tree.next_id = u64::MAX;
+        let restored_snap = tree.snapshots.alloc().unwrap();
+        let err = tree
+            .split_compacted_ancestor(
+                key_a,
+                cp_b,
+                64,
+                restored_snap,
+                RetentionRole::Endpoint,
+            )
+            .expect_err("exhausted id space must reject the split");
+        assert!(err.to_string().contains("checkpoint id space exhausted"));
+
+        // No tree state may be mutated by the rejected split.
+        assert_eq!(tree.get(cp_b).unwrap().tail_pages, heir_pages_before);
+        assert_eq!(tree.get(cp_b).unwrap().parent, None);
+        assert_eq!(tree.pages.free_count(), free_pages_before);
+        assert_eq!(tree.len(), len_before);
+        assert_eq!(tree.tick, tick_before);
+        assert_eq!(tree.next_id, u64::MAX);
+        assert!(tree.id_for_key(&key_a).is_none());
+        assert!(tree.lookup_compacted_ancestor(&[key_a]).is_some());
+        tree.snapshots.free(restored_snap);
     }
 }

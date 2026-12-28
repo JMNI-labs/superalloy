@@ -2,14 +2,21 @@
 
 use std::os::unix::net::UnixStream;
 use std::path::Path;
+use std::sync::mpsc;
+use std::time::Duration;
 
 use superalloy_temper::{CacheGeometry, CheckpointPayload, OffloadIdentity, PrefixKey};
 
 use crate::error::BrokerError;
 use crate::protocol::{
     read_blob, read_control, write_blob, write_control, BrokerHit, BrokerRequest, BrokerResponse,
-    BROKER_PROTOCOL_VERSION,
+    BROKER_PROTOCOL_VERSION, MAX_BLOB_FRAME_BYTES, MAX_PAGE_COUNT,
 };
+
+/// Upper bound for establishing the Unix-domain-socket connection itself.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+/// Read/write timeout applied to every broker request/response exchange.
+const IO_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Handshake result returned by [`TemperClient::connect`].
 #[derive(Debug, Clone)]
@@ -23,6 +30,35 @@ pub struct ClientHandshake {
 pub struct TemperClient {
     stream: UnixStream,
     handshake: ClientHandshake,
+}
+
+fn connect_with_timeout(path: &Path) -> Result<UnixStream, BrokerError> {
+    let (tx, rx) = mpsc::sync_channel(1);
+    let path_buf = path.to_path_buf();
+    let handle = std::thread::Builder::new()
+        .name("temper-client-connect".to_string())
+        .spawn(move || {
+            let result = UnixStream::connect(&path_buf);
+            let _ = tx.send(result);
+        })
+        .map_err(|e| BrokerError::io("spawn connect helper", e))?;
+    match rx.recv_timeout(CONNECT_TIMEOUT) {
+        Ok(Ok(stream)) => {
+            let _ = handle.join();
+            Ok(stream)
+        }
+        Ok(Err(e)) => {
+            let _ = handle.join();
+            Err(BrokerError::io("connect unix socket", e))
+        }
+        Err(_) => Err(BrokerError::io(
+            "connect unix socket",
+            std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "timed out connecting to broker socket",
+            ),
+        )),
+    }
 }
 
 impl TemperClient {
@@ -50,8 +86,13 @@ impl TemperClient {
         identity: OffloadIdentity,
         geometry: CacheGeometry,
     ) -> Result<Self, BrokerError> {
-        let mut stream = UnixStream::connect(socket_path.as_ref())
-            .map_err(|e| BrokerError::io("connect unix socket", e))?;
+        let mut stream = connect_with_timeout(socket_path.as_ref())?;
+        stream
+            .set_read_timeout(Some(IO_TIMEOUT))
+            .map_err(|e| BrokerError::io("set client read timeout", e))?;
+        stream
+            .set_write_timeout(Some(IO_TIMEOUT))
+            .map_err(|e| BrokerError::io("set client write timeout", e))?;
         write_control(
             &mut stream,
             &BrokerRequest::Hello {
@@ -72,6 +113,11 @@ impl TemperClient {
                     return Err(BrokerError::Protocol(format!(
                         "unexpected broker protocol version {srv_ver}"
                     )));
+                }
+                if pool_name.is_empty() {
+                    return Err(BrokerError::Protocol(
+                        "broker HelloAck carried empty pool_name".to_string(),
+                    ));
                 }
                 Ok(Self {
                     stream,
@@ -124,7 +170,12 @@ impl TemperClient {
             },
         )?;
         match read_control::<BrokerResponse, _>(&mut self.stream)? {
-            Some(BrokerResponse::LookupResult { hit }) => Ok(hit),
+            Some(BrokerResponse::LookupResult { hit }) => {
+                if let Some(ref hit) = hit {
+                    hit.validate()?;
+                }
+                Ok(hit)
+            }
             Some(BrokerResponse::Error { message }) => Err(BrokerError::Broker(message)),
             other => Err(BrokerError::Protocol(format!(
                 "unexpected Lookup response: {other:?}"
@@ -144,7 +195,36 @@ impl TemperClient {
         let page_count = full_pages.len();
         let page_bytes = full_pages.first().map(Vec::len).unwrap_or(0);
         let row_bytes = row.len();
-        let mut flat = Vec::with_capacity(page_count * page_bytes + row_bytes);
+        if page_count == 0 || page_bytes == 0 || row_bytes == 0 {
+            return Err(BrokerError::Protocol(
+                "Put requires non-empty pages and row".to_string(),
+            ));
+        }
+        if page_count > MAX_PAGE_COUNT {
+            return Err(BrokerError::Protocol(format!(
+                "Put page_count {page_count} exceeds limit {MAX_PAGE_COUNT}"
+            )));
+        }
+        if full_pages.iter().any(|p| p.len() != page_bytes) {
+            return Err(BrokerError::Protocol(
+                "Put pages must all have identical byte length".to_string(),
+            ));
+        }
+        let page_total = page_count
+            .checked_mul(page_bytes)
+            .ok_or_else(|| BrokerError::Protocol("Put page byte total overflow".to_string()))?;
+        let total = page_total
+            .checked_add(row_bytes)
+            .ok_or_else(|| BrokerError::Protocol("Put blob byte total overflow".to_string()))?;
+        if total > MAX_BLOB_FRAME_BYTES {
+            return Err(BrokerError::Protocol(format!(
+                "Put payload {total} bytes exceeds limit {MAX_BLOB_FRAME_BYTES}"
+            )));
+        }
+        let mut flat: Vec<u8> = Vec::new();
+        flat.try_reserve_exact(total).map_err(|_| {
+            BrokerError::Protocol(format!("failed to allocate {total} Put payload bytes"))
+        })?;
         for p in full_pages {
             flat.extend_from_slice(p);
         }
@@ -174,6 +254,7 @@ impl TemperClient {
 
     /// Restore a committed prefix chain from the broker.
     pub fn get(&mut self, hit: &BrokerHit) -> Result<CheckpointPayload, BrokerError> {
+        hit.validate()?;
         write_control(
             &mut self.stream,
             &BrokerRequest::Get {
@@ -188,20 +269,46 @@ impl TemperClient {
                 page_bytes,
                 row_bytes,
             }) => {
+                if page_count > MAX_PAGE_COUNT
+                    || (page_count == 0 && page_bytes != 0)
+                    || (page_count > 0 && page_bytes == 0)
+                    || row_bytes > MAX_BLOB_FRAME_BYTES
+                {
+                    return Err(BrokerError::Protocol(format!(
+                        "invalid GetAck geometry: page_count={page_count} page_bytes={page_bytes} row_bytes={row_bytes}"
+                    )));
+                }
+                let pages_bytes = page_count.checked_mul(page_bytes).ok_or_else(|| {
+                    BrokerError::Protocol("Get page byte total overflow".to_string())
+                })?;
+                let expected = pages_bytes.checked_add(row_bytes).ok_or_else(|| {
+                    BrokerError::Protocol("Get blob byte total overflow".to_string())
+                })?;
+                if expected > MAX_BLOB_FRAME_BYTES {
+                    return Err(BrokerError::Protocol(format!(
+                        "Get blob {expected} bytes exceeds limit {MAX_BLOB_FRAME_BYTES}"
+                    )));
+                }
                 let blob = read_blob(&mut self.stream)?;
-                let expected = page_count * page_bytes + row_bytes;
                 if blob.len() != expected {
                     return Err(BrokerError::Protocol(format!(
                         "Get blob len {} != expected {expected}",
                         blob.len()
                     )));
                 }
-                let mut pages = Vec::with_capacity(page_count);
+                let mut pages = Vec::new();
+                pages.try_reserve_exact(page_count).map_err(|_| {
+                    BrokerError::Protocol(format!(
+                        "failed to allocate {page_count} Get page handles"
+                    ))
+                })?;
                 for i in 0..page_count {
-                    pages.push(blob[i * page_bytes..(i + 1) * page_bytes].to_vec());
+                    let start = i * page_bytes;
+                    let end = start + page_bytes;
+                    pages.push(blob[start..end].to_vec());
                 }
                 let row = if row_bytes > 0 {
-                    Some(blob[page_count * page_bytes..].to_vec())
+                    Some(blob[pages_bytes..].to_vec())
                 } else {
                     None
                 };

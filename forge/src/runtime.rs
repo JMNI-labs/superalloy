@@ -997,23 +997,46 @@ fn run_worker_loop(
         let pending_restores = scheduler.drain_pending_temper_restores();
         if !pending_restores.is_empty() {
             for restore in pending_restores {
-                let mut write_ok = restore.pages.len() == restore.payload.pages.len();
-                if write_ok {
-                    for (pid, pbytes) in restore.pages.iter().zip(restore.payload.pages.iter()) {
-                        if executor.model_mut().write_kv_page_bytes(pid.0, pbytes).is_err() {
-                            write_ok = false;
-                            break;
+                let mut write_ok;
+                if restore.pages.is_empty() {
+                    // Zero-copy compacted-ancestor split: KV pages are already resident on the
+                    // live heir, so skip all KV page-plane writes and materialize ONLY the
+                    // restored continuation row into `ContinuationPool` at `SnapshotId`.
+                    write_ok = restore.payload.pages.is_empty();
+                    if write_ok {
+                        match restore.payload.row.as_ref() {
+                            Some(row_bytes) => {
+                                if executor
+                                    .model_mut()
+                                    .write_state_row_bytes(restore.snapshot.0, row_bytes)
+                                    .is_err()
+                                {
+                                    write_ok = false;
+                                }
+                            }
+                            None => write_ok = false,
                         }
                     }
-                }
-                if write_ok {
-                    if let Some(ref row_bytes) = restore.payload.row {
-                        if executor
-                            .model_mut()
-                            .write_state_row_bytes(restore.snapshot.0, row_bytes)
-                            .is_err()
+                } else {
+                    write_ok = restore.pages.len() == restore.payload.pages.len();
+                    if write_ok {
+                        for (pid, pbytes) in restore.pages.iter().zip(restore.payload.pages.iter())
                         {
-                            write_ok = false;
+                            if executor.model_mut().write_kv_page_bytes(pid.0, pbytes).is_err() {
+                                write_ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    if write_ok {
+                        if let Some(ref row_bytes) = restore.payload.row {
+                            if executor
+                                .model_mut()
+                                .write_state_row_bytes(restore.snapshot.0, row_bytes)
+                                .is_err()
+                            {
+                                write_ok = false;
+                            }
                         }
                     }
                 }

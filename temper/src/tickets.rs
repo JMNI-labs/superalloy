@@ -1,7 +1,7 @@
 //! Scheduler-owned coalesced `RestoreTicket`s with wait-budget gating, shared-prefix fan-out,
 //! and waiter-safe cancellation.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::time::Duration;
 
 use crate::checkpoint::{CheckpointId, PageId, SnapshotId};
@@ -95,6 +95,15 @@ pub struct RestoreTicket {
     pub waiters: Vec<RequestId>,
 }
 
+impl RestoreTicket {
+    /// Checked destination permit byte size (`destination_pages.len() * page_bytes + row_bytes`).
+    pub fn checked_destination_bytes(&self, page_bytes: u64, row_bytes: u64) -> Option<u64> {
+        (self.destination_pages.len() as u64)
+            .checked_mul(page_bytes)?
+            .checked_add(row_bytes)
+    }
+}
+
 /// Result of attaching a request to [`RestoreTicketPool`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TicketAttach {
@@ -118,7 +127,8 @@ pub struct RestoreTicketPool {
     by_key: HashMap<PrefixKey, RestoreTicket>,
     by_id: HashMap<TicketId, PrefixKey>,
     waiter_to_ticket: HashMap<RequestId, TicketId>,
-    cancelled_waiters: HashSet<RequestId>,
+    /// Cancelled waiters mapped to the ticket they detached from (cleaned on completion).
+    cancelled_waiters: HashMap<RequestId, TicketId>,
 }
 
 impl RestoreTicketPool {
@@ -163,17 +173,39 @@ impl RestoreTicketPool {
                 "request {request_id:?} is already attached to a restore ticket"
             )));
         }
+        if self.cancelled_waiters.contains_key(&request_id) {
+            return Err(TemperError::Ticket(format!(
+                "request {request_id:?} was cancelled and cannot be reattached while its ticket is in flight"
+            )));
+        }
 
         if let Some(existing) = self.by_key.get_mut(&key) {
+            if existing.waiters.contains(&request_id) {
+                return Err(TemperError::Ticket(format!(
+                    "request {request_id:?} is already waiting on ticket {:?}",
+                    existing.id
+                )));
+            }
             existing.waiters.push(request_id);
             let tid = existing.id;
             self.waiter_to_ticket.insert(request_id, tid);
             return Ok(TicketAttach::JoinedExisting(tid));
         }
 
+        // Reserve the ticket ID BEFORE allocating destination permit resources so overflow or a
+        // duplicate active ticket ID never leaks pages/snapshots.
+        let next = self
+            .next_id
+            .checked_add(1)
+            .ok_or_else(|| TemperError::Ticket("restore ticket id space exhausted".to_string()))?;
+        let id = TicketId(next);
+        if self.by_id.contains_key(&id) {
+            return Err(TemperError::Ticket(format!(
+                "duplicate active restore ticket id {id:?}"
+            )));
+        }
         let (destination_pages, destination_snapshot) = alloc_resources()?;
-        self.next_id += 1;
-        let id = TicketId(self.next_id);
+        self.next_id = next;
         let ticket = RestoreTicket {
             id,
             key,
@@ -200,7 +232,7 @@ impl RestoreTicketPool {
                 ticket.waiters.retain(|&w| w != request_id);
             }
         }
-        self.cancelled_waiters.insert(request_id);
+        self.cancelled_waiters.insert(request_id, tid);
         Some(tid)
     }
 
@@ -220,6 +252,63 @@ impl RestoreTicketPool {
         for &w in &ticket.waiters {
             self.waiter_to_ticket.remove(&w);
         }
+        // Cancelled waiters for this ticket are fully released with the ticket's permits.
+        self.cancelled_waiters.retain(|_, tid| *tid != ticket_id);
         Ok(CompletedTicket { ticket, result })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ticket_id_overflow_fails_cleanly_without_allocating_permits() {
+        let mut pool = RestoreTicketPool::new();
+        pool.next_id = u64::MAX;
+        let key = PrefixKey {
+            consumed_tokens: 64,
+            digest: [0x5A; 16],
+        };
+        let mut allocated = false;
+        let err = pool
+            .attach_or_create(RequestId(1), key, None, 128, || {
+                allocated = true;
+                Ok((vec![PageId(1)], SnapshotId(1)))
+            })
+            .unwrap_err();
+        assert!(err.to_string().contains("id space exhausted"));
+        assert!(!allocated, "permits must not be allocated on ticket id overflow");
+        assert_eq!(pool.active_ticket_count(), 0);
+        assert_eq!(pool.active_waiter_count(), 0);
+    }
+
+    #[test]
+    fn duplicate_active_waiter_join_is_rejected_cleanly() {
+        let mut pool = RestoreTicketPool::new();
+        let key = PrefixKey {
+            consumed_tokens: 64,
+            digest: [0x6B; 16],
+        };
+        let attach = pool
+            .attach_or_create(RequestId(42), key, None, 512, || {
+                Ok((vec![PageId(7)], SnapshotId(3)))
+            })
+            .unwrap();
+        let TicketAttach::Created(tid) = attach else {
+            panic!("expected Created");
+        };
+        // Same request ID joining the same key must be rejected, not pushed twice.
+        assert!(pool
+            .attach_or_create(RequestId(42), key, None, 512, || {
+                Ok((vec![PageId(8)], SnapshotId(4)))
+            })
+            .is_err());
+        let ticket = pool.get_by_id(tid).unwrap();
+        assert_eq!(ticket.waiters, vec![RequestId(42)]);
+        assert_eq!(pool.active_waiter_count(), 1);
+        assert_eq!(ticket.checked_destination_bytes(4096, 1024), Some(5120));
+        assert_eq!(ticket.checked_destination_bytes(u64::MAX, 1), None);
+        assert_eq!(ticket.checked_destination_bytes(u64::MAX - 10, 100), None);
     }
 }
