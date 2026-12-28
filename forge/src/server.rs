@@ -12,17 +12,17 @@
 //! - `POST /v1/responses` (JSON + SSE) & `GET /v1/responses` (WebSocket `#899`)
 //! - `POST /v1/messages` & `POST /v1/messages/count_tokens`
 
-use std::collections::hash_map::RandomState;
 use std::collections::{BTreeMap, VecDeque};
 use std::convert::Infallible;
-use std::hash::{BuildHasher, Hasher};
+use std::future::IntoFuture;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::extract::ws::{Message as WsMessage, WebSocket, WebSocketUpgrade};
-use axum::extract::{DefaultBodyLimit, Path, State};
+use axum::extract::{DefaultBodyLimit, Extension, Path, Request, State};
 use axum::http::{header, HeaderMap, StatusCode};
+use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -30,6 +30,15 @@ use axum::{Json, Router};
 use futures_util::stream::Stream;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use tokio::sync::watch;
+use tokio::net::TcpListener;
+
+use crate::server_transport as transport;
+pub use crate::server_transport::ServerTransportConfig;
+
+use transport::{
+    ServerState, TrackedListener, generated_id,
+};
 
 use crate::error::ForgeError;
 use crate::frontend::{
@@ -45,6 +54,12 @@ const MAX_HTTP_BODY_BYTES: usize = 64 * 1024 * 1024;
 
 /// Build the complete Axum [`Router`] backed by [`EngineHandle`].
 pub fn build_router(engine: EngineHandle) -> Router {
+    let state = Arc::new(ServerState::new(ServerTransportConfig::default()));
+    build_router_with_state(engine, state)
+}
+
+/// Build the router with shared transport state (origin policy, WS cap, shutdown watch).
+fn build_router_with_state(engine: EngineHandle, state: Arc<ServerState>) -> Router {
     Router::new()
         .route("/health", get(health_handler))
         .route("/metrics", get(metrics_handler))
@@ -62,22 +77,87 @@ pub fn build_router(engine: EngineHandle) -> Router {
         .route("/v1/messages", post(messages_handler))
         .route("/v1/messages/count_tokens", post(messages_count_tokens_handler))
         .layer(DefaultBodyLimit::max(MAX_HTTP_BODY_BYTES))
+        .layer(Extension(Arc::clone(&state)))
+        .layer(middleware::from_fn_with_state(state, browser_origin_guard))
         .with_state(engine)
 }
 
 /// Bind and serve the Axum HTTP/SSE/WS server until `SIGTERM` or `SIGINT`, draining active
 /// GPU fences and `temper` disk writes cleanly before returning.
 pub async fn serve(engine: EngineHandle, addr: SocketAddr) -> Result<(), ForgeError> {
-    let router = build_router(engine.clone());
-    let listener = tokio::net::TcpListener::bind(addr).await?;
-    let drain_handle = engine.clone();
+    serve_with_config(engine, addr, ServerTransportConfig::default()).await
+}
 
-    axum::serve(listener, router)
+/// Bind and serve with explicit [`ServerTransportConfig`]: connection caps, TCP keepalive,
+/// write-progress timeouts, WebSocket caps/idle timeout, and bounded shutdown drain.
+pub async fn serve_with_config(
+    engine: EngineHandle,
+    addr: SocketAddr,
+    config: ServerTransportConfig,
+) -> Result<(), ForgeError> {
+    let state = Arc::new(ServerState::new(config));
+    let router = build_router_with_state(engine.clone(), Arc::clone(&state));
+    let listener = TcpListener::bind(addr).await?;
+    serve_router_with_listener(router, listener, state, Some(engine)).await
+}
+
+/// Serve a pre-built router over a bound listener with the shared transport state.
+///
+/// On shutdown (OS signal or programmatic `ServerState::trigger_shutdown`):
+/// 1. the shutdown `watch` broadcasts `true` and the listener stops accepting,
+/// 2. `axum::serve` drops/closes the listening socket before waiting for the in-flight drain,
+/// 3. the drain is bounded by `config.shutdown_grace`,
+/// 4. `engine.shutdown_drain()` runs.
+pub(crate) async fn serve_router_with_listener(
+    router: Router,
+    listener: TcpListener,
+    state: Arc<ServerState>,
+    engine_for_drain: Option<EngineHandle>,
+) -> Result<(), ForgeError> {
+    let tracked = TrackedListener::new(
+        listener,
+        state.connection_semaphore(),
+        state.config.clone(),
+    );
+    let mut signal_watch = state.subscribe_shutdown();
+    let signal_state = Arc::clone(&state);
+    let (shutdown_started_tx, mut shutdown_started_rx) = tokio::sync::oneshot::channel::<()>();
+
+    let serve = axum::serve(tracked, router)
         .with_graceful_shutdown(async move {
-            wait_for_shutdown_signal().await;
-            drain_handle.shutdown_drain();
+            tokio::select! {
+                _ = wait_for_shutdown_signal() => {},
+                _ = wait_for_shutdown_watch(&mut signal_watch) => {},
+            }
+            signal_state.trigger_shutdown();
+            if let Some(engine) = engine_for_drain {
+                engine.shutdown_drain();
+            }
+            let _ = shutdown_started_tx.send(());
         })
-        .await?;
+        .into_future();
+    tokio::pin!(serve);
+
+    tokio::select! {
+        res = &mut serve => {
+            res?;
+            return Ok(());
+        }
+        _ = &mut shutdown_started_rx => {}
+    }
+
+    // Bounded drain: axum has stopped accepting, dropped the listening socket, and is waiting
+    // for in-flight connections; cap that wait so open SSE/WS streams cannot hang exit.
+    let grace = state.config.shutdown_grace;
+    match tokio::time::timeout(grace, &mut serve).await {
+        Ok(res) => {
+            res?;
+        }
+        Err(_) => {
+            // Grace expired: drop the serve future (listener already closed) so open
+            // SSE/WS connections cannot extend shutdown indefinitely.
+        }
+    }
     Ok(())
 }
 
@@ -100,6 +180,115 @@ async fn wait_for_shutdown_signal() {
         _ = ctrl_c => {},
         _ = terminate => {},
     }
+}
+
+// ============================================================================
+// Browser Origin Guard (#1326, fail-closed CSRF / DNS-rebinding defense)
+// ============================================================================
+
+/// Returns `Some(reason)` when a browser-origin request must be rejected with `403 Forbidden`.
+///
+/// - Non-browser API clients (no `Origin` and no cross-site `Sec-Fetch-Site`) pass untouched.
+/// - `Sec-Fetch-Site: cross-site` is always rejected (fail closed).
+/// - A present `Origin` must be a loopback same-origin origin (`http(s)://127.0.0.1[:port]`,
+///   `http(s)://localhost[:port]`, `http(s)://[::1][:port]`) or an explicit allowlist entry.
+fn browser_origin_rejection(headers: &HeaderMap, allowed_origins: &[String]) -> Option<&'static str> {
+    if let Some(site) = headers.get("sec-fetch-site") {
+        let Ok(site) = site.to_str() else {
+            return Some("invalid Sec-Fetch-Site header");
+        };
+        let site = site.trim();
+        if site.eq_ignore_ascii_case("cross-site") {
+            return Some("cross-site browser requests are forbidden");
+        }
+    }
+    let Some(origin_val) = headers.get(header::ORIGIN) else {
+        return None;
+    };
+    let Ok(origin) = origin_val.to_str() else {
+        return Some("invalid Origin header");
+    };
+    let origin = origin.trim();
+    if is_loopback_origin(origin) || is_allowlisted_origin(origin, allowed_origins) {
+        return None;
+    }
+    Some("cross-origin browser requests are forbidden")
+}
+
+fn is_allowlisted_origin(origin: &str, allowed_origins: &[String]) -> bool {
+    allowed_origins.iter().any(|allowed| {
+        let allowed = allowed.trim().trim_end_matches('/');
+        !allowed.is_empty() && origin.trim_end_matches('/').eq_ignore_ascii_case(allowed)
+    })
+}
+
+/// True for `http(s)://127.0.0.1[:port]`, `http(s)://localhost[:port]`, and
+/// `http(s)://[::1][:port]` (no path, credentials, query, or fragment).
+fn is_loopback_origin(origin: &str) -> bool {
+    let Some((scheme, rest)) = origin.split_once("://") else {
+        return false;
+    };
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+        return false;
+    }
+    if rest.is_empty()
+        || rest.contains('/')
+        || rest.contains('?')
+        || rest.contains('#')
+        || rest.contains('@')
+        || rest.contains('\\')
+    {
+        return false;
+    }
+    let (host, port) = if let Some(after_bracket) = rest.strip_prefix('[') {
+        let Some((ipv6, tail)) = after_bracket.split_once(']') else {
+            return false;
+        };
+        let host = format!("[{ipv6}]");
+        let port = match tail {
+            "" => None,
+            _ => match tail.strip_prefix(':') {
+                Some(p) => Some(p),
+                None => return false,
+            },
+        };
+        (host, port)
+    } else {
+        match rest.split_once(':') {
+            Some((host, port)) => (host.to_string(), Some(port)),
+            None => (rest.to_string(), None),
+        }
+    };
+    if let Some(port) = port {
+        if port.is_empty() || !port.chars().all(|c| c.is_ascii_digit()) {
+            return false;
+        }
+    }
+    matches!(
+        host.to_ascii_lowercase().as_str(),
+        "127.0.0.1" | "localhost" | "[::1]"
+    )
+}
+
+async fn browser_origin_guard(
+    State(state): State<Arc<ServerState>>,
+    request: Request,
+    next: Next,
+) -> Response {
+    if let Some(reason) = browser_origin_rejection(request.headers(), &state.config.allowed_origins)
+    {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({
+                "error": {
+                    "message": reason,
+                    "type": "forbidden",
+                }
+            })),
+        )
+            .into_response();
+    }
+    next.run(request).await
 }
 
 // ============================================================================
@@ -148,15 +337,9 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
-/// Per-request random entropy seed when `seed` is omitted (`M4`, replaces hardcoded `42`).
+/// Per-request CSPRNG entropy seed when `seed` is omitted (`M4`, replaces hardcoded `42`).
 fn default_request_seed() -> u64 {
-    static COUNTER: AtomicU64 = AtomicU64::new(1);
-    let mut hasher = RandomState::new().build_hasher();
-    hasher.write_u64(COUNTER.fetch_add(1, Ordering::Relaxed));
-    if let Ok(d) = SystemTime::now().duration_since(UNIX_EPOCH) {
-        hasher.write_u128(d.as_nanos());
-    }
-    hasher.finish()
+    transport::random_u64()
 }
 
 /// RFC 9111 `Cache-Control: no-store` header check (`#1198`): suppresses writing new prefix
@@ -712,7 +895,7 @@ fn enforce_tool_choice_compliance(
             if serde_json::from_str::<Value>(trimmed).is_ok() {
                 tool_calls.push(ParsedToolCall {
                     index: 0,
-                    id: "call_0".to_string(),
+                    id: generated_id("call_"),
                     name: target.clone(),
                     arguments: trimmed.to_string(),
                 });
@@ -1160,7 +1343,7 @@ async fn chat_completions_handler(
         Ok(pair) => pair,
         Err(e) => return error_response(e),
     };
-    let id = format!("chatcmpl-{req_id}");
+    let id = generated_id("chatcmpl-");
     let created = unix_timestamp_s();
     let return_ids = req.return_token_ids;
     let return_ts = req.return_token_timestamps;
@@ -1603,7 +1786,7 @@ async fn completions_handler(
         Ok(pair) => pair,
         Err(e) => return error_response(e),
     };
-    let id = format!("cmpl-{req_id}");
+    let id = generated_id("cmpl-");
     let created = unix_timestamp_s();
 
     if req.stream {
@@ -2044,7 +2227,7 @@ async fn responses_http_handler(
         Ok(pair) => pair,
         Err(e) => return error_response(e),
     };
-    let resp_id = format!("resp_{req_id}");
+    let resp_id = generated_id("resp_");
 
     if req.stream {
         let guard = CancelGuard::new(req_id, engine.clone());
@@ -2286,17 +2469,81 @@ async fn responses_http_handler(
 
 async fn responses_ws_handler(
     State(engine): State<EngineHandle>,
+    Extension(state): Extension<Arc<ServerState>>,
     headers: HeaderMap,
     ws: WebSocketUpgrade,
 ) -> Response {
     if let Err(e) = check_auth(&engine, &headers) {
         return error_response(e);
     }
-    ws.on_upgrade(move |socket| handle_responses_websocket(socket, engine))
+    if state.is_shutdown() {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"error": {"message": "server shutting down", "type": "service_unavailable"}})),
+        )
+            .into_response();
+    }
+    let Ok(permit) = state.try_acquire_ws() else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({
+                "error": {
+                    "message": "WebSocket connection limit reached",
+                    "type": "service_unavailable",
+                }
+            })),
+        )
+            .into_response();
+    };
+    let idle_timeout = state.config.ws_idle_timeout;
+    let shutdown_rx = state.subscribe_shutdown();
+    ws.on_upgrade(move |socket| async move {
+        let _permit = permit;
+        handle_responses_websocket(socket, engine, idle_timeout, shutdown_rx).await;
+    })
 }
 
-async fn handle_responses_websocket(mut socket: WebSocket, engine: EngineHandle) {
-    while let Some(Ok(msg)) = socket.recv().await {
+async fn wait_for_shutdown_watch(rx: &mut watch::Receiver<bool>) {
+    let _ = rx.wait_for(|v| *v).await;
+}
+
+enum WsRecvOutcome {
+    Message(WsMessage),
+    Closed,
+    IdleTimeout,
+    Shutdown,
+}
+
+async fn ws_recv_with_guards(
+    socket: &mut WebSocket,
+    idle_timeout: Duration,
+    shutdown: &mut watch::Receiver<bool>,
+) -> WsRecvOutcome {
+    tokio::select! {
+        biased;
+        _ = wait_for_shutdown_watch(shutdown) => WsRecvOutcome::Shutdown,
+        res = tokio::time::timeout(idle_timeout, socket.recv()) => match res {
+            Ok(Some(Ok(msg))) => WsRecvOutcome::Message(msg),
+            Ok(Some(Err(_))) | Ok(None) => WsRecvOutcome::Closed,
+            Err(_) => WsRecvOutcome::IdleTimeout,
+        },
+    }
+}
+
+async fn handle_responses_websocket(
+    mut socket: WebSocket,
+    engine: EngineHandle,
+    idle_timeout: Duration,
+    mut shutdown_rx: watch::Receiver<bool>,
+) {
+    loop {
+        let msg = match ws_recv_with_guards(&mut socket, idle_timeout, &mut shutdown_rx).await {
+            WsRecvOutcome::Message(msg) => msg,
+            WsRecvOutcome::Closed | WsRecvOutcome::IdleTimeout | WsRecvOutcome::Shutdown => {
+                let _ = socket.send(WsMessage::Close(None)).await;
+                break;
+            }
+        };
         let text = match msg {
             WsMessage::Text(t) => t.to_string(),
             WsMessage::Close(_) => break,
@@ -2469,7 +2716,7 @@ async fn handle_responses_websocket(mut socket: WebSocket, engine: EngineHandle)
                 continue;
             }
         };
-        let resp_id = format!("resp_ws_{req_id}");
+        let resp_id = generated_id("resp_ws_");
         let _ = socket
             .send(WsMessage::Text(
                 json!({
@@ -2483,7 +2730,16 @@ async fn handle_responses_websocket(mut socket: WebSocket, engine: EngineHandle)
 
         let mut ws_guard = CancelGuard::new(req_id, engine.clone());
         let mut acc = String::new();
-        while let Some(ev) = rx.recv().await {
+        loop {
+            let ev = tokio::select! {
+                biased;
+                _ = wait_for_shutdown_watch(&mut shutdown_rx) => {
+                    let _ = socket.send(WsMessage::Close(None)).await;
+                    return;
+                }
+                ev = rx.recv() => ev,
+            };
+            let Some(ev) = ev else { break };
             match ev {
                 StreamEvent::Delta {
                     content, reasoning, ..
@@ -2834,7 +3090,7 @@ async fn messages_handler(
         Ok(p) => p,
         Err(e) => return error_response(e),
     };
-    let msg_id = format!("msg_{req_id}");
+    let msg_id = generated_id("msg_");
 
     if req.stream {
         let guard = CancelGuard::new(req_id, engine.clone());
@@ -3294,6 +3550,7 @@ fn unix_timestamp_s() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tower::ServiceExt as _;
 
     #[test]
     fn c4_strict_tools_do_not_compile_raw_json_root_grammar_and_tool_choice_parses() {
@@ -3497,5 +3754,291 @@ mod tests {
                 json!({"type": "image", "image_index": 1}),
             ]
         );
+    }
+
+    async fn test_ws_capped_handler(
+        Extension(state): Extension<Arc<ServerState>>,
+        ws: WebSocketUpgrade,
+    ) -> Response {
+        let Ok(permit) = state.try_acquire_ws() else {
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        };
+        ws.on_upgrade(move |mut socket| async move {
+            let _permit = permit;
+            while let Some(Ok(msg)) = socket.recv().await {
+                if matches!(msg, WsMessage::Close(_)) {
+                    break;
+                }
+            }
+        })
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn server_websocket_concurrency_cap_returns_503_and_releases_on_disconnect() {
+        let state = Arc::new(ServerState::new(ServerTransportConfig {
+            max_ws_connections: 1,
+            ..Default::default()
+        }));
+        let app = Router::new()
+            .route("/ws", get(test_ws_capped_handler))
+            .layer(Extension(Arc::clone(&state)));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let url = format!("ws://{addr}/ws");
+        let first =
+            tokio::time::timeout(Duration::from_secs(3), tokio_tungstenite::connect_async(&url))
+                .await
+                .expect("connect timeout")
+                .expect("first websocket connects");
+        assert_eq!(state.ws_available_permits(), 0);
+
+        let second =
+            tokio::time::timeout(Duration::from_secs(3), tokio_tungstenite::connect_async(&url))
+                .await
+                .expect("second connect timeout");
+        match second {
+            Err(tokio_tungstenite::tungstenite::Error::Http(resp)) => {
+                assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+            }
+            _ => panic!("expected 503 handshake rejection"),
+        }
+
+        drop(first);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            if state.ws_available_permits() == 1 {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "WS permit not released after disconnect"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let third =
+            tokio::time::timeout(Duration::from_secs(3), tokio_tungstenite::connect_async(&url))
+                .await
+                .expect("third connect timeout");
+        assert!(third.is_ok(), "slot should be reusable after disconnect");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn server_browser_origin_guard_allows_api_clients_and_rejects_cross_origin() {
+        let state = Arc::new(ServerState::new(ServerTransportConfig {
+            allowed_origins: vec!["https://trusted.example".to_string()],
+            ..Default::default()
+        }));
+        let app = Router::new()
+            .route("/", get(|| async { "ok" }))
+            .layer(middleware::from_fn_with_state(
+                Arc::clone(&state),
+                browser_origin_guard,
+            ));
+
+        async fn status(
+            app: &Router,
+            origin: Option<&str>,
+            sec_fetch_site: Option<&str>,
+        ) -> StatusCode {
+            let mut builder = axum::http::Request::builder().uri("/");
+            if let Some(o) = origin {
+                builder = builder.header(header::ORIGIN, o);
+            }
+            if let Some(s) = sec_fetch_site {
+                builder = builder.header("sec-fetch-site", s);
+            }
+            let req = builder.body(axum::body::Body::empty()).unwrap();
+            app.clone().oneshot(req).await.unwrap().status()
+        }
+
+        // Non-browser API clients (curl/SDKs) pass through untouched.
+        assert_eq!(status(&app, None, None).await, StatusCode::OK);
+        assert_eq!(status(&app, None, Some("same-origin")).await, StatusCode::OK);
+        // Same-origin loopback origins are allowed.
+        assert_eq!(status(&app, Some("http://localhost:3000"), None).await, StatusCode::OK);
+        assert_eq!(status(&app, Some("http://127.0.0.1:8080"), None).await, StatusCode::OK);
+        assert_eq!(status(&app, Some("http://[::1]:8080"), None).await, StatusCode::OK);
+        assert_eq!(status(&app, Some("http://localhost"), None).await, StatusCode::OK);
+        // Explicit allowlist entry is honored.
+        assert_eq!(status(&app, Some("https://trusted.example"), None).await, StatusCode::OK);
+        // Cross-site browser requests fail closed.
+        assert_eq!(
+            status(&app, None, Some("cross-site")).await,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            status(&app, Some("https://evil.example"), None).await,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            status(&app, Some("http://127.0.0.1.evil.example"), None).await,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            status(&app, Some("https://evil.example"), Some("same-origin")).await,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            status(&app, Some("http://localhost:3000/path"), None).await,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(status(&app, Some("null"), None).await, StatusCode::FORBIDDEN);
+    }
+
+    #[test]
+    fn server_csprng_ids_and_fallback_tool_call_ids_are_opaque() {
+        let mut ids = std::collections::HashSet::new();
+        for _ in 0..256 {
+            let id = generated_id("chatcmpl-");
+            assert!(id.starts_with("chatcmpl-"));
+            assert!(ids.insert(id));
+        }
+        let mut content = r#"{"x":1}"#.to_string();
+        let mut calls: Vec<ParsedToolCall> = Vec::new();
+        enforce_tool_choice_compliance(
+            &ParsedToolChoice::Named("tool".to_string()),
+            &mut content,
+            &mut calls,
+        );
+        assert_eq!(calls.len(), 1);
+        assert!(calls[0].id.starts_with("call_"));
+        assert_ne!(calls[0].id, "call_0");
+        assert_eq!(calls[0].id.len(), "call_".len() + 32);
+        assert!(content.is_empty());
+        assert_ne!(default_request_seed(), default_request_seed());
+    }
+
+    #[tokio::test]
+    async fn server_retained_shutdown_watch_notifies_late_subscribers() {
+        let state = ServerState::new(ServerTransportConfig::default());
+        assert!(!state.is_shutdown());
+        let mut early = state.subscribe_shutdown();
+        state.trigger_shutdown();
+        assert!(state.is_shutdown());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), wait_for_shutdown_watch(&mut early))
+                .await
+                .is_ok()
+        );
+        // A subscriber created after shutdown still observes the retained `true` value.
+        let mut late = state.subscribe_shutdown();
+        assert!(*late.borrow());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), wait_for_shutdown_watch(&mut late))
+                .await
+                .is_ok()
+        );
+        state.trigger_shutdown();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn server_shutdown_closes_listener_before_drain_and_bounds_grace() {
+        use futures_util::StreamExt as _;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let grace = Duration::from_millis(600);
+        let state = Arc::new(ServerState::new(ServerTransportConfig {
+            shutdown_grace: grace,
+            ..Default::default()
+        }));
+        let app = Router::new().route(
+            "/sse",
+            get(|| async {
+                let first = futures_util::stream::iter(vec![Ok::<_, Infallible>(
+                    Event::default().data("hello"),
+                )]);
+                let pending = futures_util::stream::pending::<Result<Event, Infallible>>();
+                Sse::new(first.chain(pending)).into_response()
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let task_state = Arc::clone(&state);
+        let server_task =
+            tokio::spawn(async move { serve_router_with_listener(app, listener, task_state, None).await });
+
+        // Open a streaming SSE connection that will keep the drain busy.
+        let mut client =
+            tokio::time::timeout(Duration::from_secs(3), tokio::net::TcpStream::connect(addr))
+                .await
+                .unwrap()
+                .unwrap();
+        client
+            .write_all(
+                b"GET /sse HTTP/1.1\r\nHost: localhost\r\nAccept: text/event-stream\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        let mut seen = Vec::new();
+        let mut chunk = [0u8; 1024];
+        let head_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while !String::from_utf8_lossy(&seen).contains("\r\n\r\n") {
+            let n = tokio::time::timeout_at(head_deadline, client.read(&mut chunk))
+                .await
+                .expect("SSE headers timeout")
+                .unwrap();
+            assert!(n > 0, "SSE connection closed before headers");
+            seen.extend_from_slice(&chunk[..n]);
+        }
+        assert!(
+            String::from_utf8_lossy(&seen).contains("200"),
+            "unexpected SSE head: {}",
+            String::from_utf8_lossy(&seen)
+        );
+
+        let start = std::time::Instant::now();
+        state.trigger_shutdown();
+
+        // The listening socket closes before the drain completes.
+        let mut closed_at = None;
+        while start.elapsed() < Duration::from_millis(450) {
+            match tokio::time::timeout(
+                Duration::from_millis(50),
+                tokio::net::TcpStream::connect(addr),
+            )
+            .await
+            {
+                Ok(Err(_)) | Err(_) => {
+                    closed_at = Some(start.elapsed());
+                    break;
+                }
+                Ok(Ok(stream)) => {
+                    drop(stream);
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }
+        }
+        let closed_at = closed_at.expect("listener did not stop accepting after shutdown");
+        assert!(
+            closed_at < grace,
+            "listener closed only after {closed_at:?}"
+        );
+        assert!(
+            !server_task.is_finished(),
+            "drain finished before grace with an open SSE connection"
+        );
+
+        let result = tokio::time::timeout(Duration::from_secs(5), server_task)
+            .await
+            .expect("server did not exit within bounded drain");
+        let elapsed = start.elapsed();
+        assert!(
+            result.expect("server task panicked").is_ok(),
+            "serve returned error"
+        );
+        assert!(
+            elapsed >= grace - Duration::from_millis(100),
+            "bounded drain returned early at {elapsed:?}"
+        );
+        assert!(
+            elapsed <= grace + Duration::from_secs(2),
+            "bounded drain exceeded grace: {elapsed:?}"
+        );
+        drop(client);
     }
 }

@@ -7,7 +7,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
-use superalloy_flux::{align_up, PAGE_SIZE_BYTES};
+use superalloy_flux::{align_up, HostInfo, PAGE_SIZE_BYTES};
 use superalloy_ingot::proto::{
     Allocation, CoreParameterSpec, DynamicCapacityGroup, ExecutableKind, GraphContract,
     ProgramKind, RelocationKind, ServingContract, StorageClass, TensorDType, TensorDescriptor,
@@ -23,7 +23,10 @@ use superalloy_quench::{
 
 use crate::error::ForgeError;
 use crate::frontend::tokenizer::read_verified_asset;
-use crate::limits::{KvCacheLimit, MemoryLimit};
+use crate::limits::{
+    classify_apple_silicon_topology, plan_concurrency_and_context, ConcurrencyContextPlan,
+    DeviceMemoryTopology, KvCacheLimit, MemoryLimit, DEFAULT_MIN_CACHED_TOKENS_PER_ACTIVE,
+};
 use crate::ple_store::{EmbeddingTableRuntimeConfig, EmbeddingTableStore, MAX_PLE_STAGING_BYTES};
 use crate::program_format::{SerializedProgram, SerializedProgramBundle, SymbolicArg, SymbolicOp};
 
@@ -31,8 +34,6 @@ use crate::program_format::{SerializedProgram, SerializedProgramBundle, Symbolic
 pub const METAL_DRIVER_MARGIN_BYTES: u64 = 64 * 1024 * 1024;
 /// Minimum Apple Silicon UMA runtime headroom (1 GiB) preserved so macOS never swaps.
 pub const UMA_RUNTIME_HEADROOM_BYTES: u64 = 1024 * 1024 * 1024;
-/// Default minimum cached tokens required per active request slot (`PLAN.md §2`).
-pub const DEFAULT_MIN_CACHED_TOKENS_PER_ACTIVE: u64 = 8_192;
 /// Default M0.4 winning command-buffer split cadence (`direct_cb_split_250`).
 pub const DEFAULT_OPS_PER_CB_SPLIT: u32 = 250;
 
@@ -159,6 +160,17 @@ pub struct DynamicCacheSizing {
     pub page_bytes_total: u64,
     pub effective_max_context: u64,
     pub kv_cache_limit: KvCacheLimit,
+}
+
+/// Complete serving capacity plan produced by [`plan_serving_capacity`] for runtime load and
+/// offline capacity previews.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServingCapacityPlan {
+    pub sizing: DynamicCacheSizing,
+    pub concurrency: ConcurrencyContextPlan,
+    pub available_memory_bytes: u64,
+    pub kv_budget_bytes: u64,
+    pub topology: DeviceMemoryTopology,
 }
 
 /// Resolved ABI 6 transport buffer locations (`frame_index`, `submission_sequence`, `completion_records`).
@@ -1489,10 +1501,25 @@ fn verify_all_payload_hashes(authorized: &AuthorizedCore) -> Result<(), ForgeErr
 /// - `MemoryLimit::Reserve(r)` leaves `r + 1 GiB` runtime headroom below `total_uma`.
 /// - `MemoryLimit::Bytes(b)` and `MemoryLimit::Fraction(f)` cap total occupied memory
 ///   (fixed weights + embedding host RAM + scratch + runtime headroom + state + KV) at `cap`,
-///   returning [`ForgeError::Capacity`] if fixed resources + embedding RAM + headroom alone exceed `cap`.
+///   resolving fractions exactly via [`MemoryLimit::resolve_bytes`] and returning
+///   [`ForgeError::Capacity`] if fixed resources + embedding RAM + headroom alone exceed `cap`.
 /// - `DynamicSizing.maximum == 0` is treated as uncapped (`u64::MAX`), never `0` pages.
-/// - `effective_max_context` shrinks to `min(requested_max_context, total_kv_pages * page_tokens)`
-///   when KV planes are present so `/v1/models` `max_model_len` and admission reflect live KV capacity.
+/// - Active concurrency is shed before reducing per-request context below
+///   `min_cached_tokens_per_active` via [`plan_concurrency_and_context`], including when a
+///   tighter concurrency count frees state-row bytes for additional KV pages.
+/// - `effective_max_context` reflects the full admissible single-request context
+///   (`min(requested_max_context, (total_kv_pages - 1) * page_tokens)` when KV planes exist):
+///   one request can consume the entire shared KV pool up to `max_sequence_tokens`.
+/// - Under `KvCacheLimit::Context`, the intentional 1x-context pool cap preserves the
+///   requested concurrency instead of acting as a memory-pressure shedding trigger.
+/// - Stateless `Encode`-only contracts are rejected with [`ForgeError::Contract`] because the
+///   autoregressive runtime cannot serve them.
+///
+/// This probes host physical RAM via [`HostInfo::probe`] and classifies the Apple Silicon
+/// unified-memory topology with [`classify_apple_silicon_topology`] from that physical memory
+/// and `device_info.recommended_max_working_set_bytes`. Runtime load carries no desktop-role
+/// flag, so it treats the serving process as non-interactive; offline previews pass an explicit
+/// classification to [`plan_serving_capacity`].
 pub fn plan_dynamic_sizing(
     serving: &ServingContract,
     dynamic_specs: &[&Allocation],
@@ -1501,6 +1528,41 @@ pub fn plan_dynamic_sizing(
     embedding_host_ram_bytes: u64,
     config: &ModelLoadConfig,
 ) -> Result<DynamicCacheSizing, ForgeError> {
+    let physical_memory_bytes = HostInfo::probe()
+        .map(|host| host.physical_memory_bytes)
+        .unwrap_or(0);
+    let topology = classify_apple_silicon_topology(
+        physical_memory_bytes,
+        device_info.recommended_max_working_set_bytes,
+        false,
+    );
+    plan_serving_capacity(
+        serving,
+        dynamic_specs,
+        device_info,
+        fixed_bytes,
+        embedding_host_ram_bytes,
+        config,
+        topology,
+    )
+    .map(|plan| plan.sizing)
+}
+
+/// Plan complete serving capacity (dynamic `STATE_ROWS`, `KV_PAGES`, concurrency, and
+/// per-request context) without loading weights onto the GPU.
+///
+/// This is the shared dynamic capacity planner for runtime load and offline capacity previews.
+/// Pass the classified [`DeviceMemoryTopology`] so plans reflect whether unified memory is
+/// dedicated to inference or shared with interactive applications.
+pub fn plan_serving_capacity(
+    serving: &ServingContract,
+    dynamic_specs: &[&Allocation],
+    device_info: &DeviceInfo,
+    fixed_bytes: u64,
+    embedding_host_ram_bytes: u64,
+    config: &ModelLoadConfig,
+    topology: DeviceMemoryTopology,
+) -> Result<ServingCapacityPlan, ForgeError> {
     if serving.is_encode_only() {
         return Err(ForgeError::Contract(
             "stateless Encode-only cores are not yet supported by the autoregressive runtime"
@@ -1525,7 +1587,7 @@ pub fn plan_dynamic_sizing(
         .ok_or_else(|| ForgeError::Contract("missing ContinuationLayout".to_string()))?;
 
     let contract_max_active = serving.max_active.max(1);
-    let effective_max_active = match config.max_concurrency_override {
+    let requested_max_active: u32 = match config.max_concurrency_override {
         Some(n) => {
             let n64 = u64::from(n);
             if n64 == 0 || n64 > contract_max_active {
@@ -1533,14 +1595,12 @@ pub fn plan_dynamic_sizing(
                     "runtime concurrency {n64} must be 1 through the captured maximum {contract_max_active}"
                 )));
             }
-            n64
+            n
         }
-        None => contract_max_active,
+        None => u32::try_from(contract_max_active).unwrap_or(u32::MAX),
     };
 
     let state_rows_per_req = continuation.state_rows_per_request.max(1);
-    let execution_state_rows = (effective_max_active * state_rows_per_req) as u32;
-    let first_snapshot_row = 1 + execution_state_rows;
 
     let mut state_row_bytes: u64 = 0;
     let mut state_row_max: u64 = u64::MAX;
@@ -1584,9 +1644,7 @@ pub fn plan_dynamic_sizing(
                 .saturating_sub(reserve_plus_headroom)
         }
         Some(limit @ (MemoryLimit::Bytes(_) | MemoryLimit::Fraction(_))) => {
-            let cap = limit
-                .occupied_bytes(total_uma)
-                .expect("Bytes/Fraction always yields an occupied cap");
+            let cap = limit.resolve_bytes(total_uma);
             let required = total_fixed_bytes.checked_add(headroom).ok_or_else(|| {
                 ForgeError::Capacity("loaded memory footprint overflows the device budget".to_string())
             })?;
@@ -1612,130 +1670,255 @@ pub fn plan_dynamic_sizing(
         }
     };
 
-    // Minimum required state rows: row 0 (null) + execution rows + at least effective_max_active snapshot rows.
-    let min_state_rows = (1 + execution_state_rows + effective_max_active as u32).max(2);
-    let max_state_rows_by_budget = if state_row_bytes > 0 {
-        (available / state_row_bytes).min(u64::from(u32::MAX)) as u32
-    } else {
-        u32::MAX
-    };
-    let default_state_rows = (min_state_rows.saturating_mul(4))
-        .min(state_row_max.min(u64::from(u32::MAX)) as u32)
-        .min(max_state_rows_by_budget.max(min_state_rows))
-        .max(min_state_rows);
-    let total_state_rows = config.state_rows_override.unwrap_or(default_state_rows);
-    if total_state_rows < 2 || total_state_rows <= execution_state_rows {
-        return Err(ForgeError::Capacity(format!(
-            "STATE_ROWS capacity {total_state_rows} must exceed null + {execution_state_rows} execution rows"
-        )));
-    }
-    let state_bytes_needed = u64::from(total_state_rows).saturating_mul(state_row_bytes);
-    if config.state_rows_override.is_none()
-        && config.kv_pages_override.is_none()
-        && state_bytes_needed > available
-    {
-        return Err(ForgeError::Capacity(format!(
-            "available UMA budget ({available} B) is insufficient for {total_state_rows} state rows ({state_bytes_needed} B)"
-        )));
-    }
-
-    let kv_budget = available.saturating_sub(state_bytes_needed);
     let requested_max_context = config
         .max_context_override
         .unwrap_or(serving.max_sequence_tokens)
         .min(serving.max_sequence_tokens);
 
-    let total_kv_pages = if let Some(explicit_pages) = config.kv_pages_override {
-        explicit_pages
-    } else if page_bytes_total == 0 {
-        0
+    // Minimum per-request context floor used when shedding concurrency (both Memory/Concurrency
+    // modes and the Context-mode physical-memory floor check).
+    let floor_tokens = config
+        .min_cached_tokens_per_active
+        .min(requested_max_context)
+        .max(1);
+    let min_pages_per_active = if serving.page_tokens > 0 {
+        floor_tokens.div_ceil(serving.page_tokens).max(1)
     } else {
-        let mode_cap_pages = match config.kv_cache_limit {
-            KvCacheLimit::Memory => u64::MAX,
-            KvCacheLimit::Context => {
-                if requested_max_context == 0 || serving.page_tokens == 0 {
-                    return Err(ForgeError::Capacity(
-                        "KV cache limit requires positive context and page_tokens".to_string(),
-                    ));
-                }
-                // H5: +1 output page headroom so prompts up to `requested_max_context` satisfy
-                // `enqueue_request`'s `pages_for_tokens(prompt) + 1 <= total_kv_pages`.
-                requested_max_context
-                    .div_ceil(serving.page_tokens)
-                    .saturating_add(1)
-            }
-            KvCacheLimit::Concurrency => {
-                if requested_max_context == 0 || serving.page_tokens == 0 {
-                    return Err(ForgeError::Capacity(
-                        "KV cache limit requires positive context and page_tokens".to_string(),
-                    ));
-                }
-                let one_ctx = requested_max_context
-                    .div_ceil(serving.page_tokens)
-                    .saturating_add(1);
-                effective_max_active.checked_mul(one_ctx).ok_or_else(|| {
-                    ForgeError::Capacity("KV cache limit overflows page capacity".to_string())
-                })?
-            }
-        };
-        let budget_pages = kv_budget / page_bytes_total;
-        let capped = budget_pages
-            .min(kv_pages_max)
-            .min(mode_cap_pages)
-            .min(u64::from(u32::MAX));
-        capped as u32
+        1
+    };
+    let is_context_mode = config.kv_cache_limit == KvCacheLimit::Context;
+    let one_context_pages = if requested_max_context > 0 && serving.page_tokens > 0 {
+        Some(
+            requested_max_context
+                .div_ceil(serving.page_tokens)
+                .saturating_add(1),
+        )
+    } else {
+        None
     };
 
-    // Enforce minimum KV capacity:
-    // - Always require at least `effective_max_active` pages when KV planes exist.
-    // - Under default unbounded Memory mode (no explicit `--memory-limit` or non-Memory KV mode),
-    //   enforce >= `min_cached_tokens_per_active` per active request.
-    if page_bytes_total > 0 {
-        let actual_cached_tokens = u64::from(total_kv_pages).saturating_mul(serving.page_tokens);
-        let min_pages_for_active = effective_max_active.max(1);
-        if u64::from(total_kv_pages) < min_pages_for_active {
+    let mut active = requested_max_active.max(1);
+    let mut resolved: Option<(DynamicCacheSizing, ConcurrencyContextPlan, u64)> = None;
+    // Each iteration holds or sheds concurrency; bound by requested concurrency so even a
+    // one-step-at-a-time shed from large active counts converges (or errors at active == 1).
+    let max_iterations = requested_max_active.max(1) as usize;
+    for _iteration in 0..=max_iterations {
+        let execution_state_rows = (u64::from(active) * state_rows_per_req) as u32;
+        let first_snapshot_row = 1 + execution_state_rows;
+        let min_state_rows = (1 + execution_state_rows + active).max(2);
+        let max_state_rows_by_budget = if state_row_bytes > 0 {
+            (available / state_row_bytes).min(u64::from(u32::MAX)) as u32
+        } else {
+            u32::MAX
+        };
+        let default_state_rows = (min_state_rows.saturating_mul(4))
+            .min(state_row_max.min(u64::from(u32::MAX)) as u32)
+            .min(max_state_rows_by_budget.max(min_state_rows))
+            .max(min_state_rows);
+        let total_state_rows = config.state_rows_override.unwrap_or(default_state_rows);
+        if total_state_rows < 2 || total_state_rows <= execution_state_rows {
+            if active > 1 {
+                active -= 1;
+                continue;
+            }
             return Err(ForgeError::Capacity(format!(
-                "KV_PAGES budget yields {total_kv_pages} pages ({actual_cached_tokens} tokens), below minimum {min_pages_for_active} pages for concurrency {effective_max_active}"
+                "STATE_ROWS capacity {total_state_rows} must exceed null + {execution_state_rows} execution rows"
             )));
         }
-        if config.memory_limit.is_none() && config.kv_cache_limit == KvCacheLimit::Memory {
-            let min_required_tokens =
-                effective_max_active.saturating_mul(config.min_cached_tokens_per_active);
-            if actual_cached_tokens < min_required_tokens {
+        let state_bytes_needed = u64::from(total_state_rows).saturating_mul(state_row_bytes);
+        if config.state_rows_override.is_none()
+            && config.kv_pages_override.is_none()
+            && state_bytes_needed > available
+        {
+            if active > 1 {
+                active -= 1;
+                continue;
+            }
+            return Err(ForgeError::Capacity(format!(
+                "available UMA budget ({available} B) is insufficient for {total_state_rows} state rows ({state_bytes_needed} B)"
+            )));
+        }
+
+        let kv_budget = available.saturating_sub(state_bytes_needed);
+        let total_kv_pages = if let Some(explicit_pages) = config.kv_pages_override {
+            explicit_pages
+        } else if page_bytes_total == 0 {
+            0
+        } else {
+            let mode_cap_pages = match config.kv_cache_limit {
+                KvCacheLimit::Memory => u64::MAX,
+                KvCacheLimit::Context => {
+                    let Some(one_ctx) = one_context_pages else {
+                        return Err(ForgeError::Capacity(
+                            "KV cache limit requires positive context and page_tokens".to_string(),
+                        ));
+                    };
+                    // H5: +1 output page headroom so prompts up to `requested_max_context`
+                    // satisfy `enqueue_request`'s `pages_for_tokens(prompt) + 1 <= total_kv_pages`.
+                    one_ctx
+                }
+                KvCacheLimit::Concurrency => {
+                    let Some(one_ctx) = one_context_pages else {
+                        return Err(ForgeError::Capacity(
+                            "KV cache limit requires positive context and page_tokens".to_string(),
+                        ));
+                    };
+                    u64::from(active).checked_mul(one_ctx).ok_or_else(|| {
+                        ForgeError::Capacity("KV cache limit overflows page capacity".to_string())
+                    })?
+                }
+            };
+            let budget_pages = kv_budget / page_bytes_total;
+            let capped = budget_pages
+                .min(kv_pages_max)
+                .min(mode_cap_pages)
+                .min(u64::from(u32::MAX));
+            capped as u32
+        };
+
+        let concurrency_plan = if page_bytes_total == 0 {
+            ConcurrencyContextPlan {
+                effective_max_active: active,
+                effective_kv_pages: total_kv_pages,
+                effective_context_tokens: requested_max_context,
+                shed_concurrency_from: if active < requested_max_active {
+                    Some(requested_max_active)
+                } else {
+                    None
+                },
+                topology,
+            }
+        } else if requested_max_context == 0 || serving.page_tokens == 0 {
+            ConcurrencyContextPlan {
+                effective_max_active: active,
+                effective_kv_pages: total_kv_pages,
+                effective_context_tokens: 0,
+                shed_concurrency_from: if active < requested_max_active {
+                    Some(requested_max_active)
+                } else {
+                    None
+                },
+                topology,
+            }
+        } else if is_context_mode {
+            // Under explicit `KvCacheLimit::Context`, the 1x-context pool cap is intentional and
+            // is NOT a memory-pressure signal: preserve requested concurrency and only require
+            // the pool to cover one full requested context and the per-active token floor.
+            let required_pages = one_context_pages.unwrap_or(0).max(min_pages_per_active);
+            if u64::from(total_kv_pages) < required_pages {
+                if active > 1 {
+                    active -= 1;
+                    continue;
+                }
                 return Err(ForgeError::Capacity(format!(
-                    "KV_PAGES budget yields {actual_cached_tokens} cached tokens ({total_kv_pages} pages x {} tok/page), below required {} tokens ({} active x {} tok/active)",
-                    serving.page_tokens,
-                    min_required_tokens,
-                    effective_max_active,
-                    config.min_cached_tokens_per_active
+                    "KV_PAGES budget yields {total_kv_pages} pages, below the minimum {required_pages} pages (1x context and {min_pages_per_active} pages per active request floor)"
                 )));
             }
-        }
+            ConcurrencyContextPlan {
+                effective_max_active: active,
+                effective_kv_pages: total_kv_pages,
+                effective_context_tokens: u64::from(total_kv_pages / active.max(1))
+                    .saturating_mul(serving.page_tokens)
+                    .min(requested_max_context),
+                shed_concurrency_from: if active < requested_max_active {
+                    Some(requested_max_active)
+                } else {
+                    None
+                },
+                topology,
+            }
+        } else {
+            let plan = match plan_concurrency_and_context(
+                requested_max_active,
+                total_kv_pages,
+                serving.page_tokens,
+                requested_max_context,
+                floor_tokens,
+                topology,
+            ) {
+                Ok(plan) => {
+                    // Dedicated unified memory clamps the floor only for a single active
+                    // request; while multiple requests are still requested, step concurrency
+                    // down to try to restore the full floor with the freed state-row bytes.
+                    if active > 1 && plan.effective_context_tokens < floor_tokens {
+                        active -= 1;
+                        continue;
+                    }
+                    plan
+                }
+                Err(err) => {
+                    // Insufficient KV pages is a concurrency-shedding signal while active > 1:
+                    // reducing active frees STATE_ROWS bytes for additional KV pages. Only a
+                    // single active request below the floor is a hard capacity failure.
+                    if active > 1 {
+                        active -= 1;
+                        continue;
+                    }
+                    return Err(ForgeError::Capacity(err));
+                }
+            };
+            let next_active = active.min(plan.effective_max_active.max(1));
+            if next_active < active {
+                active = next_active;
+                continue;
+            }
+            let mut plan = plan;
+            if plan.effective_max_active != active {
+                // Pages grew after an earlier shed step; keep the deterministic monotonic
+                // active count and recompute its per-request context share.
+                plan.effective_max_active = active;
+                plan.effective_context_tokens = u64::from(total_kv_pages / active.max(1))
+                    .saturating_mul(serving.page_tokens)
+                    .min(requested_max_context);
+                plan.shed_concurrency_from = if active < requested_max_active {
+                    Some(requested_max_active)
+                } else {
+                    None
+                };
+            }
+            plan
+        };
+
+        let effective_max_context = if page_bytes_total > 0 && serving.page_tokens > 0 {
+            // R1-B1/H5: a single request can consume the entire shared KV pool up to
+            // `requested_max_context`, while reserving >= 1 output page for admission
+            // (`pages_for_tokens(prompt) + 1 <= total_kv_pages`). Per-active guaranteed context
+            // lives in `concurrency_plan.effective_context_tokens` for the shedding floor check.
+            let admissible_pages = u64::from(total_kv_pages.saturating_sub(1));
+            requested_max_context.min(admissible_pages.saturating_mul(serving.page_tokens))
+        } else if page_bytes_total > 0 {
+            0
+        } else {
+            requested_max_context
+        };
+
+        let snapshot_rows = total_state_rows - first_snapshot_row;
+        let sizing = DynamicCacheSizing {
+            effective_max_active: concurrency_plan.effective_max_active,
+            total_state_rows,
+            execution_state_rows,
+            first_snapshot_row,
+            snapshot_rows,
+            state_row_bytes,
+            total_kv_pages,
+            page_tokens: serving.page_tokens,
+            page_bytes_total,
+            effective_max_context,
+            kv_cache_limit: config.kv_cache_limit,
+        };
+        resolved = Some((sizing, concurrency_plan, kv_budget));
+        break;
     }
 
-    let effective_max_context = if page_bytes_total > 0 {
-        // H5: align advertised `effective_max_context` with `enqueue_request` admission
-        // (`pages_for_tokens(prompt) + 1 <= total_kv_pages`), keeping at least 1 output page headroom.
-        let admissible_pages = u64::from(total_kv_pages.saturating_sub(1));
-        requested_max_context.min(admissible_pages.saturating_mul(serving.page_tokens))
-    } else {
-        requested_max_context
-    };
-
-    let snapshot_rows = total_state_rows - first_snapshot_row;
-
-    Ok(DynamicCacheSizing {
-        effective_max_active: effective_max_active as u32,
-        total_state_rows,
-        execution_state_rows,
-        first_snapshot_row,
-        snapshot_rows,
-        state_row_bytes,
-        total_kv_pages,
-        page_tokens: serving.page_tokens,
-        page_bytes_total,
-        effective_max_context,
-        kv_cache_limit: config.kv_cache_limit,
+    let (sizing, concurrency, kv_budget_bytes) = resolved.ok_or_else(|| {
+        ForgeError::Capacity("failed to converge serving capacity sizing".to_string())
+    })?;
+    Ok(ServingCapacityPlan {
+        sizing,
+        concurrency,
+        available_memory_bytes: available,
+        kv_budget_bytes,
+        topology,
     })
 }
 
@@ -2715,12 +2898,14 @@ mod tests {
         };
         let s_bytes = plan_dynamic_sizing(&serving, &specs, &dev, fixed_bytes, 0, &cfg_bytes)
             .expect("tight bytes sizing");
-        // ~2 GiB - 36 MiB state rows => ~503 pages; H5 reserves 1 output page => 502 * 64 = 32,128
+        // ~2 GiB budget sheds requested concurrency 4 -> 3 to preserve the 8192-token floor.
         assert!(s_bytes.total_kv_pages > 450 && s_bytes.total_kv_pages <= 512);
+        assert_eq!(s_bytes.effective_max_active, 3);
         assert_eq!(
             s_bytes.effective_max_context,
             u64::from(s_bytes.total_kv_pages.saturating_sub(1)) * 64
         );
+        assert!(s_bytes.effective_max_context >= 8_192);
         assert!(s_bytes.effective_max_context < 131_072);
 
         // 2b. Bytes limit fails cleanly when fixed_bytes + embedding_host_ram_bytes + headroom > cap.
@@ -2767,7 +2952,10 @@ mod tests {
         };
         let s_ctx = plan_dynamic_sizing(&serving, &specs, &dev, fixed_bytes, 0, &cfg_ctx)
             .expect("context mode sizing");
+        // SF2: the intentional 1x-context pool cap must preserve requested concurrency (4),
+        // not silently shed it to 1.
         assert_eq!(s_ctx.total_kv_pages, 257);
+        assert_eq!(s_ctx.effective_max_active, 4);
         assert_eq!(s_ctx.effective_max_context, 16_384);
 
         // 7. KvCacheLimit::Concurrency with max_concurrency_override = 2 caps to 2 * (256 + 1) = 514 pages.
@@ -2800,6 +2988,244 @@ mod tests {
             plan_dynamic_sizing(&serving, &specs, &dev, fixed_bytes, 0, &cfg_bad5),
             Err(ForgeError::Capacity(_))
         ));
+    }
+
+    #[test]
+    fn plan_serving_capacity_uses_exact_fraction_and_sheds_concurrency() {
+        let dev10 = synthetic_device(10);
+        let serving1 = synthetic_serving(1, 4096, 64);
+        let kv_alloc = dyn_alloc(1, DynamicCapacityGroup::KvPages, 4 << 20, 0);
+        let st_alloc = dyn_alloc(2, DynamicCapacityGroup::StateRows, 1 << 20, 0);
+        let cfg_frac = ModelLoadConfig {
+            memory_limit: Some(MemoryLimit::Fraction(0.7)),
+            ..ModelLoadConfig::default()
+        };
+        let plan = plan_serving_capacity(
+            &serving1,
+            &[&kv_alloc, &st_alloc],
+            &dev10,
+            0,
+            0,
+            &cfg_frac,
+            DeviceMemoryTopology::InteractiveUnified,
+        )
+        .expect("exact fraction serving capacity");
+        // 0.7 * 10 GiB = 7 GiB exactly, minus 1 GiB UMA headroom => 6 GiB available.
+        assert_eq!(plan.available_memory_bytes, 6 << 30);
+        let state_bytes = 12 * (1 << 20);
+        assert_eq!(plan.kv_budget_bytes, (6 << 30) - state_bytes);
+        assert_eq!(
+            u64::from(plan.sizing.total_kv_pages),
+            ((6 << 30) - state_bytes) / (4 << 20)
+        );
+        assert_eq!(plan.sizing.effective_max_context, 4096);
+
+        // Tight KV budget sheds requested concurrency 16 -> 4 to preserve >= 8192 tokens/req.
+        let dev52 = synthetic_device(52);
+        let serving16 = synthetic_serving(16, 131_072, 64);
+        let cfg_shed = ModelLoadConfig {
+            max_concurrency_override: Some(16),
+            kv_pages_override: Some(512),
+            state_rows_override: Some(64),
+            min_cached_tokens_per_active: 8_192,
+            ..ModelLoadConfig::default()
+        };
+        let plan = plan_serving_capacity(
+            &serving16,
+            &[&kv_alloc, &st_alloc],
+            &dev52,
+            0,
+            0,
+            &cfg_shed,
+            DeviceMemoryTopology::DedicatedUnified,
+        )
+        .expect("shedding capacity plan");
+        assert_eq!(plan.sizing.effective_max_active, 4);
+        assert_eq!(plan.concurrency.effective_max_active, 4);
+        assert_eq!(plan.concurrency.shed_concurrency_from, Some(16));
+        assert_eq!(plan.concurrency.effective_context_tokens, 8_192);
+        assert_eq!(
+            plan.sizing.effective_max_context,
+            u64::from(plan.sizing.total_kv_pages.saturating_sub(1)) * 64
+        );
+        assert_eq!(plan.topology, DeviceMemoryTopology::DedicatedUnified);
+
+        let sizing = plan_dynamic_sizing(
+            &serving16,
+            &[&kv_alloc, &st_alloc],
+            &dev52,
+            0,
+            0,
+            &cfg_shed,
+        )
+        .expect("dynamic sizing sheds through shared planner");
+        assert_eq!(sizing.effective_max_active, 4);
+        assert_eq!(
+            sizing.effective_max_context,
+            u64::from(sizing.total_kv_pages.saturating_sub(1)) * 64
+        );
+
+        // Even one active request cannot fit the 8192-token floor in 127 pages: interactive
+        // unified memory fails closed, while dedicated unified memory clamps the floor.
+        let cfg_too_tight = ModelLoadConfig {
+            max_concurrency_override: Some(16),
+            kv_pages_override: Some(127),
+            state_rows_override: Some(64),
+            min_cached_tokens_per_active: 8_192,
+            ..ModelLoadConfig::default()
+        };
+        assert!(matches!(
+            plan_serving_capacity(
+                &serving16,
+                &[&kv_alloc, &st_alloc],
+                &dev52,
+                0,
+                0,
+                &cfg_too_tight,
+                DeviceMemoryTopology::InteractiveUnified,
+            ),
+            Err(ForgeError::Capacity(_))
+        ));
+        let dedicated_tight = plan_serving_capacity(
+            &serving16,
+            &[&kv_alloc, &st_alloc],
+            &dev52,
+            0,
+            0,
+            &cfg_too_tight,
+            DeviceMemoryTopology::DedicatedUnified,
+        )
+        .expect("dedicated unified memory clamps the single-request floor");
+        assert_eq!(dedicated_tight.sizing.effective_max_active, 1);
+        assert_eq!(dedicated_tight.concurrency.effective_context_tokens, 8_128);
+    }
+
+    #[test]
+    fn plan_serving_capacity_sheds_concurrency_on_tight_state_row_and_kv_pressure() {
+        let dev = synthetic_device(52);
+        let serving = synthetic_serving(4, 131_072, 64);
+        let kv_alloc = dyn_alloc(1, DynamicCapacityGroup::KvPages, 4 << 20, 0);
+        // 256 MiB/state row makes 4-slot default state rows dominate the KV budget.
+        let st_alloc = dyn_alloc(2, DynamicCapacityGroup::StateRows, 256 << 20, 0);
+
+        // 10.5 GiB Bytes cap => 9.5 GiB (9727 MiB) available after 1 GiB UMA headroom.
+        // At active=4, 36 default state rows consume 9216 MiB, leaving 511 MiB => 127 KV pages
+        // (< 128-page 8192-token floor). This used to propagate `ForgeError::Capacity` via `?`
+        // before shedding; reducing active frees 8 state rows (2 GiB) and succeeds at active=3.
+        let cfg = ModelLoadConfig {
+            memory_limit: Some(MemoryLimit::Bytes(10_751 << 20)),
+            ..ModelLoadConfig::default()
+        };
+        let plan = plan_serving_capacity(
+            &serving,
+            &[&kv_alloc, &st_alloc],
+            &dev,
+            0,
+            0,
+            &cfg,
+            DeviceMemoryTopology::DedicatedUnified,
+        )
+        .expect("must shed active=4 -> 3 instead of erroring early");
+        assert_eq!(plan.sizing.effective_max_active, 3);
+        assert_eq!(plan.concurrency.effective_max_active, 3);
+        assert_eq!(plan.concurrency.shed_concurrency_from, Some(4));
+        assert!(u64::from(plan.sizing.total_kv_pages) >= 3 * 128);
+        assert!(plan.sizing.effective_max_context >= 8_192);
+
+        // 10024 MiB cap => 9000 MiB available (< 9 * 1024 MiB = 9216 MiB minimum state rows for
+        // active=4) similarly sheds concurrency when state-row bytes alone exceed the budget.
+        let st_alloc_1g = dyn_alloc(3, DynamicCapacityGroup::StateRows, 1024 << 20, 0);
+        let cfg_state = ModelLoadConfig {
+            memory_limit: Some(MemoryLimit::Bytes(10_024 << 20)),
+            ..ModelLoadConfig::default()
+        };
+        let plan_state = plan_serving_capacity(
+            &serving,
+            &[&kv_alloc, &st_alloc_1g],
+            &dev,
+            0,
+            0,
+            &cfg_state,
+            DeviceMemoryTopology::DedicatedUnified,
+        )
+        .expect("must shed concurrency when active=4 state rows exceed available bytes");
+        assert!(plan_state.sizing.effective_max_active < 4);
+        assert_eq!(plan_state.concurrency.shed_concurrency_from, Some(4));
+
+        // Only when active == 1 cannot fit the floor do we fail with Capacity.
+        let cfg_impossible = ModelLoadConfig {
+            memory_limit: Some(MemoryLimit::Bytes(1_025 << 20)),
+            ..ModelLoadConfig::default()
+        };
+        assert!(matches!(
+            plan_serving_capacity(
+                &serving,
+                &[&kv_alloc, &st_alloc],
+                &dev,
+                0,
+                0,
+                &cfg_impossible,
+                DeviceMemoryTopology::DedicatedUnified,
+            ),
+            Err(ForgeError::Capacity(_))
+        ));
+    }
+
+    #[test]
+    fn plan_serving_capacity_context_mode_preserves_explicit_concurrency() {
+        let dev = synthetic_device(52);
+        let serving = synthetic_serving(4, 131_072, 64);
+        let kv_alloc = dyn_alloc(1, DynamicCapacityGroup::KvPages, 4 << 20, 0);
+        let st_alloc = dyn_alloc(2, DynamicCapacityGroup::StateRows, 1 << 20, 0);
+        let cfg = ModelLoadConfig {
+            kv_cache_limit: KvCacheLimit::Context,
+            max_context_override: Some(16_384),
+            max_concurrency_override: Some(3),
+            ..ModelLoadConfig::default()
+        };
+        let plan = plan_serving_capacity(
+            &serving,
+            &[&kv_alloc, &st_alloc],
+            &dev,
+            0,
+            0,
+            &cfg,
+            DeviceMemoryTopology::InteractiveUnified,
+        )
+        .expect("context mode sizing");
+        assert_eq!(plan.sizing.effective_max_active, 3);
+        assert_eq!(plan.concurrency.effective_max_active, 3);
+        assert_eq!(plan.concurrency.shed_concurrency_from, None);
+        assert_eq!(plan.sizing.total_kv_pages, 257);
+        assert_eq!(plan.sizing.effective_max_context, 16_384);
+    }
+
+    #[test]
+    fn plan_serving_capacity_rejects_encode_only_contracts() {
+        let dev = synthetic_device(52);
+        let mut serving = synthetic_serving(4, 131_072, 0);
+        serving.graphs = vec![GraphContract {
+            name: "encode".to_string(),
+            kind: ProgramKind::Encode as i32,
+            ..GraphContract::default()
+        }];
+        let kv_alloc = dyn_alloc(1, DynamicCapacityGroup::KvPages, 4 << 20, 0);
+        let st_alloc = dyn_alloc(2, DynamicCapacityGroup::StateRows, 1 << 20, 0);
+        let err = plan_serving_capacity(
+            &serving,
+            &[&kv_alloc, &st_alloc],
+            &dev,
+            0,
+            0,
+            &ModelLoadConfig::default(),
+            DeviceMemoryTopology::InteractiveUnified,
+        )
+        .expect_err("encode-only contracts must fail closed at load-time planning");
+        assert!(matches!(err, ForgeError::Contract(_)));
+        assert_eq!(
+            err.to_string(),
+            "contract error: stateless Encode-only cores are not yet supported by the autoregressive runtime"
+        );
     }
 
     #[test]
