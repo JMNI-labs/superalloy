@@ -17,8 +17,8 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::thread;
 
 use sha2::{Digest, Sha256};
-use superalloy_flux::{set_current_thread_qos, DirectFile, ThreadQosClass};
-use superalloy_ingot::proto::EmbeddingTableDesc;
+use superalloy_flux::{align_up, set_current_thread_qos, DirectFile, ThreadQosClass, PAGE_SIZE_BYTES};
+use superalloy_ingot::proto::{Allocation, EmbeddingTableDesc, ServingContract, ValueSource};
 use superalloy_ingot::SafetensorsFile;
 
 /// Fast non-cryptographic 64-bit hasher for `u64` row-ID deduplication (zero extra crate deps).
@@ -2911,6 +2911,112 @@ impl StoreTables {
     }
 }
 
+/// Estimate committed UMA host RAM bytes for declared embedding tables without opening shards:
+/// staging buffer + estimated `canonical_luts` + [`RowCache`] (set metadata + payload) or `Ram`
+/// table residency + `resident_scales`, matching [`EmbeddingTableStore::host_ram_bytes`].
+///
+/// The signed `canonical_map_asset` payload is not read during planning, so canonical LUT bytes
+/// are estimated as `vocab_entries * size_of::<i32>()` per table declaring an asset, using
+/// `vocab.input_vocabulary` when non-zero and otherwise `vocab.vocabulary`. That estimate stays
+/// within a few hundred KB of the signed asset length when the map covers the serving
+/// vocabulary; it is an approximation, not exact asset-byte parity by construction.
+pub fn estimate_embedding_host_ram_bytes(
+    serving: &ServingContract,
+    allocations: &[Allocation],
+    cfg: &EmbeddingTableRuntimeConfig,
+) -> u64 {
+    if serving.embedding_tables.is_empty() {
+        return 0;
+    }
+
+    // Size per-gather staging to cover the largest declared EmbeddingRows/EmbeddingScales
+    // binding (clamped to [64 KiB, MAX_PLE_STAGING_BYTES]) exactly as model load does.
+    let mut staging = 64 * 1024usize;
+    for graph in &serving.graphs {
+        for binding in &graph.inputs {
+            let source = ValueSource::try_from(binding.source).unwrap_or(ValueSource::Unspecified);
+            if matches!(source, ValueSource::EmbeddingRows | ValueSource::EmbeddingScales) {
+                if let Some(alloc) = allocations.iter().find(|a| a.id == binding.allocation_id) {
+                    let len = align_up(
+                        alloc.nbytes.max(1) as usize,
+                        (alloc.alignment as usize).max(256),
+                    );
+                    let avail = len.saturating_sub(binding.byte_offset as usize);
+                    staging = staging.max(avail);
+                }
+            }
+        }
+    }
+    staging = align_up(staging, PAGE_SIZE_BYTES).min(MAX_PLE_STAGING_BYTES);
+
+    let mut host = staging as u64;
+    let tables = &serving.embedding_tables;
+
+    // Signed canonical token LUTs (`Vec<i32>`) loaded for tables declaring a canonical map asset.
+    // The raw->canonical map is sized by the tokenizer's input vocabulary when declared.
+    let canonical_entries = serving
+        .vocab
+        .as_ref()
+        .map(|v| {
+            if v.input_vocabulary > 0 {
+                v.input_vocabulary as usize
+            } else {
+                v.vocabulary as usize
+            }
+        })
+        .unwrap_or(0);
+    let lut_bytes_per_table = canonical_entries.saturating_mul(std::mem::size_of::<i32>()) as u64;
+    for table in tables {
+        if !table.canonical_map_asset.is_empty() {
+            host = host.saturating_add(lut_bytes_per_table);
+        }
+    }
+
+    let set_overhead_per_row = std::mem::size_of::<RowCacheSet>() / ROW_CACHE_SET_WAYS;
+    match cfg.storage {
+        EmbeddingTableStorage::Ram => {
+            for table in tables {
+                host = host.saturating_add(table.rows.saturating_mul(u64::from(table.row_bytes)));
+            }
+        }
+        EmbeddingTableStorage::Disk => {
+            if cfg.cache_size_bytes > 0 {
+                let per_table_budget = (cfg.cache_size_bytes as usize) / tables.len().max(1);
+                for table in tables {
+                    let row_bytes = table.row_bytes as usize;
+                    let table_cache_bytes = (table.rows as usize)
+                        .saturating_mul(row_bytes.saturating_add(set_overhead_per_row));
+                    let budget = per_table_budget.min(table_cache_bytes);
+                    let bytes_per_row_total = row_bytes.saturating_add(set_overhead_per_row);
+                    if budget > 0 && bytes_per_row_total > 0 {
+                        let max_rows = budget / bytes_per_row_total;
+                        let num_sets = max_rows / ROW_CACHE_SET_WAYS;
+                        if let Some(total_slots) = num_sets.checked_mul(ROW_CACHE_SET_WAYS) {
+                            if let Some(data_bytes) = total_slots.checked_mul(row_bytes) {
+                                let set_bytes = num_sets
+                                    .saturating_mul(std::mem::size_of::<RowCacheSet>());
+                                host = host.saturating_add(
+                                    set_bytes.saturating_add(data_bytes) as u64
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            if cfg.resident_scales {
+                for table in tables {
+                    if table.scale_row_bytes > 0 {
+                        host = host.saturating_add(
+                            table.rows.saturating_mul(u64::from(table.scale_row_bytes)),
+                        );
+                    }
+                }
+            }
+        }
+    }
+    host
+}
+
 /// Zero-UMA-growth `F_NOCACHE` NVMe embedding table store with bounded pre-allocated staging
 /// (`<= 8 MiB`), parallel deduped 3-phase [`RowCache`], optional `resident_scales`, optional
 /// `EmbeddingTableStorage::Ram` residency, and recipe-free host n-gram row indexing.
@@ -3819,6 +3925,112 @@ mod tests {
                 &ref_data[rid as usize * row_bytes..(rid as usize + 1) * row_bytes]
             );
         }
+    }
+
+    #[test]
+    fn estimate_embedding_host_ram_bytes_matches_actual_store_accounting() {
+        use superalloy_ingot::proto::{GraphContract, ProgramKind, ValueBinding, VocabContract};
+
+        let dir = temp_dir("estimate_host_ram");
+        let _c = Cleanup(dir.clone());
+
+        let rows = 64usize;
+        let row_bytes = 160usize;
+        let scale_row_bytes = 32usize;
+        let ref_data = make_reference_table(rows, row_bytes);
+        let ple_path = dir.join("quant.table.ple");
+        write_ple_shard(&ple_path, rows as u64, row_bytes, &ref_data).unwrap();
+
+        let desc = EmbeddingTableDesc {
+            id: 0,
+            name: "quant.table".to_string(),
+            rows: rows as u64,
+            embedding_width: 256,
+            scale_block: 32,
+            row_bytes: row_bytes as u32,
+            scale_row_bytes: scale_row_bytes as u32,
+            canonical_map_asset: "canonical.i32".to_string(),
+            ..EmbeddingTableDesc::default()
+        };
+        let vocab_tokens = 16usize;
+        let mut graph = GraphContract {
+            name: "decode".to_string(),
+            kind: ProgramKind::Decode as i32,
+            ..GraphContract::default()
+        };
+        graph.inputs.push(ValueBinding {
+            allocation_id: 7,
+            byte_offset: 0,
+            source: ValueSource::EmbeddingRows as i32,
+            ..ValueBinding::default()
+        });
+        let serving = ServingContract {
+            model_id: "org/test".to_string(),
+            identity: "test".to_string(),
+            vocab: Some(VocabContract {
+                vocabulary: vocab_tokens as u64,
+                input_vocabulary: vocab_tokens as u64,
+                eos_token_ids: vec![],
+                rejected_tokens: vec![],
+            }),
+            embedding_tables: vec![desc.clone()],
+            graphs: vec![graph],
+            ..ServingContract::default()
+        };
+        let allocations = vec![Allocation {
+            id: 7,
+            name: "embedding.staging".to_string(),
+            nbytes: 4096,
+            alignment: 16_384,
+            ..Allocation::default()
+        }];
+        let lut_bytes = vec![0u8; vocab_tokens * std::mem::size_of::<i32>()];
+        let staging_bytes = 64 * 1024usize;
+
+        // 1. Disk mode: staging + RowCache (metadata sets via size_of::<RowCacheSet>() + payload)
+        //    + resident_scales + canonical LUT.
+        let cfg_disk = EmbeddingTableRuntimeConfig {
+            storage: EmbeddingTableStorage::Disk,
+            cache_size_bytes: 4096,
+            resident_scales: true,
+            worker_threads: 4,
+        };
+        let mut store_disk = EmbeddingTableStore::open_explicit(
+            vec![(desc.clone(), ple_path.clone())],
+            staging_bytes,
+            true,
+        )
+        .unwrap()
+        .with_runtime_config(cfg_disk)
+        .unwrap();
+        store_disk
+            .set_canonical_lut_from_bytes(0, &lut_bytes)
+            .unwrap();
+        assert!(store_disk.row_cache(0).is_some());
+        assert_eq!(
+            estimate_embedding_host_ram_bytes(&serving, &allocations, &cfg_disk),
+            store_disk.host_ram_bytes()
+        );
+
+        // 2. Ram mode: staging + full table payload + canonical LUT.
+        let cfg_ram = EmbeddingTableRuntimeConfig {
+            storage: EmbeddingTableStorage::Ram,
+            cache_size_bytes: 0,
+            resident_scales: false,
+            worker_threads: 2,
+        };
+        let mut store_ram =
+            EmbeddingTableStore::open_explicit(vec![(desc, ple_path)], staging_bytes, true)
+                .unwrap()
+                .with_runtime_config(cfg_ram)
+                .unwrap();
+        store_ram
+            .set_canonical_lut_from_bytes(0, &lut_bytes)
+            .unwrap();
+        assert_eq!(
+            estimate_embedding_host_ram_bytes(&serving, &allocations, &cfg_ram),
+            store_ram.host_ram_bytes()
+        );
     }
 
     #[test]

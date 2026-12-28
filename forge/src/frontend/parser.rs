@@ -1006,6 +1006,22 @@ impl StreamingOutputParser {
         self
     }
 
+    /// Resolve an already-normalized emitted tool name against the declared tool names
+    /// without guessing on ambiguous namespaced matches (`#1384`).
+    fn resolve_emitted_tool_name(&self, emitted: &str) -> String {
+        if self.registered_tool_names.is_empty() {
+            return emitted.to_string();
+        }
+        resolve_registered_tool_name(emitted, &self.registered_tool_names)
+            .unwrap_or_else(|| emitted.to_string())
+    }
+
+    fn resolve_tool_calls(&self, calls: &mut [ParsedToolCall]) {
+        for call in calls {
+            call.name = self.resolve_emitted_tool_name(&call.name);
+        }
+    }
+
     /// Seed the initial `active_recipient` when the prompt itself opened a
     /// `RecipientHeaders` tool frame (`<|start|>assistant to=<recipient><|message|>`).
     pub fn with_active_recipient(mut self, recipient: Option<String>) -> Self {
@@ -1776,11 +1792,12 @@ impl StreamingOutputParser {
                     delta.content.push_str(trimmed);
                 }
             }
-            let name = normalize_atem_tool_name(
+            let normalized_name = normalize_atem_tool_name(
                 &raw_name,
                 self.active_recipient.as_deref(),
                 &self.registered_tool_names,
             );
+            let name = self.resolve_emitted_tool_name(&normalized_name);
             let index = self.tool_call_count;
             self.tool_call_count += 1;
             delta.tool_calls.push(ParsedToolCall {
@@ -2111,7 +2128,7 @@ impl StreamingOutputParser {
                     delta.tool_calls.push(ParsedToolCall {
                         index,
                         id: format!("call_{index}"),
-                        name: name.to_string(),
+                        name: self.resolve_emitted_tool_name(name),
                         arguments: args_str,
                     });
                     return;
@@ -2511,7 +2528,8 @@ impl StreamingOutputParser {
                     if self.tool_format == Some(ResolvedToolFormat::DelimitedArgsJson) {
                         let chunk: String = std::mem::take(&mut self.text_pending);
                         self.append_tool_bytes(&chunk)?;
-                        if let Some((calls, remainder)) = try_extract_delimited_args_json(&self.tool_buf, &mut self.tool_call_count) {
+                        if let Some((mut calls, remainder)) = try_extract_delimited_args_json(&self.tool_buf, &mut self.tool_call_count) {
+                            self.resolve_tool_calls(&mut calls);
                             delta.tool_calls.extend(calls);
                             self.tool_buf.clear();
                             self.text_pending = remainder;
@@ -2519,7 +2537,8 @@ impl StreamingOutputParser {
                             continue;
                         }
                         if eof && !self.tool_buf.is_empty() {
-                            if let Some((calls, remainder)) = try_extract_delimited_args_json(&self.tool_buf, &mut self.tool_call_count) {
+                            if let Some((mut calls, remainder)) = try_extract_delimited_args_json(&self.tool_buf, &mut self.tool_call_count) {
+                                self.resolve_tool_calls(&mut calls);
                                 delta.tool_calls.extend(calls);
                                 if !remainder.is_empty() {
                                     delta.content.push_str(&remainder);
@@ -2668,7 +2687,7 @@ impl StreamingOutputParser {
         ParsedToolCall {
             index,
             id: format!("call_{index}"),
-            name,
+            name: self.resolve_emitted_tool_name(&name),
             arguments,
         }
     }
@@ -2878,6 +2897,38 @@ pub fn normalize_atem_tool_name(
     }
 
     emitted.to_string()
+}
+
+/// Resolve an emitted tool-call name against the declared registered tool names (`#1384`).
+///
+/// Resolution order:
+/// 1. An exact registered match always wins (including a bare declared name).
+/// 2. A bare emitted name (no `.` and no `:` separator) resolves to a registered tool whose
+///    suffix after the last `.` equals the emitted name (e.g. `functions.search` / `tools.search`
+///    for `search`).
+/// 3. Exactly one suffix match is required; zero or ambiguous (`>= 2`) matches return `None`.
+pub fn resolve_registered_tool_name(emitted: &str, registered_tools: &[String]) -> Option<String> {
+    let emitted = emitted.trim();
+    if emitted.is_empty() || registered_tools.is_empty() {
+        return None;
+    }
+    if let Some(exact) = registered_tools.iter().find(|tool| tool.as_str() == emitted) {
+        return Some(exact.clone());
+    }
+    if emitted.contains('.') || emitted.contains(':') {
+        return None;
+    }
+    let mut found: Option<&String> = None;
+    for tool in registered_tools {
+        let suffix = tool.rsplit_once('.').map(|(_, s)| s).unwrap_or(tool.as_str());
+        if suffix == emitted {
+            if found.is_some() {
+                return None;
+            }
+            found = Some(tool);
+        }
+    }
+    found.cloned()
 }
 
 /// Extract the next complete `<atem:invoke ...>...</atem:invoke>` (or self-closing
@@ -5006,5 +5057,175 @@ mod tests {
         assert_eq!(t2[0].name, "lookup");
         let args_t2: serde_json::Value = serde_json::from_str(&t2[0].arguments).unwrap();
         assert_eq!(args_t2["q"], "alpha");
+    }
+
+    #[test]
+    fn resolve_registered_tool_name_exact_unique_and_ambiguous() {
+        // Exact bare match wins over any namespaced suffix candidates.
+        let tools = vec![
+            "search".to_string(),
+            "functions.search".to_string(),
+            "tools.search".to_string(),
+        ];
+        assert_eq!(
+            resolve_registered_tool_name("search", &tools),
+            Some("search".to_string())
+        );
+        assert_eq!(
+            resolve_registered_tool_name("functions.search", &tools),
+            Some("functions.search".to_string())
+        );
+
+        // Unique namespaced suffix resolves from a bare emitted name.
+        let unique_tools = vec![
+            "functions.get_weather".to_string(),
+            "tools.search".to_string(),
+        ];
+        assert_eq!(
+            resolve_registered_tool_name("get_weather", &unique_tools),
+            Some("functions.get_weather".to_string())
+        );
+        assert_eq!(
+            resolve_registered_tool_name("search", &unique_tools),
+            Some("tools.search".to_string())
+        );
+
+        // Ambiguous suffixes and unknown names are never guessed.
+        let ambiguous = vec!["a.tool".to_string(), "b.tool".to_string()];
+        assert_eq!(resolve_registered_tool_name("tool", &ambiguous), None);
+        assert_eq!(resolve_registered_tool_name("unknown", &unique_tools), None);
+
+        // Non-bare emitted names only resolve by exact match.
+        assert_eq!(
+            resolve_registered_tool_name("ns.tool", &["a.ns.tool".to_string()]),
+            None
+        );
+        assert_eq!(
+            resolve_registered_tool_name("ns:tool", &["x.ns:tool".to_string()]),
+            None
+        );
+        assert_eq!(resolve_registered_tool_name("search", &[]), None);
+    }
+
+    #[test]
+    fn streaming_dsml_bare_tool_resolves_to_unique_namespaced_registered_tool() {
+        let dsml_fc = FrontendContract {
+            tools: Some(ToolParser {
+                kind: ToolParserKind::Dsml as i32,
+                wrapping_newlines: 0,
+                tag_separator: String::new(),
+                ..ToolParser::default()
+            }),
+            reasoning: None,
+            image_preprocessor: None,
+            image_layout: None,
+            position_dimensions: 1,
+            assistant_marker: String::new(),
+            message_end_markers: vec![],
+            supported_reasoning_efforts: Vec::new(),
+            default_reasoning_effort: String::new(),
+        };
+        let stream = r#"<dsml:invoke name="search"><dsml:parameter name="q" string="true">metal</dsml:parameter></dsml:invoke>"#;
+
+        let mut parser = StreamingOutputParser::from_contract(
+            Some(&dsml_fc),
+            false,
+            StopConfig::default(),
+            OutputStart::Content,
+            None,
+        )
+        .with_registered_tool_names(vec![
+            "functions.search".to_string(),
+            "tools.get_time".to_string(),
+        ]);
+        let (_, content, tools, _) = push_chunked_1_to_3(&mut parser, stream);
+        assert_eq!(content, "");
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0].name, "functions.search");
+        let args: serde_json::Value = serde_json::from_str(&tools[0].arguments).unwrap();
+        assert_eq!(args["q"], "metal");
+
+        // Exact bare match still wins over namespaced suffix candidates.
+        let mut exact_parser = StreamingOutputParser::from_contract(
+            Some(&dsml_fc),
+            false,
+            StopConfig::default(),
+            OutputStart::Content,
+            None,
+        )
+        .with_registered_tool_names(vec![
+            "search".to_string(),
+            "functions.search".to_string(),
+        ]);
+        let (_, _, exact_tools, _) = push_chunked_1_to_3(&mut exact_parser, stream);
+        assert_eq!(exact_tools.len(), 1);
+        assert_eq!(exact_tools[0].name, "search");
+
+        // Ambiguous suffix matches keep the emitted bare name without guessing.
+        let mut ambiguous_parser = StreamingOutputParser::from_contract(
+            Some(&dsml_fc),
+            false,
+            StopConfig::default(),
+            OutputStart::Content,
+            None,
+        )
+        .with_registered_tool_names(vec!["a.search".to_string(), "b.search".to_string()]);
+        let (_, _, ambiguous_tools, _) = push_chunked_1_to_3(&mut ambiguous_parser, stream);
+        assert_eq!(ambiguous_tools.len(), 1);
+        assert_eq!(ambiguous_tools[0].name, "search");
+    }
+
+    #[test]
+    fn streaming_atem_bare_tool_resolution_preserves_1291_1313_precedence() {
+        let atem_fc = FrontendContract {
+            tools: Some(ToolParser {
+                kind: ToolParserKind::Atem as i32,
+                wrapping_newlines: 0,
+                tag_separator: String::new(),
+                ..ToolParser::default()
+            }),
+            reasoning: None,
+            image_preprocessor: None,
+            image_layout: None,
+            position_dimensions: 1,
+            assistant_marker: String::new(),
+            message_end_markers: vec![],
+            supported_reasoning_efforts: Vec::new(),
+            default_reasoning_effort: String::new(),
+        };
+
+        // Bare emitted `search` resolves to the uniquely declared namespaced tool.
+        let mut parser = StreamingOutputParser::from_contract(
+            Some(&atem_fc),
+            false,
+            StopConfig::default(),
+            OutputStart::Content,
+            None,
+        )
+        .with_registered_tool_names(vec!["functions.search".to_string()]);
+        let stream = r#"<atem:invoke name="search"><atem:parameter name="q">metal</atem:parameter></atem:invoke>"#;
+        let (_, _, tools, _) = push_chunked_1_to_3(&mut parser, stream);
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0].name, "functions.search");
+        assert_eq!(tools[0].arguments, r#"{"q":"metal"}"#);
+
+        // `#1291` doubled bare name and `#1313` recipient suffix still normalize first.
+        let mut precedence = StreamingOutputParser::from_contract(
+            Some(&atem_fc),
+            false,
+            StopConfig::default(),
+            OutputStart::Content,
+            None,
+        )
+        .with_registered_tool_names(vec!["search".to_string(), "bash".to_string()])
+        .with_active_recipient(Some("bash".to_string()));
+        let stream2 = concat!(
+            r#"<atem:invoke name="search.search"><atem:parameter name="q">metal</atem:parameter></atem:invoke>"#,
+            r#"<atem:invoke name="bash.exec"><atem:parameter name="cmd">pwd</atem:parameter></atem:invoke>"#
+        );
+        let (_, _, tools2, _) = push_chunked_1_to_3(&mut precedence, stream2);
+        assert_eq!(tools2.len(), 2);
+        assert_eq!(tools2[0].name, "search");
+        assert_eq!(tools2[1].name, "bash");
     }
 }
