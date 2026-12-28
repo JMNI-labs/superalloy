@@ -444,6 +444,11 @@ pub struct ProgramExecutor {
     /// gather (orthogonal to GPU-signaled frame completion `shared_event`).
     pipelined_embed_event: SharedEvent,
     pipelined_embed_seq: u64,
+    /// Dedicated GPU->CPU `MTLSharedEvent` signaled at the end of Segment 0 (Phase 1 Draft)
+    /// in a fused single-submission Draft<->Verify program so CPU can read drafted token IDs
+    /// from UMA and gather multi-table embeddings while GPU executes Layer 0 immediately.
+    draft_done_event: SharedEvent,
+    draft_done_seq: u64,
     counter_heap: CounterHeap,
     timestamp_buf: Buffer,
     next_fence: u64,
@@ -524,7 +529,9 @@ impl ProgramExecutor {
             .iter()
             .map(|p| {
                 let n_ops = p.quench_program.len().max(1);
-                let stage_extra = p.embedding_pipeline_stages.len() + 1;
+                let stage_extra = p.embedding_pipeline_stages.len()
+                    + 1
+                    + usize::from(p.fused_draft_ready_op.is_some());
                 if split == 0 {
                     stage_extra
                 } else {
@@ -556,6 +563,7 @@ impl ProgramExecutor {
 
         let shared_event = model.device.create_shared_event(0)?;
         let pipelined_embed_event = model.device.create_shared_event(0)?;
+        let draft_done_event = model.device.create_shared_event(0)?;
         // 4 timestamp slots: [0, 1] for frame 0 start/end, [2, 3] for frame 1 start/end.
         let counter_heap = model
             .device
@@ -599,6 +607,8 @@ impl ProgramExecutor {
             shared_event,
             pipelined_embed_event,
             pipelined_embed_seq: 0,
+            draft_done_event,
+            draft_done_seq: 0,
             counter_heap,
             timestamp_buf,
             next_fence: 0,
@@ -676,6 +686,11 @@ impl ProgramExecutor {
     #[inline]
     pub fn pipelined_embed_signaled_value(&self) -> u64 {
         self.pipelined_embed_event.signaled_value()
+    }
+
+    #[inline]
+    pub fn draft_done_signaled_value(&self) -> u64 {
+        self.draft_done_event.signaled_value()
     }
 
     #[inline]
@@ -1091,12 +1106,74 @@ impl ProgramExecutor {
     pub fn submit_with_pipelined_embeddings<F>(
         &mut self,
         program_index: usize,
-        mut ctx: PipeliningContext,
+        ctx: PipeliningContext,
         stage_split_ops: &[usize],
         gather_stages: F,
     ) -> Result<u64, ForgeError>
     where
         F: FnOnce(&mut NativeModel, &mut EventStageGuard<'_>) -> Result<(), ForgeError>,
+    {
+        self.submit_pipelined_segments(
+            program_index,
+            ctx,
+            None,
+            stage_split_ops,
+            |model, _draft_ev, _draft_seq, stage_guard| gather_stages(model, stage_guard),
+        )
+    }
+
+    /// Submit a fused single-submission Draft<->Verify `Program` using a bidirectional
+    /// `MTLSharedEvent` mailbox:
+    /// - Segment 0 (`[0..draft_ready_op)`): runs Phase 1 Draft + Verify-Prepare and signals
+    ///   `draft_done_event = draft_seq` on GPU (`wait_stage = None`).
+    /// - Optional Segment 1 (`[draft_ready_op..stage_split_ops[0])`): runs Layer 0 IMMEDIATELY
+    ///   on GPU with ZERO wait and ZERO CPU roundtrip!
+    /// - Segments `2..N+1` (`[stage_split_ops[k]..next)`): wait on CPU-signaled
+    ///   `pipelined_embed_event = base_stage + k + 1`; the final segment signals
+    ///   `shared_event = fence`.
+    ///
+    /// All segments are committed non-blockingly under an RAII [`EventStageGuard`] BEFORE invoking
+    /// `on_draft_submitted(model, &draft_done_event, draft_seq, &mut stage_guard)` on CPU.
+    pub fn submit_with_fused_draft_and_pipelined_embeddings<F>(
+        &mut self,
+        program_index: usize,
+        ctx: PipeliningContext,
+        draft_ready_op: usize,
+        stage_split_ops: &[usize],
+        on_draft_submitted: F,
+    ) -> Result<u64, ForgeError>
+    where
+        F: FnOnce(
+            &mut NativeModel,
+            &SharedEvent,
+            u64,
+            &mut EventStageGuard<'_>,
+        ) -> Result<(), ForgeError>,
+    {
+        self.submit_pipelined_segments(
+            program_index,
+            ctx,
+            Some(draft_ready_op),
+            stage_split_ops,
+            on_draft_submitted,
+        )
+    }
+
+    fn submit_pipelined_segments<F>(
+        &mut self,
+        program_index: usize,
+        mut ctx: PipeliningContext,
+        fused_draft_ready_op: Option<usize>,
+        stage_split_ops: &[usize],
+        on_submitted: F,
+    ) -> Result<u64, ForgeError>
+    where
+        F: FnOnce(
+            &mut NativeModel,
+            &SharedEvent,
+            u64,
+            &mut EventStageGuard<'_>,
+        ) -> Result<(), ForgeError>,
     {
         let extra_gpu_ns = std::mem::take(&mut self.pending_aux_gpu_ns);
         let extra_wall_ns = std::mem::take(&mut self.pending_aux_wall_ns);
@@ -1112,15 +1189,25 @@ impl ProgramExecutor {
                 self.next_fence
             )));
         }
-        if stage_split_ops.len() < 2
+        let min_stages = if fused_draft_ready_op.is_some() { 1 } else { 2 };
+        if stage_split_ops.len() < min_stages
             || stage_split_ops.windows(2).any(|w| w[1] <= w[0])
         {
             self.pending_copies.clear();
             self.staging_cursor = 0;
-            return Err(ForgeError::Contract(
-                "submit_with_pipelined_embeddings requires >= 2 strictly increasing stage_split_ops"
-                    .to_string(),
-            ));
+            return Err(ForgeError::Contract(format!(
+                "submit_with_pipelined_embeddings requires >= {min_stages} strictly increasing stage_split_ops"
+            )));
+        }
+        if let Some(draft_ready_op) = fused_draft_ready_op {
+            if draft_ready_op == 0 || draft_ready_op > stage_split_ops[0] {
+                self.pending_copies.clear();
+                self.staging_cursor = 0;
+                return Err(ForgeError::Contract(format!(
+                    "invalid fused_draft_ready_op {draft_ready_op} for stage_split_ops[0] {}",
+                    stage_split_ops[0]
+                )));
+            }
         }
 
         let (kind, total_ops) = {
@@ -1202,8 +1289,18 @@ impl ProgramExecutor {
         }
         self.staging_cursor = 0;
 
-        // Build contiguous op segments: optional pre-segment `[0..split[0])` (runs immediately
-        // without waiting!), followed by one event-gated segment per embedding table stage.
+        // Build contiguous op segments:
+        // - Fused mode: Segment 0 `[0..draft_ready_op)` signals `draft_done_event = draft_seq`,
+        //   optional Segment 1 `[draft_ready_op..split[0])` runs Layer 0 immediately without wait;
+        // - Non-fused mode: optional pre-segment `[0..split[0])` runs immediately without wait;
+        // - Followed by one `pipelined_embed_event`-gated segment per embedding table stage.
+        let draft_seq = if fused_draft_ready_op.is_some() {
+            let next = self.draft_done_seq + 1;
+            self.draft_done_seq = next;
+            next
+        } else {
+            0
+        };
         let base_stage = self.pipelined_embed_seq;
         let num_stages = stage_split_ops.len();
         let final_stage = base_stage + num_stages as u64;
@@ -1213,9 +1310,10 @@ impl ProgramExecutor {
             start: usize,
             end: usize,
             wait_stage: Option<u64>,
+            signal_draft: Option<u64>,
             cbs_needed: usize,
         }
-        let mut segments: Vec<PipeSegment> = Vec::with_capacity(num_stages + 1);
+        let mut segments: Vec<PipeSegment> = Vec::with_capacity(num_stages + 2);
         let cbs_for = |len: usize| -> usize {
             if ops_split == 0 {
                 1
@@ -1223,12 +1321,31 @@ impl ProgramExecutor {
                 len.div_ceil(ops_split as usize).max(1)
             }
         };
-        if stage_split_ops[0] > 0 {
+        if let Some(draft_ready_op) = fused_draft_ready_op {
+            segments.push(PipeSegment {
+                start: 0,
+                end: draft_ready_op,
+                wait_stage: None,
+                signal_draft: Some(draft_seq),
+                cbs_needed: cbs_for(draft_ready_op),
+            });
+            if draft_ready_op < stage_split_ops[0] {
+                let len = stage_split_ops[0] - draft_ready_op;
+                segments.push(PipeSegment {
+                    start: draft_ready_op,
+                    end: stage_split_ops[0],
+                    wait_stage: None,
+                    signal_draft: None,
+                    cbs_needed: cbs_for(len),
+                });
+            }
+        } else if stage_split_ops[0] > 0 {
             let end = stage_split_ops[0];
             segments.push(PipeSegment {
                 start: 0,
                 end,
                 wait_stage: None,
+                signal_draft: None,
                 cbs_needed: cbs_for(end),
             });
         }
@@ -1243,6 +1360,7 @@ impl ProgramExecutor {
                 start,
                 end,
                 wait_stage: Some(base_stage + (k as u64) + 1),
+                signal_draft: None,
                 cbs_needed: cbs_for(end - start),
             });
         }
@@ -1289,7 +1407,13 @@ impl ProgramExecutor {
                 let seg_cb_ptrs =
                     &self.cmd_buf_ptrs[frame_index][cb_cursor..cb_cursor + seg.cbs_needed];
                 cb_cursor += seg.cbs_needed;
-                let seg_fence = if is_last {
+                let seg_fence = if let Some(d_seq) = seg.signal_draft {
+                    debug_assert!(
+                        !is_last,
+                        "fused draft segment must precede >= 1 embedding stage"
+                    );
+                    Some((&self.draft_done_event, d_seq))
+                } else if is_last {
                     Some((&self.shared_event, fence))
                 } else {
                     None
@@ -1321,14 +1445,14 @@ impl ProgramExecutor {
             return Err(ForgeError::Poisoned(e.to_string()));
         }
 
-        // All GPU sub-CBs are now committed non-blockingly! Run CPU embedding gathers per table
-        // stage, signaling each stage immediately upon completion while GPU executes concurrently.
+        // All GPU sub-CBs are now committed non-blockingly! Run CPU mailbox / embedding gathers
+        // per table stage, signaling each stage immediately upon completion while GPU executes.
         let gather_res = {
             let model = self.model.as_mut().expect("NativeModel present");
-            gather_stages(model, &mut stage_guard)
+            on_submitted(model, &self.draft_done_event, draft_seq, &mut stage_guard)
         };
-        // Ensure all stages are signaled (no-op if gather_stages signaled every stage; unblocks
-        // GPU immediately if gather_stages returned an error).
+        // Ensure all stages are signaled (no-op if on_submitted signaled every stage; unblocks
+        // GPU immediately if on_submitted returned an error or timeout).
         drop(stage_guard);
 
         self.next_fence = fence;
