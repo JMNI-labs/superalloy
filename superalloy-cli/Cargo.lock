@@ -1566,9 +1566,7 @@ name = "superalloy-pyrometer"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "clap",
  "crossterm",
- "parking_lot",
  "ratatui",
  "serde",
  "serde_json",

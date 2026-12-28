@@ -687,7 +687,6 @@ const RECOGNIZED_SERVE_METRICS: &[&str] = &[
     "superalloy_requests_queued",
     "superalloy_requests_completed_total",
     "superalloy_requests_failed_total",
-    "superalloy_preemptions_total",
     "superalloy_prefill_tokens_total",
     "superalloy_tokens_prompt_total",
     "superalloy_decode_tokens_total",
@@ -805,7 +804,6 @@ pub fn parse_prometheus_metrics(text: &str, models_json: Option<&str>) -> Option
                 completed_requests_total = as_u64(value);
             }
             "superalloy_requests_failed_total" => failed_requests_total = as_u64(value),
-            "superalloy_preemptions_total" => preemptions_total = as_u64(value),
             "superalloy_prefill_tokens_total" => {
                 prefill_tokens_total = as_u64(value);
                 saw_prefill = true;
@@ -1201,7 +1199,6 @@ superalloy_requests_active 2
 superalloy_requests_queued 1
 superalloy_requests_completed_total 100
 superalloy_requests_failed_total 2
-superalloy_preemptions_total 1
 superalloy_tokens_prompt_total 5000
 superalloy_tokens_generated_total 4000
 superalloy_prefill_tokens_total 4800
@@ -1228,7 +1225,7 @@ superalloy_time_per_output_token_seconds_bucket{le="+Inf"} 7
         assert_eq!(serve.queued_requests, 1);
         assert_eq!(serve.completed_requests_total, 100);
         assert_eq!(serve.failed_requests_total, 2);
-        assert_eq!(serve.preemptions_total, 1);
+        assert_eq!(serve.preemptions_total, 0);
         assert_eq!(serve.prefill_tokens_total, 4800);
         assert_eq!(serve.decode_tokens_total, 3900);
         assert_eq!(serve.kv_pages_used, 128);

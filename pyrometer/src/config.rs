@@ -202,7 +202,7 @@ impl TopConfig {
             bail!("interval must be a finite number of seconds");
         }
         if let Some(theme) = &self.theme {
-            if !THEMES.contains(&theme.as_str()) {
+            if crate::theme::ThemeName::from_name(theme).is_none() {
                 bail!(
                     "unknown theme {theme:?}; expected one of {}",
                     THEMES.join(", ")
@@ -583,6 +583,23 @@ name = "same"
                 "alerts {alerts:?} must be rejected"
             );
         }
+    }
+
+    #[test]
+    fn parse_accepts_canonical_and_normalized_theme_names() {
+        for theme in ["tokyo-night", "tokyonight", "tokyo_night", "TokyoNight"] {
+            let text = format!(
+                "theme = {theme:?}\n[[nodes]]\nname = \"local\"\n"
+            );
+            let cfg = TopConfig::parse(&text)
+                .unwrap_or_else(|e| panic!("theme {theme:?} must parse: {e}"));
+            assert_eq!(cfg.theme.as_deref(), Some(theme));
+            cfg.validate()
+                .unwrap_or_else(|e| panic!("theme {theme:?} must validate: {e}"));
+        }
+
+        let bad = "theme = \"solarized\"\n[[nodes]]\nname = \"local\"\n";
+        assert!(TopConfig::parse(bad).is_err());
     }
 
     #[test]

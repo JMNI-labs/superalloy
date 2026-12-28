@@ -137,6 +137,14 @@ fn centered_rect(area: Rect, max_w: u16, max_h: u16) -> Rect {
 // Header
 // ---------------------------------------------------------------------------
 
+/// Leading brand span rendered at the start of the header.
+pub const HEADER_BRAND_PREFIX: &str = " superalloy top";
+
+/// X offset from the header's left edge where the first page tab begins.
+pub fn header_tab_x_offset() -> u16 {
+    HEADER_BRAND_PREFIX.len() as u16
+}
+
 /// State rendered by [`render_header`].
 pub struct HeaderState<'a> {
     /// Active page tab.
@@ -180,7 +188,7 @@ pub fn render_header(
 
     // Left side: product name, page tabs, cluster summary.
     let mut left: Vec<Span<'static>> = Vec::new();
-    left.push(Span::styled(" superalloy top", bold(theme.accent)));
+    left.push(Span::styled(HEADER_BRAND_PREFIX, bold(theme.accent)));
     for page in Page::all() {
         let text = format!(" {} {} ", page.index() + 1, page.label().to_lowercase());
         let style = if page == state.page {

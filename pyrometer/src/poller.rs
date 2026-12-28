@@ -268,22 +268,29 @@ impl PollerPool {
         self.paused.load(Ordering::Relaxed)
     }
 
-    /// Stops every worker thread and waits for them to exit.
+    /// Stops every worker thread without waiting for in-flight probes.
+    ///
+    /// Detached workers exit as soon as their current probe finishes and never
+    /// emit late events, so the UI thread cannot block for up to
+    /// [`POLL_TIMEOUT_SECS`] during quit.
     pub fn stop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
-        self.join_workers();
+        self.detach_workers();
     }
 
-    fn join_workers(&mut self) {
+    fn detach_workers(&mut self) {
         for worker in self.workers.drain(..) {
             worker.stop.store(true, Ordering::Relaxed);
-            let _ = worker.handle.join();
+            drop(worker.handle);
         }
     }
 
     /// Replaces the polled node set for live config hot-reload.
+    ///
+    /// Stale workers are detached rather than joined so reconfigure returns
+    /// immediately even while a probe is in flight.
     pub fn reconfigure(&mut self, nodes: Vec<NodeConfig>) {
-        self.join_workers();
+        self.detach_workers();
         if self.stop.load(Ordering::Relaxed) {
             return;
         }

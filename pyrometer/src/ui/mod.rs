@@ -25,8 +25,8 @@ use crate::history::{Derived, Health, NodeHistory};
 use crate::sample::Sample;
 use crate::theme::Theme;
 use widgets::{
-    HeaderState, NodePill, PickerItem, framed_block, render_footer, render_header,
-    render_help_overlay, render_node_strip, render_picker_overlay,
+    HeaderState, NodePill, PickerItem, framed_block, header_tab_x_offset, render_footer,
+    render_header, render_help_overlay, render_node_strip, render_picker_overlay,
 };
 
 // ---------------------------------------------------------------------------
@@ -444,7 +444,7 @@ pub fn draw(buf: &mut Buffer, area: Rect, app: &mut AppState, now_unix: u64) {
         render_header(buf, header_area, &header_state, &theme);
 
         // Header tab hit regions mirror render_header's left-aligned spans.
-        let mut x = area.x + 15;
+        let mut x = area.x + header_tab_x_offset();
         for page in Page::all() {
             let text = format!(" {} {} ", page.index() + 1, page.label().to_lowercase());
             let width = text.chars().count() as u16;
