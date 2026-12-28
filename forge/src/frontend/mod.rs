@@ -4,12 +4,15 @@ pub mod template;
 pub mod tokenizer;
 pub mod vision;
 
-pub use grammar::{lower_pydantic_decimal_pattern, validate_value_against_schema, CompiledGrammar};
+pub use grammar::{
+    compile_dsml_tool_choice_grammar, lower_pydantic_decimal_pattern,
+    validate_value_against_schema, CompiledGrammar, DsmlToolChoiceMode,
+};
 pub use parser::{
     detect_output_start, detect_recipient_start_name, is_recipient_headers_contract,
-    is_tml_contract, normalize_atem_tool_name, OutputStart, ParsedToolCall, ParserDelta,
-    ResolvedToolFormat, StopConfig, StreamingOutputParser, MAX_STRING_STOPS,
-    MAX_STRING_STOPS_TOTAL_BYTES, MAX_TOKEN_STOP_LEN, MAX_TOKEN_STOP_SEQUENCES,
+    is_tml_contract, normalize_atem_tool_name, resolve_registered_tool_name, OutputStart,
+    ParsedToolCall, ParserDelta, ResolvedToolFormat, StopConfig, StreamingOutputParser,
+    MAX_STRING_STOPS, MAX_STRING_STOPS_TOTAL_BYTES, MAX_TOKEN_STOP_LEN, MAX_TOKEN_STOP_SEQUENCES,
     MAX_TOOL_ENVELOPE_BYTES, MAX_TOTAL_TOOL_BYTES,
 };
 pub use template::{
