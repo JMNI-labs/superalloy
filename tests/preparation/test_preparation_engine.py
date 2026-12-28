@@ -266,8 +266,8 @@ def test_programs_recorder_catalog_validation_and_banned_kinds() -> None:
         with pytest.raises(ValueError, match="Banned program kind"):
             validate_program_kind(banned)
 
-    # All 11 serving kinds + StartupTuning + SpeculativeDraft validate cleanly.
-    assert len(list(ProgramKind)) == 13
+    # All 11 serving kinds + StartupTuning + SpeculativeDraft + ENCODE validate cleanly.
+    assert len(list(ProgramKind)) == 14
     for kind in ProgramKind:
         assert validate_program_kind(kind.value) is kind
 
@@ -1443,3 +1443,243 @@ def test_vision_capacity_patch_size_tokens_and_grid_thw_source() -> None:
     }
     assert any(inp["source"] == 47 for inp in d["graphs"][0]["inputs"])
     assert len(spec.to_protobuf_bytes()) > 0
+
+# ---------------------------------------------------------------------------
+# Wave 1 parity: #1529 planner page rounding, #1336 reasoning_effort wire,
+# #1525 ProgramKind.ENCODE + ValueSource 48..50
+# ---------------------------------------------------------------------------
+
+
+def test_planner_minimum_pages_for_request_ceiling_and_prefill_chunk_guard() -> None:
+    from dataclasses import replace
+
+    from smelt.preparation.contract import minimum_pages_for_request
+
+    # Canonical ceiling rounding matching forge's div_ceil.
+    assert minimum_pages_for_request(16) == 512
+    assert minimum_pages_for_request(32) == 256
+    assert minimum_pages_for_request(64) == 128
+    assert minimum_pages_for_request(128) == 64
+    assert minimum_pages_for_request(256) == 32
+    assert minimum_pages_for_request(64, 1) == 1
+    assert minimum_pages_for_request(64, 8193) == 129
+    assert minimum_pages_for_request(256, 8193) == 33
+    assert minimum_pages_for_request(64, 0) == 0
+    for bad_page_tokens in (0, -16):
+        with pytest.raises(ValueError, match="page_tokens"):
+            minimum_pages_for_request(bad_page_tokens)
+    with pytest.raises(ValueError, match="min_request_tokens"):
+        minimum_pages_for_request(64, -1)
+
+    artifacts = _make_minimal_artifacts()
+    contract = artifacts.contract
+    # prefill_chunk_size == max_sequence_tokens remains valid.
+    replace(contract, prefill_chunk_size=contract.max_sequence_tokens).validate()
+    with pytest.raises(ValueError, match="prefill_chunk_size"):
+        replace(contract, prefill_chunk_size=contract.max_sequence_tokens + 1).validate()
+    with pytest.raises(ValueError, match="prefill_chunk_size"):
+        replace(contract, prefill_chunk_size=0).validate()
+
+
+def test_frontend_reasoning_effort_wire_parity_1336() -> None:
+    from smelt.preparation.contract import _encode_frontend_pb
+
+    frontend = FrontendContract(
+        supported_reasoning_efforts=("none", "minimal", "low", "medium", "high", "xhigh", "max"),
+        default_reasoning_effort="low",
+    )
+    frontend.validate()
+    assert frontend.to_dict()["supported_reasoning_efforts"] == [
+        "none",
+        "minimal",
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max",
+    ]
+    assert frontend.to_dict()["default_reasoning_effort"] == "low"
+
+    pb = _encode_frontend_pb(frontend)
+    # repeated string supported_reasoning_efforts = 8 (tag 0x42)
+    # string default_reasoning_effort = 9 (tag 0x4a)
+    assert b"\x42\x04none" in pb
+    assert b"\x42\x03low" in pb
+    assert b"\x4a\x03low" in pb
+
+    # Empty lists/default encode no fields 8 or 9.
+    empty_pb = _encode_frontend_pb(FrontendContract())
+    assert b"\x42" not in empty_pb
+    assert b"\x4a" not in empty_pb
+
+    # Validation: non-empty lowercase unique, default must be supported when set.
+    for bad_supported in (
+        ("",),
+        ("HIGH",),
+        ("low", "low"),
+        (" low",),
+        ("low ",),
+        ("low effort",),
+        ("lowé",),
+    ):
+        with pytest.raises(ValueError, match="supported_reasoning_efforts|Duplicate"):
+            FrontendContract(supported_reasoning_efforts=bad_supported).validate()
+    with pytest.raises(ValueError, match="default_reasoning_effort"):
+        FrontendContract(
+            supported_reasoning_efforts=("none", "low"),
+            default_reasoning_effort="high",
+        ).validate()
+    with pytest.raises(ValueError, match="default_reasoning_effort"):
+        FrontendContract(default_reasoning_effort="low").validate()
+    with pytest.raises(ValueError, match="default_reasoning_effort"):
+        FrontendContract(
+            supported_reasoning_efforts=("none", "low"),
+            default_reasoning_effort="LOW",
+        ).validate()
+
+
+def _make_encode_only_contract() -> ServingContractSpec:
+    storage = CoreStorage()
+    state_buf = storage.allocate_retained("abi.encode_state", 4096)
+    frame_buf = storage.allocate_retained("executor.frame_index", 256)
+    seq_buf = storage.allocate_retained("executor.submission_sequence", 256)
+    prefix_buf = storage.allocate_retained("abi.shared_prefix_length", 256)
+    emb_buf = storage.allocate_retained("abi.embedding_f32", 4096)
+    score_buf = storage.allocate_retained("abi.score_f32", 256)
+
+    rec = ProgramRecorder(
+        ProgramSignature(
+            name="encode_b1",
+            kind=ProgramKind.ENCODE,
+            batch_capacity=1,
+            token_capacity=128,
+            prefill_capacity=128,
+        )
+    )
+    rec.bind_input(frame_buf.id, ValueSourceKind.FRAME_INDEX)
+    rec.bind_input(seq_buf.id, ValueSourceKind.SUBMISSION_SEQUENCE)
+    rec.bind_input(prefix_buf.id, ValueSourceKind.SHARED_PREFIX_LENGTH)
+    rec.bind_input(emb_buf.id, ValueSourceKind.EMBEDDING_F32)
+    rec.bind_input(score_buf.id, ValueSourceKind.SCORE_F32)
+    rec.dispatch(
+        "encode_k",
+        "encode_entry",
+        (1, 1, 1),
+        (32, 1, 1),
+        [SymbolicArgBinding.buffer(0, state_buf.id)],
+    )
+    catalog = ProgramCatalog()
+    catalog.add_program(rec.finalize())
+
+    spec = ServingContractSpec(
+        model_id="test/encode-only",
+        identity="test-encode-only-v1",
+        vocab=VocabContract(vocabulary=1024, input_vocabulary=1024, eos_token_ids=(2,)),
+        sampling_defaults=DefaultSamplingParameters(temperature=0.7),
+        vision=VisionCapacity(),
+        frontend=FrontendContract(
+            supported_reasoning_efforts=("none", "low", "high"),
+            default_reasoning_effort="none",
+        ),
+        cache_geometry=CacheGeometryContract(
+            page_tokens=0,
+            planes=(),
+            row_plane_name="",
+            row_bytes=0,
+        ),
+        continuation=ContinuationPoolLayout(
+            total_rows=0,
+            execution_rows=0,
+            regions=(),
+            row_bytes=0,
+        ),
+        max_active=4,
+        max_sequence_tokens=4096,
+        prefill_chunk_size=0,
+        page_tokens=0,
+        state_rows_per_request=0,
+        catalog=catalog,
+        rebuild_manifest=RebuildManifest(
+            reproduction_args=("--encode-only",),
+            recipe_name="synthetic",
+            arm_name="base",
+            model_id="test/encode-only",
+            hardware_identity="apple10",
+        ),
+    )
+    spec.validate(storage)
+    return spec
+
+
+def test_encode_only_serving_contract_and_wire_enum_parity_1525() -> None:
+    from dataclasses import replace
+
+    from smelt.preparation.contract import ValueSource, _PROGRAM_KIND_TO_PROTO
+
+    assert ProgramKind.ENCODE.value == "encode"
+    assert ProgramKind("encode") is ProgramKind.ENCODE
+    assert _PROGRAM_KIND_TO_PROTO[ProgramKind.ENCODE] == 16
+    assert ValueSource is ValueSourceKind
+    assert int(ValueSourceKind.SHARED_PREFIX_LENGTH) == 48
+    assert int(ValueSourceKind.EMBEDDING_F32) == 49
+    assert int(ValueSourceKind.SCORE_F32) == 50
+
+    spec = _make_encode_only_contract()
+    assert spec.is_encode_only()
+    pb = spec.to_protobuf_bytes()
+    assert len(pb) > 0
+    d = spec.to_dict()
+    assert d["page_tokens"] == 0
+    assert d["continuation"]["state_rows_per_request"] == 0
+    assert d["graphs"][0]["kind"] == ProgramKind.ENCODE.value == "encode"
+    assert b"\x10\x10" in pb  # GraphContract.kind = 16 (ProgramKind.ENCODE)
+    sources = {inp["source"] for inp in d["graphs"][0]["inputs"]}
+    assert {48, 49, 50}.issubset(sources)
+    assert d["frontend"]["supported_reasoning_efforts"] == ["none", "low", "high"]
+    assert d["frontend"]["default_reasoning_effort"] == "none"
+
+    # Empty program catalogs are not encode-only.
+    assert not replace(spec, catalog=ProgramCatalog()).is_encode_only()
+
+    # Mixing a DECODE graph makes the contract autoregressive and restores strict rules.
+    storage = CoreStorage()
+    frame_buf = storage.allocate_retained("executor.frame_index", 256)
+    seq_buf = storage.allocate_retained("executor.submission_sequence", 256)
+    out_buf = storage.allocate_retained("abi.decode_out", 256)
+    decode_rec = ProgramRecorder(
+        ProgramSignature(
+            name="decode_b1",
+            kind=ProgramKind.DECODE,
+            batch_capacity=1,
+            token_capacity=1,
+        )
+    )
+    decode_rec.bind_input(frame_buf.id, ValueSourceKind.FRAME_INDEX)
+    decode_rec.bind_input(seq_buf.id, ValueSourceKind.SUBMISSION_SEQUENCE)
+    decode_rec.dispatch(
+        "decode_k",
+        "decode_entry",
+        (1, 1, 1),
+        (32, 1, 1),
+        [SymbolicArgBinding.buffer(0, out_buf.id)],
+    )
+    mixed_catalog = ProgramCatalog()
+    mixed_catalog.add_program(spec.catalog.get("encode_b1"))
+    mixed_catalog.add_program(decode_rec.finalize())
+    mixed = replace(spec, catalog=mixed_catalog)
+    assert not mixed.is_encode_only()
+    with pytest.raises(ValueError, match="8192|page_tokens"):
+        mixed.validate(storage)
+
+    # Direct cache geometry still rejects zero page tokens without encode-only context.
+    with pytest.raises(ValueError, match="page_tokens"):
+        CacheGeometryContract(
+            page_tokens=0,
+            planes=(),
+            row_bytes=256,
+        ).validate()
+
+    # Autoregressive strictness preserved: valid page_tokens and max context floor enforced.
+    artifacts = _make_minimal_artifacts()
+    with pytest.raises(ValueError, match="8192"):
+        replace(artifacts.contract, max_sequence_tokens=1024).validate()

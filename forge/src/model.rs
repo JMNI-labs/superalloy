@@ -260,6 +260,12 @@ impl NativeModel {
             .contract
             .clone()
             .ok_or_else(|| ForgeError::Contract("deployment missing ServingContract".to_string()))?;
+        if serving.is_encode_only() {
+            return Err(ForgeError::Contract(
+                "stateless Encode-only cores are not yet supported by the autoregressive runtime"
+                    .to_string(),
+            ));
+        }
         let prepared = PreparedContract::new(
             serving.clone(),
             rank_body.allocations.clone(),
@@ -1495,6 +1501,12 @@ pub fn plan_dynamic_sizing(
     embedding_host_ram_bytes: u64,
     config: &ModelLoadConfig,
 ) -> Result<DynamicCacheSizing, ForgeError> {
+    if serving.is_encode_only() {
+        return Err(ForgeError::Contract(
+            "stateless Encode-only cores are not yet supported by the autoregressive runtime"
+                .to_string(),
+        ));
+    }
     if let Some(limit) = config.memory_limit {
         limit.validate().map_err(ForgeError::Capacity)?;
     }

@@ -79,6 +79,7 @@ impl PreparedContract {
     /// Validate all structural invariants of the prepared contract, allocations, and initializers.
     pub fn validate(&self) -> Result<(), IngotError> {
         let s = &self.serving;
+        let encode_only = s.is_encode_only();
 
         // 1. Independent version domains:
         //    - execution_abi is strictly descriptive and NEVER gates loading.
@@ -118,26 +119,38 @@ impl PreparedContract {
                 "max_sequence_tokens must be > 0".to_string(),
             ));
         }
-        if !matches!(s.page_tokens, 16 | 32 | 64 | 128 | 256) {
+        if !(encode_only && s.page_tokens == 0)
+            && !matches!(s.page_tokens, 16 | 32 | 64 | 128 | 256)
+        {
             return Err(IngotError::ContractValidation(format!(
-                "invalid page_tokens {} (must be one of 16, 32, 64, 128, 256)",
-                s.page_tokens
+                "invalid page_tokens {} (must be one of 16, 32, 64, 128, 256{})",
+                s.page_tokens,
+                if encode_only { ", or 0 for encode-only" } else { "" }
             )));
         }
 
-        // 2. Vocab contract.
-        let vocab = s.vocab.as_ref().ok_or_else(|| {
-            IngotError::ContractValidation("missing required VocabContract".to_string())
-        })?;
-        validate_vocab(vocab)?;
+        // 2. Vocab contract (autoregressive contracts require it; encode-only contracts do not).
+        let vocab = match s.vocab.as_ref() {
+            Some(vocab) => {
+                validate_vocab(vocab)?;
+                Some(vocab)
+            }
+            None if encode_only => None,
+            None => {
+                return Err(IngotError::ContractValidation(
+                    "missing required VocabContract".to_string(),
+                ))
+            }
+        };
 
-        // 3. Sampling defaults and optional clamp ranges.
-        let sampling = s.sampling_defaults.as_ref().ok_or_else(|| {
-            IngotError::ContractValidation(
+        // 3. Sampling defaults and optional clamp ranges (not required for encode-only contracts).
+        if let Some(sampling) = s.sampling_defaults.as_ref() {
+            validate_sampling_defaults(sampling)?;
+        } else if !encode_only {
+            return Err(IngotError::ContractValidation(
                 "missing required DefaultSamplingParameters".to_string(),
-            )
-        })?;
-        validate_sampling_defaults(sampling)?;
+            ));
+        }
 
         // 4. Mandatory non-null VisionCapacity (text-only encodes explicit all-zeros).
         let vision = s.vision.as_ref().ok_or_else(|| {
@@ -161,12 +174,12 @@ impl PreparedContract {
         let cache_geo = s.cache_geometry.as_ref().ok_or_else(|| {
             IngotError::ContractValidation("missing required CacheGeometry".to_string())
         })?;
-        validate_cache_geometry(cache_geo, s.page_tokens)?;
+        validate_cache_geometry(cache_geo, s.page_tokens, encode_only)?;
 
         let continuation = s.continuation.as_ref().ok_or_else(|| {
             IngotError::ContractValidation("missing required ContinuationLayout".to_string())
         })?;
-        validate_continuation_layout(continuation, cache_geo.row_bytes)?;
+        validate_continuation_layout(continuation, cache_geo.row_bytes, encode_only)?;
 
         // 7. Allocations (4 storage classes + 2 dynamic groups + unique IDs/names).
         let mut alloc_by_id: HashMap<u32, &Allocation> = HashMap::new();
@@ -379,10 +392,11 @@ impl PreparedContract {
 
         // 9c. Validate optional SpeculativeContract (tag 23).
         if let Some(spec) = s.speculative.as_ref() {
+            let vocabulary = vocab.map(|v| v.vocabulary).unwrap_or(0);
             validate_speculative_contract(
                 spec,
                 self.resolved_completion_token_capacity(),
-                vocab.vocabulary,
+                vocabulary,
             )?;
         }
 
@@ -570,6 +584,18 @@ pub const fn resolve_completion_token_capacity(raw: u32) -> u32 {
         DEFAULT_COMPLETION_TOKEN_CAPACITY
     } else {
         raw
+    }
+}
+
+impl ServingContract {
+    /// Returns `true` when this contract declares at least one graph and every graph is a
+    /// stateless `ProgramKind::Encode` program.
+    pub fn is_encode_only(&self) -> bool {
+        !self.graphs.is_empty()
+            && self
+                .graphs
+                .iter()
+                .all(|g| ProgramKind::try_from(g.kind) == Ok(ProgramKind::Encode))
     }
 }
 
@@ -1049,17 +1075,115 @@ pub fn validate_frontend_contract(
             "vision-enabled core must declare image_layout".to_string(),
         ));
     }
+    validate_reasoning_effort_vocabulary(f)?;
     Ok(())
 }
 
-fn validate_cache_geometry(geo: &CacheGeometry, expected_page_tokens: u64) -> Result<(), IngotError> {
+impl FrontendContract {
+    /// Validate and resolve a requested reasoning effort against this contract's declared
+    /// vocabulary.
+    ///
+    /// - When `supported_reasoning_efforts` is empty (legacy/pre-declaration contract), the
+    ///   requested value passes through unchanged and `None` resolves to `None`, leaving runtime
+    ///   defaults in control.
+    /// - When the vocabulary is declared, a requested value must be a member of
+    ///   `supported_reasoning_efforts`; `None` resolves to `default_reasoning_effort` when set,
+    ///   otherwise `None`.
+    pub fn resolve_reasoning_effort(
+        &self,
+        requested: Option<&str>,
+    ) -> Result<Option<String>, String> {
+        let requested = requested.map(str::trim).filter(|s| !s.is_empty());
+        if self.supported_reasoning_efforts.is_empty() {
+            return Ok(requested.map(str::to_string));
+        }
+        if !self.default_reasoning_effort.is_empty()
+            && !self
+                .supported_reasoning_efforts
+                .iter()
+                .any(|e| e == &self.default_reasoning_effort)
+        {
+            return Err(format!(
+                "default_reasoning_effort `{}` is not in supported_reasoning_efforts [{}]",
+                self.default_reasoning_effort,
+                self.supported_reasoning_efforts.join(", ")
+            ));
+        }
+        match requested {
+            Some(req) => {
+                if !self.supported_reasoning_efforts.iter().any(|e| e == req) {
+                    return Err(format!(
+                        "unsupported reasoning_effort `{req}` (supported: {})",
+                        self.supported_reasoning_efforts.join(", ")
+                    ));
+                }
+                Ok(Some(req.to_string()))
+            }
+            None => {
+                if self.default_reasoning_effort.is_empty() {
+                    Ok(None)
+                } else {
+                    Ok(Some(self.default_reasoning_effort.clone()))
+                }
+            }
+        }
+    }
+}
+
+fn is_valid_reasoning_effort_token(entry: &str) -> bool {
+    !entry.is_empty()
+        && entry.trim() == entry
+        && entry
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
+}
+
+fn validate_reasoning_effort_vocabulary(f: &FrontendContract) -> Result<(), IngotError> {
+    if f.supported_reasoning_efforts.is_empty() && f.default_reasoning_effort.is_empty() {
+        return Ok(());
+    }
+    if f.supported_reasoning_efforts.is_empty() {
+        return Err(IngotError::ContractValidation(
+            "FrontendContract.default_reasoning_effort requires non-empty supported_reasoning_efforts"
+                .to_string(),
+        ));
+    }
+    let mut seen: HashSet<&str> = HashSet::with_capacity(f.supported_reasoning_efforts.len());
+    for effort in &f.supported_reasoning_efforts {
+        if !is_valid_reasoning_effort_token(effort) {
+            return Err(IngotError::ContractValidation(format!(
+                "supported_reasoning_efforts entry `{effort}` must be non-empty trimmed ASCII lowercase (letters, digits, `-`, `_`)"
+            )));
+        }
+        if !seen.insert(effort.as_str()) {
+            return Err(IngotError::ContractValidation(format!(
+                "duplicate supported_reasoning_efforts entry `{effort}`"
+            )));
+        }
+    }
+    if !f.default_reasoning_effort.is_empty()
+        && !seen.contains(f.default_reasoning_effort.as_str())
+    {
+        return Err(IngotError::ContractValidation(format!(
+            "FrontendContract.default_reasoning_effort `{}` is not listed in supported_reasoning_efforts",
+            f.default_reasoning_effort
+        )));
+    }
+    Ok(())
+}
+
+fn validate_cache_geometry(
+    geo: &CacheGeometry,
+    expected_page_tokens: u64,
+    encode_only: bool,
+) -> Result<(), IngotError> {
     if geo.page_tokens != expected_page_tokens {
         return Err(IngotError::ContractValidation(format!(
             "CacheGeometry.page_tokens ({}) does not match ServingContract.page_tokens ({expected_page_tokens})",
             geo.page_tokens
         )));
     }
-    if geo.planes.is_empty() {
+    if geo.planes.is_empty() && !encode_only {
         return Err(IngotError::ContractValidation(
             "CacheGeometry.planes must be non-empty".to_string(),
         ));
@@ -1084,6 +1208,23 @@ fn validate_cache_geometry(geo: &CacheGeometry, expected_page_tokens: u64) -> Re
             )));
         }
     }
+    if encode_only {
+        if geo.row_bytes == 0 {
+            return Ok(());
+        }
+        if geo.row_bytes % STATE_ALIGNMENT_BYTES != 0 {
+            return Err(IngotError::ContractValidation(format!(
+                "CacheGeometry.row_bytes ({}) must be a multiple of {STATE_ALIGNMENT_BYTES}",
+                geo.row_bytes
+            )));
+        }
+        if geo.row_plane_name.is_empty() {
+            return Err(IngotError::ContractValidation(
+                "CacheGeometry.row_plane_name must be non-empty when row_bytes > 0".to_string(),
+            ));
+        }
+        return Ok(());
+    }
     if geo.row_plane_name.is_empty() {
         return Err(IngotError::ContractValidation(
             "CacheGeometry.row_plane_name must be non-empty".to_string(),
@@ -1101,11 +1242,26 @@ fn validate_cache_geometry(geo: &CacheGeometry, expected_page_tokens: u64) -> Re
 fn validate_continuation_layout(
     layout: &ContinuationLayout,
     expected_row_bytes: u64,
+    encode_only: bool,
 ) -> Result<(), IngotError> {
-    if layout.state_rows_per_request == 0 {
+    if layout.state_rows_per_request == 0 && !encode_only {
         return Err(IngotError::ContractValidation(
             "ContinuationLayout.state_rows_per_request must be >= 1".to_string(),
         ));
+    }
+    if encode_only && layout.row_bytes == 0 {
+        if !layout.regions.is_empty() {
+            return Err(IngotError::ContractValidation(
+                "ContinuationLayout.regions must be empty when row_bytes == 0".to_string(),
+            ));
+        }
+        if layout.row_bytes != expected_row_bytes {
+            return Err(IngotError::ContractValidation(format!(
+                "ContinuationLayout.row_bytes ({}) != CacheGeometry.row_bytes ({expected_row_bytes})",
+                layout.row_bytes
+            )));
+        }
+        return Ok(());
     }
     if layout.row_bytes == 0 || layout.row_bytes % STATE_ALIGNMENT_BYTES != 0 {
         return Err(IngotError::ContractValidation(format!(
@@ -1527,7 +1683,7 @@ fn validate_graph_contract(
             g.name
         )));
     }
-    if g.state_rows_per_request == 0 {
+    if g.state_rows_per_request == 0 && kind != ProgramKind::Encode {
         return Err(IngotError::ContractValidation(format!(
             "graph `{}` state_rows_per_request must be >= 1",
             g.name
@@ -1587,6 +1743,7 @@ fn validate_graph_contract(
     }
     let mut bound_core_params: HashSet<u32> = HashSet::new();
     let mut draft_tokens_binding_count: usize = 0;
+    let mut encode_output_binding_count: usize = 0;
     for inp in &g.inputs {
         if !allocs.contains_key(&inp.allocation_id) {
             return Err(IngotError::ContractValidation(format!(
@@ -1604,6 +1761,9 @@ fn validate_graph_contract(
         }
         if src == ValueSource::DraftTokens {
             draft_tokens_binding_count += 1;
+        }
+        if matches!(src, ValueSource::EmbeddingF32 | ValueSource::ScoreF32) {
+            encode_output_binding_count += 1;
         }
         if src == ValueSource::CoreParameter {
             if !core_param_indices.contains(&inp.core_parameter_index) {
@@ -1639,6 +1799,12 @@ fn validate_graph_contract(
     if kind == ProgramKind::SpeculativeDraft && draft_tokens_binding_count != 1 {
         return Err(IngotError::ContractValidation(format!(
             "SpeculativeDraft graph `{}` must declare exactly one ValueSource::DraftTokens binding (got {draft_tokens_binding_count})",
+            g.name
+        )));
+    }
+    if kind == ProgramKind::Encode && encode_output_binding_count == 0 {
+        return Err(IngotError::ContractValidation(format!(
+            "Encode graph `{}` must bind at least one ValueSource::EmbeddingF32 or ValueSource::ScoreF32 output",
             g.name
         )));
     }
@@ -2100,6 +2266,8 @@ mod tests {
                 position_dimensions: 2,
                 assistant_marker: String::new(),
                 message_end_markers: vec![],
+                supported_reasoning_efforts: vec![],
+                default_reasoning_effort: String::new(),
             }),
             cache_geometry: Some(CacheGeometry {
                 page_tokens: 64,
@@ -2304,5 +2472,308 @@ mod tests {
             mutate(&mut v);
             assert!(validate_vision_capacity(&v).is_err());
         }
+    }
+
+    fn legacy_frontend() -> FrontendContract {
+        FrontendContract {
+            tools: None,
+            reasoning: None,
+            image_preprocessor: None,
+            image_layout: None,
+            position_dimensions: 1,
+            assistant_marker: String::new(),
+            message_end_markers: vec![],
+            supported_reasoning_efforts: vec![],
+            default_reasoning_effort: String::new(),
+        }
+    }
+
+    #[test]
+    fn reasoning_effort_vocabulary_validates_resolves_and_roundtrips() {
+        use prost::Message;
+
+        // Protocol enum/tag numbers pinned by runtime_core.proto.
+        assert_eq!(ProgramKind::Encode as i32, 16);
+        assert_eq!(ValueSource::SharedPrefixLength as i32, 48);
+        assert_eq!(ValueSource::EmbeddingF32 as i32, 49);
+        assert_eq!(ValueSource::ScoreF32 as i32, 50);
+
+        // Legacy wire payload (only tag 5 position_dimensions = 1) decodes with empty fields.
+        let legacy_bytes = [0x28u8, 0x01];
+        let decoded_legacy = FrontendContract::decode(&legacy_bytes[..]).expect("decode legacy");
+        assert!(decoded_legacy.supported_reasoning_efforts.is_empty());
+        assert!(decoded_legacy.default_reasoning_effort.is_empty());
+        validate_frontend_contract(&decoded_legacy, false).expect("legacy frontend valid");
+        assert_eq!(decoded_legacy.resolve_reasoning_effort(None), Ok(None));
+        assert_eq!(
+            decoded_legacy.resolve_reasoning_effort(Some("high")),
+            Ok(Some("high".to_string()))
+        );
+
+        // Legacy frontend on an existing autoregressive contract still validates identically.
+        let mut legacy_contract = minimal_split_spec_contract(1, 4, 256, 0);
+        legacy_contract.serving.frontend = Some(legacy_frontend());
+        legacy_contract
+            .validate()
+            .expect("legacy frontend must keep validating treating efforts as empty");
+
+        // Declared vocabulary validates and resolves defaults plus explicit requests.
+        let mut fc = legacy_frontend();
+        fc.supported_reasoning_efforts = ["minimal", "low", "medium", "high", "max"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        fc.default_reasoning_effort = "medium".to_string();
+        validate_frontend_contract(&fc, false).expect("valid reasoning effort vocabulary");
+        assert_eq!(
+            fc.resolve_reasoning_effort(None),
+            Ok(Some("medium".to_string()))
+        );
+        assert_eq!(
+            fc.resolve_reasoning_effort(Some("high")),
+            Ok(Some("high".to_string()))
+        );
+        assert_eq!(
+            fc.resolve_reasoning_effort(Some(" high ")),
+            Ok(Some("high".to_string()))
+        );
+        assert!(fc.resolve_reasoning_effort(Some("extreme")).is_err());
+        assert!(fc.resolve_reasoning_effort(Some("HIGH")).is_err());
+
+        // Protobuf round-trip preserves both new tags.
+        let encoded = fc.encode_to_vec();
+        let decoded = FrontendContract::decode(encoded.as_slice()).expect("decode frontend");
+        assert_eq!(decoded, fc);
+        assert_eq!(decoded.supported_reasoning_efforts.len(), 5);
+        assert_eq!(decoded.default_reasoning_effort, "medium");
+
+        // Declared vocabulary also validates through a full encode-only ServingContract.
+        let mut s = minimal_encode_only_contract();
+        s.frontend = Some(fc.clone());
+        PreparedContract::new(s, encode_allocations(), vec![])
+            .validate()
+            .expect("encode-only serving contract with reasoning vocabulary must pass");
+
+        // Non-empty supported list with no default resolves None -> None.
+        let mut no_default = legacy_frontend();
+        no_default.supported_reasoning_efforts = vec!["low".to_string()];
+        validate_frontend_contract(&no_default, false).expect("valid without default");
+        assert_eq!(no_default.resolve_reasoning_effort(None), Ok(None));
+
+        // Default must be a member of the supported list.
+        let mut bad_default = fc.clone();
+        bad_default.default_reasoning_effort = "extreme".to_string();
+        assert!(validate_frontend_contract(&bad_default, false).is_err());
+        assert!(bad_default.resolve_reasoning_effort(None).is_err());
+
+        // Default cannot be declared without a supported list.
+        let mut default_only = legacy_frontend();
+        default_only.default_reasoning_effort = "medium".to_string();
+        assert!(validate_frontend_contract(&default_only, false).is_err());
+
+        // Invalid entries: duplicates, empty, uppercase, untrimmed, non-ASCII.
+        for bad_entries in [
+            vec!["low".to_string(), "low".to_string()],
+            vec!["low".to_string(), String::new()],
+            vec!["Low".to_string()],
+            vec![" low".to_string()],
+            vec!["low ".to_string()],
+            vec!["low effort".to_string()],
+            vec!["lowé".to_string()],
+        ] {
+            let mut bad = legacy_frontend();
+            bad.supported_reasoning_efforts = bad_entries;
+            assert!(
+                validate_frontend_contract(&bad, false).is_err(),
+                "expected invalid reasoning effort vocabulary to be rejected"
+            );
+        }
+    }
+
+    fn encode_binding(allocation_id: u32, source: ValueSource) -> crate::proto::ValueBinding {
+        crate::proto::ValueBinding {
+            allocation_id,
+            byte_offset: 0,
+            source: source as i32,
+            indexing: InputIndexing::Scalar as i32,
+            value_offset: 0,
+            padding: 0,
+            core_parameter_index: 0,
+            embedding_table_id: 0,
+        }
+    }
+
+    fn encode_allocations() -> Vec<Allocation> {
+        vec![
+            Allocation {
+                id: 1,
+                name: "encode.embedding_f32".to_string(),
+                storage_class: StorageClass::RetainedStorage as i32,
+                nbytes: 4096,
+                alignment: 256,
+                sizing: None,
+                relocations: vec![],
+            },
+            Allocation {
+                id: 2,
+                name: "encode.score_f32".to_string(),
+                storage_class: StorageClass::RetainedStorage as i32,
+                nbytes: 4096,
+                alignment: 256,
+                sizing: None,
+                relocations: vec![],
+            },
+            Allocation {
+                id: 3,
+                name: "encode.shared_prefix_length".to_string(),
+                storage_class: StorageClass::RetainedStorage as i32,
+                nbytes: 256,
+                alignment: 256,
+                sizing: None,
+                relocations: vec![],
+            },
+        ]
+    }
+
+    fn minimal_encode_only_contract() -> ServingContract {
+        ServingContract {
+            model_id: "encode-only-test".to_string(),
+            identity: "encode-only-test-v1".to_string(),
+            execution_abi: 6,
+            model_contract_version: 3,
+            payload_format_version: 2,
+            vocab: None,
+            sampling_defaults: None,
+            vision: Some(VisionCapacity::text_only()),
+            frontend: None,
+            cache_geometry: Some(CacheGeometry {
+                page_tokens: 0,
+                planes: vec![],
+                row_plane_name: String::new(),
+                row_bytes: 0,
+            }),
+            continuation: Some(ContinuationLayout {
+                row_bytes: 0,
+                regions: vec![],
+                state_rows_per_request: 0,
+            }),
+            max_active: 4,
+            max_sequence_tokens: 4096,
+            prefill_chunk_size: 0,
+            page_tokens: 0,
+            completion_token_capacity: 0,
+            reserve_bytes: None,
+            embedding_tables: vec![],
+            graphs: vec![GraphContract {
+                name: "encode_b1".to_string(),
+                kind: ProgramKind::Encode as i32,
+                batch_capacity: 1,
+                token_capacity: 1,
+                prefill_capacity: 0,
+                draft_tokens: None,
+                verify_tokens: None,
+                packed_token_capacity: 1,
+                state_rows_per_request: 0,
+                inputs: vec![
+                    encode_binding(1, ValueSource::EmbeddingF32),
+                    encode_binding(2, ValueSource::ScoreF32),
+                    encode_binding(3, ValueSource::SharedPrefixLength),
+                ],
+                state: vec![],
+                draft_cursor: None,
+                embedding_tables: vec![],
+                tuned_bindings: vec![],
+                arg_bindings: vec![],
+            }],
+            startup_tuning: vec![],
+            tensors: vec![],
+            core_parameters: vec![],
+            speculative: None,
+        }
+    }
+
+    #[test]
+    fn encode_only_contract_validates_and_requires_output_bindings() {
+        use prost::Message;
+
+        let base = minimal_encode_only_contract();
+        assert!(base.is_encode_only());
+        PreparedContract::new(base.clone(), encode_allocations(), vec![])
+            .validate()
+            .expect("encode-only contract with stateless zero KV/state must validate");
+
+        // Protobuf round-trip preserves ProgramKind::Encode and new ValueSources.
+        let encoded = base.encode_to_vec();
+        let decoded = ServingContract::decode(encoded.as_slice()).expect("decode encode contract");
+        assert!(decoded.is_encode_only());
+        assert_eq!(decoded.graphs[0].kind, ProgramKind::Encode as i32);
+        assert_eq!(decoded.graphs[0].inputs[0].source, 49);
+        assert_eq!(decoded.graphs[0].inputs[1].source, 50);
+        assert_eq!(decoded.graphs[0].inputs[2].source, 48);
+
+        // Optional SharedPrefixLength may be dropped, but at least one EmbeddingF32/ScoreF32 is required.
+        let mut only_embedding = base.clone();
+        only_embedding.graphs[0].inputs =
+            vec![encode_binding(1, ValueSource::EmbeddingF32)];
+        PreparedContract::new(only_embedding, encode_allocations(), vec![])
+            .validate()
+            .expect("EmbeddingF32-only encode program must pass");
+
+        let mut only_score = base.clone();
+        only_score.graphs[0].inputs = vec![encode_binding(2, ValueSource::ScoreF32)];
+        PreparedContract::new(only_score, encode_allocations(), vec![])
+            .validate()
+            .expect("ScoreF32-only encode program must pass");
+
+        let mut only_prefix = base.clone();
+        only_prefix.graphs[0].inputs =
+            vec![encode_binding(3, ValueSource::SharedPrefixLength)];
+        assert!(
+            PreparedContract::new(only_prefix, encode_allocations(), vec![])
+                .validate()
+                .is_err(),
+            "Encode program without EmbeddingF32/ScoreF32 output must be rejected"
+        );
+
+        let mut no_inputs = base.clone();
+        no_inputs.graphs[0].inputs.clear();
+        assert!(
+            PreparedContract::new(no_inputs, encode_allocations(), vec![])
+                .validate()
+                .is_err(),
+            "Encode program with no inputs must be rejected"
+        );
+
+        // Mixing Decode makes the contract autoregressive and restores strict KV/sampling rules.
+        let mut with_decode = base.clone();
+        with_decode.graphs.push(GraphContract {
+            name: "decode_b1".to_string(),
+            kind: ProgramKind::Decode as i32,
+            batch_capacity: 1,
+            token_capacity: 1,
+            prefill_capacity: 0,
+            draft_tokens: None,
+            verify_tokens: None,
+            packed_token_capacity: 1,
+            state_rows_per_request: 1,
+            inputs: vec![],
+            state: vec![],
+            draft_cursor: None,
+            embedding_tables: vec![],
+            tuned_bindings: vec![],
+            arg_bindings: vec![],
+        });
+        assert!(!with_decode.is_encode_only());
+        assert!(
+            PreparedContract::new(with_decode, encode_allocations(), vec![])
+                .validate()
+                .is_err(),
+            "mixed encode+decode contract must enforce autoregressive invariants"
+        );
+
+        // Empty graph list is not encode-only.
+        let mut empty_graphs = base;
+        empty_graphs.graphs.clear();
+        assert!(!empty_graphs.is_encode_only());
     }
 }

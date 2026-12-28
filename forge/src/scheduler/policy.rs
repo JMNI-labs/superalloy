@@ -1244,6 +1244,10 @@ pub fn select_plan(
             ProgramKind::Vision
             | ProgramKind::StartupTuning
             | ProgramKind::SpeculativeDraft
+            // `Encode` is a stateless non-autoregressive program handled outside the
+            // autoregressive decode/prefill scheduler; encode-only cores will be rejected
+            // at `model.rs` load time in `r2-fix-pr21`.
+            | ProgramKind::Encode
             | ProgramKind::Unspecified => {}
         }
     }

@@ -146,6 +146,8 @@ mod tests {
                 position_dimensions: 1,
                 assistant_marker: "<|assistant|>".to_string(),
                 message_end_markers: vec!["<|im_end|>".to_string()],
+                supported_reasoning_efforts: vec![],
+                default_reasoning_effort: String::new(),
             }),
             cache_geometry: Some(CacheGeometry {
                 page_tokens: 64,

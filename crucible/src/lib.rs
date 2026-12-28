@@ -11,6 +11,7 @@ pub mod error;
 pub mod export;
 #[cfg(feature = "qualification")]
 pub mod qualification;
+pub mod rebuild;
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
@@ -30,6 +31,7 @@ use crate::error::CrucibleError;
 use crate::export::{
     export_ingot_native_slices, generate_ed25519_keypair_native, verify_ingot_native,
 };
+use crate::rebuild::inspect_authenticated_weights;
 #[cfg(test)]
 use crate::export::{export_ingot_native, export_ingot_native_with_speculative};
 #[cfg(feature = "qualification")]
@@ -557,6 +559,46 @@ fn verify_ingot(
     json_to_py(py, &report)
 }
 
+/// Authenticated `PreparedWeightCatalog` inspection: verify an exported `ingot` against an
+/// offline `publisher.json` trust store (or explicit dev mode), verify payload SHA-256
+/// digests, and return lazy weight-slice descriptors for every `PersistentWeights` allocation.
+#[pyfunction]
+#[pyo3(signature = (ingot_dir, trust_store_path=None, verify_payload_hashes=true, allow_untrusted_dev=false))]
+fn inspect_ingot_weights(
+    py: Python<'_>,
+    ingot_dir: String,
+    trust_store_path: Option<String>,
+    verify_payload_hashes: bool,
+    allow_untrusted_dev: bool,
+) -> PyResult<Py<PyAny>> {
+    let path = PathBuf::from(ingot_dir);
+    let trust_path = trust_store_path.map(PathBuf::from);
+    let catalog = py.detach(|| {
+        inspect_authenticated_weights(
+            &path,
+            trust_path.as_deref(),
+            verify_payload_hashes,
+            allow_untrusted_dev,
+        )
+    })?;
+    let mut val = serde_json::to_value(&catalog).map_err(CrucibleError::from)?;
+    if let Some(map) = val.as_object_mut() {
+        map.insert(
+            "max_sequence_tokens".to_string(),
+            Value::from(catalog.max_sequence_tokens),
+        );
+        map.insert(
+            "signature_verified".to_string(),
+            Value::Bool(catalog.signer_fingerprint_hex.is_some()),
+        );
+        map.insert(
+            "payload_hashes_verified".to_string(),
+            Value::Bool(verify_payload_hashes),
+        );
+    }
+    json_to_py(py, &val)
+}
+
 /// Generate a fresh Ed25519 keypair returning `(signing_key_hex, verifying_key_hex)`.
 #[pyfunction]
 fn generate_ed25519_keypair() -> PyResult<(String, String)> {
@@ -976,6 +1018,7 @@ fn superalloy_crucible(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(compile_mtl4_archive, m)?)?;
     m.add_function(wrap_pyfunction!(export_ingot, m)?)?;
     m.add_function(wrap_pyfunction!(verify_ingot, m)?)?;
+    m.add_function(wrap_pyfunction!(inspect_ingot_weights, m)?)?;
     m.add_function(wrap_pyfunction!(generate_ed25519_keypair, m)?)?;
     m.add_function(wrap_pyfunction!(release_page_cache, m)?)?;
     m.add_function(wrap_pyfunction!(write_ple_shard, m)?)?;

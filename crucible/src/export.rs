@@ -1537,6 +1537,8 @@ fn parse_frontend(obj: &serde_json::Map<String, Value>) -> Result<FrontendContra
         position_dimensions: opt_u64(obj, "position_dimensions")?.unwrap_or(1) as u32,
         assistant_marker: opt_str(obj, "assistant_marker").unwrap_or_default(),
         message_end_markers: parse_str_vec(obj, "message_end_markers")?,
+        supported_reasoning_efforts: parse_str_vec(obj, "supported_reasoning_efforts")?,
+        default_reasoning_effort: opt_str(obj, "default_reasoning_effort").unwrap_or_default(),
     })
 }
 
@@ -1644,6 +1646,7 @@ fn parse_program_kind(val: &Value) -> Result<i32, CrucibleError> {
             "vision" => ProgramKind::Vision,
             "startup_tuning" => ProgramKind::StartupTuning,
             "speculative_draft" => ProgramKind::SpeculativeDraft,
+            "encode" => ProgramKind::Encode,
             other => {
                 return Err(CrucibleError::Contract(format!(
                     "unknown ProgramKind `{other}`"
@@ -1711,6 +1714,9 @@ fn parse_value_source(val: &Value) -> Result<i32, CrucibleError> {
             "core_parameter" => ValueSource::CoreParameter,
             "draft_tokens" => ValueSource::DraftTokens,
             "vision_grid_thw" => ValueSource::VisionGridThw,
+            "shared_prefix_length" => ValueSource::SharedPrefixLength,
+            "embedding_f32" => ValueSource::EmbeddingF32,
+            "score_f32" => ValueSource::ScoreF32,
             other => {
                 return Err(CrucibleError::Contract(format!(
                     "unknown ValueSource `{other}`"
