@@ -2,15 +2,18 @@
 //! namespaces with clean shutdown drain.
 
 use std::collections::{HashMap, HashSet};
-use std::fs::{self, File, OpenOptions};
+use std::fs;
+use std::io;
+use std::net::Shutdown;
+use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use superalloy_flux::{FlockGuard, FlockMode};
+use superalloy_flux::{FileLock, FlockMode};
 use superalloy_temper::{
     CacheGeometry, CheckpointPayload, DiskEvent, DiskLookupHit, DiskStore, DiskStoreConfig,
     OffloadIdentity, PrefixHistory, PrefixKey, DEFAULT_MAX_WAVE_PAGES,
@@ -18,9 +21,20 @@ use superalloy_temper::{
 
 use crate::error::BrokerError;
 use crate::protocol::{
-    read_blob, read_control, write_blob, write_control, BrokerHit, BrokerRequest, BrokerResponse,
-    BROKER_PROTOCOL_VERSION,
+    geometry_byte_sizes, read_blob, read_control, write_blob, write_control, BrokerHit,
+    BrokerRequest, BrokerResponse, BROKER_PROTOCOL_VERSION, MAX_BLOB_FRAME_BYTES, MAX_PAGE_COUNT,
 };
+
+/// Maximum number of concurrent client connections handled by one broker process.
+pub const MAX_ACTIVE_CLIENTS: usize = 64;
+/// Read/write timeout applied to every accepted client stream.
+pub const CLIENT_IO_TIMEOUT: Duration = Duration::from_secs(30);
+/// Maximum time a client waits for a disk write/read completion before giving up.
+const CLIENT_OP_TIMEOUT: Duration = Duration::from_secs(10);
+/// Poll interval for the non-blocking accept loop.
+const ACCEPT_POLL_INTERVAL: Duration = Duration::from_millis(10);
+/// Interval at which finished client worker handles are reaped.
+const WORKER_REAP_INTERVAL: Duration = Duration::from_millis(100);
 
 /// Configuration for [`TemperBroker`].
 #[derive(Debug, Clone)]
@@ -127,14 +141,119 @@ impl BrokerState {
     }
 }
 
+/// Removes a socket path owned by this process unless explicitly disarmed.
+struct SocketPathCleanup {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl Drop for SocketPathCleanup {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+/// Tracks cloned client streams so shutdown can wake blocked handlers immediately.
+#[derive(Default)]
+struct ClientRegistry {
+    streams: Mutex<HashMap<u64, UnixStream>>,
+}
+
+impl ClientRegistry {
+    fn insert(&self, id: u64, stream: UnixStream) {
+        if let Ok(mut guard) = self.streams.lock() {
+            guard.insert(id, stream);
+        }
+    }
+
+    fn remove(&self, id: u64) {
+        if let Ok(mut guard) = self.streams.lock() {
+            guard.remove(&id);
+        }
+    }
+
+    fn shutdown_all(&self) {
+        let drained: Vec<UnixStream> = match self.streams.lock() {
+            Ok(mut guard) => guard.drain().map(|(_, stream)| stream).collect(),
+            Err(poisoned) => poisoned
+                .into_inner()
+                .drain()
+                .map(|(_, stream)| stream)
+                .collect(),
+        };
+        for stream in drained {
+            let _ = stream.shutdown(Shutdown::Both);
+        }
+    }
+}
+
+struct RegistryGuard {
+    registry: Arc<ClientRegistry>,
+    id: u64,
+}
+
+impl RegistryGuard {
+    fn new(registry: Arc<ClientRegistry>, id: u64) -> Self {
+        Self { registry, id }
+    }
+}
+
+impl Drop for RegistryGuard {
+    fn drop(&mut self) {
+        self.registry.remove(self.id);
+    }
+}
+
+/// RAII reservation against [`MAX_ACTIVE_CLIENTS`].
+struct ClientSlotGuard {
+    active: Arc<AtomicUsize>,
+}
+
+impl ClientSlotGuard {
+    fn try_acquire(active: &Arc<AtomicUsize>) -> Option<Self> {
+        let mut current = active.load(Ordering::Acquire);
+        loop {
+            if current >= MAX_ACTIVE_CLIENTS {
+                return None;
+            }
+            match active.compare_exchange_weak(
+                current,
+                current + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    return Some(Self {
+                        active: Arc::clone(active),
+                    });
+                }
+                Err(observed) => current = observed,
+            }
+        }
+    }
+}
+
+impl Drop for ClientSlotGuard {
+    fn drop(&mut self) {
+        self.active.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 /// Running `temper` Unix-domain-socket record broker handle.
 pub struct TemperBroker {
     socket_path: PathBuf,
+    socket_owned: bool,
     shutdown_flag: Arc<AtomicBool>,
     state: Arc<Mutex<BrokerState>>,
+    #[cfg(test)]
+    active_clients: Arc<AtomicUsize>,
+    #[cfg(test)]
+    pending_workers: Arc<AtomicUsize>,
     accept_thread: Option<JoinHandle<()>>,
-    /// Exclusive advisory `flock` on `<root_dir>/broker.lock` held for broker lifetime.
-    _broker_lock: File,
+    /// Exclusive hardened advisory `flock` on `<root_dir>/broker.lock` held for broker lifetime.
+    _broker_lock: FileLock,
 }
 
 impl TemperBroker {
@@ -160,41 +279,63 @@ impl TemperBroker {
             }
         }
 
-        // Acquire exclusive non-blocking flock on `<root_dir>/broker.lock`.
+        // Acquire exclusive non-blocking hardened flock on `<root_dir>/broker.lock`.
+        // `FileLock::try_lock_path` rejects symlinks, directories, FIFOs, and inode replacements.
         let lock_path = config.root_dir.join("broker.lock");
-        let lock_file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&lock_path)
-            .map_err(|e| BrokerError::io("open broker.lock", e))?;
-        match FlockGuard::try_lock(&lock_file, FlockMode::Exclusive)? {
-            Some(guard) => {
-                // Keep lock held until `lock_file` drops on broker exit.
-                std::mem::forget(guard);
-            }
-            None => {
-                return Err(BrokerError::Broker(format!(
+        let lock = FileLock::try_lock_path(&lock_path, FlockMode::Exclusive)
+            .map_err(|e| {
+                BrokerError::Broker(format!(
+                    "failed to acquire lock on `{}`: {e}",
+                    lock_path.display()
+                ))
+            })?
+            .ok_or_else(|| {
+                BrokerError::Broker(format!(
                     "broker root `{}` is already exclusively locked by another temper process",
                     config.root_dir.display()
-                )));
-            }
-        }
+                ))
+            })?;
 
-        // Safe to unlink stale socket now that we hold the exclusive broker lock.
-        if config.socket_path.exists() {
-            let _ = fs::remove_file(&config.socket_path);
+        // Refuse symlinks before unlinking anything; only unlink a stale socket file.
+        match fs::symlink_metadata(&config.socket_path) {
+            Ok(meta) => {
+                let file_type = meta.file_type();
+                if file_type.is_symlink() {
+                    return Err(BrokerError::Broker(format!(
+                        "refusing to bind unix socket over symlink `{}`",
+                        config.socket_path.display()
+                    )));
+                }
+                if !file_type.is_socket() {
+                    return Err(BrokerError::Broker(format!(
+                        "refusing to replace non-socket path `{}`",
+                        config.socket_path.display()
+                    )));
+                }
+                fs::remove_file(&config.socket_path)
+                    .map_err(|e| BrokerError::io("remove stale unix socket", e))?;
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(BrokerError::io("inspect unix socket path", e)),
         }
 
         let listener = UnixListener::bind(&config.socket_path)
             .map_err(|e| BrokerError::io("bind unix socket", e))?;
+        // Armed only after bind succeeds: early failures never remove an unrelated path.
+        let mut socket_cleanup = SocketPathCleanup {
+            path: config.socket_path.clone(),
+            armed: true,
+        };
+        fs::set_permissions(&config.socket_path, fs::Permissions::from_mode(0o600))
+            .map_err(|e| BrokerError::io("set unix socket permissions", e))?;
         listener
             .set_nonblocking(true)
             .map_err(|e| BrokerError::io("set_nonblocking listener", e))?;
 
         let socket_path = config.socket_path.clone();
         let shutdown_flag = Arc::new(AtomicBool::new(false));
+        let active_clients = Arc::new(AtomicUsize::new(0));
+        let pending_workers = Arc::new(AtomicUsize::new(0));
         let state = Arc::new(Mutex::new(BrokerState {
             config,
             namespaces: HashMap::new(),
@@ -202,20 +343,35 @@ impl TemperBroker {
 
         let accept_shutdown = Arc::clone(&shutdown_flag);
         let accept_state = Arc::clone(&state);
+        let accept_active = Arc::clone(&active_clients);
+        let accept_pending = Arc::clone(&pending_workers);
 
         let accept_thread = thread::Builder::new()
             .name("temper-mgr-accept".to_string())
             .spawn(move || {
-                accept_loop(listener, accept_state, accept_shutdown);
+                accept_loop(
+                    listener,
+                    accept_state,
+                    accept_shutdown,
+                    accept_active,
+                    accept_pending,
+                );
             })
             .map_err(|e| BrokerError::io("spawn accept thread", e))?;
 
+        socket_cleanup.armed = false;
+
         Ok(Self {
             socket_path,
+            socket_owned: true,
             shutdown_flag,
             state,
+            #[cfg(test)]
+            active_clients,
+            #[cfg(test)]
+            pending_workers,
             accept_thread: Some(accept_thread),
-            _broker_lock: lock_file,
+            _broker_lock: lock,
         })
     }
 
@@ -225,6 +381,16 @@ impl TemperBroker {
 
     pub fn is_shutting_down(&self) -> bool {
         self.shutdown_flag.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn active_client_count(&self) -> usize {
+        self.active_clients.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pending_worker_handles(&self) -> usize {
+        self.pending_workers.load(Ordering::Acquire)
     }
 
     /// Trigger clean shutdown, join listener & client threads, drain every `DiskStore` namespace
@@ -242,7 +408,10 @@ impl TemperBroker {
             let mut guard = self.state.lock().unwrap();
             guard.drain_all(timeout);
         }
-        let _ = fs::remove_file(&self.socket_path);
+        if self.socket_owned {
+            let _ = fs::remove_file(&self.socket_path);
+            self.socket_owned = false;
+        }
         Ok(())
     }
 }
@@ -253,37 +422,88 @@ impl Drop for TemperBroker {
     }
 }
 
+fn reap_finished(workers: &mut Vec<JoinHandle<()>>) {
+    let mut index = 0;
+    while index < workers.len() {
+        if workers[index].is_finished() {
+            let handle = workers.swap_remove(index);
+            let _ = handle.join();
+        } else {
+            index += 1;
+        }
+    }
+}
+
 fn accept_loop(
     listener: UnixListener,
     state: Arc<Mutex<BrokerState>>,
     shutdown: Arc<AtomicBool>,
+    active_clients: Arc<AtomicUsize>,
+    pending_workers: Arc<AtomicUsize>,
 ) {
+    let registry = Arc::new(ClientRegistry::default());
     let mut workers: Vec<JoinHandle<()>> = Vec::new();
+    let mut client_seq: u64 = 0;
+    let mut last_reap = Instant::now();
+
     while !shutdown.load(Ordering::Acquire) {
+        let mut accepted = false;
         match listener.accept() {
             Ok((stream, _addr)) => {
-                let _ = stream.set_nonblocking(false);
-                let st = Arc::clone(&state);
-                let sd = Arc::clone(&shutdown);
-                if let Ok(h) = thread::Builder::new()
-                    .name("temper-mgr-conn".to_string())
-                    .spawn(move || handle_client(stream, st, sd))
-                {
-                    workers.push(h);
+                accepted = true;
+                if let Some(slot) = ClientSlotGuard::try_acquire(&active_clients) {
+                    let _ = stream.set_read_timeout(Some(CLIENT_IO_TIMEOUT));
+                    let _ = stream.set_write_timeout(Some(CLIENT_IO_TIMEOUT));
+                    let _ = stream.set_nonblocking(false);
+                    client_seq = client_seq.wrapping_add(1);
+                    let conn_id = client_seq;
+                    if let Ok(clone) = stream.try_clone() {
+                        registry.insert(conn_id, clone);
+                    }
+                    let st = Arc::clone(&state);
+                    let sd = Arc::clone(&shutdown);
+                    let reg = Arc::clone(&registry);
+                    match thread::Builder::new()
+                        .name("temper-mgr-conn".to_string())
+                        .spawn(move || {
+                            let _slot = slot;
+                            let _registry_guard = RegistryGuard::new(reg, conn_id);
+                            handle_client(stream, st, sd);
+                        })
+                    {
+                        Ok(handle) => workers.push(handle),
+                        Err(_) => {
+                            // `slot` was dropped with the failed closure; drop the stream clone too.
+                            registry.remove(conn_id);
+                        }
+                    }
+                } else {
+                    // Over cap: close immediately instead of spawning an unbounded thread.
+                    let _ = stream.shutdown(Shutdown::Both);
                 }
             }
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                thread::sleep(Duration::from_millis(10));
-            }
-            Err(_) => {
-                break;
-            }
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
         }
-        workers.retain(|h| !h.is_finished());
+
+        if accepted || last_reap.elapsed() >= WORKER_REAP_INTERVAL {
+            reap_finished(&mut workers);
+            pending_workers.store(workers.len(), Ordering::Release);
+            last_reap = Instant::now();
+        }
+        if !accepted {
+            thread::sleep(ACCEPT_POLL_INTERVAL);
+        }
     }
-    for h in workers {
-        let _ = h.join();
+
+    // Wake any blocked client handlers so shutdown never waits on a stalled client timeout.
+    registry.shutdown_all();
+    reap_finished(&mut workers);
+    for handle in workers.drain(..) {
+        let _ = handle.join();
     }
+    pending_workers.store(0, Ordering::Release);
 }
 
 fn handle_client(
@@ -291,12 +511,32 @@ fn handle_client(
     state: Arc<Mutex<BrokerState>>,
     shutdown: Arc<AtomicBool>,
 ) {
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
-
     let mut session_ns: Option<(OffloadIdentity, CacheGeometry)> = None;
 
-    while let Ok(Some(req)) = read_control::<BrokerRequest, _>(&mut stream) {
+    while !shutdown.load(Ordering::Acquire) {
+        let req = match read_control::<BrokerRequest, _>(&mut stream) {
+            Ok(Some(req)) => req,
+            Ok(None) => break,
+            Err(e) => {
+                let _ = write_control(
+                    &mut stream,
+                    &BrokerResponse::Error {
+                        message: e.to_string(),
+                    },
+                );
+                break;
+            }
+        };
+        if let Err(e) = req.validate() {
+            let _ = write_control(
+                &mut stream,
+                &BrokerResponse::Error {
+                    message: e.to_string(),
+                },
+            );
+            return;
+        }
+
         match req {
             BrokerRequest::Hello {
                 protocol_version,
@@ -367,24 +607,35 @@ fn handle_client(
                     &param_refs,
                     cache_salt.as_deref(),
                 );
-                let mut guard = state.lock().unwrap();
                 let key = (identity, geometry.layout_fingerprint());
-                let hit = guard
-                    .namespaces
-                    .get_mut(&key)
-                    .and_then(|ns| {
-                        let _ = ns.pump_events();
-                        ns.store.lookup(&hist, resident_consumed)
-                    })
-                    .map(|h| BrokerHit {
-                        key: h.key,
-                        consumed_tokens: h.consumed_tokens,
-                        chain: h.chain,
-                        skip_leading_pages: h.skip_leading_pages,
-                        restore_pages: h.restore_pages,
-                        transfer_bytes: h.transfer_bytes,
-                    });
-                let _ = write_control(&mut stream, &BrokerResponse::LookupResult { hit });
+                let lookup_result = {
+                    let mut guard = state.lock().unwrap();
+                    match guard.namespaces.get_mut(&key) {
+                        Some(ns) => match ns.pump_events() {
+                            Ok(()) => Ok(ns.store.lookup(&hist, resident_consumed).map(|h| {
+                                BrokerHit {
+                                    key: h.key,
+                                    consumed_tokens: h.consumed_tokens,
+                                    chain: h.chain,
+                                    skip_leading_pages: h.skip_leading_pages,
+                                    restore_pages: h.restore_pages,
+                                    transfer_bytes: h.transfer_bytes,
+                                }
+                            })),
+                            Err(e) => Err(e),
+                        },
+                        None => Err("session namespace is not open".to_string()),
+                    }
+                };
+                match lookup_result {
+                    Ok(hit) => {
+                        let _ = write_control(&mut stream, &BrokerResponse::LookupResult { hit });
+                    }
+                    Err(message) => {
+                        let _ = write_control(&mut stream, &BrokerResponse::Error { message });
+                        return;
+                    }
+                }
             }
             BrokerRequest::Put {
                 key,
@@ -403,6 +654,106 @@ fn handle_client(
                     );
                     return;
                 };
+                let (geo_page_bytes, geo_row_bytes) = match geometry_byte_sizes(geometry) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        let _ = write_control(
+                            &mut stream,
+                            &BrokerResponse::Error {
+                                message: e.to_string(),
+                            },
+                        );
+                        return;
+                    }
+                };
+                let expected_page_bytes = match usize::try_from(geo_page_bytes) {
+                    Ok(v) => v,
+                    Err(_) => {
+                        let _ = write_control(
+                            &mut stream,
+                            &BrokerResponse::Error {
+                                message: "geometry page size overflows usize".to_string(),
+                            },
+                        );
+                        return;
+                    }
+                };
+                let expected_row_bytes = match usize::try_from(geo_row_bytes) {
+                    Ok(v) => v,
+                    Err(_) => {
+                        let _ = write_control(
+                            &mut stream,
+                            &BrokerResponse::Error {
+                                message: "geometry row size overflows usize".to_string(),
+                            },
+                        );
+                        return;
+                    }
+                };
+                if page_bytes != expected_page_bytes || row_bytes != expected_row_bytes {
+                    let _ = write_control(
+                        &mut stream,
+                        &BrokerResponse::Error {
+                            message: format!(
+                                "Put geometry mismatch: page_bytes {page_bytes} != {expected_page_bytes} or row_bytes {row_bytes} != {expected_row_bytes}"
+                            ),
+                        },
+                    );
+                    return;
+                }
+                let expected_pages = match usize::try_from(
+                    key.consumed_tokens / geometry.page_tokens.max(1),
+                ) {
+                    Ok(v) => v,
+                    Err(_) => {
+                        let _ = write_control(
+                            &mut stream,
+                            &BrokerResponse::Error {
+                                message: "Put page count overflows usize".to_string(),
+                            },
+                        );
+                        return;
+                    }
+                };
+                if page_count != expected_pages {
+                    let _ = write_control(
+                        &mut stream,
+                        &BrokerResponse::Error {
+                            message: format!(
+                                "Put page_count {page_count} != expected {expected_pages} for key consumed_tokens {}",
+                                key.consumed_tokens
+                            ),
+                        },
+                    );
+                    return;
+                }
+                let expected_len = match page_count
+                    .checked_mul(page_bytes)
+                    .and_then(|pages| pages.checked_add(row_bytes))
+                {
+                    Some(v) if v <= MAX_BLOB_FRAME_BYTES => v,
+                    Some(v) => {
+                        let _ = write_control(
+                            &mut stream,
+                            &BrokerResponse::Error {
+                                message: format!(
+                                    "Put payload {v} bytes exceeds blob frame limit {MAX_BLOB_FRAME_BYTES}"
+                                ),
+                            },
+                        );
+                        return;
+                    }
+                    None => {
+                        let _ = write_control(
+                            &mut stream,
+                            &BrokerResponse::Error {
+                                message: "Put payload byte size overflow".to_string(),
+                            },
+                        );
+                        return;
+                    }
+                };
+
                 let blob = match read_blob(&mut stream) {
                     Ok(b) => b,
                     Err(e) => {
@@ -415,9 +766,6 @@ fn handle_client(
                         return;
                     }
                 };
-                let expected_len = page_count
-                    .saturating_mul(page_bytes)
-                    .saturating_add(row_bytes);
                 if blob.len() != expected_len {
                     let _ = write_control(
                         &mut stream,
@@ -430,36 +778,56 @@ fn handle_client(
                     );
                     continue;
                 }
-                let mut full_pages = Vec::with_capacity(page_count);
+                let mut full_pages: Vec<Vec<u8>> = Vec::new();
+                if full_pages.try_reserve_exact(page_count).is_err() {
+                    let _ = write_control(
+                        &mut stream,
+                        &BrokerResponse::Error {
+                            message: format!("failed to allocate {page_count} pages"),
+                        },
+                    );
+                    return;
+                }
                 for i in 0..page_count {
-                    full_pages.push(blob[i * page_bytes..(i + 1) * page_bytes].to_vec());
+                    let start = i * page_bytes;
+                    let end = start + page_bytes;
+                    full_pages.push(blob[start..end].to_vec());
                 }
                 let row = blob[page_count * page_bytes..].to_vec();
 
                 let ns_key = (identity, geometry.layout_fingerprint());
                 let submitted = {
                     let mut guard = state.lock().unwrap();
-                    let ns = guard.namespaces.get_mut(&ns_key).unwrap();
-                    match ns.store.submit_write(
-                        key,
-                        &offered_ancestors,
-                        bucket_digest,
-                        &full_pages,
-                        row,
-                    ) {
-                        Ok(false) => Ok(false),
-                        Ok(true) => {
-                            ns.write_waiters.insert(key);
-                            Ok(true)
-                        }
-                        Err(e) => Err(e.to_string()),
+                    match guard.namespaces.get_mut(&ns_key) {
+                        Some(ns) => match ns.pump_events() {
+                            Ok(()) => match ns.store.submit_write(
+                                key,
+                                &offered_ancestors,
+                                bucket_digest,
+                                &full_pages,
+                                row,
+                            ) {
+                                Ok(false) => Ok(false),
+                                Ok(true) => {
+                                    ns.write_waiters.insert(key);
+                                    Ok(true)
+                                }
+                                Err(e) => Err(e.to_string()),
+                            },
+                            Err(e) => Err(e),
+                        },
+                        None => Err("session namespace is not open".to_string()),
                     }
                 };
                 let res = match submitted {
                     Ok(false) => Ok((false, 0u64)),
-                    Ok(true) => {
-                        wait_for_write_commit(&state, ns_key, key, Duration::from_secs(10))
-                    }
+                    Ok(true) => wait_for_write_commit(
+                        &state,
+                        ns_key,
+                        key,
+                        CLIENT_OP_TIMEOUT,
+                        &shutdown,
+                    ),
                     Err(e) => Err(e),
                 };
 
@@ -493,21 +861,28 @@ fn handle_client(
                 let req_id = NEXT_READ_REQ_ID.fetch_add(1, Ordering::Relaxed);
                 let submitted = {
                     let mut guard = state.lock().unwrap();
-                    let ns = guard.namespaces.get_mut(&ns_key).unwrap();
-                    let hit = DiskLookupHit {
-                        key: endpoint_key,
-                        consumed_tokens: endpoint_key.consumed_tokens,
-                        chain: chain.clone(),
-                        skip_leading_pages,
-                        restore_pages: 0,
-                        transfer_bytes: 0,
-                    };
-                    match ns.store.submit_read(req_id, &hit) {
-                        Ok(()) => {
-                            ns.read_waiters.insert(req_id);
-                            Ok(())
-                        }
-                        Err(e) => Err(e.to_string()),
+                    match guard.namespaces.get_mut(&ns_key) {
+                        Some(ns) => match ns.pump_events() {
+                            Ok(()) => {
+                                let hit = DiskLookupHit {
+                                    key: endpoint_key,
+                                    consumed_tokens: endpoint_key.consumed_tokens,
+                                    chain: chain.clone(),
+                                    skip_leading_pages,
+                                    restore_pages: 0,
+                                    transfer_bytes: 0,
+                                };
+                                match ns.store.submit_read(req_id, &hit) {
+                                    Ok(()) => {
+                                        ns.read_waiters.insert(req_id);
+                                        Ok(())
+                                    }
+                                    Err(e) => Err(e.to_string()),
+                                }
+                            }
+                            Err(e) => Err(e),
+                        },
+                        None => Err("session namespace is not open".to_string()),
                     }
                 };
                 let fetch_res = match submitted {
@@ -516,7 +891,8 @@ fn handle_client(
                             &state,
                             ns_key,
                             req_id,
-                            Duration::from_secs(10),
+                            CLIENT_OP_TIMEOUT,
+                            &shutdown,
                         );
                         let mut guard = state.lock().unwrap();
                         if let Some(ns) = guard.namespaces.get_mut(&ns_key) {
@@ -533,7 +909,55 @@ fn handle_client(
                         let page_bytes = payload.pages.first().map(Vec::len).unwrap_or(0);
                         let row = payload.row.unwrap_or_default();
                         let row_bytes = row.len();
-                        let mut flat = Vec::with_capacity(page_count * page_bytes + row_bytes);
+                        if page_count > MAX_PAGE_COUNT
+                            || (page_count > 0 && page_bytes == 0)
+                            || payload.pages.iter().any(|p| p.len() != page_bytes)
+                        {
+                            let _ = write_control(
+                                &mut stream,
+                                &BrokerResponse::Error {
+                                    message: "broker assembled an inconsistent page payload"
+                                        .to_string(),
+                                },
+                            );
+                            continue;
+                        }
+                        let total = match page_count
+                            .checked_mul(page_bytes)
+                            .and_then(|pages| pages.checked_add(row_bytes))
+                        {
+                            Some(v) if v <= MAX_BLOB_FRAME_BYTES => v,
+                            Some(v) => {
+                                let _ = write_control(
+                                    &mut stream,
+                                    &BrokerResponse::Error {
+                                        message: format!(
+                                            "Get payload {v} bytes exceeds blob frame limit {MAX_BLOB_FRAME_BYTES}"
+                                        ),
+                                    },
+                                );
+                                continue;
+                            }
+                            None => {
+                                let _ = write_control(
+                                    &mut stream,
+                                    &BrokerResponse::Error {
+                                        message: "Get payload byte size overflow".to_string(),
+                                    },
+                                );
+                                continue;
+                            }
+                        };
+                        let mut flat: Vec<u8> = Vec::new();
+                        if flat.try_reserve_exact(total).is_err() {
+                            let _ = write_control(
+                                &mut stream,
+                                &BrokerResponse::Error {
+                                    message: format!("failed to allocate {total} payload bytes"),
+                                },
+                            );
+                            continue;
+                        }
                         for p in &payload.pages {
                             flat.extend_from_slice(p);
                         }
@@ -560,10 +984,31 @@ fn handle_client(
                 let guard = state.lock().unwrap();
                 let mut committed_records = 0usize;
                 let mut used_bytes = 0u64;
+                let mut overflow = false;
                 for ns in guard.namespaces.values() {
                     let st = ns.store.stats();
-                    committed_records += st.committed_records;
-                    used_bytes += st.used_bytes;
+                    match (
+                        committed_records.checked_add(st.committed_records),
+                        used_bytes.checked_add(st.used_bytes),
+                    ) {
+                        (Some(records), Some(bytes)) => {
+                            committed_records = records;
+                            used_bytes = bytes;
+                        }
+                        _ => {
+                            overflow = true;
+                            break;
+                        }
+                    }
+                }
+                if overflow {
+                    let _ = write_control(
+                        &mut stream,
+                        &BrokerResponse::Error {
+                            message: "broker stats overflow".to_string(),
+                        },
+                    );
+                    continue;
                 }
                 let _ = write_control(
                     &mut stream,
@@ -577,8 +1022,8 @@ fn handle_client(
                 );
             }
             BrokerRequest::Shutdown => {
-                shutdown.store(true, Ordering::Release);
                 let _ = write_control(&mut stream, &BrokerResponse::ShutdownAck);
+                shutdown.store(true, Ordering::Release);
                 return;
             }
         }
@@ -590,9 +1035,18 @@ fn wait_for_write_commit(
     ns_key: NamespaceKey,
     target: PrefixKey,
     timeout: Duration,
+    shutdown: &AtomicBool,
 ) -> Result<(bool, u64), String> {
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
+        if shutdown.load(Ordering::Acquire) {
+            let mut guard = state.lock().unwrap();
+            if let Some(ns) = guard.namespaces.get_mut(&ns_key) {
+                ns.write_waiters.remove(&target);
+                ns.completed_writes.remove(&target);
+            }
+            return Err("broker is shutting down".to_string());
+        }
         {
             let mut guard = state.lock().unwrap();
             let Some(ns) = guard.namespaces.get_mut(&ns_key) else {
@@ -620,9 +1074,18 @@ fn wait_for_read_complete(
     ns_key: NamespaceKey,
     req_id: u64,
     timeout: Duration,
+    shutdown: &AtomicBool,
 ) -> Result<CheckpointPayload, String> {
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
+        if shutdown.load(Ordering::Acquire) {
+            let mut guard = state.lock().unwrap();
+            if let Some(ns) = guard.namespaces.get_mut(&ns_key) {
+                ns.read_waiters.remove(&req_id);
+                ns.completed_reads.remove(&req_id);
+            }
+            return Err("broker is shutting down".to_string());
+        }
         {
             let mut guard = state.lock().unwrap();
             let Some(ns) = guard.namespaces.get_mut(&ns_key) else {
@@ -643,4 +1106,66 @@ fn wait_for_read_complete(
         ns.completed_reads.remove(&req_id);
     }
     Err("timed out waiting for disk read completion".to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let id = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "superalloy_temper_mgr_broker_test_{}_{}_{}",
+            std::process::id(),
+            tag,
+            id
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp dir");
+        dir
+    }
+
+    struct Cleanup(PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn start_rejects_symlink_at_broker_lock_path() {
+        let dir = temp_dir("lock_symlink");
+        let _cleanup = Cleanup(dir.clone());
+        let root_dir = dir.join("root");
+        fs::create_dir_all(&root_dir).expect("create root dir");
+        let target = dir.join("symlink_target");
+        fs::write(&target, b"sentinel").expect("write target");
+        symlink(&target, root_dir.join("broker.lock")).expect("symlink broker.lock");
+
+        let result = TemperBroker::start(BrokerConfig {
+            pool_name: "symlink-lock-pool".to_string(),
+            root_dir: root_dir.clone(),
+            socket_path: dir.join("broker.sock"),
+            disk_limit_bytes: 64 * 1024 * 1024,
+            shutdown_drain_timeout: Duration::from_secs(5),
+        });
+        let err = match result {
+            Ok(_) => panic!("symlink at broker.lock must be rejected"),
+            Err(e) => e,
+        };
+        assert!(
+            err.to_string().contains("failed to acquire lock"),
+            "unexpected error: {err}"
+        );
+        assert!(fs::symlink_metadata(root_dir.join("broker.lock"))
+            .expect("lstat broker.lock")
+            .file_type()
+            .is_symlink());
+        assert_eq!(fs::read(&target).expect("read target"), b"sentinel");
+        assert!(!dir.join("broker.sock").exists());
+    }
 }

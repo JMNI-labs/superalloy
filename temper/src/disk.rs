@@ -3,20 +3,21 @@
 //! gated write waves, leaf-first LRU eviction, and clean event-driven shutdown drain (`#958`).
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::fs::{self, File, OpenOptions};
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use superalloy_flux::{FlockGuard, FlockMode};
+use superalloy_flux::{DirectFile, FileLock, FlockMode};
 
 use crate::error::TemperError;
 use crate::hash::{CacheGeometry, OffloadIdentity, PrefixHistory, PrefixKey};
 use crate::record::{
-    read_compact_catalog, read_record_header, read_record_verified, write_compact_catalog,
-    write_record_atomic, CatalogEntry, CheckpointPayload, RecordHeader,
+    blake2b_128, read_compact_catalog, read_record_header, read_record_verified,
+    write_compact_catalog, write_record_atomic, CatalogEntry, CheckpointPayload, RecordHeader,
+    RECORD_ALIGNMENT,
 };
 
 /// Default maximum pages copied per coalesced I/O wave.
@@ -84,6 +85,11 @@ enum DiskJob {
         endpoint_key: PrefixKey,
         chain: Vec<PrefixKey>,
         skip_leading_pages: usize,
+    },
+    /// Row-only restore: read and verify ONLY the endpoint continuation row (no page payload).
+    ReadRowOnly {
+        req_id: u64,
+        endpoint_key: PrefixKey,
     },
     WriteRecord {
         key: PrefixKey,
@@ -221,9 +227,9 @@ pub struct DiskStore {
     disk_limit_bytes: u64,
     max_inflight_writes: usize,
     max_age_secs: Option<u64>,
-    /// Open directory `.lock` file kept alive with an exclusive `flock` for the lifetime of the store.
-    /// Dropping `_lock_file` closes the sole fd for this open file description, releasing the lock.
-    _lock_file: File,
+    /// Hardened path-opened `.lock` guard kept alive with an exclusive `flock` for the store lifetime.
+    /// Dropping `_lock` closes the sole fd for this open file description, releasing the lock.
+    _lock: FileLock,
     tick: u64,
     used_bytes: u64,
     inflight_writes: usize,
@@ -258,28 +264,22 @@ impl DiskStore {
         fs::create_dir_all(&namespace_dir)
             .map_err(|e| TemperError::io("create disk namespace dir", e))?;
 
-        // Acquire exclusive non-blocking advisory flock on `.lock` before scanning or modifying files.
+        // Acquire exclusive non-blocking hardened flock on `.lock` before scanning or modifying files.
+        // `FileLock::try_lock_path` rejects symlinks, directories, FIFOs, and inode replacements.
         let lock_path = namespace_dir.join(".lock");
-        let lock_file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&lock_path)
-            .map_err(|e| TemperError::io("open namespace .lock", e))?;
-        {
-            let maybe = FlockGuard::try_lock(&lock_file, FlockMode::Exclusive)?;
-            if let Some(guard) = maybe {
-                // Keep lock held across struct lifetime without self-reference by forgetting RAII
-                // and releasing explicitly in `Drop` (or OS releases on fd close).
-                std::mem::forget(guard);
-            } else {
-                return Err(TemperError::DiskStore(format!(
+        let lock = FileLock::try_lock_path(&lock_path, FlockMode::Exclusive)
+            .map_err(|e| {
+                TemperError::DiskStore(format!(
+                    "failed to acquire lock on `{}`: {e}",
+                    lock_path.display()
+                ))
+            })?
+            .ok_or_else(|| {
+                TemperError::DiskStore(format!(
                     "namespace directory `{}` is already locked by another process",
                     namespace_dir.display()
-                )));
-            }
-        }
+                ))
+            })?;
 
         // Remove stale `.tmp` files from any crashed writer.
         cleanup_stale_tmp_files(&namespace_dir)?;
@@ -354,7 +354,7 @@ impl DiskStore {
             disk_limit_bytes: config.disk_limit_bytes,
             max_inflight_writes: config.max_inflight_writes.clamp(1, MOVES_MAX),
             max_age_secs: None,
-            _lock_file: lock_file,
+            _lock: lock,
             tick,
             used_bytes,
             inflight_writes: 0,
@@ -477,6 +477,59 @@ impl DiskStore {
             loaded_from_compact_catalog: self.loaded_from_compact_catalog,
             evicted_records: self.evicted_records,
         }
+    }
+
+    /// Test-only synchronous row read for verifying [`read_record_row_only`] directly.
+    ///
+    /// Production restores always go through the background worker thread via
+    /// [`Self::submit_row_read`] and `DiskEvent::Fetched`.
+    ///
+    /// Record layout (`SLOYCKP\0`, see `record.rs`) has no whole-record checksum; integrity is a
+    /// per-page BLAKE2b-128 checksum table plus a dedicated BLAKE2b-128 `row_checksum` over the
+    /// unpadded continuation row. [`read_record_row_only`] validates the 16 KiB header
+    /// (magic, version, identity, layout fingerprint, key, rank/row geometry), file bounds for
+    /// `row_segment_offset + padded_row_len`, then reads only that row segment and verifies the
+    /// row checksum before returning the unpadded row bytes.
+    #[cfg(test)]
+    pub fn load_row_only(&self, hit: &DiskLookupHit) -> Result<Vec<u8>, TemperError> {
+        let path = self.namespace_dir.join(hit.key.record_filename());
+        read_record_row_only(&path, self.identity, &self.geometry, hit.key)
+    }
+
+    /// Submit an asynchronous row-only restore request (urgent queue) for `hit.key`.
+    /// Emits `DiskEvent::Fetched` with `pages == []` and `row == Some(..)`.
+    pub fn submit_row_read(&mut self, req_id: u64, hit: &DiskLookupHit) -> Result<(), TemperError> {
+        let node = self.nodes.get_mut(&hit.key).ok_or_else(|| {
+            TemperError::DiskStore(format!(
+                "row-only endpoint key {:?} missing from disk index",
+                hit.key
+            ))
+        })?;
+        if !node.committed {
+            return Err(TemperError::DiskStore(format!(
+                "row-only endpoint key {:?} is not yet committed",
+                hit.key
+            )));
+        }
+        if !node.has_row {
+            return Err(TemperError::DiskStore(format!(
+                "endpoint key {:?} has no continuation row",
+                hit.key
+            )));
+        }
+        node.pins += 1;
+        self.inflight_reads += 1;
+        if let Err(e) = self.queue.push_urgent(DiskJob::ReadRowOnly {
+            req_id,
+            endpoint_key: hit.key,
+        }) {
+            if let Some(node) = self.nodes.get_mut(&hit.key) {
+                node.pins = node.pins.saturating_sub(1);
+            }
+            self.inflight_reads = self.inflight_reads.saturating_sub(1);
+            return Err(e);
+        }
+        Ok(())
     }
 
     /// O(1) hash-bucket lookup across committed disk checkpoints deeper than `resident_consumed`.
@@ -638,11 +691,11 @@ impl DiskStore {
         }
 
         // Evict cold unpinned leaves if needed to stay under disk_limit_bytes without ever
-        // evicting `chosen_parent` out from under the pending child record.
-        while self.used_bytes.saturating_add(est_bytes) > self.disk_limit_bytes {
-            if !self.evict_one_leaf_excluding(chosen_parent)? {
-                return Ok(false);
-            }
+        // evicting `chosen_parent` out from under the pending child record. Exact serialized size
+        // was validated above, and the eviction wave batch-sorts leaf candidates once per pass
+        // instead of rescanning the whole index per removed record.
+        if !self.evict_leaves_for_space(est_bytes, chosen_parent)? {
+            return Ok(false);
         }
 
         self.tick += 1;
@@ -701,12 +754,17 @@ impl DiskStore {
             node.pins += 1;
         }
         self.inflight_reads += 1;
-        self.queue.push_urgent(DiskJob::ReadChain {
+        if let Err(e) = self.queue.push_urgent(DiskJob::ReadChain {
             req_id,
             endpoint_key: hit.key,
             chain: hit.chain.clone(),
             skip_leading_pages: hit.skip_leading_pages,
-        })
+        }) {
+            self.release_chain_pins(&hit.chain);
+            self.inflight_reads = self.inflight_reads.saturating_sub(1);
+            return Err(e);
+        }
+        Ok(())
     }
 
     /// Release chain pins after a fetch completes or fails.
@@ -776,37 +834,63 @@ impl DiskStore {
         }
     }
 
-    fn evict_one_leaf_excluding(
+    /// Evict cold unpinned leaves in one or more batched CSV waves until
+    /// `used_bytes + needed_bytes <= disk_limit_bytes`.
+    ///
+    /// Each wave collects and sorts the eligible leaf candidates ONCE, then removes victims in
+    /// ascending `(last_touch_tick, key)` order, eliminating the previous O(N^2) per-record rescan
+    /// and re-sort of the full `nodes` map (#1503). Subsequent waves only run when evicting leaves
+    /// exposed new parent leaves (bounded by tree depth). `protected` (the pending record's
+    /// chosen parent) is never evicted.
+    fn evict_leaves_for_space(
         &mut self,
+        needed_bytes: u64,
         protected: Option<PrefixKey>,
     ) -> Result<bool, TemperError> {
-        let victim = self
-            .nodes
-            .values()
-            .filter(|n| {
-                n.committed
-                    && n.pins == 0
-                    && n.children.is_empty()
-                    && Some(n.key) != protected
-            })
-            .min_by_key(|n| (n.last_touch_tick, n.key))
-            .map(|n| n.key);
-
-        let Some(vk) = victim else {
-            return Ok(false);
-        };
-        if let Some(node) = self.nodes.remove(&vk) {
-            self.used_bytes = self.used_bytes.saturating_sub(node.file_len);
-            self.remove_from_bucket(node.bucket_digest, vk);
-            if let Some(pk) = node.parent_key {
-                if let Some(p) = self.nodes.get_mut(&pk) {
-                    p.children.retain(|&c| c != vk);
+        if self.used_bytes.saturating_add(needed_bytes) <= self.disk_limit_bytes {
+            return Ok(true);
+        }
+        loop {
+            if self.used_bytes.saturating_add(needed_bytes) <= self.disk_limit_bytes {
+                return Ok(true);
+            }
+            let mut candidates: Vec<(u64, PrefixKey)> = self
+                .nodes
+                .values()
+                .filter(|n| {
+                    n.committed
+                        && n.pins == 0
+                        && n.children.is_empty()
+                        && Some(n.key) != protected
+                })
+                .map(|n| (n.last_touch_tick, n.key))
+                .collect();
+            if candidates.is_empty() {
+                return Ok(false);
+            }
+            candidates.sort_unstable_by(|a, b| a.cmp(b));
+            let mut evicted_any = false;
+            for (_tick, vk) in candidates {
+                if self.used_bytes.saturating_add(needed_bytes) <= self.disk_limit_bytes {
+                    break;
+                }
+                if let Some(node) = self.nodes.remove(&vk) {
+                    self.used_bytes = self.used_bytes.saturating_sub(node.file_len);
+                    self.remove_from_bucket(node.bucket_digest, vk);
+                    if let Some(pk) = node.parent_key {
+                        if let Some(p) = self.nodes.get_mut(&pk) {
+                            p.children.retain(|&c| c != vk);
+                        }
+                    }
+                    self.evicted_records += 1;
+                    evicted_any = true;
+                    self.queue.push_background(DiskJob::UnlinkRecord { key: vk })?;
                 }
             }
-            self.evicted_records += 1;
-            self.queue.push_background(DiskJob::UnlinkRecord { key: vk })?;
+            if !evicted_any {
+                return Ok(false);
+            }
         }
-        Ok(true)
     }
 
     fn remove_from_bucket(&mut self, bucket: [u8; 16], key: PrefixKey) {
@@ -899,6 +983,97 @@ fn estimate_record_bytes(geo: &CacheGeometry, tail_pages: usize, has_row: bool) 
         0
     };
     align + csum_len + (tail_pages as u64) * page_stride + row_len
+}
+
+/// Read and verify ONLY the continuation row segment of a `SLOYCKP\0` record via `F_NOCACHE`
+/// `DirectFile`, never touching the page checksum table or multi-MiB KV page payload.
+///
+/// The record format has no whole-record checksum: page integrity is per-page BLAKE2b-128 and
+/// the continuation row carries its own BLAKE2b-128 `row_checksum` over the unpadded row bytes.
+/// We therefore validate the header (magic/version/identity/layout/key/geometry), verify the row
+/// segment lies fully inside the file, read ONLY the padded row segment, and verify its
+/// BLAKE2b-128 checksum before returning the unpadded row bytes.
+fn read_record_row_only(
+    path: &Path,
+    expected_identity: OffloadIdentity,
+    expected_geometry: &CacheGeometry,
+    expected_key: PrefixKey,
+) -> Result<Vec<u8>, TemperError> {
+    let df = DirectFile::open_readonly(path)?;
+    let file_len = df.len()?;
+    if file_len < RECORD_ALIGNMENT as u64 {
+        return Err(TemperError::Record(format!(
+            "record `{}` too short ({file_len} bytes)",
+            path.display()
+        )));
+    }
+    let mut hdr_buf = [0u8; RECORD_ALIGNMENT];
+    df.pread_exact(0, &mut hdr_buf)?;
+    let header = RecordHeader::decode_16k(&hdr_buf)?;
+
+    if header.key != expected_key {
+        return Err(TemperError::Record(format!(
+            "record `{}` key mismatch",
+            path.display()
+        )));
+    }
+    if header.identity != expected_identity {
+        return Err(TemperError::Record(
+            "record offload_identity mismatch".to_string(),
+        ));
+    }
+    if header.layout_fingerprint != expected_geometry.layout_fingerprint() {
+        return Err(TemperError::Record(
+            "record layout_fingerprint mismatch".to_string(),
+        ));
+    }
+    if header.rank_count != expected_geometry.ranks
+        || header.row_bytes != expected_geometry.row_bytes
+    {
+        return Err(TemperError::Record(format!(
+            "record rank_count/row_bytes ({}/{}) mismatch geometry ({}/{})",
+            header.rank_count,
+            header.row_bytes,
+            expected_geometry.ranks,
+            expected_geometry.row_bytes
+        )));
+    }
+    if header.row_segment_offset < RECORD_ALIGNMENT as u64 {
+        return Err(TemperError::Record(format!(
+            "record `{}` row_segment_offset ({}) overlaps header",
+            path.display(),
+            header.row_segment_offset
+        )));
+    }
+    let padded_row_len = header.padded_row_len() as u64;
+    let expected_end = header
+        .row_segment_offset
+        .checked_add(padded_row_len)
+        .ok_or_else(|| TemperError::Record("row segment bounds overflow".to_string()))?;
+    if file_len < expected_end {
+        return Err(TemperError::Record(format!(
+            "record `{}` has no complete continuation row (file_len {file_len} < {expected_end})",
+            path.display()
+        )));
+    }
+    let unpadded_row_len = expected_geometry.total_row_bytes() as usize;
+    if padded_row_len < unpadded_row_len as u64 {
+        return Err(TemperError::Record(format!(
+            "record `{}` padded row length ({padded_row_len}) < unpadded row length ({unpadded_row_len})",
+            path.display()
+        )));
+    }
+
+    let mut row_stage = vec![0u8; padded_row_len as usize];
+    df.pread_exact(header.row_segment_offset, &mut row_stage)?;
+    let row_bytes = row_stage[..unpadded_row_len].to_vec();
+    if blake2b_128(&row_bytes) != header.row_checksum {
+        return Err(TemperError::Record(format!(
+            "continuation row BLAKE2b-128 checksum mismatch in `{}`",
+            path.display()
+        )));
+    }
+    Ok(row_bytes)
 }
 
 fn disk_worker_loop(
@@ -994,6 +1169,31 @@ fn disk_worker_loop(
                             req_id,
                             endpoint_key,
                             error,
+                        });
+                    }
+                }
+            }
+            DiskJob::ReadRowOnly {
+                req_id,
+                endpoint_key,
+            } => {
+                let path = namespace_dir.join(endpoint_key.record_filename());
+                match read_record_row_only(&path, identity, &geometry, endpoint_key) {
+                    Ok(row) => {
+                        let _ = tx.send(DiskEvent::Fetched {
+                            req_id,
+                            endpoint_key,
+                            payload: CheckpointPayload {
+                                pages: Vec::new(),
+                                row: Some(row),
+                            },
+                        });
+                    }
+                    Err(e) => {
+                        let _ = tx.send(DiskEvent::FetchFailed {
+                            req_id,
+                            endpoint_key,
+                            error: e.to_string(),
                         });
                     }
                 }
@@ -1097,5 +1297,91 @@ fn prune_orphans_and_link(
                 p.children.push(ck);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::hash::{PagePlaneSpec, StateMode};
+    use std::os::unix::fs::symlink;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let id = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "superalloy_temper_disk_test_{}_{}_{}",
+            std::process::id(),
+            tag,
+            id
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp dir");
+        dir
+    }
+
+    struct Cleanup(PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn sample_geometry() -> CacheGeometry {
+        CacheGeometry {
+            ranks: 1,
+            page_tokens: 64,
+            planes: vec![
+                PagePlaneSpec {
+                    name: "kv.layer0.k".to_string(),
+                    unit_bytes: 8192,
+                },
+                PagePlaneSpec {
+                    name: "kv.layer0.v".to_string(),
+                    unit_bytes: 8192,
+                },
+            ],
+            row_plane_name: "continuation.rows".to_string(),
+            row_bytes: 1024,
+        }
+    }
+
+    fn test_config(base_dir: PathBuf) -> DiskStoreConfig {
+        DiskStoreConfig {
+            base_dir,
+            disk_limit_bytes: 64 * 1024 * 1024,
+            max_wave_pages: 64,
+            max_inflight_writes: 8,
+        }
+    }
+
+    #[test]
+    fn open_rejects_symlink_at_namespace_lock_path() {
+        let dir = temp_dir("lock_symlink");
+        let _cleanup = Cleanup(dir.clone());
+        let id = OffloadIdentity::derive("org/lock-test", StateMode::Ordinary);
+        let geo = sample_geometry();
+
+        let ns_dir = dir.join(geo.namespace_dir_name(id));
+        fs::create_dir_all(&ns_dir).expect("create namespace dir");
+        let target = dir.join("symlink_target");
+        fs::write(&target, b"sentinel").expect("write target");
+        symlink(&target, ns_dir.join(".lock")).expect("symlink .lock");
+
+        let err = match DiskStore::open(test_config(dir.clone()), id, geo) {
+            Ok(_) => panic!("symlink at .lock must be rejected"),
+            Err(e) => e,
+        };
+        assert!(
+            err.to_string().contains("failed to acquire lock"),
+            "unexpected error: {err}"
+        );
+        assert!(fs::symlink_metadata(ns_dir.join(".lock"))
+            .expect("lstat .lock")
+            .file_type()
+            .is_symlink());
+        assert_eq!(fs::read(&target).expect("read target"), b"sentinel");
     }
 }

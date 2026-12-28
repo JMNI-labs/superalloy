@@ -9,35 +9,34 @@ pub mod client;
 pub mod error;
 pub mod protocol;
 
-pub use broker::{BrokerConfig, TemperBroker};
+pub use broker::{BrokerConfig, TemperBroker, CLIENT_IO_TIMEOUT, MAX_ACTIVE_CLIENTS};
 pub use client::{ClientHandshake, TemperClient};
 pub use error::BrokerError;
 pub use protocol::{
-    BrokerHit, BrokerRequest, BrokerResponse, BROKER_PROTOCOL_VERSION, MAX_CONTROL_FRAME_BYTES,
-    MAX_PAYLOAD_FRAME_BYTES,
+    BrokerHit, BrokerRequest, BrokerResponse, BROKER_PROTOCOL_VERSION, MAX_BLOB_FRAME_BYTES,
+    MAX_CONTROL_FRAME_BYTES, MAX_PAYLOAD_FRAME_BYTES, MAX_PREFIX_KEY_CHAIN_LEN,
 };
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::protocol::{read_blob, read_control, write_blob, write_control};
     use std::fs;
+    use std::io::Cursor;
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::net::UnixStream;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
     use superalloy_temper::{
-        CacheGeometry, OffloadIdentity, PagePlaneSpec, PrefixHistory, StateMode,
+        CacheGeometry, OffloadIdentity, PagePlaneSpec, PrefixHistory, PrefixKey, StateMode,
     };
 
     static SEQ: AtomicU64 = AtomicU64::new(0);
 
-    fn temp_dir(tag: &str) -> PathBuf {
+    fn temp_dir(_tag: &str) -> PathBuf {
         let id = SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "superalloy_temper_mgr_test_{}_{}_{}",
-            std::process::id(),
-            tag,
-            id
-        ));
+        let dir = PathBuf::from("/tmp").join(format!("stm_{}_{}", std::process::id(), id));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).expect("create temp dir");
         dir
@@ -280,5 +279,313 @@ mod tests {
         drop(c3);
 
         broker.shutdown().expect("broker shutdown");
+    }
+
+    fn wait_until(mut predicate: impl FnMut() -> bool, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            if predicate() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        predicate()
+    }
+
+    fn start_broker(dir: &std::path::Path, tag: &str) -> (TemperBroker, PathBuf) {
+        let root_dir = dir.join(format!("root_{tag}"));
+        let socket_path = dir.join(format!("{tag}.sock"));
+        let broker = TemperBroker::start(BrokerConfig {
+            pool_name: format!("pool-{tag}"),
+            root_dir,
+            socket_path: socket_path.clone(),
+            disk_limit_bytes: 64 * 1024 * 1024,
+            shutdown_drain_timeout: Duration::from_secs(5),
+        })
+        .expect("start test broker");
+        (broker, socket_path)
+    }
+
+    struct ShortInterruptReader {
+        data: Vec<u8>,
+        pos: usize,
+        interrupt_next: bool,
+    }
+
+    impl std::io::Read for ShortInterruptReader {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.interrupt_next = !self.interrupt_next;
+            if self.interrupt_next {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::Interrupted,
+                    "synthetic EINTR",
+                ));
+            }
+            if self.pos >= self.data.len() || buf.is_empty() {
+                return Ok(0);
+            }
+            let n = 1.min(buf.len()).min(self.data.len() - self.pos);
+            buf[..n].copy_from_slice(&self.data[self.pos..self.pos + n]);
+            self.pos += n;
+            Ok(n)
+        }
+    }
+
+    #[test]
+    fn protocol_rejects_zero_and_oversized_frame_headers_before_allocation() {
+        let mut zero_control = Cursor::new(0u32.to_le_bytes().to_vec());
+        let err = read_control::<BrokerResponse, _>(&mut zero_control).unwrap_err();
+        assert!(matches!(err, BrokerError::Protocol(_)));
+
+        for len in [MAX_CONTROL_FRAME_BYTES as u32 + 1, u32::MAX] {
+            let mut cursor = Cursor::new(len.to_le_bytes().to_vec());
+            let err = read_control::<BrokerResponse, _>(&mut cursor).unwrap_err();
+            assert!(matches!(err, BrokerError::Protocol(_)));
+        }
+
+        for len in [MAX_BLOB_FRAME_BYTES as u32 + 1, u32::MAX] {
+            let mut cursor = Cursor::new(len.to_le_bytes().to_vec());
+            let err = read_blob(&mut cursor).unwrap_err();
+            assert!(matches!(err, BrokerError::Protocol(_)));
+        }
+    }
+
+    #[test]
+    fn protocol_handles_short_reads_and_eintr() {
+        let mut encoded_control = Vec::new();
+        write_control(&mut encoded_control, &BrokerResponse::ShutdownAck)
+            .expect("encode control");
+        let mut reader = ShortInterruptReader {
+            data: encoded_control,
+            pos: 0,
+            interrupt_next: false,
+        };
+        let decoded = read_control::<BrokerResponse, _>(&mut reader)
+            .expect("decode short control")
+            .expect("frame present");
+        assert!(matches!(decoded, BrokerResponse::ShutdownAck));
+
+        let mut encoded_blob = Vec::new();
+        write_blob(&mut encoded_blob, &[7u8, 8, 9, 10]).expect("encode blob");
+        let mut reader = ShortInterruptReader {
+            data: encoded_blob,
+            pos: 0,
+            interrupt_next: false,
+        };
+        let blob = read_blob(&mut reader).expect("decode short blob");
+        assert_eq!(blob, vec![7, 8, 9, 10]);
+
+        let mut partial = Cursor::new(vec![1u8, 2]);
+        assert!(read_control::<BrokerResponse, _>(&mut partial).is_err());
+    }
+
+    #[test]
+    fn protocol_request_validation_enforces_field_bounds() {
+        let empty_lookup = BrokerRequest::Lookup {
+            tokens: Vec::new(),
+            resident_consumed: 0,
+            core_parameters: Vec::new(),
+            cache_salt: None,
+        };
+        assert!(empty_lookup.validate().is_err());
+
+        let zero_key_put = BrokerRequest::Put {
+            key: PrefixKey {
+                consumed_tokens: 0,
+                digest: [0u8; 16],
+            },
+            offered_ancestors: Vec::new(),
+            bucket_digest: [0u8; 16],
+            page_count: 1,
+            page_bytes: 1,
+            row_bytes: 1,
+        };
+        assert!(zero_key_put.validate().is_err());
+
+        let zero_geometry_put = BrokerRequest::Put {
+            key: PrefixKey {
+                consumed_tokens: 64,
+                digest: [1u8; 16],
+            },
+            offered_ancestors: Vec::new(),
+            bucket_digest: [0u8; 16],
+            page_count: 1,
+            page_bytes: 0,
+            row_bytes: 16,
+        };
+        assert!(zero_geometry_put.validate().is_err());
+
+        let empty_chain_get = BrokerRequest::Get {
+            chain: Vec::new(),
+            endpoint_key: PrefixKey {
+                consumed_tokens: 64,
+                digest: [2u8; 16],
+            },
+            skip_leading_pages: 0,
+        };
+        assert!(empty_chain_get.validate().is_err());
+
+        let oversized_chain: Vec<PrefixKey> = (0..=MAX_PREFIX_KEY_CHAIN_LEN)
+            .map(|i| PrefixKey {
+                consumed_tokens: (i as u64) + 1,
+                digest: [3u8; 16],
+            })
+            .collect();
+        let too_long_get = BrokerRequest::Get {
+            chain: oversized_chain,
+            endpoint_key: PrefixKey {
+                consumed_tokens: 1,
+                digest: [3u8; 16],
+            },
+            skip_leading_pages: 0,
+        };
+        assert!(too_long_get.validate().is_err());
+    }
+
+    #[test]
+    fn bound_socket_has_0600_permissions_and_is_removed_on_shutdown_and_drop() {
+        let dir = temp_dir("socket_perms");
+        let _cleanup = TempCleanup(dir.clone());
+
+        let (mut broker, socket_path) = start_broker(&dir, "perms");
+        let mode = fs::metadata(&socket_path)
+            .expect("socket metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+        broker.shutdown().expect("shutdown");
+        assert!(!socket_path.exists());
+
+        let (broker_drop, socket_drop) = start_broker(&dir, "drop");
+        assert!(socket_drop.exists());
+        drop(broker_drop);
+        assert!(!socket_drop.exists());
+    }
+
+    #[test]
+    fn start_refuses_symlink_socket_path_without_touching_target() {
+        let dir = temp_dir("socket_symlink");
+        let _cleanup = TempCleanup(dir.clone());
+
+        let target = dir.join("target.sock");
+        fs::write(&target, b"sentinel").expect("write target");
+        let socket_path = dir.join("link.sock");
+        std::os::unix::fs::symlink(&target, &socket_path).expect("create symlink");
+
+        let result = TemperBroker::start(BrokerConfig {
+            pool_name: "symlink-pool".to_string(),
+            root_dir: dir.join("root"),
+            socket_path: socket_path.clone(),
+            disk_limit_bytes: 64 * 1024 * 1024,
+            shutdown_drain_timeout: Duration::from_secs(5),
+        });
+        assert!(result.is_err());
+        assert!(fs::symlink_metadata(&socket_path)
+            .expect("symlink metadata")
+            .file_type()
+            .is_symlink());
+        assert_eq!(fs::read(&target).expect("read target"), b"sentinel");
+    }
+
+    #[test]
+    fn stalled_client_times_out_without_blocking_broker_shutdown() {
+        let dir = temp_dir("stalled");
+        let _cleanup = TempCleanup(dir.clone());
+        let (mut broker, socket_path) = start_broker(&dir, "stalled");
+
+        let stalled = UnixStream::connect(&socket_path).expect("connect stalled client");
+        assert!(
+            wait_until(
+                || broker.active_client_count() >= 1,
+                Duration::from_secs(2)
+            ),
+            "broker did not accept stalled client"
+        );
+
+        let started = Instant::now();
+        broker.shutdown().expect("shutdown with stalled client");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "shutdown waited on stalled client for {:?}",
+            started.elapsed()
+        );
+        assert!(!socket_path.exists());
+        drop(stalled);
+    }
+
+    #[test]
+    fn concurrent_client_cap_rejects_excess_and_recovers_when_slot_frees() {
+        let dir = temp_dir("client_cap");
+        let _cleanup = TempCleanup(dir.clone());
+        let (mut broker, socket_path) = start_broker(&dir, "cap");
+        let id = OffloadIdentity::derive("org/cap-model", StateMode::Ordinary);
+        let geo = sample_geometry();
+
+        let mut clients = Vec::new();
+        for i in 0..MAX_ACTIVE_CLIENTS {
+            let client = TemperClient::connect(&socket_path, format!("client-{i}"), id, geo.clone())
+                .expect("connect within cap");
+            clients.push(client);
+        }
+        assert_eq!(broker.active_client_count(), MAX_ACTIVE_CLIENTS);
+
+        let excess = TemperClient::connect(&socket_path, "excess", id, geo.clone());
+        assert!(
+            excess.is_err(),
+            "connection beyond MAX_ACTIVE_CLIENTS must be rejected"
+        );
+
+        let removed = clients.pop().expect("one client");
+        drop(removed);
+        assert!(
+            wait_until(
+                || broker.active_client_count() < MAX_ACTIVE_CLIENTS,
+                Duration::from_secs(2)
+            ),
+            "slot was not released after client disconnect"
+        );
+        let replacement = TemperClient::connect(&socket_path, "replacement", id, geo)
+            .expect("reconnect after slot frees");
+        clients.push(replacement);
+
+        drop(clients);
+        assert!(
+            wait_until(
+                || broker.active_client_count() == 0,
+                Duration::from_secs(2)
+            ),
+            "active client count did not return to zero"
+        );
+        broker.shutdown().expect("shutdown");
+    }
+
+    #[test]
+    fn repeated_short_lived_clients_do_not_leak_slots_or_worker_handles() {
+        let dir = temp_dir("churn");
+        let _cleanup = TempCleanup(dir.clone());
+        let (mut broker, socket_path) = start_broker(&dir, "churn");
+        let id = OffloadIdentity::derive("org/churn-model", StateMode::Ordinary);
+        let geo = sample_geometry();
+
+        for i in 0..128 {
+            let mut client = TemperClient::connect(&socket_path, format!("churn-{i}"), id, geo.clone())
+                .expect("connect churn client");
+            let _ = client.stats().expect("stats churn client");
+            drop(client);
+        }
+
+        assert!(
+            wait_until(
+                || broker.active_client_count() == 0 && broker.pending_worker_handles() == 0,
+                Duration::from_secs(3)
+            ),
+            "leaked active clients ({}) or worker handles ({})",
+            broker.active_client_count(),
+            broker.pending_worker_handles()
+        );
+        assert_eq!(broker.active_client_count(), 0);
+        assert_eq!(broker.pending_worker_handles(), 0);
+        broker.shutdown().expect("shutdown");
     }
 }
