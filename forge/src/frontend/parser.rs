@@ -3449,6 +3449,8 @@ mod tests {
             position_dimensions: 1,
             assistant_marker: "<|im_start|>assistant\n".to_string(),
             message_end_markers: vec!["<|im_end|>".to_string()],
+            supported_reasoning_efforts: Vec::new(),
+            default_reasoning_effort: String::new(),
         }
     }
 
@@ -3473,6 +3475,8 @@ mod tests {
             position_dimensions: 1,
             assistant_marker: "assistant".to_string(),
             message_end_markers: vec!["<|im_end|>".to_string()],
+            supported_reasoning_efforts: Vec::new(),
+            default_reasoning_effort: String::new(),
         }
     }
 
@@ -3649,6 +3653,8 @@ mod tests {
             position_dimensions: 1,
             assistant_marker: String::new(),
             message_end_markers: vec![],
+            supported_reasoning_efforts: Vec::new(),
+            default_reasoning_effort: String::new(),
         };
 
         // 1. DSML with attributes & typed parameters
@@ -3897,6 +3903,8 @@ mod tests {
             position_dimensions: 1,
             assistant_marker: "<|start|>assistant".to_string(),
             message_end_markers: vec!["<|eom|>".to_string(), "<|eot|>".to_string()],
+            supported_reasoning_efforts: Vec::new(),
+            default_reasoning_effort: String::new(),
         }
     }
 
@@ -4225,6 +4233,8 @@ mod tests {
             position_dimensions: 1,
             assistant_marker: String::new(),
             message_end_markers: vec![],
+            supported_reasoning_efforts: Vec::new(),
+            default_reasoning_effort: String::new(),
         };
         let mut p_standalone = StreamingOutputParser::from_contract(
             Some(&standalone_fc),
@@ -4305,6 +4315,8 @@ mod tests {
             position_dimensions: 1,
             assistant_marker: String::new(),
             message_end_markers: vec![],
+            supported_reasoning_efforts: Vec::new(),
+            default_reasoning_effort: String::new(),
         };
         let mut parser = StreamingOutputParser::from_contract(
             Some(&standalone_fc),
@@ -4658,6 +4670,8 @@ mod tests {
             position_dimensions: 1,
             assistant_marker: "[/INST]".to_string(),
             message_end_markers: vec!["</s>".to_string(), "[/TOOL_RESULTS]".to_string()],
+            supported_reasoning_efforts: Vec::new(),
+            default_reasoning_effort: String::new(),
         };
 
         // 1. Suppressed-thinking prefill `[/INST][THINK][/THINK]` starts in Content, NOT Reasoning.
@@ -4877,6 +4891,8 @@ mod tests {
             position_dimensions: 1,
             assistant_marker: "<|assistant|>".to_string(),
             message_end_markers: vec!["<|end|>".to_string()],
+            supported_reasoning_efforts: Vec::new(),
+            default_reasoning_effort: String::new(),
         };
 
         // 1. Prompt-tail detection recognizes custom `<think:opensource>`.

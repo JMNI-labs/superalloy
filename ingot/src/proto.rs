@@ -222,9 +222,14 @@ pub struct FrontendContract {
     pub assistant_marker: String,
     #[prost(string, repeated, tag = "7")]
     pub message_end_markers: Vec<String>,
+    #[prost(string, repeated, tag = "8")]
+    pub supported_reasoning_efforts: Vec<String>,
+    #[prost(string, tag = "9")]
+    pub default_reasoning_effort: String,
 }
 
-/// All 11 serving program kinds plus `StartupTuning` and split-speculative `SpeculativeDraft` programs.
+/// All 11 serving program kinds plus `StartupTuning`, split-speculative `SpeculativeDraft`,
+/// and stateless `Encode` programs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Enumeration, Serialize)]
 #[repr(i32)]
 pub enum ProgramKind {
@@ -242,6 +247,7 @@ pub enum ProgramKind {
     Vision = 11,
     StartupTuning = 12,
     SpeculativeDraft = 13,
+    Encode = 16,
 }
 
 /// The 4 explicit `CoreStorage` preparation/fixed lifetime classes.
@@ -441,6 +447,9 @@ pub enum ValueSource {
     EmbeddingScales = 45,
     DraftTokens = 46,
     VisionGridThw = 47,
+    SharedPrefixLength = 48,
+    EmbeddingF32 = 49,
+    ScoreF32 = 50,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Enumeration, Serialize)]

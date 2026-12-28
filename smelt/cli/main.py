@@ -27,6 +27,9 @@ from pathlib import Path
 from typing import Any
 
 from smelt.direct.runner import DirectRequest, DirectRunner
+from smelt.preparation.rebuild import (
+    PreparedWeightImporter,
+)
 from smelt.preparation.runtime_core import (
     IngotOutputFormat,
     PreparedBuildArtifacts,
@@ -292,6 +295,42 @@ def _sign_with_superalloy_cli(
         raise RuntimeError(f"`superalloy sign` failed: {detail}")
 
 
+def _parse_positive_int_csv(value: str) -> tuple[int, ...]:
+    """Parse a comma-separated list of positive integers for bucket CLI flags."""
+    tokens = [token.strip() for token in value.split(",")]
+    if not tokens or any(not token for token in tokens):
+        raise argparse.ArgumentTypeError(
+            f"expected comma-separated positive integers, got {value!r}"
+        )
+    out: list[int] = []
+    for token in tokens:
+        try:
+            item = int(token)
+        except ValueError as exc:
+            raise argparse.ArgumentTypeError(
+                f"invalid positive integer {token!r} in {value!r}"
+            ) from exc
+        if item <= 0:
+            raise argparse.ArgumentTypeError(
+                f"bucket entries must be positive integers, got {item}"
+            )
+        out.append(item)
+    return tuple(out)
+
+
+def _parse_non_negative_int(value: str) -> int:
+    """Parse a non-negative integer for ``--kv-budget-override``."""
+    try:
+        item = int(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"invalid integer {value!r}") from exc
+    if item < 0:
+        raise argparse.ArgumentTypeError(
+            f"value must be a non-negative integer, got {item}"
+        )
+    return item
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="smelt",
@@ -361,6 +400,60 @@ def _build_parser() -> argparse.ArgumentParser:
     p_dbg.add_argument("--seed", type=int, default=42, help="Base Philox RNG seed.")
     p_dbg.add_argument("--json", action="store_true", help="Emit machine-readable JSON.")
 
+    # rebuild
+    p_reb = sub.add_parser(
+        "rebuild",
+        help="Authenticated PreparedWeightCatalog import and serving-profile rebuild plan.",
+    )
+    p_reb.add_argument("ingot", help="Signed ingot directory or packed .safetensors path.")
+    p_reb.add_argument(
+        "--trust-store",
+        default=None,
+        help="Path to publisher.json trust store for Ed25519 verification.",
+    )
+    p_reb.add_argument(
+        "--allow-untrusted-dev",
+        action="store_true",
+        help="Allow structural-only dev fixtures without a trust store.",
+    )
+    p_reb.add_argument(
+        "--max-active",
+        type=int,
+        default=None,
+        help="Target deployment max_active_requests value.",
+    )
+    p_reb.add_argument(
+        "--prefill-chunk-size",
+        type=int,
+        default=None,
+        help="Target deployment prefill_chunk_size value.",
+    )
+    p_reb.add_argument(
+        "--prefill-buckets",
+        type=_parse_positive_int_csv,
+        default=None,
+        help="Target deployment prefill bucket ladder (comma-separated positive ints).",
+    )
+    p_reb.add_argument(
+        "--decode-buckets",
+        type=_parse_positive_int_csv,
+        default=None,
+        help="Target deployment decode batch ladder (comma-separated positive ints).",
+    )
+    p_reb.add_argument(
+        "--kv-budget-override",
+        type=_parse_non_negative_int,
+        default=None,
+        help="Target deployment KV budget override in bytes (non-negative int).",
+    )
+    p_reb.add_argument(
+        "--skip-payload-hashes",
+        action="store_true",
+        help="Skip streaming payload SHA-256 verification during catalog inspection.",
+    )
+    p_reb.add_argument("--dry-run", action="store_true", help="Validate and plan without materializing weights.")
+    p_reb.add_argument("--json", action="store_true", help="Emit machine-readable JSON.")
+
     return parser
 
 
@@ -374,6 +467,50 @@ def main(
     args_list = list(sys.argv[1:] if argv is None else argv)
     parser = _build_parser()
     parsed = parser.parse_args(args_list)
+
+    if parsed.command == "rebuild":
+        try:
+            importer = PreparedWeightImporter.open(
+                parsed.ingot,
+                trust_store_path=parsed.trust_store,
+                verify_payload_hashes=not parsed.skip_payload_hashes,
+                allow_untrusted_dev=parsed.allow_untrusted_dev,
+                reproduction_args=args_list,
+            )
+            plan = importer.plan_rebuild(
+                target_max_active=parsed.max_active,
+                target_prefill_chunk_size=parsed.prefill_chunk_size,
+                target_prefill_buckets=parsed.prefill_buckets,
+                target_decode_buckets=parsed.decode_buckets,
+                target_kv_budget_override=parsed.kv_budget_override,
+                dry_run=parsed.dry_run,
+                verify_weights=not parsed.skip_payload_hashes,
+            )
+        except Exception as exc:
+            print(f"smelt rebuild: {exc}", file=sys.stderr)
+            return 2
+        if parsed.json:
+            print(json.dumps(plan.to_dict(), indent=2, sort_keys=True))
+        else:
+            profile = plan.target_profile
+            max_active = profile.get("max_active_requests", profile.get("max_active"))
+            prefill = profile.get("prefill_chunk_size")
+            print(
+                f"Rebuild plan for {plan.source_ingot} -> deployment {plan.deployment_id} "
+                f"rank {plan.rank_index} [core_id={plan.core_id_hex[:16]}...]"
+            )
+            print(
+                f"  target: max_active={max_active}, prefill_chunk_size={prefill}, "
+                f"dry_run={plan.dry_run}"
+            )
+            print(
+                f"  reused weights: {plan.weight_count} allocations, "
+                f"{_mib(plan.total_weight_bytes):.2f} MiB, "
+                f"signature_verified={plan.signature_verified}, "
+                f"payload_hashes_verified={plan.payload_hashes_verified}"
+            )
+            print(f"  reproduction_args: {' '.join(plan.reproduction_args)}")
+        return 0
 
     try:
         recipe = _find_recipe(recipes, parsed.recipe)

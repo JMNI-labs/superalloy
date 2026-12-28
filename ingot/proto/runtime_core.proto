@@ -130,6 +130,8 @@ message FrontendContract {
   uint32 position_dimensions = 5;
   string assistant_marker = 6;
   repeated string message_end_markers = 7;
+  repeated string supported_reasoning_efforts = 8;
+  string default_reasoning_effort = 9;
 }
 
 enum ProgramKind {
@@ -149,6 +151,7 @@ enum ProgramKind {
   PROGRAM_KIND_SPECULATIVE_DRAFT = 13;
   reserved 14, 15;
   reserved "PROPOSAL", "VERIFICATION", "PACKED_SPECULATIVE";
+  PROGRAM_KIND_ENCODE = 16;
 }
 
 enum StorageClass {
@@ -286,6 +289,9 @@ enum ValueSource {
   VALUE_SOURCE_EMBEDDING_SCALES = 45;
   VALUE_SOURCE_DRAFT_TOKENS = 46;
   VALUE_SOURCE_VISION_GRID_THW = 47;
+  VALUE_SOURCE_SHARED_PREFIX_LENGTH = 48;
+  VALUE_SOURCE_EMBEDDING_F32 = 49;
+  VALUE_SOURCE_SCORE_F32 = 50;
 }
 
 enum InputIndexing {

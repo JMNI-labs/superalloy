@@ -34,6 +34,7 @@ from smelt.preparation.loaders import (
     inspect_checkpoint,
     open_gguf,
     open_hf_safetensors,
+    open_mistral_consolidated,
     open_mlx_affine,
     pack_mxfp4,
     pack_pqa8,
@@ -977,3 +978,238 @@ def test_tuning_profile_m1_fix_and_new_linear_tactics() -> None:
     assert qa_forced.kernel_name == "gemm_qa8"
     assert qa_forced.entry_point == "gemm_qa8_128x64"
     assert qa_forced.prepass_kernel == "act_quant_int8_g64"
+
+# ---------------------------------------------------------------------------
+# 7. Indexed Safetensors Overlays (#1507): shadowed base tensors skipped
+# ---------------------------------------------------------------------------
+
+
+def _build_hf_overlay_checkpoint(
+    root: Path,
+    *,
+    overlay_first: bool,
+    total_size_override: int | None = None,
+    extra_unindexed: bool = False,
+    missing_indexed: bool = False,
+) -> tuple[Path, Path, np.ndarray, np.ndarray]:
+    root.mkdir(parents=True)
+    base_arr = np.arange(8, dtype=np.float32)
+    overlay_arr = np.full(8, 42.0, dtype=np.float32)
+    base_only = np.arange(4, dtype=np.float32)
+    overlay_only = np.full(4, 7.0, dtype=np.float32)
+
+    base_name = "model-00002-of-00002.safetensors" if overlay_first else "model-00001-of-00002.safetensors"
+    overlay_name = "model-00001-of-00002.safetensors" if overlay_first else "model-00002-of-00002.safetensors"
+    base_path = root / base_name
+    overlay_path = root / overlay_name
+
+    base_tensors: dict[str, tuple[str, tuple[int, ...], bytes]] = {
+        "shared.weight": ("F32", base_arr.shape, base_arr.tobytes()),
+        "base.only": ("F32", base_only.shape, base_only.tobytes()),
+    }
+    if extra_unindexed:
+        base_tensors["sneaky.unindexed"] = ("F32", base_only.shape, base_only.tobytes())
+    _write_safetensors(base_path, base_tensors)
+    _write_safetensors(
+        overlay_path,
+        {
+            "shared.weight": ("F32", overlay_arr.shape, overlay_arr.tobytes()),
+            "overlay.only": ("F32", overlay_only.shape, overlay_only.tobytes()),
+        },
+    )
+
+    weight_map = {
+        "shared.weight": overlay_name,
+        "base.only": base_name,
+        "overlay.only": overlay_name,
+    }
+    if missing_indexed:
+        weight_map["missing.weight"] = base_name
+    selected_bytes = overlay_arr.nbytes + base_only.nbytes + overlay_only.nbytes
+    index = {
+        "metadata": {
+            "total_size": (
+                total_size_override if total_size_override is not None else selected_bytes
+            )
+        },
+        "weight_map": weight_map,
+    }
+    (root / "model.safetensors.index.json").write_text(json.dumps(index), encoding="utf-8")
+    return base_path, overlay_path, base_arr, overlay_arr
+
+
+@pytest.mark.parametrize("overlay_first", [False, True])
+def test_hf_indexed_overlay_shadowed_tensor_selection_both_orders(
+    tmp_path: Path, overlay_first: bool
+) -> None:
+    root = tmp_path / f"hf_overlay_{overlay_first}"
+    base_path, overlay_path, base_arr, overlay_arr = _build_hf_overlay_checkpoint(
+        root, overlay_first=overlay_first
+    )
+    with open_hf_safetensors(root) as loader:
+        meta = loader.tensor_meta("shared.weight")
+        assert meta.file_path.resolve() == overlay_path.resolve()
+        assert meta.file_path.resolve() != base_path.resolve()
+        np.testing.assert_array_equal(loader.get_tensor("shared.weight"), overlay_arr)
+        assert not np.array_equal(overlay_arr, base_arr)
+        # Selected payload excludes the shadowed base copy.
+        assert loader.total_payload_bytes() == overlay_arr.nbytes + 4 * 4 + 4 * 4
+        # Verify exact byte offset against the overlay shard's own header.
+        with open_hf_safetensors(overlay_path) as single:
+            ref = single.tensor_meta("shared.weight")
+            assert meta.byte_offset == ref.byte_offset
+            assert meta.nbytes == ref.nbytes
+            assert meta.dtype == ref.dtype
+            assert meta.shape == ref.shape
+        np.testing.assert_array_equal(loader.get_tensor("base.only"), np.arange(4, dtype=np.float32))
+
+
+def test_hf_indexed_overlay_negative_guards(tmp_path: Path) -> None:
+    # Unindexed tensor in a physical shard always fails.
+    extra_root = tmp_path / "hf_extra"
+    _build_hf_overlay_checkpoint(extra_root, overlay_first=True, extra_unindexed=True)
+    with pytest.raises(CheckpointContractError, match="unindexed tensor"):
+        open_hf_safetensors(extra_root)
+
+    # Missing tensor referenced by the index fails.
+    missing_root = tmp_path / "hf_missing"
+    _build_hf_overlay_checkpoint(missing_root, overlay_first=False, missing_indexed=True)
+    with pytest.raises(CheckpointContractError, match="Index references tensor|missing"):
+        open_hf_safetensors(missing_root)
+
+    # Declared metadata.total_size smaller than selected payload bytes fails.
+    small_root = tmp_path / "hf_small_total"
+    _build_hf_overlay_checkpoint(small_root, overlay_first=False, total_size_override=16)
+    with pytest.raises(CheckpointContractError, match="total_size"):
+        open_hf_safetensors(small_root)
+
+    # Without an index file, duplicate tensors across shards remain strictly rejected.
+    dup_root = tmp_path / "hf_dup_no_index"
+    dup_root.mkdir()
+    arr = np.arange(4, dtype=np.float32)
+    _write_safetensors(
+        dup_root / "model-00001-of-00002.safetensors",
+        {"dup.weight": ("F32", arr.shape, arr.tobytes())},
+    )
+    _write_safetensors(
+        dup_root / "model-00002-of-00002.safetensors",
+        {"dup.weight": ("F32", arr.shape, arr.tobytes())},
+    )
+    with pytest.raises(CheckpointContractError, match="Duplicate tensor"):
+        open_hf_safetensors(dup_root)
+
+
+def _build_consolidated_overlay_checkpoint(
+    root: Path,
+    *,
+    overlay_first: bool,
+    total_size_override: int | None = None,
+    extra_unindexed: bool = False,
+    missing_indexed: bool = False,
+) -> tuple[Path, Path, np.ndarray, np.ndarray]:
+    root.mkdir(parents=True)
+    (root / "params.json").write_text(json.dumps({"dim": 8}), encoding="utf-8")
+    base_arr = np.arange(8, dtype=np.float32)
+    overlay_arr = np.full(8, 42.0, dtype=np.float32)
+    base_only = np.arange(4, dtype=np.float32)
+    overlay_only = np.full(4, 7.0, dtype=np.float32)
+
+    base_name = "consolidated-00002-of-00002.safetensors" if overlay_first else "consolidated-00001-of-00002.safetensors"
+    overlay_name = "consolidated-00001-of-00002.safetensors" if overlay_first else "consolidated-00002-of-00002.safetensors"
+    base_path = root / base_name
+    overlay_path = root / overlay_name
+
+    base_tensors: dict[str, tuple[str, tuple[int, ...], bytes]] = {
+        "shared.weight": ("F32", base_arr.shape, base_arr.tobytes()),
+        "base.only": ("F32", base_only.shape, base_only.tobytes()),
+    }
+    if extra_unindexed:
+        base_tensors["sneaky.unindexed"] = ("F32", base_only.shape, base_only.tobytes())
+    _write_safetensors(base_path, base_tensors)
+    _write_safetensors(
+        overlay_path,
+        {
+            "shared.weight": ("F32", overlay_arr.shape, overlay_arr.tobytes()),
+            "overlay.only": ("F32", overlay_only.shape, overlay_only.tobytes()),
+        },
+    )
+
+    weight_map = {
+        "shared.weight": overlay_name,
+        "base.only": base_name,
+        "overlay.only": overlay_name,
+    }
+    if missing_indexed:
+        weight_map["missing.weight"] = base_name
+    selected_bytes = overlay_arr.nbytes + base_only.nbytes + overlay_only.nbytes
+    index = {
+        "metadata": {
+            "total_size": (
+                total_size_override if total_size_override is not None else selected_bytes
+            )
+        },
+        "weight_map": weight_map,
+    }
+    (root / "consolidated.safetensors.index.json").write_text(
+        json.dumps(index), encoding="utf-8"
+    )
+    return base_path, overlay_path, base_arr, overlay_arr
+
+
+@pytest.mark.parametrize("overlay_first", [False, True])
+def test_consolidated_indexed_overlay_shadowed_tensor_selection_both_orders(
+    tmp_path: Path, overlay_first: bool
+) -> None:
+    root = tmp_path / f"consolidated_overlay_{overlay_first}"
+    base_path, overlay_path, base_arr, overlay_arr = _build_consolidated_overlay_checkpoint(
+        root, overlay_first=overlay_first
+    )
+    with open_mistral_consolidated(root) as loader:
+        meta = loader.tensor_meta("shared.weight")
+        assert meta.file_path.resolve() == overlay_path.resolve()
+        assert meta.file_path.resolve() != base_path.resolve()
+        np.testing.assert_array_equal(loader.read_tensor_numpy("shared.weight"), overlay_arr)
+        assert not np.array_equal(overlay_arr, base_arr)
+        assert loader.total_payload_bytes() == overlay_arr.nbytes + 4 * 4 + 4 * 4
+        with open_mistral_consolidated(overlay_path) as single:
+            ref = single.tensor_meta("shared.weight")
+            assert meta.byte_offset == ref.byte_offset
+            assert meta.nbytes == ref.nbytes
+            assert meta.dtype == ref.dtype
+            assert meta.shape == ref.shape
+
+
+def test_consolidated_indexed_overlay_negative_guards(tmp_path: Path) -> None:
+    extra_root = tmp_path / "consolidated_extra"
+    _build_consolidated_overlay_checkpoint(extra_root, overlay_first=True, extra_unindexed=True)
+    with pytest.raises(CheckpointContractError, match="unindexed tensor"):
+        open_mistral_consolidated(extra_root)
+
+    missing_root = tmp_path / "consolidated_missing"
+    _build_consolidated_overlay_checkpoint(
+        missing_root, overlay_first=False, missing_indexed=True
+    )
+    with pytest.raises(CheckpointContractError, match="Index references tensor|missing"):
+        open_mistral_consolidated(missing_root)
+
+    small_root = tmp_path / "consolidated_small_total"
+    _build_consolidated_overlay_checkpoint(
+        small_root, overlay_first=False, total_size_override=16
+    )
+    with pytest.raises(CheckpointContractError, match="total_size"):
+        open_mistral_consolidated(small_root)
+
+    dup_root = tmp_path / "consolidated_dup_no_index"
+    dup_root.mkdir()
+    (dup_root / "params.json").write_text(json.dumps({"dim": 8}), encoding="utf-8")
+    arr = np.arange(4, dtype=np.float32)
+    _write_safetensors(
+        dup_root / "consolidated-00001-of-00002.safetensors",
+        {"dup.weight": ("F32", arr.shape, arr.tobytes())},
+    )
+    _write_safetensors(
+        dup_root / "consolidated-00002-of-00002.safetensors",
+        {"dup.weight": ("F32", arr.shape, arr.tobytes())},
+    )
+    with pytest.raises(CheckpointContractError, match="Duplicate tensor"):
+        open_mistral_consolidated(dup_root)

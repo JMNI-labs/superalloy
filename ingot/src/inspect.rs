@@ -161,6 +161,9 @@ pub struct DeploymentInspect {
     pub page_tokens: u64,
     pub resolved_completion_token_capacity: u32,
     pub vision_enabled: bool,
+    pub is_encode_only: bool,
+    pub supported_reasoning_efforts: Vec<String>,
+    pub default_reasoning_effort: String,
     pub cache_geometry_fingerprint: String,
     pub continuation_row_bytes: u64,
     pub state_rows_per_request: u64,
@@ -359,6 +362,17 @@ pub fn build_inspect_report_with_options(
             None
         };
 
+        let (supported_reasoning_efforts, default_reasoning_effort) =
+            contract.frontend.as_ref().map_or_else(
+                || (Vec::new(), String::new()),
+                |fc| {
+                    (
+                        fc.supported_reasoning_efforts.clone(),
+                        fc.default_reasoning_effort.clone(),
+                    )
+                },
+            );
+
         deployments.push(DeploymentInspect {
             deployment_id: dep.deployment.deployment_id.clone(),
             tensor_parallel: dep.deployment.tensor_parallel,
@@ -375,6 +389,9 @@ pub fn build_inspect_report_with_options(
                 contract.completion_token_capacity,
             ),
             vision_enabled: vision.is_vision_enabled(),
+            is_encode_only: contract.is_encode_only(),
+            supported_reasoning_efforts,
+            default_reasoning_effort,
             cache_geometry_fingerprint: hex::encode(cache_geometry_fingerprint_for_ranks(
                 geo,
                 dep.deployment.tensor_parallel.max(1),

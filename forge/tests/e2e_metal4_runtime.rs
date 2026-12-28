@@ -412,6 +412,8 @@ fn build_real_metal4_ingot(
             position_dimensions: 1,
             assistant_marker: "<|im_start|>assistant\n".to_string(),
             message_end_markers: vec!["<|im_end|>".to_string()],
+            supported_reasoning_efforts: Vec::new(),
+            default_reasoning_effort: String::new(),
         }),
         cache_geometry: Some(CacheGeometry {
             page_tokens: 64,
@@ -1226,6 +1228,8 @@ fn frontend_utf8_retraction_free_streaming_reasoning_tools_stops_and_grammar() {
         position_dimensions: 1,
         assistant_marker: String::new(),
         message_end_markers: vec![],
+        supported_reasoning_efforts: Vec::new(),
+        default_reasoning_effort: String::new(),
     };
 
     // Stream byte-by-byte across multi-byte UTF-8 (`🦀` = 4 B, `你好` = 6 B), split `<think>` tags,
@@ -2289,6 +2293,8 @@ async fn e2e_metal4_speculative_multi_token_eos_trim_and_metrics() {
             position_dimensions: 1,
             assistant_marker: "<|im_start|>assistant\n".to_string(),
             message_end_markers: vec!["<|im_end|>".to_string()],
+            supported_reasoning_efforts: Vec::new(),
+            default_reasoning_effort: String::new(),
         }),
         cache_geometry: Some(CacheGeometry {
             page_tokens: 64,
@@ -3310,6 +3316,8 @@ async fn e2e_metal4_prompt_opened_think_and_multiturn_prefix_cache_hit() {
             position_dimensions: 1,
             assistant_marker: "<|im_start|>assistant\n".to_string(),
             message_end_markers: vec!["<|im_end|>".to_string()],
+            supported_reasoning_efforts: Vec::new(),
+            default_reasoning_effort: String::new(),
         }),
         cache_geometry: Some(CacheGeometry {
             page_tokens: 64,
@@ -5924,6 +5932,8 @@ kernel void vision_decode_step(
             position_dimensions: 2,
             assistant_marker: String::new(),
             message_end_markers: vec![],
+            supported_reasoning_efforts: Vec::new(),
+            default_reasoning_effort: String::new(),
         }),
         cache_geometry: Some(CacheGeometry {
             page_tokens: 64,
