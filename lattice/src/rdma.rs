@@ -20,7 +20,6 @@ use crate::error::LatticeError;
 use crate::fabric::MAX_RAILS;
 use crate::pool::RailThreadPool;
 
-pub const IBV_PORT_ACTIVE: u32 = 4;
 pub const IBV_MTU_1024: u32 = 3;
 pub const IBV_QPT_UC: u32 = 3;
 
@@ -31,8 +30,6 @@ pub const IBV_QPS_SQE: u32 = 5;
 pub const IBV_QPS_ERR: u32 = 6;
 
 pub const IBV_ACCESS_LOCAL_WRITE: c_int = 1;
-pub const IBV_ACCESS_REMOTE_WRITE: c_int = 2;
-pub const IBV_ACCESS_REMOTE_READ: c_int = 4;
 
 pub const IBV_WR_SEND: u32 = 2;
 pub const IBV_SEND_SIGNALED: c_uint = 1 << 1;
@@ -478,12 +475,31 @@ pub fn list_live_rdma_devices() -> Result<Vec<String>, LatticeError> {
 }
 
 /// Serializable UC queue-pair destination exchanged over the TCP rendezvous channel.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RdmaDestination {
     pub local_id: u16,
     pub qp_num: u32,
     pub psn: u32,
     pub gid: [u8; 16],
+    /// Local RDMA device name (`rdma_en*`) for diagnostic reporting and pairing validation.
+    #[serde(default)]
+    pub device_name: String,
+}
+
+impl RdmaDestination {
+    /// Extract the IPv4 `/30` subnet key `(a, b, c, d & !3)` if `gid` is an IPv4-mapped GID.
+    pub fn ipv4_slash30_subnet(&self) -> Option<[u8; 4]> {
+        if is_ipv4_mapped_gid(&self.gid) {
+            Some([
+                self.gid[12],
+                self.gid[13],
+                self.gid[14],
+                self.gid[15] & 0xfc,
+            ])
+        } else {
+            None
+        }
+    }
 }
 
 /// Completion entry returned by [`RdmaBackend::poll_cq`].
@@ -719,8 +735,7 @@ impl RdmaBackend for LiveRdma {
         len: usize,
     ) -> Result<RegisteredMr<Self::MrHandle>, LatticeError> {
         let api = ensure_librdma()?;
-        let access = IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_READ | IBV_ACCESS_REMOTE_WRITE;
-        let mr = unsafe { (api.reg_mr)(dev.pd.as_ptr(), addr.cast(), len, access) };
+        let mr = unsafe { (api.reg_mr)(dev.pd.as_ptr(), addr.cast(), len, IBV_ACCESS_LOCAL_WRITE) };
         let Some(mr) = NonNull::new(mr) else {
             return Err(LatticeError::Transport(format!(
                 "ibv_reg_mr(len={len}) failed: {}",
@@ -800,9 +815,7 @@ impl RdmaBackend for LiveRdma {
             qp_state: IBV_QPS_INIT,
             port_num: 1,
             pkey_index: 0,
-            qp_access_flags: (IBV_ACCESS_LOCAL_WRITE
-                | IBV_ACCESS_REMOTE_READ
-                | IBV_ACCESS_REMOTE_WRITE) as c_uint,
+            qp_access_flags: IBV_ACCESS_LOCAL_WRITE as c_uint,
             ..Default::default()
         };
         let mask = IBV_QP_STATE | IBV_QP_PKEY_INDEX | IBV_QP_PORT | IBV_QP_ACCESS_FLAGS;
@@ -1142,42 +1155,71 @@ pub struct UcLink<B: RdmaBackend> {
     recv_slots: [UcBuffer<B>; UC_PIPELINE_SLOTS],
 }
 
+/// RAII cleanup guard ensuring `UcLink::open` never leaks QP/CQ/device on partial failure.
+struct RawUcGuard<B: RdmaBackend> {
+    backend: B,
+    dev: Option<B::DevHandle>,
+    cq: Option<B::CqHandle>,
+    qp: Option<B::QpHandle>,
+}
+
+impl<B: RdmaBackend> RawUcGuard<B> {
+    fn disarm(mut self) -> (B::DevHandle, B::CqHandle, B::QpHandle) {
+        let dev = self.dev.take().expect("dev set");
+        let cq = self.cq.take().expect("cq set");
+        let qp = self.qp.take().expect("qp set");
+        (dev, cq, qp)
+    }
+}
+
+impl<B: RdmaBackend> Drop for RawUcGuard<B> {
+    fn drop(&mut self) {
+        if let Some(qp) = self.qp.take() {
+            self.backend.destroy_qp(qp);
+        }
+        if let (Some(dev), Some(cq)) = (self.dev, self.cq.take()) {
+            self.backend.destroy_cq(dev, cq);
+        }
+        if let Some(dev) = self.dev.take() {
+            self.backend.close_device(dev);
+        }
+    }
+}
+
 impl<B: RdmaBackend> UcLink<B> {
     pub fn open(backend: B, device_name: &str, local_psn: u32) -> Result<Self, LatticeError> {
         let (dev, port) = backend.open_device(device_name)?;
-        let cq = match backend.create_cq(dev, (UC_MAX_SEND_WR + UC_MAX_RECV_WR) as i32) {
-            Ok(cq) => cq,
-            Err(e) => {
-                backend.close_device(dev);
-                return Err(e);
-            }
+        let mut guard = RawUcGuard {
+            backend: backend.clone(),
+            dev: Some(dev),
+            cq: None,
+            qp: None,
         };
-        let created = match backend.create_uc_qp_init(dev, cq, UC_MAX_SEND_WR, UC_MAX_RECV_WR) {
-            Ok(qp) => qp,
-            Err(e) => {
-                backend.destroy_cq(dev, cq);
-                backend.close_device(dev);
-                return Err(e);
-            }
-        };
+        let cq = backend.create_cq(dev, (UC_MAX_SEND_WR + UC_MAX_RECV_WR) as i32)?;
+        guard.cq = Some(cq);
+        let created = backend.create_uc_qp_init(dev, cq, UC_MAX_SEND_WR, UC_MAX_RECV_WR)?;
+        guard.qp = Some(created.handle);
+
         let max_slot_bytes = UC_FRAME_BASE_BYTES << (UC_BUFFER_SIZES - 1); // 512 KiB
         let send0 = UcBuffer::alloc_aligned(backend.clone(), dev, max_slot_bytes)?;
         let send1 = UcBuffer::alloc_aligned(backend.clone(), dev, max_slot_bytes)?;
         let recv0 = UcBuffer::alloc_aligned(backend.clone(), dev, max_slot_bytes)?;
         let recv1 = UcBuffer::alloc_aligned(backend.clone(), dev, max_slot_bytes)?;
 
+        let (dev, cq, qp) = guard.disarm();
         let local_dest = RdmaDestination {
             local_id: port.lid,
             qp_num: created.qp_num,
             psn: local_psn & 0x00ff_ffff,
             gid: port.gid,
+            device_name: device_name.to_string(),
         };
         Ok(Self {
             backend,
             dev,
             port,
             cq,
-            qp: created.handle,
+            qp,
             local_dest,
             send_slots: [send0, send1],
             recv_slots: [recv0, recv1],
@@ -1185,7 +1227,7 @@ impl<B: RdmaBackend> UcLink<B> {
     }
 
     pub fn local_destination(&self) -> RdmaDestination {
-        self.local_dest
+        self.local_dest.clone()
     }
 
     pub fn connect(&self, peer: &RdmaDestination) -> Result<(), LatticeError> {
@@ -1261,17 +1303,17 @@ impl<B: RdmaBackend> UcLink<B> {
         let mut wc = [RdmaCompletion::default(); 16];
 
         while in_flight > 0 {
+            let now = Instant::now();
+            if now.duration_since(started) >= deadline {
+                return Err(LatticeError::Timeout {
+                    operation: "rdma_uc_exchange".to_string(),
+                    elapsed_ms: now.duration_since(started).as_millis() as u64,
+                });
+            }
             let n = self.backend.poll_cq(self.cq, &mut wc)?;
             if n == 0 {
                 empty_polls += 1;
                 if empty_polls.is_multiple_of(UC_STALL_CHECK_POLLS) {
-                    let now = Instant::now();
-                    if now.duration_since(started) >= deadline {
-                        return Err(LatticeError::Timeout {
-                            operation: "rdma_uc_exchange".to_string(),
-                            elapsed_ms: now.duration_since(started).as_millis() as u64,
-                        });
-                    }
                     if now.duration_since(last_qp_check) >= UC_STALL_QUERY_INTERVAL {
                         last_qp_check = now;
                         let state = self.backend.query_qp_state(self.qp)?;
@@ -1484,6 +1526,18 @@ impl<B: RdmaBackend> UcCollectiveTransport<B> {
         recv_buf: &mut [u8],
     ) -> Result<(), LatticeError> {
         self.ensure_healthy()?;
+        if send_buf.len() != recv_buf.len() {
+            return Err(LatticeError::Protocol(format!(
+                "UC exchange_with_peer length mismatch: send={} recv={}",
+                send_buf.len(),
+                recv_buf.len()
+            )));
+        }
+        if peer >= self.peer_links.len() || self.peer_links[peer].is_empty() {
+            return Err(LatticeError::InvalidTopology(format!(
+                "UC exchange_with_peer invalid peer rank {peer}"
+            )));
+        }
         let links = &self.peer_links[peer];
         let active_rails = if send_buf.len() >= self.multi_rail_min_bytes {
             self.rails_per_peer
@@ -1549,6 +1603,21 @@ impl<B: RdmaBackend> UcCollectiveTransport<B> {
         self.ensure_healthy()?;
         let total = dst.len();
         let elem = dtype.element_bytes();
+        if send_slice.len() != total
+            || local_reduce_slice.len() != total
+            || !total.is_multiple_of(elem)
+        {
+            return Err(LatticeError::Protocol(format!(
+                "UC tp2_fused_exchange_reduce invalid lengths: send={} local={} dst={total} dtype={dtype:?}",
+                send_slice.len(),
+                local_reduce_slice.len()
+            )));
+        }
+        if peer >= self.peer_links.len() || self.peer_links[peer].is_empty() {
+            return Err(LatticeError::InvalidTopology(format!(
+                "UC tp2_fused_exchange_reduce invalid peer rank {peer}"
+            )));
+        }
         let mut scratch_guard = self
             .recv_scratch
             .lock()
@@ -1823,12 +1892,25 @@ impl RdmaBackend for MockRdma {
         _local_psn: u32,
         dst: &RdmaDestination,
     ) -> Result<(), LatticeError> {
+        if dst.qp_num == 0 || !is_ipv4_mapped_gid(&dst.gid) {
+            return Err(LatticeError::Protocol(
+                "mock connect_uc_qp requires non-zero qp_num and IPv4-mapped GID".to_string(),
+            ));
+        }
         let mut g = self.inner.lock().unwrap();
         let state = g
             .qps
             .get_mut(&qp)
             .ok_or_else(|| LatticeError::Transport(format!("unknown mock QP {qp}")))?;
+        if state.state != IBV_QPS_INIT {
+            return Err(LatticeError::Transport(format!(
+                "mock QP {qp} must be in INIT before RTR/RTS (state={})",
+                state.state
+            )));
+        }
+        // Validate explicit INIT -> RTR -> RTS progression.
         state.peer_qp_num = Some(dst.qp_num);
+        state.state = IBV_QPS_RTR;
         state.state = IBV_QPS_RTS;
         Ok(())
     }

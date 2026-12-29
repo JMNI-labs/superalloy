@@ -1,6 +1,8 @@
 //! Low-latency persistent worker pool (short spin -> condvar park) to eliminate per-collective
 //! OS thread spawn overhead across parallel TB5 rails and full-duplex TX/RX streams.
 
+use std::any::Any;
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
@@ -16,14 +18,16 @@ struct SharedState {
     active_workers: AtomicUsize,
     completed: AtomicUsize,
     shutdown: AtomicBool,
-    /// Type-erased borrowed closure pointer + trampoline valid strictly while `completed < active`.
+    /// Type-erased borrowed closure pointer + trampoline valid strictly while `completed < total_workers`.
     task_fn: AtomicUsize,
     task_ctx: AtomicUsize,
+    first_panic: Mutex<Option<Box<dyn Any + Send + 'static>>>,
     park_lock: Mutex<()>,
     wake_cv: Condvar,
 }
 
-/// Persistent thread pool with zero heap allocation per dispatch.
+/// Persistent thread pool with zero heap allocation per dispatch, sound under partial-lane
+/// dispatch and panics (every background worker synchronizes on every epoch before `run` returns).
 pub struct RailThreadPool {
     shared: Arc<SharedState>,
     dispatch_lock: Mutex<()>,
@@ -41,6 +45,7 @@ impl RailThreadPool {
             shutdown: AtomicBool::new(false),
             task_fn: AtomicUsize::new(0),
             task_ctx: AtomicUsize::new(0),
+            first_panic: Mutex::new(None),
             park_lock: Mutex::new(()),
             wake_cv: Condvar::new(),
         });
@@ -80,7 +85,8 @@ impl RailThreadPool {
             return;
         }
         let active = lanes.min(self.max_lanes());
-        let bg_count = active - 1;
+        let bg_active = active - 1;
+        let total_bg = self.workers.len();
 
         let _guard = self
             .dispatch_lock
@@ -97,31 +103,48 @@ impl RailThreadPool {
 
         self.shared.task_fn.store(fn_ptr, Ordering::Relaxed);
         self.shared.task_ctx.store(ctx_ptr, Ordering::Relaxed);
-        self.shared.active_workers.store(bg_count, Ordering::Relaxed);
+        self.shared
+            .active_workers
+            .store(bg_active, Ordering::Relaxed);
         self.shared.completed.store(0, Ordering::Relaxed);
+        if let Ok(mut p) = self.shared.first_panic.lock() {
+            *p = None;
+        }
 
-        // Publish the new epoch before waking parked workers.
+        // Publish the new epoch with Release before waking parked workers.
         {
             let _park = self.shared.park_lock.lock().unwrap();
             self.shared.epoch.fetch_add(1, Ordering::Release);
             self.shared.wake_cv.notify_all();
         }
 
-        // Caller executes lane 0 (plus any overflow lanes if lanes > max_lanes).
-        f(0);
-        for extra in active..lanes {
-            f(extra);
-        }
+        // Catch any panic on the calling thread so we ALWAYS wait for every background worker to
+        // finish observing this epoch before `&f` leaves the stack.
+        let caller_res = catch_unwind(AssertUnwindSafe(|| {
+            f(0);
+            for extra in active..lanes {
+                f(extra);
+            }
+        }));
 
-        // Spin briefly for background workers to complete before returning so `&f` stays valid.
+        // Wait until ALL `total_bg` workers (active and inactive) have checked out of this epoch.
         let mut spins = 0u32;
-        while self.shared.completed.load(Ordering::Acquire) < bg_count {
+        while self.shared.completed.load(Ordering::Acquire) < total_bg {
             spins += 1;
             if spins < SPIN_ITERS {
                 std::hint::spin_loop();
             } else {
                 thread::yield_now();
             }
+        }
+
+        if let Err(payload) = caller_res {
+            resume_unwind(payload);
+        }
+        if let Ok(mut p) = self.shared.first_panic.lock()
+            && let Some(payload) = p.take()
+        {
+            resume_unwind(payload);
         }
     }
 }
@@ -162,9 +185,19 @@ fn worker_loop(shared: Arc<SharedState>, worker_id: usize) {
             let fn_raw = shared.task_fn.load(Ordering::Relaxed);
             let ctx_raw = shared.task_ctx.load(Ordering::Relaxed);
             let f: TaskFn = unsafe { std::mem::transmute::<usize, TaskFn>(fn_raw) };
-            unsafe { f(ctx_raw as *const (), worker_id) };
-            shared.completed.fetch_add(1, Ordering::Release);
+            let res = catch_unwind(AssertUnwindSafe(|| unsafe {
+                f(ctx_raw as *const (), worker_id);
+            }));
+            if let Err(payload) = res
+                && let Ok(mut slot) = shared.first_panic.lock()
+                && slot.is_none()
+            {
+                *slot = Some(payload);
+            }
         }
+        // Every worker (active or idle for this partial dispatch) signals completion so `run()`
+        // guarantees no worker can still read `task_fn`/`task_ctx` from the completed epoch.
+        shared.completed.fetch_add(1, Ordering::Release);
     }
 }
 

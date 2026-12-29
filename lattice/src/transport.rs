@@ -16,6 +16,9 @@ use crate::rdma::{RdmaBackend, UcCollectiveTransport, fill_fabric_probe_payload}
 use crate::reduce::{reduce_sum_pair, reduce_sum_rank_order};
 use crate::rendezvous::connect_with_retry_from;
 
+/// Maximum logical TCP data channels per peer (`MAX_RAILS` physical cables * up to 4 streams/cable).
+pub const MAX_TCP_CHANNELS: usize = MAX_RAILS * 4;
+
 /// Default payload byte threshold at which striping activates across all parallel rails.
 pub const DEFAULT_MULTI_RAIL_MIN_BYTES: usize = 8 * 1024;
 
@@ -258,11 +261,11 @@ pub struct TcpRailListeners {
 }
 
 impl TcpRailListeners {
-    /// Bind one listener per requested rail address (use port `0` for OS-assigned ephemeral ports).
+    /// Bind one listener per requested rail channel (use port `0` for OS-assigned ephemeral ports).
     pub fn bind(bind_addrs: &[SocketAddr]) -> Result<Self, LatticeError> {
-        if bind_addrs.is_empty() || bind_addrs.len() > MAX_RAILS {
+        if bind_addrs.is_empty() || bind_addrs.len() > MAX_TCP_CHANNELS {
             return Err(LatticeError::InvalidTopology(format!(
-                "rail listener count {} must be in 1..={MAX_RAILS}",
+                "rail listener count {} must be in 1..={MAX_TCP_CHANNELS}",
                 bind_addrs.len()
             )));
         }
@@ -750,7 +753,8 @@ impl CollectiveTransport for TcpRailTransport {
                 chunk
             )));
         }
-        // Zero-copy TP2 fast path: receive directly into `dst[peer * chunk ..]` (zero scratch!).
+        // Zero-copy TP2 fast path: receive directly into `dst[peer * chunk ..]` while overlapping
+        // the local slice copy across the same persistent rail pool!
         if world == 2 {
             let peer = 1 - local;
             let (first, second) = dst.split_at_mut(chunk);
@@ -759,10 +763,53 @@ impl CollectiveTransport for TcpRailTransport {
             } else {
                 (second, first)
             };
-            local_out.copy_from_slice(src);
-            self.exchange_with_peer_aligned(peer, 1, src, peer_out)?;
-            self.ops_completed.fetch_add(1, Ordering::Relaxed);
-            return Ok(());
+            let links = &self.peer_rails[peer];
+            let active_rails = if chunk >= self.multi_rail_min_bytes {
+                self.rails_per_peer
+            } else {
+                1
+            };
+            let res = if active_rails == 1 {
+                local_out.copy_from_slice(src);
+                links[0].exchange(src, peer_out)
+            } else {
+                let first_err: Mutex<Option<LatticeError>> = Mutex::new(None);
+                let peer_base = peer_out.as_mut_ptr() as usize;
+                let local_base = local_out.as_mut_ptr() as usize;
+                self.rail_pool.run(active_rails, |r| {
+                    let (off, len) = stripe_bounds(chunk, 1, r, active_rails);
+                    if len == 0 {
+                        return;
+                    }
+                    let s_slice = &src[off..off + len];
+                    let p_slice = unsafe {
+                        std::slice::from_raw_parts_mut((peer_base as *mut u8).add(off), len)
+                    };
+                    let l_slice = unsafe {
+                        std::slice::from_raw_parts_mut((local_base as *mut u8).add(off), len)
+                    };
+                    // Overlap local stripe copy with remote exchange on each persistent rail worker.
+                    l_slice.copy_from_slice(s_slice);
+                    if let Err(e) = links[r].exchange(s_slice, p_slice) {
+                        let mut g = first_err.lock().unwrap();
+                        if g.is_none() {
+                            *g = Some(e);
+                        }
+                    }
+                });
+                match first_err.into_inner().unwrap() {
+                    Some(e) => Err(e),
+                    None => Ok(()),
+                }
+            };
+            if res.is_err() {
+                self.poisoned.store(true, Ordering::Release);
+            } else {
+                self.bytes_transferred
+                    .fetch_add((chunk * 2) as u64, Ordering::Relaxed);
+                self.ops_completed.fetch_add(1, Ordering::Relaxed);
+            }
+            return res;
         }
 
         let mut scratch = self

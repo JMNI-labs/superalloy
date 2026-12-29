@@ -637,4 +637,103 @@ Hardware Port: Thunderbolt 3\nDevice: en4\n";
             }
         }
     }
+
+    #[test]
+    fn external_zero_copy_buffer_qp_error_and_partial_pool_dispatch() {
+        // 1. Exercise UcBuffer::register_external_zero_copy (valid 16 KiB-aligned + invalid cases).
+        let mock = MockRdma::new();
+        let (dev, _port) = mock.open_device("rdma_en1").unwrap();
+        let layout = std::alloc::Layout::from_size_align(16_384, 16_384).unwrap();
+        let ptr = unsafe { std::alloc::alloc_zeroed(layout) };
+        assert!(!ptr.is_null());
+        {
+            let mut ext = unsafe {
+                UcBuffer::register_external_zero_copy(mock.clone(), dev, ptr, 16_384)
+                    .expect("register aligned external buffer")
+            };
+            ext.as_mut_slice(4).copy_from_slice(&[1, 2, 3, 4]);
+            assert_eq!(ext.as_slice(4), &[1, 2, 3, 4]);
+            assert_eq!(ext.len(), 16_384);
+            assert!(!ext.is_empty());
+            // Unaligned pointer rejected.
+            assert!(
+                unsafe {
+                    UcBuffer::register_external_zero_copy(mock.clone(), dev, ptr.add(1), 4096)
+                }
+                .is_err()
+            );
+            // Null pointer rejected.
+            assert!(
+                unsafe {
+                    UcBuffer::register_external_zero_copy(
+                        mock.clone(),
+                        dev,
+                        std::ptr::null_mut(),
+                        4096,
+                    )
+                }
+                .is_err()
+            );
+        }
+        unsafe { std::alloc::dealloc(ptr, layout) };
+        mock.close_device(dev);
+
+        // 2. Exercise MockRdma::inject_qp_error + length mismatch guard on UcCollectiveTransport.
+        let l0 = UcLink::open(mock.clone(), "rdma_a", 10).unwrap();
+        let l1 = UcLink::open(mock.clone(), "rdma_b", 20).unwrap();
+        let qpn0 = l0.local_destination().qp_num;
+        let qpn1 = l1.local_destination().qp_num;
+        l0.connect(&l1.local_destination()).unwrap();
+        l1.connect(&l0.local_destination()).unwrap();
+        // Double-connecting an already-RTS QP must fail INIT state validation.
+        assert!(l0.connect(&l1.local_destination()).is_err());
+
+        let t0 = UcCollectiveTransport::new(
+            2,
+            0,
+            vec![vec![], vec![l0]],
+            4096,
+            Duration::from_millis(400),
+        )
+        .unwrap();
+        let t1 = UcCollectiveTransport::new(
+            2,
+            1,
+            vec![vec![l1], vec![]],
+            4096,
+            Duration::from_millis(400),
+        )
+        .unwrap();
+        // Length mismatch rejected before unsafe slicing.
+        let mut short_recv = [0u8; 8];
+        assert!(t0.exchange_with_peer(1, &[0u8; 16], &mut short_recv).is_err());
+        // Drop packet from rank 0 and force rank 1's QP into IBV_QPS_ERR -> stall check catches error!
+        mock.inject_drop(qpn0, 1);
+        mock.inject_qp_error(qpn1);
+        let mut out0 = [0u8; 64];
+        let mut out1 = [0u8; 64];
+        std::thread::scope(|s| {
+            let h0 = s.spawn(|| t0.all_reduce_sum(CollectiveDtype::U8, &[1u8; 64], &mut out0));
+            let h1 = s.spawn(|| t1.all_reduce_sum(CollectiveDtype::U8, &[2u8; 64], &mut out1));
+            let _ = h0.join().unwrap();
+            let err1 = h1.join().unwrap().expect_err("QP error must fail exchange");
+            assert!(
+                matches!(err1, LatticeError::Transport(_)),
+                "expected Transport error on IBV_QPS_ERR, got {err1:?}"
+            );
+        });
+        assert!(t1.is_poisoned());
+
+        // 3. Exercise RailThreadPool partial-lane dispatch across multiple back-to-back epochs.
+        let pool = RailThreadPool::new(4);
+        assert_eq!(pool.max_lanes(), 5);
+        for round in 0..32u32 {
+            let lanes = if round % 2 == 0 { 2 } else { 5 };
+            let hits = std::sync::Mutex::new(vec![0u32; lanes]);
+            pool.run(lanes, |lane| {
+                hits.lock().unwrap()[lane] += 1;
+            });
+            assert_eq!(*hits.lock().unwrap(), vec![1u32; lanes]);
+        }
+    }
 }

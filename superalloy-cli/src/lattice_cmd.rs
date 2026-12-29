@@ -1,6 +1,6 @@
 //! `superalloy lattice` CLI subcommands (`probe` and `bench`) for multi-Mac TB5 bring-up.
 
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
@@ -145,6 +145,10 @@ pub struct LatticeBenchArgs {
     /// Timed iterations per size bucket.
     #[arg(long, default_value_t = 50)]
     pub iters: usize,
+
+    /// Parallel TCP sockets opened per physical rail (`1..=4`, default `1`).
+    #[arg(long, default_value_t = 1)]
+    pub streams_per_rail: usize,
 
     /// Minimum payload bytes to stripe across all parallel rails.
     #[arg(long, default_value_t = DEFAULT_MULTI_RAIL_MIN_BYTES)]
@@ -448,35 +452,83 @@ fn run_probe(args: LatticeProbeArgs) -> Result<(), SuperalloyError> {
     Ok(())
 }
 
-fn parse_rail_bind_addrs(args: &LatticeBenchArgs) -> Result<Vec<SocketAddr>, SuperalloyError> {
-    if args.rails.is_empty() {
-        let ip = if args.rank == 0 {
-            args.rendezvous.ip()
-        } else {
-            IpAddr::V4(Ipv4Addr::UNSPECIFIED)
-        };
-        return Ok(vec![SocketAddr::new(ip, 0)]);
+fn detect_routable_local_ip(target: SocketAddr) -> Result<IpAddr, SuperalloyError> {
+    let bind_addr = match target {
+        SocketAddr::V4(_) => SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
+        SocketAddr::V6(_) => SocketAddr::new(IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED), 0),
+    };
+    let sock = UdpSocket::bind(bind_addr).map_err(|e| {
+        SuperalloyError::Config(format!("failed probing local IP for {target}: {e}"))
+    })?;
+    sock.connect(target).map_err(|e| {
+        SuperalloyError::Config(format!("failed routing probe to {target}: {e}"))
+    })?;
+    let local_ip = sock
+        .local_addr()
+        .map_err(|e| SuperalloyError::Config(format!("failed reading probed local IP: {e}")))?
+        .ip();
+    if local_ip.is_unspecified() {
+        return Err(SuperalloyError::Config(
+            "cannot determine non-wildcard local IP for default rail; pass --rails <IP:PORT,...>"
+                .to_string(),
+        ));
     }
-    if args.rails.len() > MAX_RAILS {
+    Ok(local_ip)
+}
+
+fn parse_rail_bind_addrs(args: &LatticeBenchArgs) -> Result<Vec<SocketAddr>, SuperalloyError> {
+    if !(1..=4).contains(&args.streams_per_rail) {
         return Err(SuperalloyError::Config(format!(
-            "requested {} rails, max supported is {MAX_RAILS}",
-            args.rails.len()
+            "--streams-per-rail must be in 1..=4, got {}",
+            args.streams_per_rail
         )));
     }
-    let mut out = Vec::with_capacity(args.rails.len());
-    for raw in &args.rails {
-        let addr = if let Ok(sa) = raw.parse::<SocketAddr>() {
-            sa
-        } else if let Ok(ip) = raw.parse::<IpAddr>() {
-            SocketAddr::new(ip, 0)
+    let base_addrs = if args.rails.is_empty() {
+        let ip = if args.rank == 0 && !args.rendezvous.ip().is_unspecified() {
+            args.rendezvous.ip()
         } else {
-            return Err(SuperalloyError::Config(format!(
-                "invalid TCP rail bind address '{raw}' (expected IP or IP:PORT)"
-            )));
+            detect_routable_local_ip(args.rendezvous)?
         };
-        out.push(addr);
+        vec![SocketAddr::new(ip, 0)]
+    } else {
+        if args.rails.len() > MAX_RAILS {
+            return Err(SuperalloyError::Config(format!(
+                "requested {} rails, max supported is {MAX_RAILS}",
+                args.rails.len()
+            )));
+        }
+        let mut parsed = Vec::with_capacity(args.rails.len());
+        for raw in &args.rails {
+            let addr = if let Ok(sa) = raw.parse::<SocketAddr>() {
+                sa
+            } else if let Ok(ip) = raw.parse::<IpAddr>() {
+                SocketAddr::new(ip, 0)
+            } else {
+                return Err(SuperalloyError::Config(format!(
+                    "invalid TCP rail bind address '{raw}' (expected IP or IP:PORT)"
+                )));
+            };
+            if addr.ip().is_unspecified() {
+                return Err(SuperalloyError::Config(format!(
+                    "rail address '{raw}' must specify a concrete interface IP, not 0.0.0.0"
+                )));
+            }
+            parsed.push(addr);
+        }
+        parsed
+    };
+    let mut expanded = Vec::with_capacity(base_addrs.len() * args.streams_per_rail);
+    for s in 0..args.streams_per_rail {
+        for &addr in &base_addrs {
+            if s > 0 && addr.port() != 0 {
+                return Err(SuperalloyError::Config(
+                    "--streams-per-rail > 1 requires ephemeral `:0` rail ports".to_string(),
+                ));
+            }
+            expanded.push(addr);
+        }
     }
-    Ok(out)
+    Ok(expanded)
 }
 
 fn percentile_us(sorted_us: &[f64], p: f64) -> f64 {
@@ -632,9 +684,36 @@ fn run_bench(args: LatticeBenchArgs) -> Result<(), SuperalloyError> {
                         peer_dests.len()
                     )));
                 }
-                for (link, peer_dst) in links.iter().zip(peer_dests.iter()) {
-                    link.connect(peer_dst).map_err(|e| {
-                        SuperalloyError::Config(format!("UC QP connect failed: {e}"))
+                let mut used_peer = vec![false; peer_dests.len()];
+                let auto_discovered = args.rails.is_empty();
+                for (rail_idx, link) in links.iter().enumerate() {
+                    let local_dst = link.local_destination();
+                    let local_subnet = local_dst.ipv4_slash30_subnet();
+                    let matched_idx = if let Some(sub) = local_subnet {
+                        peer_dests.iter().enumerate().find_map(|(i, pd)| {
+                            (!used_peer[i] && pd.ipv4_slash30_subnet() == Some(sub)).then_some(i)
+                        })
+                    } else {
+                        None
+                    };
+                    let peer_idx = match matched_idx {
+                        Some(idx) => idx,
+                        None if !auto_discovered && !used_peer[rail_idx] => rail_idx,
+                        None => {
+                            return Err(SuperalloyError::Config(format!(
+                                "cannot match RDMA device '{}' to a peer destination on the same \
+                                 /30 IPv4 subnet; run `superalloy lattice setup` to assign \
+                                 point-to-point /30 subnets or pass explicit ordered --rails",
+                                local_dst.device_name
+                            )));
+                        }
+                    };
+                    used_peer[peer_idx] = true;
+                    link.connect(&peer_dests[peer_idx]).map_err(|e| {
+                        SuperalloyError::Config(format!(
+                            "UC QP connect ({} <-> {}) failed: {e}",
+                            local_dst.device_name, peer_dests[peer_idx].device_name
+                        ))
                     })?;
                 }
                 // Barrier ensures both ranks have transitioned QPs to RTS before posting sends.
