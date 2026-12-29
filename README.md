@@ -35,7 +35,7 @@ superalloy run ~/.cache/superalloy/ingots/MODEL_INGOT --memory-limit -10G
 ## Design principles
 
 - **Prepare in Python with explicit Metal 4 kernels; serve from Rust.**
-  `smelt` and [alloys](https://github.com/JMNI-labs/alloys) load checkpoints, pack
+  `smelt` and `alloys` load checkpoints, pack
   Apple10-native weights, compile MSL 4.1 pipelines into a fat `MTL4Archive`,
   and export a signed `ingot`. `forge`, the Rust runtime, serves that core with
   no Python and no runtime shader JIT.
@@ -55,11 +55,9 @@ superalloy run ~/.cache/superalloy/ingots/MODEL_INGOT --memory-limit -10G
 - **Keep the runtime small and shared.**
   Model recipes own model math and checkpoint layouts; `forge` owns scheduling,
   prefix caching, speculative verification, tokenization, and HTTP/SSE serving
-  with no model-family branches. Core `smelt` stays recipe-free. Official
-  recipes live in [JMNI-labs/alloys](https://github.com/JMNI-labs/alloys), and
-  native MSL 4.1 kernels live in **`grain`** (proprietary JMNI Labs LLC kernel
-  library, shipped pre-compiled as fat `MTL4Archive` binaries inside signed
-  `ingot` cores).
+  with no model-family branches. Core `smelt` stays recipe-free. Model recipes
+  live in `alloys` and native MSL 4.1 kernels live in `grain` (both private for
+  now; pre-compiled kernels ship inside signed `ingot` files).
 
 General-purpose Apple silicon runtimes cover a much broader range of models,
 formats, and everyday workflows. Superalloy trades that breadth for a focused
@@ -72,7 +70,7 @@ coverage fit your machine.
 ## Three-repository layout
 
 Dependencies flow strictly one way:
-**grain** *(private · JMNI Labs LLC)* ← **superalloy** ← [alloys](https://github.com/JMNI-labs/alloys).
+`grain` *(private)* ← **superalloy** ← `alloys` *(private)*.
 
 - **superalloy** (this repo) — core engine and tooling:
   - `forge/` — pure Rust serving runtime (scheduler, `ContinuationPool`, streaming parsers, OpenAI and Anthropic HTTP/SSE APIs).
@@ -84,8 +82,8 @@ Dependencies flow strictly one way:
   - `control/` — [`superalloy-ctl`](control/README.md) single-host model controller and terminal dashboard.
   - `pyrometer/` — pure-Rust live Apple silicon and serving telemetry TUI (`superalloy top` / `superalloy monitor`, zero-config local Mac or multi-Mac SSH fleet).
   - `clink/` — standalone Rust benchmark and hardware telemetry tool ([`clink/README.md`](clink/README.md), Apache-2.0).
-- **`grain`** *(proprietary · JMNI Labs LLC)* — native MSL 4.1 GPU kernel library (467 kernels / 241+ PSOs) and hardware verification harness, delivered pre-compiled inside signed `ingot` `MTL4Archive` bundles (source access via [Commercial License](COMMERCIAL_LICENSE.md)).
-- **[JMNI-labs/alloys](https://github.com/JMNI-labs/alloys)** — official model recipes, reusable Metal 4 components, FP64 references, and qualification drivers.
+- **`grain`** *(private for now)* — native MSL 4.1 GPU kernel library (467 kernels / 241+ PSOs) and hardware verification harness; pre-compiled kernels ship inside signed `ingot` `MTL4Archive` bundles.
+- **`alloys`** *(private for now)* — official model recipes, reusable Metal 4 components, FP64 references, and qualification drivers.
 
 ## Documentation and playbooks
 
