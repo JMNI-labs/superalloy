@@ -1357,6 +1357,28 @@ def test_vision_capacity_patch_size_tokens_and_grid_thw_source() -> None:
                 patch_size=bad_ps,
             ).validate()
 
+    # image_end_token_id != 0 requires image_newline_token_id != 0 and patches_per_feature == 4.
+    with pytest.raises(ValueError, match="image_end_token_id"):
+        VisionCapacity(
+            max_images_per_request=2,
+            patches_per_feature=4,
+            patch_capacities=(16, 64),
+            patch_size=16,
+            image_token_id=10,
+            image_newline_token_id=0,
+            image_end_token_id=13,
+        ).validate()
+    with pytest.raises(ValueError, match="image_end_token_id"):
+        VisionCapacity(
+            max_images_per_request=2,
+            patches_per_feature=2,
+            patch_capacities=(16, 64),
+            patch_size=16,
+            image_token_id=10,
+            image_newline_token_id=12,
+            image_end_token_id=13,
+        ).validate()
+
     # Bind ValueSourceKind.VISION_GRID_THW on ProgramKind.VISION and serialize to protobuf.
     storage = CoreStorage()
     img_buf = storage.allocate_retained("abi.image_tensor", 65_536)

@@ -1654,8 +1654,9 @@ pub fn resize_rgb_bilinear(img: &RgbImage, dst_w: u32, dst_h: u32) -> Result<Rgb
 
 /// Select the target `(grid_h, grid_w)` patch dimensions respecting `VisionCapacity.patch_capacities`
 /// and `ImagePreprocessorKind` / `ImageLayoutKind`.
-fn compute_patch_grid(
-    img: &RgbImage,
+fn compute_patch_grid_dims(
+    width: u32,
+    height: u32,
     capacity: &VisionCapacity,
     preprocessor: ImagePreprocessorKind,
     layout: ImageLayoutKind,
@@ -1683,8 +1684,8 @@ fn compute_patch_grid(
         | ImagePreprocessorKind::PatchMerge
         | ImagePreprocessorKind::RowMajorGrid
         | ImagePreprocessorKind::PaddedGrid => {
-            let nat_h = img.height.div_ceil(patch_size).max(merge_mult);
-            let nat_w = img.width.div_ceil(patch_size).max(merge_mult);
+            let nat_h = height.div_ceil(patch_size).max(merge_mult);
+            let nat_w = width.div_ceil(patch_size).max(merge_mult);
             let mut h_p = nat_h.div_ceil(merge_mult) * merge_mult;
             let mut w_p = nat_w.div_ceil(merge_mult) * merge_mult;
             if u64::from(h_p) * u64::from(w_p) > u64::from(max_patches) {
@@ -1867,6 +1868,60 @@ pub fn expand_vision_placeholder_tokens_with_cuts(
     Ok((out, adjusted_cuts))
 }
 
+/// Resize a single decoded image to `(gw * patch_size, gh * patch_size)` and append its
+/// normalized `f32` patch bytes, patch count, and `[1, gh, gw]` geometry.
+#[allow(clippy::too_many_arguments)]
+fn pack_resized_image(
+    img: &RgbImage,
+    gh: u32,
+    gw: u32,
+    patch_size: u32,
+    merge_2x2: bool,
+    packed_bytes: &mut Vec<u8>,
+    patch_counts: &mut Vec<usize>,
+    grid_thw: &mut Vec<[u32; 3]>,
+) -> Result<(), ForgeError> {
+    let resized = resize_rgb_bilinear(img, gw * patch_size, gh * patch_size)?;
+    let ps = patch_size as usize;
+    let rw = resized.width as usize;
+
+    let push_patch = |py: usize, px: usize, out: &mut Vec<u8>| {
+        for dy in 0..ps {
+            let y = py * ps + dy;
+            for dx in 0..ps {
+                let x = px * ps + dx;
+                let idx = (y * rw + x) * 3;
+                for c in 0..3 {
+                    let norm = (f32::from(resized.rgb[idx + c]) / 255.0) * 2.0 - 1.0;
+                    out.extend_from_slice(&norm.to_le_bytes());
+                }
+            }
+        }
+    };
+
+    if merge_2x2 {
+        // 2x2 spatial-merge block ordering: (2*by, 2*bx), (2*by, 2*bx+1), (2*by+1, 2*bx), (2*by+1, 2*bx+1)
+        for by in 0..(gh as usize / 2) {
+            for bx in 0..(gw as usize / 2) {
+                push_patch(by * 2, bx * 2, packed_bytes);
+                push_patch(by * 2, bx * 2 + 1, packed_bytes);
+                push_patch(by * 2 + 1, bx * 2, packed_bytes);
+                push_patch(by * 2 + 1, bx * 2 + 1, packed_bytes);
+            }
+        }
+    } else {
+        for py in 0..gh as usize {
+            for px in 0..gw as usize {
+                push_patch(py, px, packed_bytes);
+            }
+        }
+    }
+
+    patch_counts.push((gh as usize) * (gw as usize));
+    grid_thw.push([1, gh, gw]);
+    Ok(())
+}
+
 /// Decode raw JPEG/PNG/BMP image buffers, apply EXIF orientation, resize, and pack patches.
 pub fn pack_raw_images(
     raw_images: &[Vec<u8>],
@@ -1908,75 +1963,133 @@ pub fn pack_raw_images(
         || matches!(layout, ImageLayoutKind::MergedSpatial2x2);
     let max_total_patches = *capacity.patch_capacities.last().ok_or_else(|| {
         ForgeError::InvalidRequest("vision contract has empty patch_capacities".to_string())
-    })? as u32;
+    })?;
+    let ppf = capacity.patches_per_feature;
+    if ppf == 0 {
+        return Err(ForgeError::InvalidRequest(
+            "vision contract patches_per_feature must be > 0".to_string(),
+        ));
+    }
 
-    let mut decoded_images = Vec::with_capacity(raw_images.len());
+    if raw_images.len() == 1 {
+        // Single-image fast path: single-pass decode -> resize -> pack.
+        let img = decode_image_bytes(&raw_images[0])?;
+        let (gh, gw) = compute_patch_grid_dims(
+            img.width,
+            img.height,
+            capacity,
+            preprocessor,
+            layout,
+            patch_size,
+        )?;
+        let patches = u64::from(gh) * u64::from(gw);
+        if patches % ppf != 0 {
+            return Err(ForgeError::InvalidRequest(format!(
+                "computed patch grid {gh}x{gw} ({patches} patches) is not divisible by patches_per_feature ({ppf})"
+            )));
+        }
+        pack_resized_image(
+            &img,
+            gh,
+            gw,
+            patch_size,
+            merge_2x2,
+            &mut packed_bytes,
+            &mut patch_counts,
+            &mut grid_thw,
+        )?;
+        return Ok(PackedVisionInput {
+            image_count: 1,
+            patch_counts,
+            grid_thw,
+            packed_bytes,
+        });
+    }
+
+    // Multi-image pass 1: decode one image at a time, plan its `(gh, gw)`, and drop
+    // `RgbImage` immediately so peak memory stays bounded to a single decoded image.
+    let mut image_dims = Vec::with_capacity(raw_images.len());
     let mut planned_grids = Vec::with_capacity(raw_images.len());
     let mut total_planned: u64 = 0;
     for raw in raw_images {
         let img = decode_image_bytes(raw)?;
-        let (gh, gw) = compute_patch_grid(&img, capacity, preprocessor, layout, patch_size)?;
-        total_planned += u64::from(gh) * u64::from(gw);
-        decoded_images.push(img);
+        let dims = (img.width, img.height);
+        drop(img);
+        let (gh, gw) =
+            compute_patch_grid_dims(dims.0, dims.1, capacity, preprocessor, layout, patch_size)?;
+        total_planned = total_planned
+            .checked_add(u64::from(gh) * u64::from(gw))
+            .ok_or_else(|| ForgeError::InvalidRequest("total patch count overflow".to_string()))?;
+        image_dims.push(dims);
         planned_grids.push((gh, gw));
     }
 
-    // When multiple images collectively exceed `max_total_patches`, rescale each image's
-    // cap proportionally so `sum(gh * gw) <= max_total_patches` and `abi.image_tensor`
-    // never silently truncates trailing images.
-    if raw_images.len() > 1 && total_planned > u64::from(max_total_patches) {
-        let merge_mult: u32 = if merge_2x2 { 2 } else { 1 };
-        let min_img_patches = merge_mult * merge_mult;
-        let per_img_cap = ((max_total_patches / raw_images.len() as u32) / min_img_patches)
-            .max(1)
-            * min_img_patches;
+    // When multiple images collectively exceed `max_total_patches`, pick the largest
+    // declared bucket in `capacity.patch_capacities` that satisfies `c <= max_total_patches / n`
+    // (never synthesizing an undeclared bucket) and fail closed if none fits.
+    if total_planned > max_total_patches {
+        let per_image_budget = max_total_patches / (raw_images.len() as u64);
+        let scaled_bucket = capacity
+            .patch_capacities
+            .iter()
+            .copied()
+            .filter(|&c| c > 0 && c <= per_image_budget)
+            .max()
+            .ok_or_else(|| {
+                ForgeError::InvalidRequest(format!(
+                    "multi-image request ({} images, {} planned patches) exceeds max patch capacity {} and no declared patch_capacities bucket fits <= {}",
+                    raw_images.len(),
+                    total_planned,
+                    max_total_patches,
+                    per_image_budget
+                ))
+            })?;
         let mut sub_cap = capacity.clone();
-        sub_cap.patch_capacities = vec![u64::from(per_img_cap)];
-        for (idx, img) in decoded_images.iter().enumerate() {
-            planned_grids[idx] =
-                compute_patch_grid(img, &sub_cap, preprocessor, layout, patch_size)?;
+        sub_cap.patch_capacities = vec![scaled_bucket];
+        let mut replanned_total: u64 = 0;
+        for (idx, &(w, h)) in image_dims.iter().enumerate() {
+            let (gh, gw) =
+                compute_patch_grid_dims(w, h, &sub_cap, preprocessor, layout, patch_size)?;
+            let patches = u64::from(gh) * u64::from(gw);
+            if patches % ppf != 0 {
+                return Err(ForgeError::InvalidRequest(format!(
+                    "rescaled image {idx} patch grid {gh}x{gw} ({patches} patches) is not divisible by patches_per_feature ({ppf})"
+                )));
+            }
+            replanned_total = replanned_total.checked_add(patches).ok_or_else(|| {
+                ForgeError::InvalidRequest("rescaled total patch count overflow".to_string())
+            })?;
+            planned_grids[idx] = (gh, gw);
+        }
+        if replanned_total > max_total_patches {
+            return Err(ForgeError::InvalidRequest(format!(
+                "rescaled multi-image total patches ({replanned_total}) exceeds max patch capacity ({max_total_patches})"
+            )));
+        }
+    } else {
+        for (idx, &(gh, gw)) in planned_grids.iter().enumerate() {
+            let patches = u64::from(gh) * u64::from(gw);
+            if patches % ppf != 0 {
+                return Err(ForgeError::InvalidRequest(format!(
+                    "image {idx} patch grid {gh}x{gw} ({patches} patches) is not divisible by patches_per_feature ({ppf})"
+                )));
+            }
         }
     }
 
-    for (img, (gh, gw)) in decoded_images.iter().zip(planned_grids.into_iter()) {
-        let resized = resize_rgb_bilinear(img, gw * patch_size, gh * patch_size)?;
-        let ps = patch_size as usize;
-        let rw = resized.width as usize;
-
-        let push_patch = |py: usize, px: usize, out: &mut Vec<u8>| {
-            for dy in 0..ps {
-                let y = py * ps + dy;
-                for dx in 0..ps {
-                    let x = px * ps + dx;
-                    let idx = (y * rw + x) * 3;
-                    for c in 0..3 {
-                        let norm = (f32::from(resized.rgb[idx + c]) / 255.0) * 2.0 - 1.0;
-                        out.extend_from_slice(&norm.to_le_bytes());
-                    }
-                }
-            }
-        };
-
-        if merge_2x2 {
-            // 2x2 spatial-merge block ordering: (2*by, 2*bx), (2*by, 2*bx+1), (2*by+1, 2*bx), (2*by+1, 2*bx+1)
-            for by in 0..(gh as usize / 2) {
-                for bx in 0..(gw as usize / 2) {
-                    push_patch(by * 2, bx * 2, &mut packed_bytes);
-                    push_patch(by * 2, bx * 2 + 1, &mut packed_bytes);
-                    push_patch(by * 2 + 1, bx * 2, &mut packed_bytes);
-                    push_patch(by * 2 + 1, bx * 2 + 1, &mut packed_bytes);
-                }
-            }
-        } else {
-            for py in 0..gh as usize {
-                for px in 0..gw as usize {
-                    push_patch(py, px, &mut packed_bytes);
-                }
-            }
-        }
-
-        patch_counts.push((gh as usize) * (gw as usize));
-        grid_thw.push([1, gh, gw]);
+    // Multi-image pass 2: stream decode -> resize -> pack one image at a time.
+    for (raw, (gh, gw)) in raw_images.iter().zip(planned_grids.into_iter()) {
+        let img = decode_image_bytes(raw)?;
+        pack_resized_image(
+            &img,
+            gh,
+            gw,
+            patch_size,
+            merge_2x2,
+            &mut packed_bytes,
+            &mut patch_counts,
+            &mut grid_thw,
+        )?;
     }
 
     Ok(PackedVisionInput {
@@ -2548,14 +2661,47 @@ mod tests {
             vec![100, 10, 10, 10, 12, 10, 10, 10, 13, 200, 10, 13, 300]
         );
 
-        // 4c. Multi-image total-patch budget scaling: 2 large images never exceed max_patches.
+        // 4c. Multi-image total-patch budget scaling picks the largest declared bucket
+        //     `<= max_patches / n` and never exceeds `max_patches`.
         let big_img = RgbImage::new(128, 128, vec![64u8; 128 * 128 * 3]).unwrap();
         let big_uri = format!(
             "data:image/png;base64,{}",
             encode_base64(&encode_test_png(&big_img))
         );
+        let mut cap_multi_buckets = cap_with_end.clone();
+        cap_multi_buckets.patch_capacities = vec![16, 32, 64];
+        // 128x96 (6x8 = 48 patches each; 96 > 64) rescales into declared bucket 32 -> 4x6 = 24 patches each.
+        let wide_big = RgbImage::new(128, 96, vec![64u8; 128 * 96 * 3]).unwrap();
+        let wide_big_uri = format!(
+            "data:image/png;base64,{}",
+            encode_base64(&encode_test_png(&wide_big))
+        );
+        let packed_wide_pair = pack_image_data_uris(
+            &[wide_big_uri.clone(), wide_big_uri],
+            &cap_multi_buckets,
+            ImagePreprocessorKind::PatchMerge,
+            ImageLayoutKind::BracketedTokens,
+        )
+        .expect("pack 2 large images using declared bucket <= 32");
+        assert_eq!(packed_wide_pair.image_count, 2);
+        assert!(
+            packed_wide_pair.patch_counts.iter().all(|&p| p <= 32 && p % 4 == 0),
+            "each image must fit declared scaled bucket <= 32 and be divisible by ppf=4: {:?}",
+            packed_wide_pair.patch_counts
+        );
+        assert_eq!(packed_wide_pair.patch_counts, vec![24, 24]);
+        let total_wide: usize = packed_wide_pair.patch_counts.iter().sum();
+        assert!(
+            total_wide <= 64,
+            "multi-image total patches ({total_wide}) must fit within max_patches=64"
+        );
+        assert_eq!(
+            packed_wide_pair.packed_bytes.len(),
+            total_wide * 16 * 16 * 3 * 4
+        );
+
         let packed_big_pair = pack_image_data_uris(
-            &[big_uri.clone(), big_uri],
+            &[big_uri.clone(), big_uri.clone()],
             &cap_with_end,
             ImagePreprocessorKind::PatchMerge,
             ImageLayoutKind::BracketedTokens,
@@ -2566,6 +2712,22 @@ mod tests {
         assert!(
             total_big <= 64,
             "multi-image total patches ({total_big}) must fit within max_patches=64"
+        );
+        assert!(packed_big_pair.patch_counts.iter().all(|&p| p <= 16));
+
+        // 4d. Multi-image fail-closed when no declared bucket satisfies `c <= max_patches / n`.
+        let mut cap_single_bucket = cap_with_end.clone();
+        cap_single_bucket.patch_capacities = vec![64];
+        let err = pack_image_data_uris(
+            &[big_uri.clone(), big_uri],
+            &cap_single_bucket,
+            ImagePreprocessorKind::PatchMerge,
+            ImageLayoutKind::BracketedTokens,
+        )
+        .expect_err("must fail closed when no declared bucket fits max_patches / n");
+        assert!(
+            matches!(err, ForgeError::InvalidRequest(_)),
+            "expected ForgeError::InvalidRequest, got {err:?}"
         );
 
         // 5. Odd gh or odd gw with nl_tok > 0 and ppf == 4 must fail closed with ForgeError::Contract.

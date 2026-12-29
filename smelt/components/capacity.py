@@ -69,6 +69,15 @@ class VisionCapacity:
             )
         if self.patches_per_feature <= 0:
             raise ValueError("patches_per_feature must be > 0 when vision is enabled")
+        if self.image_end_token_id != 0 and (
+            self.image_newline_token_id == 0 or self.patches_per_feature != 4
+        ):
+            raise ValueError(
+                f"image_end_token_id ({self.image_end_token_id}) requires "
+                f"image_newline_token_id != 0 and patches_per_feature == 4 "
+                f"(got image_newline_token_id={self.image_newline_token_id}, "
+                f"patches_per_feature={self.patches_per_feature})"
+            )
         if not self.patch_capacities:
             raise ValueError("patch_capacities must be non-empty when vision is enabled")
         if list(self.patch_capacities) != sorted(self.patch_capacities):
