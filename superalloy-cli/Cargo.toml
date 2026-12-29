@@ -15,11 +15,14 @@ path = "src/main.rs"
 [dependencies]
 clap = { version = "4", features = ["derive"] }
 hex = "0.4"
+serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.10"
 superalloy = { path = "../superalloy" }
 superalloy-flux = { path = "../flux" }
 superalloy-forge = { path = "../forge" }
 superalloy-ingot = { path = "../ingot" }
+superalloy-lattice = { path = "../lattice" }
 superalloy-pyrometer = { path = "../pyrometer" }
 superalloy-temper-mgr = { path = "../temper-mgr" }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal"] }
