@@ -159,7 +159,6 @@ enum Command {
     #[command(visible_alias = "cache-server")]
     Temper(TemperArgs),
     /// Live Apple Silicon and serving telemetry dashboard (local Mac zero-config or multi-Mac SSH fleet).
-    #[command(visible_aliases = ["top", "monitor"])]
     Pyro(PyroArgs),
 }
 
@@ -169,7 +168,7 @@ struct PyroArgs {
     #[arg(long, default_value = "http://127.0.0.1:8080", value_name = "URL")]
     url: String,
 
-    /// Optional multi-Mac fleet TOML config (`./superalloy-pyro.toml` or `~/.config/superalloy/pyro.toml` checked automatically when omitted; falls back to `./superalloy-top.toml` / `~/.config/superalloy/top.toml`).
+    /// Optional multi-Mac fleet TOML config (`./superalloy-pyro.toml` or `~/.config/superalloy/pyro.toml` checked automatically when omitted).
     #[arg(long, value_name = "PATH")]
     config: Option<PathBuf>,
 
@@ -2546,42 +2545,50 @@ mod tests {
     }
 
     #[test]
-    fn cli_pyro_and_legacy_aliases_parse_every_flag() {
-        for subcommand in ["pyro", "top", "monitor"] {
-            let cli = Cli::try_parse_from([
-                "superalloy",
-                subcommand,
-                "--url",
-                "http://127.0.0.1:9000",
-                "--config",
-                "/tmp/fleet.toml",
-                "--interval",
-                "0.5",
-                "--cluster",
-                "studio",
-                "--theme",
-                "nord",
-                "--page",
-                "serve",
-                "--once",
-                "--json",
-                "--fresh",
-                "--no-mouse",
-            ])
-            .unwrap_or_else(|e| panic!("parse {subcommand}: {e}"));
-            let Command::Pyro(args) = cli.command else {
-                panic!("expected Pyro for {subcommand}");
-            };
-            assert_eq!(args.url, "http://127.0.0.1:9000");
-            assert_eq!(args.config.as_deref(), Some(std::path::Path::new("/tmp/fleet.toml")));
-            assert_eq!(args.interval, Some(0.5));
-            assert_eq!(args.cluster.as_deref(), Some("studio"));
-            assert_eq!(args.theme.as_deref(), Some("nord"));
-            assert_eq!(args.page, Some(CliPyroPage::Serve));
-            assert!(args.once);
-            assert!(args.json);
-            assert!(args.fresh);
-            assert!(args.no_mouse);
+    fn cli_pyro_parses_every_flag_and_rejects_removed_aliases() {
+        let cli = Cli::try_parse_from([
+            "superalloy",
+            "pyro",
+            "--url",
+            "http://127.0.0.1:9000",
+            "--config",
+            "/tmp/fleet.toml",
+            "--interval",
+            "0.5",
+            "--cluster",
+            "studio",
+            "--theme",
+            "nord",
+            "--page",
+            "serve",
+            "--once",
+            "--json",
+            "--fresh",
+            "--no-mouse",
+        ])
+        .expect("parse pyro");
+        let Command::Pyro(args) = cli.command else {
+            panic!("expected Pyro");
+        };
+        assert_eq!(args.url, "http://127.0.0.1:9000");
+        assert_eq!(
+            args.config.as_deref(),
+            Some(std::path::Path::new("/tmp/fleet.toml"))
+        );
+        assert_eq!(args.interval, Some(0.5));
+        assert_eq!(args.cluster.as_deref(), Some("studio"));
+        assert_eq!(args.theme.as_deref(), Some("nord"));
+        assert_eq!(args.page, Some(CliPyroPage::Serve));
+        assert!(args.once);
+        assert!(args.json);
+        assert!(args.fresh);
+        assert!(args.no_mouse);
+
+        for removed in ["top", "monitor"] {
+            assert!(
+                Cli::try_parse_from(["superalloy", removed]).is_err(),
+                "{removed} alias should be removed"
+            );
         }
     }
 
