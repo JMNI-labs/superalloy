@@ -502,6 +502,24 @@ async fn metrics_handler(State(engine): State<EngineHandle>) -> Response {
         .into_response()
 }
 
+fn superalloy_model_metadata_for_info(info: &crate::runtime::ModelInfo) -> Value {
+    let input_modalities: &[&str] = if info.vision_capacity.is_vision_enabled() {
+        &["text", "image"]
+    } else {
+        &["text"]
+    };
+    json!({
+        "max_model_len": info.effective_max_context,
+        "max_concurrency": info.max_active,
+        "prefill_chunk_size": info.prefill_chunk_size,
+        "input_modalities": input_modalities,
+    })
+}
+
+fn superalloy_model_metadata(engine: &EngineHandle) -> Value {
+    superalloy_model_metadata_for_info(&engine.info)
+}
+
 async fn list_models_handler(
     State(engine): State<EngineHandle>,
     headers: HeaderMap,
@@ -523,6 +541,7 @@ async fn list_models_handler(
             "page_tokens": engine.info.page_tokens,
             "speculative_method": engine.info.speculative_method,
             "draft_tokens": engine.info.draft_tokens,
+            "superalloy": superalloy_model_metadata(&engine),
         }]
     }))
     .into_response()
@@ -557,6 +576,7 @@ async fn get_model_handler(
         "page_tokens": engine.info.page_tokens,
         "speculative_method": engine.info.speculative_method,
         "draft_tokens": engine.info.draft_tokens,
+        "superalloy": superalloy_model_metadata(&engine),
         "supported_reasoning_efforts": supported_reasoning_efforts,
         "default_reasoning_effort": default_reasoning_effort,
     }))
@@ -5966,6 +5986,59 @@ mod tests {
         assert!(legacy_messages
             .as_ref()
             .map_or(true, |kw| !kw.contains_key("reasoning_effort")));
+    }
+
+    #[test]
+    fn superalloy_model_metadata_reports_input_modalities_for_text_and_vision_cores() {
+        use crate::limits::KvCacheLimit;
+        use crate::runtime::ModelInfo;
+        use superalloy_ingot::proto::{DefaultSamplingParameters, VisionCapacity};
+
+        let make_info = |vision_capacity: VisionCapacity| ModelInfo {
+            model_id: "org/test-model".to_string(),
+            served_model_name: None,
+            identity: "test-model-v1".to_string(),
+            deployment_id: "apple10-tp1".to_string(),
+            max_active: 4,
+            max_sequence_tokens: 8192,
+            effective_max_context: 8192,
+            total_kv_pages: 128,
+            kv_cache_limit: KvCacheLimit::Context,
+            memory_limit: None,
+            prefill_chunk_size: 512,
+            page_tokens: 64,
+            vocab_size: 32_000,
+            speculative_method: "none".to_string(),
+            draft_tokens: 0,
+            mtp_adaptive_verification: false,
+            vision_capacity,
+            sampling_defaults: DefaultSamplingParameters::default(),
+            frontend_contract: None,
+            core_parameters: Vec::new(),
+            default_core_parameters: BTreeMap::new(),
+        };
+
+        let text_meta = superalloy_model_metadata_for_info(&make_info(VisionCapacity::text_only()));
+        assert_eq!(text_meta["input_modalities"], json!(["text"]));
+        assert_eq!(text_meta["max_model_len"], json!(8192));
+        assert_eq!(text_meta["max_concurrency"], json!(4));
+        assert_eq!(text_meta["prefill_chunk_size"], json!(512));
+
+        let vision_meta = superalloy_model_metadata_for_info(&make_info(VisionCapacity {
+            feature_slots: 64,
+            features_per_request: 64,
+            max_images: 4,
+            patches_per_feature: 4,
+            patch_capacities: vec![16, 64],
+            patch_size: 16,
+            image_token_id: 10,
+            image_newline_token_id: 12,
+            image_end_token_id: 13,
+        }));
+        assert_eq!(vision_meta["input_modalities"], json!(["text", "image"]));
+        assert_eq!(vision_meta["max_model_len"], json!(8192));
+        assert_eq!(vision_meta["max_concurrency"], json!(4));
+        assert_eq!(vision_meta["prefill_chunk_size"], json!(512));
     }
 
 }

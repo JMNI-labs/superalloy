@@ -1897,7 +1897,8 @@ mod tests {
                 "patch_capacities": [16, 64, 256],
                 "patch_size": 16,
                 "image_token_id": 10,
-                "image_newline_token_id": 12
+                "image_newline_token_id": 12,
+                "image_end_token_id": 13
             }),
         );
         if let Some(fe) = obj.get_mut("frontend").and_then(Value::as_object_mut) {
@@ -1968,6 +1969,7 @@ mod tests {
         assert_eq!(vision.patch_size, 16);
         assert_eq!(vision.image_token_id, 10);
         assert_eq!(vision.image_newline_token_id, 12);
+        assert_eq!(vision.image_end_token_id, 13);
 
         let vgraph = contract
             .graphs

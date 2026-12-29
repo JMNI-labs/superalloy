@@ -966,6 +966,7 @@ pub fn validate_vision_capacity(v: &VisionCapacity) -> Result<(), IngotError> {
             || v.patch_size != 0
             || v.image_token_id != 0
             || v.image_newline_token_id != 0
+            || v.image_end_token_id != 0
         {
             return Err(IngotError::ContractValidation(
                 "text-only VisionCapacity must encode all zeros with empty patch_capacities"
@@ -984,6 +985,14 @@ pub fn validate_vision_capacity(v: &VisionCapacity) -> Result<(), IngotError> {
         return Err(IngotError::ContractValidation(
             "VisionCapacity.patches_per_feature must be > 0 when max_images > 0".to_string(),
         ));
+    }
+    if v.image_end_token_id != 0
+        && (v.image_newline_token_id == 0 || v.patches_per_feature != 4)
+    {
+        return Err(IngotError::ContractValidation(format!(
+            "VisionCapacity.image_end_token_id ({}) requires image_newline_token_id != 0 and patches_per_feature == 4 (got image_newline_token_id={}, patches_per_feature={})",
+            v.image_end_token_id, v.image_newline_token_id, v.patches_per_feature
+        )));
     }
     if v.patch_capacities.is_empty() {
         return Err(IngotError::ContractValidation(
@@ -2257,6 +2266,7 @@ mod tests {
                 patch_size: 16,
                 image_token_id: 10,
                 image_newline_token_id: 12,
+                image_end_token_id: 13,
             }),
             frontend: Some(FrontendContract {
                 tools: None,
@@ -2467,11 +2477,31 @@ mod tests {
             |v: &mut VisionCapacity| v.patch_size = 16,
             |v: &mut VisionCapacity| v.image_token_id = 10,
             |v: &mut VisionCapacity| v.image_newline_token_id = 12,
+            |v: &mut VisionCapacity| v.image_end_token_id = 13,
         ] {
             let mut v = VisionCapacity::text_only();
             mutate(&mut v);
             assert!(validate_vision_capacity(&v).is_err());
         }
+
+        // Vision-enabled VisionCapacity with image_end_token_id != 0 requires
+        // image_newline_token_id != 0 and patches_per_feature == 4.
+        let mut no_newline = serving.vision.clone().unwrap();
+        no_newline.image_end_token_id = 13;
+        no_newline.image_newline_token_id = 0;
+        assert!(
+            validate_vision_capacity(&no_newline).is_err(),
+            "image_end_token_id=13 with image_newline_token_id=0 must be rejected"
+        );
+
+        let mut bad_ppf = serving.vision.clone().unwrap();
+        bad_ppf.image_end_token_id = 13;
+        bad_ppf.image_newline_token_id = 12;
+        bad_ppf.patches_per_feature = 2;
+        assert!(
+            validate_vision_capacity(&bad_ppf).is_err(),
+            "image_end_token_id=13 with patches_per_feature=2 must be rejected"
+        );
     }
 
     fn legacy_frontend() -> FrontendContract {

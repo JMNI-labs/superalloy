@@ -2654,6 +2654,8 @@ async fn e2e_metal4_speculative_multi_token_eos_trim_and_metrics() {
     assert_eq!(m0["prefill_chunk_size"], 256);
     assert_eq!(m0["page_tokens"], 64);
     assert!(m0["max_model_len"].as_u64().unwrap() >= 256);
+    assert_eq!(m0["superalloy"]["input_modalities"], json!(["text"]));
+    assert!(m0.get("input_modalities").is_none());
 
     // 2. Non-streaming chat completion: must emit "SpecOK!" and TRIM "JUNK" after EOS (256)!
     let chat_resp = app
@@ -2853,6 +2855,24 @@ async fn tier1_served_model_name_verify_weights_and_kv_limit_e2e() {
     assert_eq!(body["data"][0]["max_concurrency"], 1);
     assert_eq!(body["data"][0]["speculative_method"], "none");
     assert_eq!(body["data"][0]["draft_tokens"], 0);
+    assert_eq!(body["data"][0]["superalloy"]["input_modalities"], json!(["text"]));
+    assert!(body["data"][0].get("input_modalities").is_none());
+
+    let get_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/v1/models/my-custom-alias")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(get_resp.status(), StatusCode::OK);
+    let get_body: Value =
+        serde_json::from_slice(&get_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(get_body["superalloy"]["input_modalities"], json!(["text"]));
+    assert!(get_body.get("input_modalities").is_none());
 
     // 2. BOTH served alias AND canonical model ID are accepted on /v1/chat/completions,
     //    /v1/completions, /v1/responses, and /v1/messages; unknown model is rejected!
@@ -5923,6 +5943,7 @@ kernel void vision_decode_step(
             patch_size: 16,
             image_token_id: 10,
             image_newline_token_id: 12,
+            image_end_token_id: 0,
         }),
         frontend: Some(FrontendContract {
             tools: None,
@@ -6189,6 +6210,43 @@ kernel void vision_decode_step(
     let tmpl = ChatTemplate::from_authorized_core(&authorized).unwrap();
     let engine = EngineHandle::start(model, tok, tmpl, None, EngineConfig::default())
         .expect("EngineHandle::start vision aux");
+
+    // 0. Verify /v1/models and /v1/models/{model} report `superalloy.input_modalities = ["text", "image"]`
+    //    without a duplicated top-level `input_modalities` field.
+    let vision_app = build_router(engine.clone());
+    let list_resp = vision_app
+        .clone()
+        .oneshot(Request::builder().uri("/v1/models").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(list_resp.status(), StatusCode::OK);
+    let list_json: Value = serde_json::from_slice(
+        &list_resp.into_body().collect().await.unwrap().to_bytes(),
+    )
+    .unwrap();
+    assert_eq!(
+        list_json["data"][0]["superalloy"]["input_modalities"],
+        json!(["text", "image"])
+    );
+    assert!(list_json["data"][0].get("input_modalities").is_none());
+
+    let get_resp = vision_app
+        .oneshot(
+            Request::builder()
+                .uri("/v1/models/vision-aux-test-v1")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(get_resp.status(), StatusCode::OK);
+    let get_json: Value =
+        serde_json::from_slice(&get_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(
+        get_json["superalloy"]["input_modalities"],
+        json!(["text", "image"])
+    );
+    assert!(get_json.get("input_modalities").is_none());
 
     let run_req = |prompt: Vec<u32>, img: Option<Vec<u8>>, grid: Option<Vec<[u32; 4]>>| {
         let eng = engine.clone();

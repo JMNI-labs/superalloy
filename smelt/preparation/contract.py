@@ -928,6 +928,7 @@ class ServingContractSpec:
                 "patch_size": self.vision.patch_size,
                 "image_token_id": self.vision.image_token_id,
                 "image_newline_token_id": self.vision.image_newline_token_id,
+                "image_end_token_id": self.vision.image_end_token_id,
             },
             "frontend": self.frontend.to_dict(),
             "cache_geometry": self.cache_geometry.to_dict(),
@@ -1078,6 +1079,7 @@ def _encode_vision_pb(contract: ServingContractSpec) -> bytes:
     buf += _pb_uint(6, v.patch_size)
     buf += _pb_uint(7, v.image_token_id)
     buf += _pb_uint(8, v.image_newline_token_id)
+    buf += _pb_uint(9, v.image_end_token_id)
     return bytes(buf)
 
 

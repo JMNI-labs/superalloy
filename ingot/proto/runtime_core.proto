@@ -57,6 +57,7 @@ message VisionCapacity {
   uint32 patch_size = 6;
   uint32 image_token_id = 7;
   uint32 image_newline_token_id = 8;
+  uint32 image_end_token_id = 9;
 }
 
 enum ToolParserKind {
