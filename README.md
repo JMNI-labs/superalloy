@@ -94,8 +94,6 @@ Dependencies flow strictly one way:
 - [control/README.md](control/README.md) — single-host serving and model switching with `superalloy-ctl`.
 - [clink/README.md](clink/README.md) — benchmarking and Apple silicon telemetry with `clink`.
 
-Local hardware bring-up logs and raw measurement receipts are kept in
-`research/` outside git tracking.
 
 ## Contributing
 
