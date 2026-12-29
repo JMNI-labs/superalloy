@@ -5,10 +5,12 @@ pub mod coordinator;
 pub mod error;
 pub mod fabric;
 pub mod grant;
+pub mod pool;
 pub mod rdma;
+pub mod reduce;
 pub mod rendezvous;
-pub mod transport;
 pub mod topology;
+pub mod transport;
 
 pub use coordinator::{CollectiveKind, RankConsensus, RankCoordinator, SingleRankCoordinator};
 pub use error::LatticeError;
@@ -29,11 +31,12 @@ pub use rendezvous::{
     GrantPolicy, RendezvousConfig, RendezvousHello, RendezvousWelcome, TcpRankCoordinator,
     DEFAULT_CONTROL_TIMEOUT,
 };
+pub use pool::RailThreadPool;
+pub use reduce::{reduce_sum_in_place, reduce_sum_pair, reduce_sum_rank_order};
 pub use topology::{RankEndpoint, RankId, WorldTopology, MAX_WORLD_SIZE};
 pub use transport::{
-    reduce_sum_in_place, reduce_sum_rank_order, CollectiveDtype, CollectiveStats,
-    CollectiveTransport, TcpRailListeners, TcpRailTransport, DEFAULT_MULTI_RAIL_MIN_BYTES,
-    DEFAULT_RSAG_MIN_BYTES,
+    CollectiveDtype, CollectiveStats, CollectiveTransport, TcpRailListeners, TcpRailTransport,
+    DEFAULT_MULTI_RAIL_MIN_BYTES, DEFAULT_RSAG_MIN_BYTES,
 };
 
 #[cfg(test)]
@@ -592,5 +595,46 @@ Hardware Port: Thunderbolt 3\nDevice: en4\n";
         assert_eq!(plan.links[2].ip_b, Ipv4Addr::new(10, 200, 3, 2));
         assert_eq!(plan.hosts[0].links[0].rdma_device, "rdma_en1");
         assert_eq!(plan.hosts[1].links[0].rdma_device, "rdma_en2");
+    }
+
+    #[test]
+    fn neon_bf16_and_f32_pair_reductions_match_scalar_reference_bit_for_bit() {
+        // Test non-multiple-of-8 tail (23 elements) + NaN + negative + subnormal-like edges.
+        let vals_a: Vec<f32> = vec![
+            0.0, -0.0, 1.0, -2.5, 3.75, 1024.0, -0.125, 65504.0, 1.5, 2.25, -3.5, 4.125, 0.5,
+            -0.5, 100.0, -99.5, 7.25, 8.5, -16.0, 32.0, f32::INFINITY, -f32::INFINITY, f32::NAN,
+        ];
+        let vals_b: Vec<f32> = vec![
+            0.0, 1.0, -1.0, 2.5, 0.25, -1000.0, 0.125, 64.0, -1.5, 0.75, 3.5, -0.125, 0.25,
+            0.5, -50.0, 99.5, -7.25, 1.5, 16.0, 32.0, 1.0, -1.0, 1.0,
+        ];
+        let mut a_bf16 = Vec::new();
+        let mut b_bf16 = Vec::new();
+        for (&va, &vb) in vals_a.iter().zip(vals_b.iter()) {
+            a_bf16.extend_from_slice(&((va.to_bits() >> 16) as u16).to_le_bytes());
+            b_bf16.extend_from_slice(&((vb.to_bits() >> 16) as u16).to_le_bytes());
+        }
+        let mut out_pair = vec![0u8; a_bf16.len()];
+        reduce_sum_pair(CollectiveDtype::Bf16, &a_bf16, &b_bf16, &mut out_pair).unwrap();
+        let mut out_in_place = a_bf16.clone();
+        reduce_sum_in_place(CollectiveDtype::Bf16, &mut out_in_place, &b_bf16).unwrap();
+        assert_eq!(out_pair, out_in_place);
+
+        // F32 check (including tail past multiple of 8).
+        let a_f32: Vec<u8> = vals_a.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let b_f32: Vec<u8> = vals_b.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let mut out_f32 = vec![0u8; a_f32.len()];
+        reduce_sum_pair(CollectiveDtype::F32, &a_f32, &b_f32, &mut out_f32).unwrap();
+        let mut ref_f32 = a_f32.clone();
+        reduce_sum_in_place(CollectiveDtype::F32, &mut ref_f32, &b_f32).unwrap();
+        for i in 0..vals_a.len() {
+            let g = f32::from_le_bytes(out_f32[i * 4..(i + 1) * 4].try_into().unwrap());
+            let r = f32::from_le_bytes(ref_f32[i * 4..(i + 1) * 4].try_into().unwrap());
+            if r.is_nan() {
+                assert!(g.is_nan());
+            } else {
+                assert_eq!(g.to_bits(), r.to_bits(), "f32 mismatch at {i}: {g} vs {r}");
+            }
+        }
     }
 }

@@ -18,6 +18,7 @@ use sha2::{Digest, Sha256};
 
 use crate::error::LatticeError;
 use crate::fabric::MAX_RAILS;
+use crate::pool::RailThreadPool;
 
 pub const IBV_PORT_ACTIVE: u32 = 4;
 pub const IBV_MTU_1024: u32 = 3;
@@ -1391,6 +1392,8 @@ pub struct UcCollectiveTransport<B: RdmaBackend> {
     bytes_transferred: AtomicU64,
     /// `peer_links[peer_rank]` holds `rails_per_peer` links (empty for `peer_rank == local_rank`).
     peer_links: Vec<Vec<Mutex<UcLink<B>>>>,
+    rail_pool: RailThreadPool,
+    recv_scratch: Mutex<Vec<Vec<u8>>>,
 }
 
 impl<B: RdmaBackend> UcCollectiveTransport<B> {
@@ -1436,6 +1439,7 @@ impl<B: RdmaBackend> UcCollectiveTransport<B> {
             .into_iter()
             .map(|links| links.into_iter().map(Mutex::new).collect())
             .collect();
+        let scratch = (0..world_size as usize).map(|_| Vec::new()).collect();
         Ok(Self {
             world_size,
             local_rank,
@@ -1446,6 +1450,8 @@ impl<B: RdmaBackend> UcCollectiveTransport<B> {
             ops_completed: AtomicU64::new(0),
             bytes_transferred: AtomicU64::new(0),
             peer_links: wrapped,
+            rail_pool: RailThreadPool::new(rails_per_peer.saturating_sub(1)),
+            recv_scratch: Mutex::new(scratch),
         })
     }
 
@@ -1470,7 +1476,7 @@ impl<B: RdmaBackend> UcCollectiveTransport<B> {
         Ok(())
     }
 
-    /// Stripe a symmetric byte exchange across `1..=rails_per_peer` UC links to `peer`.
+    /// Stripe a symmetric byte exchange across `1..=rails_per_peer` UC links using the persistent pool.
     pub fn exchange_with_peer(
         &self,
         peer: usize,
@@ -1484,46 +1490,144 @@ impl<B: RdmaBackend> UcCollectiveTransport<B> {
         } else {
             1
         };
+        let total = send_buf.len();
         let res = if active_rails == 1 {
             let mut guard = links[0]
                 .lock()
                 .map_err(|_| LatticeError::Transport("UC link mutex poisoned".into()))?;
             guard.exchange_bytes(send_buf, recv_buf, self.op_timeout)
         } else {
-            let total = send_buf.len();
             let base = total / active_rails;
             let rem = total % active_rails;
-            std::thread::scope(|scope| {
-                let mut handles = Vec::with_capacity(active_rails);
-                let mut offset = 0usize;
-                let mut recv_rest = recv_buf;
-                for (r, link_mutex) in links.iter().take(active_rails).enumerate() {
-                    let len = base + usize::from(r < rem);
-                    let send_slice = &send_buf[offset..offset + len];
-                    let (recv_slice, next_rest) = recv_rest.split_at_mut(len);
-                    recv_rest = next_rest;
-                    offset += len;
-                    let timeout = self.op_timeout;
-                    handles.push(scope.spawn(move || {
-                        let mut guard = link_mutex
-                            .lock()
-                            .map_err(|_| LatticeError::Transport("UC link mutex poisoned".into()))?;
-                        guard.exchange_bytes(send_slice, recv_slice, timeout)
-                    }));
+            let first_err: Mutex<Option<LatticeError>> = Mutex::new(None);
+            let recv_base = recv_buf.as_mut_ptr() as usize;
+            let timeout = self.op_timeout;
+            self.rail_pool.run(active_rails, |r| {
+                let off = r * base + r.min(rem);
+                let len = base + usize::from(r < rem);
+                if len == 0 {
+                    return;
                 }
-                for h in handles {
-                    h.join().map_err(|_| {
-                        LatticeError::Transport("UC rail worker thread panicked".into())
-                    })??;
+                let s_slice = &send_buf[off..off + len];
+                let r_slice = unsafe {
+                    std::slice::from_raw_parts_mut((recv_base as *mut u8).add(off), len)
+                };
+                let step = links[r]
+                    .lock()
+                    .map_err(|_| LatticeError::Transport("UC link mutex poisoned".into()))
+                    .and_then(|mut g| g.exchange_bytes(s_slice, r_slice, timeout));
+                if let Err(e) = step {
+                    let mut g = first_err.lock().unwrap();
+                    if g.is_none() {
+                        *g = Some(e);
+                    }
                 }
-                Ok(())
-            })
+            });
+            match first_err.into_inner().unwrap() {
+                Some(e) => Err(e),
+                None => Ok(()),
+            }
         };
         if res.is_err() {
             self.poisoned.store(true, Ordering::Release);
         } else {
             self.bytes_transferred
-                .fetch_add((send_buf.len() * 2) as u64, Ordering::Relaxed);
+                .fetch_add((total * 2) as u64, Ordering::Relaxed);
+        }
+        res
+    }
+
+    /// Zero-alloc fused TP2 per-rail UC exchange + L2-hot NEON reduction.
+    pub fn tp2_fused_exchange_reduce(
+        &self,
+        peer: usize,
+        dtype: crate::transport::CollectiveDtype,
+        send_slice: &[u8],
+        local_reduce_slice: &[u8],
+        dst: &mut [u8],
+    ) -> Result<(), LatticeError> {
+        self.ensure_healthy()?;
+        let total = dst.len();
+        let elem = dtype.element_bytes();
+        let mut scratch_guard = self
+            .recv_scratch
+            .lock()
+            .map_err(|_| LatticeError::Transport("UC scratch mutex poisoned".into()))?;
+        let scratch = &mut scratch_guard[peer];
+        if scratch.len() < total {
+            scratch.resize(total, 0);
+        }
+        let recv_buf = &mut scratch[..total];
+        let links = &self.peer_links[peer];
+        let active_rails = if total >= self.multi_rail_min_bytes {
+            self.rails_per_peer
+        } else {
+            1
+        };
+        let local_first = self.local_rank == 0;
+        let timeout = self.op_timeout;
+
+        let res = if active_rails == 1 {
+            links[0]
+                .lock()
+                .map_err(|_| LatticeError::Transport("UC link mutex poisoned".into()))
+                .and_then(|mut guard| guard.exchange_bytes(send_slice, recv_buf, timeout))
+                .and_then(|()| {
+                    if local_first {
+                        crate::reduce::reduce_sum_pair(dtype, local_reduce_slice, recv_buf, dst)
+                    } else {
+                        crate::reduce::reduce_sum_pair(dtype, recv_buf, local_reduce_slice, dst)
+                    }
+                })
+        } else {
+            let elems = total / elem;
+            let base = elems / active_rails;
+            let rem = elems % active_rails;
+            let first_err: Mutex<Option<LatticeError>> = Mutex::new(None);
+            let recv_base = recv_buf.as_mut_ptr() as usize;
+            let dst_base = dst.as_mut_ptr() as usize;
+            self.rail_pool.run(active_rails, |r| {
+                let off = (r * base + r.min(rem)) * elem;
+                let len = (base + usize::from(r < rem)) * elem;
+                if len == 0 {
+                    return;
+                }
+                let s_stripe = &send_slice[off..off + len];
+                let l_stripe = &local_reduce_slice[off..off + len];
+                let r_stripe = unsafe {
+                    std::slice::from_raw_parts_mut((recv_base as *mut u8).add(off), len)
+                };
+                let d_stripe = unsafe {
+                    std::slice::from_raw_parts_mut((dst_base as *mut u8).add(off), len)
+                };
+                let step = links[r]
+                    .lock()
+                    .map_err(|_| LatticeError::Transport("UC link mutex poisoned".into()))
+                    .and_then(|mut g| g.exchange_bytes(s_stripe, r_stripe, timeout))
+                    .and_then(|()| {
+                        if local_first {
+                            crate::reduce::reduce_sum_pair(dtype, l_stripe, r_stripe, d_stripe)
+                        } else {
+                            crate::reduce::reduce_sum_pair(dtype, r_stripe, l_stripe, d_stripe)
+                        }
+                    });
+                if let Err(e) = step {
+                    let mut g = first_err.lock().unwrap();
+                    if g.is_none() {
+                        *g = Some(e);
+                    }
+                }
+            });
+            match first_err.into_inner().unwrap() {
+                Some(e) => Err(e),
+                None => Ok(()),
+            }
+        };
+        if res.is_err() {
+            self.poisoned.store(true, Ordering::Release);
+        } else {
+            self.bytes_transferred
+                .fetch_add((total * 2) as u64, Ordering::Relaxed);
         }
         res
     }

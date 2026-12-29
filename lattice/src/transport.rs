@@ -1,5 +1,5 @@
-//! Multi-rail collective transport trait, FP32-accumulated BF16/F16/F32 reductions,
-//! full-duplex striped TCP transport, and UC RDMA collective adapter.
+//! Multi-rail collective transport trait, full-duplex persistent-pool TCP transport with
+//! zero-alloc scratch & fused per-rail ARM64 NEON reduction, and UC RDMA collective adapter.
 
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -11,13 +11,12 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::LatticeError;
 use crate::fabric::MAX_RAILS;
+use crate::pool::RailThreadPool;
 use crate::rdma::{RdmaBackend, UcCollectiveTransport, fill_fabric_probe_payload};
+use crate::reduce::{reduce_sum_pair, reduce_sum_rank_order};
 use crate::rendezvous::connect_with_retry_from;
 
 /// Default payload byte threshold at which striping activates across all parallel rails.
-///
-/// Set far below JACCL's 256 KiB threshold so 2–3× 80 Gb/s TB5 cables overlap even on mid-sized
-/// decode/verify activations while keeping tiny control/decode payloads on rail 0.
 pub const DEFAULT_MULTI_RAIL_MIN_BYTES: usize = 8 * 1024;
 
 /// Payload threshold above which `world > 2` switches from direct all-reduce to reduce-scatter + all-gather.
@@ -25,6 +24,9 @@ pub const DEFAULT_RSAG_MIN_BYTES: usize = 64 * 1024;
 
 /// Default socket send/receive buffer size per data rail (4 MiB).
 const RAIL_SOCKET_BUF_BYTES: libc::c_int = 4 * 1024 * 1024;
+
+/// Threshold above which a single rail uses its persistent TX worker for simultaneous full-duplex I/O.
+const FULL_DUPLEX_MIN_BYTES: usize = 16 * 1024;
 
 /// Element data types supported by host-side collective reductions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -90,195 +92,26 @@ pub trait CollectiveTransport: Send + Sync {
     fn stats(&self) -> CollectiveStats;
 }
 
-/// Convert IEEE-754 binary16 bits to `f32`.
+/// Compute element-aligned `(offset, len)` stripe bounds for rail `r` out of `rails`.
 #[inline]
-fn f16_bits_to_f32(bits: u16) -> f32 {
-    let sign = ((bits & 0x8000) as u32) << 16;
-    let exp = ((bits >> 10) & 0x1f) as u32;
-    let frac = (bits & 0x03ff) as u32;
-    if exp == 0 {
-        if frac == 0 {
-            f32::from_bits(sign)
-        } else {
-            let val = (frac as f32) * (2.0_f32).powi(-24);
-            if sign != 0 { -val } else { val }
-        }
-    } else if exp == 31 {
-        f32::from_bits(sign | 0x7f80_0000 | (frac << 13))
-    } else {
-        f32::from_bits(sign | ((exp + 112) << 23) | (frac << 13))
-    }
-}
-
-/// Convert `f32` to IEEE-754 binary16 bits (round-to-nearest-even).
-#[inline]
-fn f32_to_f16_bits(val: f32) -> u16 {
-    let bits = val.to_bits();
-    let sign = ((bits >> 16) & 0x8000) as u16;
-    let exp = ((bits >> 23) & 0xff) as i32;
-    let frac = bits & 0x007f_ffff;
-    if exp == 255 {
-        return sign | 0x7c00 | if frac != 0 { 0x0200 } else { 0 };
-    }
-    let unbiased = exp - 127;
-    if unbiased > 15 {
-        return sign | 0x7c00;
-    }
-    if unbiased < -24 {
-        return sign;
-    }
-    if unbiased < -14 {
-        let shift = (-14 - unbiased) as u32;
-        let mant = (frac | 0x0080_0000) >> (shift + 13);
-        return sign | (mant as u16);
-    }
-    let h_exp = ((unbiased + 15) as u16) << 10;
-    let rounded = frac + 0x0000_0fff + ((frac >> 13) & 1);
-    if (rounded & 0x0080_0000) != 0 {
-        sign | (h_exp + 0x0400)
-    } else {
-        sign | h_exp | ((rounded >> 13) as u16)
-    }
-}
-
-#[inline]
-fn bf16_bits_to_f32(bits: u16) -> f32 {
-    f32::from_bits((bits as u32) << 16)
-}
-
-#[inline]
-fn f32_to_bf16_bits(val: f32) -> u16 {
-    let bits = val.to_bits();
-    if val.is_nan() {
-        return ((bits >> 16) as u16) | 0x0040;
-    }
-    let lsb = (bits >> 16) & 1;
-    let rounded = bits.wrapping_add(0x7fff + lsb);
-    (rounded >> 16) as u16
-}
-
-/// Elementwise in-place sum `dst[i] += src[i]` using FP32 accumulation for BF16/F16/F32.
-pub fn reduce_sum_in_place(
-    dtype: CollectiveDtype,
-    dst: &mut [u8],
-    src: &[u8],
-) -> Result<(), LatticeError> {
-    if dst.len() != src.len() || !dst.len().is_multiple_of(dtype.element_bytes()) {
-        return Err(LatticeError::Protocol(format!(
-            "reduce_sum_in_place invalid lengths: dst={} src={} dtype={dtype:?}",
-            dst.len(),
-            src.len()
-        )));
-    }
-    match dtype {
-        CollectiveDtype::F32 => {
-            for (d, s) in dst.chunks_exact_mut(4).zip(src.chunks_exact(4)) {
-                let a = f32::from_le_bytes([d[0], d[1], d[2], d[3]]);
-                let b = f32::from_le_bytes([s[0], s[1], s[2], s[3]]);
-                d.copy_from_slice(&(a + b).to_le_bytes());
-            }
-        }
-        CollectiveDtype::Bf16 => {
-            for (d, s) in dst.chunks_exact_mut(2).zip(src.chunks_exact(2)) {
-                let a = bf16_bits_to_f32(u16::from_le_bytes([d[0], d[1]]));
-                let b = bf16_bits_to_f32(u16::from_le_bytes([s[0], s[1]]));
-                d.copy_from_slice(&f32_to_bf16_bits(a + b).to_le_bytes());
-            }
-        }
-        CollectiveDtype::F16 => {
-            for (d, s) in dst.chunks_exact_mut(2).zip(src.chunks_exact(2)) {
-                let a = f16_bits_to_f32(u16::from_le_bytes([d[0], d[1]]));
-                let b = f16_bits_to_f32(u16::from_le_bytes([s[0], s[1]]));
-                d.copy_from_slice(&f32_to_f16_bits(a + b).to_le_bytes());
-            }
-        }
-        CollectiveDtype::U8 => {
-            for (d, s) in dst.iter_mut().zip(src.iter()) {
-                *d = d.wrapping_add(*s);
-            }
-        }
-    }
-    Ok(())
-}
-
-/// Deterministic rank-order reduction across `contributions[0..world]` into `dst`.
-pub fn reduce_sum_rank_order(
-    dtype: CollectiveDtype,
-    contributions: &[&[u8]],
-    dst: &mut [u8],
-) -> Result<(), LatticeError> {
-    if contributions.is_empty() {
-        return Ok(());
-    }
-    let elem = dtype.element_bytes();
-    if !dst.len().is_multiple_of(elem) {
-        return Err(LatticeError::Protocol(format!(
-            "output byte length {} not divisible by dtype size {elem}",
-            dst.len()
-        )));
-    }
-    for c in contributions {
-        if c.len() != dst.len() {
-            return Err(LatticeError::Protocol(format!(
-                "contribution length {} != output length {}",
-                c.len(),
-                dst.len()
-            )));
-        }
-    }
-    match dtype {
-        CollectiveDtype::F32 => {
-            let count = dst.len() / 4;
-            for i in 0..count {
-                let off = i * 4;
-                let mut acc = 0.0_f32;
-                for c in contributions {
-                    acc += f32::from_le_bytes([c[off], c[off + 1], c[off + 2], c[off + 3]]);
-                }
-                dst[off..off + 4].copy_from_slice(&acc.to_le_bytes());
-            }
-        }
-        CollectiveDtype::Bf16 => {
-            let count = dst.len() / 2;
-            for i in 0..count {
-                let off = i * 2;
-                let mut acc = 0.0_f32;
-                for c in contributions {
-                    acc += bf16_bits_to_f32(u16::from_le_bytes([c[off], c[off + 1]]));
-                }
-                dst[off..off + 2].copy_from_slice(&f32_to_bf16_bits(acc).to_le_bytes());
-            }
-        }
-        CollectiveDtype::F16 => {
-            let count = dst.len() / 2;
-            for i in 0..count {
-                let off = i * 2;
-                let mut acc = 0.0_f32;
-                for c in contributions {
-                    acc += f16_bits_to_f32(u16::from_le_bytes([c[off], c[off + 1]]));
-                }
-                dst[off..off + 2].copy_from_slice(&f32_to_f16_bits(acc).to_le_bytes());
-            }
-        }
-        CollectiveDtype::U8 => {
-            dst.copy_from_slice(contributions[0]);
-            for c in &contributions[1..] {
-                for (d, s) in dst.iter_mut().zip(c.iter()) {
-                    *d = d.wrapping_add(*s);
-                }
-            }
-        }
-    }
-    Ok(())
+fn stripe_bounds(total_bytes: usize, elem_bytes: usize, r: usize, rails: usize) -> (usize, usize) {
+    let elems = total_bytes / elem_bytes;
+    let base = elems / rails;
+    let rem = elems % rails;
+    let start_elem = r * base + r.min(rem);
+    let count_elem = base + usize::from(r < rem);
+    (start_elem * elem_bytes, count_elem * elem_bytes)
 }
 
 // ============================================================================
-// Multi-Rail Full-Duplex TCP Collective Transport
+// Multi-Rail Full-Duplex TCP Collective Transport (Zero-Alloc + Persistent Pool)
 // ============================================================================
 
 struct TcpRailLink {
     tx: Mutex<TcpStream>,
     rx: Mutex<TcpStream>,
+    /// Persistent 1-worker helper so simultaneous full-duplex TX+RX never spawns an OS thread.
+    duplex_pool: RailThreadPool,
 }
 
 impl TcpRailLink {
@@ -288,16 +121,16 @@ impl TcpRailLink {
         Ok(Self {
             tx: Mutex::new(stream),
             rx: Mutex::new(rx),
+            duplex_pool: RailThreadPool::new(1),
         })
     }
 
-    /// Simultaneous full-duplex send + recv on this single TCP rail.
+    /// Simultaneous full-duplex send + recv on this single TCP rail with zero thread spawning.
     fn exchange(&self, send_buf: &[u8], recv_buf: &mut [u8]) -> Result<(), LatticeError> {
         if send_buf.is_empty() && recv_buf.is_empty() {
             return Ok(());
         }
-        // For tiny payloads (< 16 KiB) avoid spawning a thread; write first (fits in socket buffer) then read.
-        if send_buf.len() < 16 * 1024 && recv_buf.len() < 16 * 1024 {
+        if send_buf.len() < FULL_DUPLEX_MIN_BYTES && recv_buf.len() < FULL_DUPLEX_MIN_BYTES {
             {
                 let mut tx = self
                     .tx
@@ -318,33 +151,55 @@ impl TcpRailLink {
             }
             return Ok(());
         }
-        std::thread::scope(|scope| {
-            let tx_handle = scope.spawn(|| -> Result<(), LatticeError> {
-                let mut tx = self
-                    .tx
-                    .lock()
-                    .map_err(|_| LatticeError::Transport("rail tx mutex poisoned".into()))?;
-                if !send_buf.is_empty() {
-                    tx.write_all(send_buf)?;
+
+        let tx_err: Mutex<Option<LatticeError>> = Mutex::new(None);
+        let rx_err: Mutex<Option<LatticeError>> = Mutex::new(None);
+        let recv_ptr = recv_buf.as_mut_ptr() as usize;
+        let recv_len = recv_buf.len();
+
+        self.duplex_pool.run(2, |lane| {
+            if lane == 0 {
+                // Calling thread reads directly into `recv_buf`.
+                let res: Result<(), LatticeError> = (|| {
+                    let mut rx = self
+                        .rx
+                        .lock()
+                        .map_err(|_| LatticeError::Transport("rail rx mutex poisoned".into()))?;
+                    if recv_len > 0 {
+                        let slice =
+                            unsafe { std::slice::from_raw_parts_mut(recv_ptr as *mut u8, recv_len) };
+                        rx.read_exact(slice)?;
+                    }
+                    Ok(())
+                })();
+                if let Err(e) = res {
+                    *rx_err.lock().unwrap() = Some(e);
                 }
-                Ok(())
-            });
-            let rx_res: Result<(), LatticeError> = (|| {
-                let mut rx = self
-                    .rx
-                    .lock()
-                    .map_err(|_| LatticeError::Transport("rail rx mutex poisoned".into()))?;
-                if !recv_buf.is_empty() {
-                    rx.read_exact(recv_buf)?;
+            } else {
+                // Persistent helper thread writes `send_buf` concurrently.
+                let res: Result<(), LatticeError> = (|| {
+                    let mut tx = self
+                        .tx
+                        .lock()
+                        .map_err(|_| LatticeError::Transport("rail tx mutex poisoned".into()))?;
+                    if !send_buf.is_empty() {
+                        tx.write_all(send_buf)?;
+                    }
+                    Ok(())
+                })();
+                if let Err(e) = res {
+                    *tx_err.lock().unwrap() = Some(e);
                 }
-                Ok(())
-            })();
-            let tx_res = tx_handle
-                .join()
-                .map_err(|_| LatticeError::Transport("rail tx thread panicked".into()))?;
-            tx_res?;
-            rx_res
-        })
+            }
+        });
+
+        if let Some(e) = tx_err.into_inner().unwrap() {
+            return Err(e);
+        }
+        if let Some(e) = rx_err.into_inner().unwrap() {
+            return Err(e);
+        }
+        Ok(())
     }
 }
 
@@ -377,7 +232,8 @@ fn configure_data_socket(stream: &TcpStream, timeout: Duration) -> Result<(), La
     Ok(())
 }
 
-/// Multi-rail full-duplex TCP transport supporting `1..=6` parallel cables per peer.
+/// Multi-rail full-duplex TCP transport supporting `1..=6` parallel cables per peer with
+/// persistent worker threads, reusable scratch buffers, and fused per-rail NEON reductions.
 pub struct TcpRailTransport {
     world_size: u32,
     local_rank: u32,
@@ -388,6 +244,10 @@ pub struct TcpRailTransport {
     bytes_transferred: AtomicU64,
     /// `peer_rails[peer][rail]` — empty for `peer == local_rank`.
     peer_rails: Vec<Vec<TcpRailLink>>,
+    /// Persistent rail dispatch pool (`rails_per_peer - 1` background threads + caller thread).
+    rail_pool: RailThreadPool,
+    /// Reusable per-peer receive scratch buffers (zero steady-state heap allocation).
+    recv_scratch: Mutex<Vec<Vec<u8>>>,
 }
 
 /// Pre-bound per-rail TCP listeners created before rendezvous so actual OS-assigned ports
@@ -423,9 +283,6 @@ impl TcpRailListeners {
 
 impl TcpRailTransport {
     /// Establish full-mesh multi-rail TCP connections from rendezvous-advertised rail addresses.
-    ///
-    /// For every unordered pair `(a, b)` with `a < b`: rank `a` accepts `rails` connections from
-    /// rank `b`, and rank `b` connects to rank `a`'s advertised rail listeners.
     pub fn connect_mesh(
         world_size: u32,
         local_rank: u32,
@@ -463,69 +320,75 @@ impl TcpRailTransport {
             })
             .collect();
 
-        // Outgoing connections to all lower-ranked peers (`peer < local_rank`), in parallel per rail.
         let outgoing_peers: Vec<usize> = (0..local_rank as usize).collect();
-        // Incoming connections from all higher-ranked peers (`peer > local_rank`).
         let incoming_count = (world_size - 1 - local_rank) as usize;
 
         let (accepted, connected) = std::thread::scope(|scope| {
-            let accept_handle = scope.spawn(|| -> Result<Vec<(usize, usize, TcpRailLink)>, LatticeError> {
-                let mut out = Vec::with_capacity(incoming_count * rails);
-                if incoming_count == 0 {
-                    return Ok(out);
-                }
-                let deadline = Instant::now() + timeout;
-                for (rail_idx, listener) in listeners.listeners.iter().enumerate() {
-                    listener.set_nonblocking(true)?;
-                    let mut got = 0usize;
-                    while got < incoming_count {
-                        if Instant::now() >= deadline {
-                            return Err(LatticeError::Timeout {
-                                operation: format!("tcp_rail_accept(rail={rail_idx})"),
-                                elapsed_ms: timeout.as_millis() as u64,
-                            });
-                        }
-                        match listener.accept() {
-                            Ok((mut stream, _)) => {
-                                stream.set_nonblocking(false)?;
-                                configure_data_socket(&stream, timeout)?;
-                                let mut hdr = [0u8; 8];
-                                stream.read_exact(&mut hdr)?;
-                                let peer_rank =
-                                    u32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as usize;
-                                let wire_rail =
-                                    u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]) as usize;
-                                if peer_rank <= local_rank as usize
-                                    || peer_rank >= world_size as usize
-                                    || wire_rail != rail_idx
-                                {
-                                    return Err(LatticeError::Protocol(format!(
-                                        "invalid rail handshake peer={peer_rank} rail={wire_rail}"
-                                    )));
+            let accept_handle =
+                scope.spawn(|| -> Result<Vec<(usize, usize, TcpRailLink)>, LatticeError> {
+                    let mut out = Vec::with_capacity(incoming_count * rails);
+                    if incoming_count == 0 {
+                        return Ok(out);
+                    }
+                    let deadline = Instant::now() + timeout;
+                    for (rail_idx, listener) in listeners.listeners.iter().enumerate() {
+                        listener.set_nonblocking(true)?;
+                        let mut got = 0usize;
+                        while got < incoming_count {
+                            if Instant::now() >= deadline {
+                                return Err(LatticeError::Timeout {
+                                    operation: format!("tcp_rail_accept(rail={rail_idx})"),
+                                    elapsed_ms: timeout.as_millis() as u64,
+                                });
+                            }
+                            match listener.accept() {
+                                Ok((mut stream, _)) => {
+                                    stream.set_nonblocking(false)?;
+                                    configure_data_socket(&stream, timeout)?;
+                                    let mut hdr = [0u8; 8];
+                                    stream.read_exact(&mut hdr)?;
+                                    let peer_rank =
+                                        u32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]])
+                                            as usize;
+                                    let wire_rail =
+                                        u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]])
+                                            as usize;
+                                    if peer_rank <= local_rank as usize
+                                        || peer_rank >= world_size as usize
+                                        || wire_rail != rail_idx
+                                    {
+                                        return Err(LatticeError::Protocol(format!(
+                                            "invalid rail handshake peer={peer_rank} rail={wire_rail}"
+                                        )));
+                                    }
+                                    out.push((
+                                        peer_rank,
+                                        rail_idx,
+                                        TcpRailLink::from_stream(stream, timeout)?,
+                                    ));
+                                    got += 1;
                                 }
-                                out.push((peer_rank, rail_idx, TcpRailLink::from_stream(stream, timeout)?));
-                                got += 1;
+                                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                                    std::thread::sleep(Duration::from_millis(2));
+                                }
+                                Err(e) => return Err(LatticeError::Io(e)),
                             }
-                            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                                std::thread::sleep(Duration::from_millis(2));
-                            }
-                            Err(e) => return Err(LatticeError::Io(e)),
                         }
                     }
-                }
-                Ok(out)
-            });
+                    Ok(out)
+                });
 
             let connect_res: Result<Vec<(usize, usize, TcpRailLink)>, LatticeError> = (|| {
                 let mut out = Vec::with_capacity(outgoing_peers.len() * rails);
                 for &peer in &outgoing_peers {
                     for rail_idx in 0..rails {
-                        let addr: SocketAddr = all_rail_addrs[peer][rail_idx].parse().map_err(|e| {
-                            LatticeError::InvalidTopology(format!(
-                                "invalid rail address '{}' for rank {peer}: {e}",
-                                all_rail_addrs[peer][rail_idx]
-                            ))
-                        })?;
+                        let addr: SocketAddr =
+                            all_rail_addrs[peer][rail_idx].parse().map_err(|e| {
+                                LatticeError::InvalidTopology(format!(
+                                    "invalid rail address '{}' for rank {peer}: {e}",
+                                    all_rail_addrs[peer][rail_idx]
+                                ))
+                            })?;
                         let local_ip = all_rail_addrs[local_rank as usize][rail_idx]
                             .parse::<SocketAddr>()
                             .ok()
@@ -567,6 +430,9 @@ impl TcpRailTransport {
             }
         }
 
+        let pool_workers = rails.saturating_sub(1);
+        let scratch = (0..world_size as usize).map(|_| Vec::new()).collect();
+
         Ok(Self {
             world_size,
             local_rank,
@@ -576,6 +442,8 @@ impl TcpRailTransport {
             ops_completed: AtomicU64::new(0),
             bytes_transferred: AtomicU64::new(0),
             peer_rails,
+            rail_pool: RailThreadPool::new(pool_workers),
+            recv_scratch: Mutex::new(scratch),
         })
     }
 
@@ -588,9 +456,11 @@ impl TcpRailTransport {
         Ok(())
     }
 
-    fn exchange_with_peer(
+    /// Striped exchange with one peer over `1..=rails_per_peer` persistent workers.
+    fn exchange_with_peer_aligned(
         &self,
         peer: usize,
+        elem_bytes: usize,
         send_buf: &[u8],
         recv_buf: &mut [u8],
     ) -> Result<(), LatticeError> {
@@ -601,64 +471,155 @@ impl TcpRailTransport {
         } else {
             1
         };
-        let recv_len = recv_buf.len();
+        let total = send_buf.len();
         let res = if active_rails == 1 {
             links[0].exchange(send_buf, recv_buf)
         } else {
-            let total = send_buf.len();
-            let base = total / active_rails;
-            let rem = total % active_rails;
-            std::thread::scope(|scope| {
-                let mut handles = Vec::with_capacity(active_rails);
-                let mut offset = 0usize;
-                let mut recv_rest = recv_buf;
-                for (r, link) in links.iter().take(active_rails).enumerate() {
-                    let len = base + usize::from(r < rem);
-                    let s_slice = &send_buf[offset..offset + len];
-                    let (r_slice, next_rest) = recv_rest.split_at_mut(len);
-                    recv_rest = next_rest;
-                    offset += len;
-                    handles.push(scope.spawn(move || link.exchange(s_slice, r_slice)));
+            let first_err: Mutex<Option<LatticeError>> = Mutex::new(None);
+            let recv_base = recv_buf.as_mut_ptr() as usize;
+            self.rail_pool.run(active_rails, |r| {
+                let (off, len) = stripe_bounds(total, elem_bytes, r, active_rails);
+                if len == 0 {
+                    return;
                 }
-                for h in handles {
-                    h.join().map_err(|_| {
-                        LatticeError::Transport("TCP rail stripe thread panicked".into())
-                    })??;
+                let s_slice = &send_buf[off..off + len];
+                let r_slice = unsafe {
+                    std::slice::from_raw_parts_mut((recv_base as *mut u8).add(off), len)
+                };
+                if let Err(e) = links[r].exchange(s_slice, r_slice) {
+                    let mut g = first_err.lock().unwrap();
+                    if g.is_none() {
+                        *g = Some(e);
+                    }
                 }
-                Ok(())
-            })
+            });
+            match first_err.into_inner().unwrap() {
+                Some(e) => Err(e),
+                None => Ok(()),
+            }
         };
         if res.is_err() {
             self.poisoned.store(true, Ordering::Release);
         } else {
             self.bytes_transferred
-                .fetch_add((send_buf.len() + recv_len) as u64, Ordering::Relaxed);
+                .fetch_add((total * 2) as u64, Ordering::Relaxed);
         }
         res
     }
 
-    /// Exchange pairwise payloads with all peers in parallel.
-    fn exchange_all_peers<F>(
+    /// Fused TP2 fast path: each persistent rail worker exchanges its stripe AND immediately runs
+    /// L2-hot ARM64 NEON reduction into `dst` with zero extra barriers and zero heap allocations.
+    fn tp2_fused_exchange_reduce(
         &self,
-        mut send_for_peer: F,
+        peer: usize,
+        dtype: CollectiveDtype,
+        send_slice: &[u8],
+        local_reduce_slice: &[u8],
+        dst: &mut [u8],
+    ) -> Result<(), LatticeError> {
+        self.ensure_healthy()?;
+        let total = dst.len();
+        let elem = dtype.element_bytes();
+        let mut scratch_guard = self
+            .recv_scratch
+            .lock()
+            .map_err(|_| LatticeError::Transport("scratch mutex poisoned".into()))?;
+        let scratch = &mut scratch_guard[peer];
+        if scratch.len() < total {
+            scratch.resize(total, 0);
+        }
+        let recv_buf = &mut scratch[..total];
+        let links = &self.peer_rails[peer];
+        let active_rails = if total >= self.multi_rail_min_bytes {
+            self.rails_per_peer
+        } else {
+            1
+        };
+        let local_first = self.local_rank == 0;
+
+        let res = if active_rails == 1 {
+            links[0].exchange(send_slice, recv_buf).and_then(|()| {
+                if local_first {
+                    reduce_sum_pair(dtype, local_reduce_slice, recv_buf, dst)
+                } else {
+                    reduce_sum_pair(dtype, recv_buf, local_reduce_slice, dst)
+                }
+            })
+        } else {
+            let first_err: Mutex<Option<LatticeError>> = Mutex::new(None);
+            let recv_base = recv_buf.as_mut_ptr() as usize;
+            let dst_base = dst.as_mut_ptr() as usize;
+            self.rail_pool.run(active_rails, |r| {
+                let (off, len) = stripe_bounds(total, elem, r, active_rails);
+                if len == 0 {
+                    return;
+                }
+                let s_stripe = &send_slice[off..off + len];
+                let l_stripe = &local_reduce_slice[off..off + len];
+                let r_stripe = unsafe {
+                    std::slice::from_raw_parts_mut((recv_base as *mut u8).add(off), len)
+                };
+                let d_stripe = unsafe {
+                    std::slice::from_raw_parts_mut((dst_base as *mut u8).add(off), len)
+                };
+                let step = links[r].exchange(s_stripe, r_stripe).and_then(|()| {
+                    if local_first {
+                        reduce_sum_pair(dtype, l_stripe, r_stripe, d_stripe)
+                    } else {
+                        reduce_sum_pair(dtype, r_stripe, l_stripe, d_stripe)
+                    }
+                });
+                if let Err(e) = step {
+                    let mut g = first_err.lock().unwrap();
+                    if g.is_none() {
+                        *g = Some(e);
+                    }
+                }
+            });
+            match first_err.into_inner().unwrap() {
+                Some(e) => Err(e),
+                None => Ok(()),
+            }
+        };
+
+        if res.is_err() {
+            self.poisoned.store(true, Ordering::Release);
+        } else {
+            self.bytes_transferred
+                .fetch_add((total * 2) as u64, Ordering::Relaxed);
+        }
+        res
+    }
+
+    /// Exchange pairwise slices with all peers in parallel into reusable scratch buffers (world > 2).
+    fn exchange_all_peers_into<'a, F>(
+        &self,
+        elem_bytes: usize,
+        send_for_peer: F,
         recv_bufs: &mut [Vec<u8>],
+        chunk_bytes: usize,
     ) -> Result<(), LatticeError>
     where
-        F: FnMut(usize) -> Vec<u8>,
+        F: Fn(usize) -> &'a [u8] + Sync,
     {
         let world = self.world_size as usize;
         let local = self.local_rank as usize;
-        let send_slices: Vec<Vec<u8>> = (0..world)
-            .map(|p| if p == local { Vec::new() } else { send_for_peer(p) })
-            .collect();
-
+        for (p, buf) in recv_bufs.iter_mut().enumerate() {
+            if p != local && buf.len() < chunk_bytes {
+                buf.resize(chunk_bytes, 0);
+            }
+        }
         let res = std::thread::scope(|scope| {
             let mut handles = Vec::with_capacity(world - 1);
-            for (peer, (s_buf, r_buf)) in send_slices.iter().zip(recv_bufs.iter_mut()).enumerate() {
+            for (peer, r_buf) in recv_bufs.iter_mut().enumerate() {
                 if peer == local {
                     continue;
                 }
-                handles.push(scope.spawn(move || self.exchange_with_peer(peer, s_buf, r_buf)));
+                let s_slice = send_for_peer(peer);
+                let r_slice = &mut r_buf[..chunk_bytes];
+                handles.push(scope.spawn(move || {
+                    self.exchange_with_peer_aligned(peer, elem_bytes, s_slice, r_slice)
+                }));
             }
             for h in handles {
                 h.join().map_err(|_| {
@@ -729,7 +690,8 @@ impl CollectiveTransport for TcpRailTransport {
         dst: &mut [u8],
     ) -> Result<(), LatticeError> {
         self.ensure_healthy()?;
-        if src.len() != dst.len() || !src.len().is_multiple_of(dtype.element_bytes()) {
+        let elem = dtype.element_bytes();
+        if src.len() != dst.len() || !src.len().is_multiple_of(elem) {
             return Err(LatticeError::Protocol(format!(
                 "all_reduce_sum invalid buffer sizes: src={} dst={} dtype={dtype:?}",
                 src.len(),
@@ -738,13 +700,17 @@ impl CollectiveTransport for TcpRailTransport {
         }
         let world = self.world_size as usize;
         let local = self.local_rank as usize;
-        let elem = dtype.element_bytes();
 
-        // Large-message bandwidth-optimal ReduceScatter + AllGather for world > 2.
-        if world > 2
-            && src.len() >= DEFAULT_RSAG_MIN_BYTES
-            && (src.len() / elem).is_multiple_of(world)
-        {
+        // Zero-alloc fused per-rail stripe exchange + L2-hot ARM64 NEON reduction for TP2!
+        if world == 2 {
+            let peer = 1 - local;
+            self.tp2_fused_exchange_reduce(peer, dtype, src, src, dst)?;
+            self.ops_completed.fetch_add(1, Ordering::Relaxed);
+            return Ok(());
+        }
+
+        // Bandwidth-optimal ReduceScatter + AllGather for world > 2 on large payloads.
+        if src.len() >= DEFAULT_RSAG_MIN_BYTES && (src.len() / elem).is_multiple_of(world) {
             let shard_bytes = src.len() / world;
             let mut reduced_shard = vec![0u8; shard_bytes];
             self.reduce_scatter_sum(dtype, src, &mut reduced_shard)?;
@@ -752,14 +718,20 @@ impl CollectiveTransport for TcpRailTransport {
             return Ok(());
         }
 
-        // Direct fully-connected exchange (optimal latency for world == 2 and small decode payloads).
-        let mut recv_bufs: Vec<Vec<u8>> = (0..world)
-            .map(|p| if p == local { Vec::new() } else { vec![0u8; src.len()] })
-            .collect();
-        self.exchange_all_peers(|_| src.to_vec(), &mut recv_bufs)?;
+        let mut scratch = self
+            .recv_scratch
+            .lock()
+            .map_err(|_| LatticeError::Transport("scratch mutex poisoned".into()))?;
+        self.exchange_all_peers_into(elem, |_| src, &mut scratch, src.len())?;
 
         let contribs: Vec<&[u8]> = (0..world)
-            .map(|p| if p == local { src } else { recv_bufs[p].as_slice() })
+            .map(|p| {
+                if p == local {
+                    src
+                } else {
+                    &scratch[p][..src.len()]
+                }
+            })
             .collect();
         reduce_sum_rank_order(dtype, &contribs, dst)?;
         self.ops_completed.fetch_add(1, Ordering::Relaxed);
@@ -778,17 +750,33 @@ impl CollectiveTransport for TcpRailTransport {
                 chunk
             )));
         }
-        let mut recv_bufs: Vec<Vec<u8>> = (0..world)
-            .map(|p| if p == local { Vec::new() } else { vec![0u8; chunk] })
-            .collect();
-        self.exchange_all_peers(|_| src.to_vec(), &mut recv_bufs)?;
+        // Zero-copy TP2 fast path: receive directly into `dst[peer * chunk ..]` (zero scratch!).
+        if world == 2 {
+            let peer = 1 - local;
+            let (first, second) = dst.split_at_mut(chunk);
+            let (local_out, peer_out) = if local == 0 {
+                (first, second)
+            } else {
+                (second, first)
+            };
+            local_out.copy_from_slice(src);
+            self.exchange_with_peer_aligned(peer, 1, src, peer_out)?;
+            self.ops_completed.fetch_add(1, Ordering::Relaxed);
+            return Ok(());
+        }
 
-        for (p, r_buf) in recv_bufs.iter().enumerate() {
+        let mut scratch = self
+            .recv_scratch
+            .lock()
+            .map_err(|_| LatticeError::Transport("scratch mutex poisoned".into()))?;
+        self.exchange_all_peers_into(1, |_| src, &mut scratch, chunk)?;
+
+        for p in 0..world {
             let out_slice = &mut dst[p * chunk..(p + 1) * chunk];
             if p == local {
                 out_slice.copy_from_slice(src);
             } else {
-                out_slice.copy_from_slice(r_buf);
+                out_slice.copy_from_slice(&scratch[p][..chunk]);
             }
         }
         self.ops_completed.fetch_add(1, Ordering::Relaxed);
@@ -805,19 +793,33 @@ impl CollectiveTransport for TcpRailTransport {
         let world = self.world_size as usize;
         let local = self.local_rank as usize;
         let shard = dst.len();
-        if src.len() != shard * world || !shard.is_multiple_of(dtype.element_bytes()) {
+        let elem = dtype.element_bytes();
+        if src.len() != shard * world || !shard.is_multiple_of(elem) {
             return Err(LatticeError::Protocol(format!(
                 "reduce_scatter_sum invalid sizes: src={} dst={} world={world} dtype={dtype:?}",
                 src.len(),
                 shard
             )));
         }
-        let mut recv_bufs: Vec<Vec<u8>> = (0..world)
-            .map(|p| if p == local { Vec::new() } else { vec![0u8; shard] })
-            .collect();
-        self.exchange_all_peers(
-            |peer| src[peer * shard..(peer + 1) * shard].to_vec(),
-            &mut recv_bufs,
+        // Zero-alloc fused per-rail TP2 fast path!
+        if world == 2 {
+            let peer = 1 - local;
+            let send_shard = &src[peer * shard..(peer + 1) * shard];
+            let local_shard = &src[local * shard..(local + 1) * shard];
+            self.tp2_fused_exchange_reduce(peer, dtype, send_shard, local_shard, dst)?;
+            self.ops_completed.fetch_add(1, Ordering::Relaxed);
+            return Ok(());
+        }
+
+        let mut scratch = self
+            .recv_scratch
+            .lock()
+            .map_err(|_| LatticeError::Transport("scratch mutex poisoned".into()))?;
+        self.exchange_all_peers_into(
+            elem,
+            |peer| &src[peer * shard..(peer + 1) * shard],
+            &mut scratch,
+            shard,
         )?;
         let local_shard = &src[local * shard..(local + 1) * shard];
         let contribs: Vec<&[u8]> = (0..world)
@@ -825,7 +827,7 @@ impl CollectiveTransport for TcpRailTransport {
                 if p == local {
                     local_shard
                 } else {
-                    recv_bufs[p].as_slice()
+                    &scratch[p][..shard]
                 }
             })
             .collect();
@@ -887,10 +889,13 @@ impl<B: RdmaBackend> CollectiveTransport for UcCollectiveTransport<B> {
                 dst.len()
             )));
         }
-        if world > 2
-            && src.len() >= DEFAULT_RSAG_MIN_BYTES
-            && (src.len() / elem).is_multiple_of(world)
-        {
+        if world == 2 {
+            let peer = 1 - local;
+            self.tp2_fused_exchange_reduce(peer, dtype, src, src, dst)?;
+            self.bump_ops();
+            return Ok(());
+        }
+        if src.len() >= DEFAULT_RSAG_MIN_BYTES && (src.len() / elem).is_multiple_of(world) {
             let shard_bytes = src.len() / world;
             let mut reduced_shard = vec![0u8; shard_bytes];
             self.reduce_scatter_sum(dtype, src, &mut reduced_shard)?;
@@ -934,6 +939,19 @@ impl<B: RdmaBackend> CollectiveTransport for UcCollectiveTransport<B> {
                 dst.len(),
                 chunk
             )));
+        }
+        if world == 2 {
+            let peer = 1 - local;
+            let (first, second) = dst.split_at_mut(chunk);
+            let (local_out, peer_out) = if local == 0 {
+                (first, second)
+            } else {
+                (second, first)
+            };
+            local_out.copy_from_slice(src);
+            self.exchange_with_peer(peer, src, peer_out)?;
+            self.bump_ops();
+            return Ok(());
         }
         let mut recv_bufs: Vec<Vec<u8>> = (0..world)
             .map(|p| if p == local { Vec::new() } else { vec![0u8; chunk] })
@@ -979,6 +997,14 @@ impl<B: RdmaBackend> CollectiveTransport for UcCollectiveTransport<B> {
                 src.len(),
                 shard
             )));
+        }
+        if world == 2 {
+            let peer = 1 - local;
+            let send_shard = &src[peer * shard..(peer + 1) * shard];
+            let local_shard = &src[local * shard..(local + 1) * shard];
+            self.tp2_fused_exchange_reduce(peer, dtype, send_shard, local_shard, dst)?;
+            self.bump_ops();
+            return Ok(());
         }
         let mut recv_bufs: Vec<Vec<u8>> = (0..world)
             .map(|p| if p == local { Vec::new() } else { vec![0u8; shard] })
