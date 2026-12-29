@@ -942,6 +942,16 @@ impl ProgramExecutor {
                 "invalid auxiliary program_index {program_index}"
             )));
         }
+        if !self.model().programs()[program_index]
+            .collective_stages
+            .is_empty()
+        {
+            self.pending_copies.clear();
+            self.staging_cursor = 0;
+            return Err(ForgeError::Contract(
+                "auxiliary programs must not contain SymbolicOp::Collective stages".to_string(),
+            ));
+        }
 
         let frame_index = self.next_frame;
         if let Err(e) = self.allocators[frame_index].reset() {
@@ -1221,6 +1231,18 @@ impl ProgramExecutor {
                 self.completed_fence,
                 self.next_fence
             )));
+        }
+        if program_index < self.model().programs().len()
+            && !self.model().programs()[program_index]
+                .collective_stages
+                .is_empty()
+        {
+            self.pending_copies.clear();
+            self.staging_cursor = 0;
+            return Err(ForgeError::Contract(
+                "pipelined embedding/draft segment submission does not support SymbolicOp::Collective stages"
+                    .to_string(),
+            ));
         }
         let min_stages = if fused_draft_ready_op.is_some() { 1 } else { 2 };
         if stage_split_ops.len() < min_stages
@@ -2097,7 +2119,7 @@ impl ProgramExecutor {
             fence,
             program_index,
             submitted_at,
-            was_isolated: true,
+            was_isolated,
             was_constrained,
             was_exclusive,
             extra_gpu_ns,
@@ -2106,6 +2128,10 @@ impl ProgramExecutor {
         let depth = self.inflight.len() as u64;
         self.max_inflight_observed
             .fetch_max(depth, Ordering::AcqRel);
+        if depth >= 2 {
+            self.pipelined_frames_total
+                .fetch_add(1, Ordering::Relaxed);
+        }
         if was_constrained {
             debug_assert!(depth <= 1, "constrained inflight depth exceeded 1");
             self.constrained_max_inflight

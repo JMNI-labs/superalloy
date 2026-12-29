@@ -45,6 +45,13 @@ pub trait RankCoordinator: Send + Sync {
 
     /// Mark the coordinator shut down cleanly.
     fn shutdown(&self);
+
+    /// Immediately poison the coordinator and signal peers to fail fast (e.g. local load failure
+    /// after rendezvous bootstrap). Default delegates to [`Self::shutdown`].
+    fn poison(&self, detail: &str) {
+        let _ = detail;
+        self.shutdown();
+    }
 }
 
 /// M1 single-rank coordinator requiring zero sockets or RDMA transport.

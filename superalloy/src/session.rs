@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -30,10 +30,11 @@ use superalloy_ingot::{
     SUPPORTED_PAYLOAD_FORMAT_VERSION,
 };
 use superalloy_lattice::{
-    CollectiveTransport, DEFAULT_CONTROL_TIMEOUT, DEFAULT_MULTI_RAIL_MIN_BYTES, FabricDiagnostics,
-    GrantPolicy, LiveRdma, MAX_RAILS, MAX_UC_QPS_PER_HOST, RankCoordinator, RankEndpoint, RankId,
-    RdmaBackend, RendezvousConfig, RendezvousHello, TcpRailListeners, TcpRailTransport,
-    TcpRankCoordinator, UcCollectiveTransport, UcLink, WorldTopology,
+    detect_routable_local_ip, CollectiveTransport, DEFAULT_CONTROL_TIMEOUT,
+    DEFAULT_MULTI_RAIL_MIN_BYTES, FabricDiagnostics, GrantPolicy, LiveRdma, MAX_RAILS,
+    MAX_UC_QPS_PER_HOST, RankCoordinator, RankEndpoint, RankId, RdmaBackend, RendezvousConfig,
+    RendezvousHello, TcpRailListeners, TcpRailTransport, TcpRankCoordinator,
+    UcCollectiveTransport, UcLink, WorldTopology,
 };
 use superalloy_temper::{
     CacheGeometry as TemperCacheGeometry, DiskStoreConfig, HostStoreBuilder, OffloadIdentity,
@@ -215,17 +216,13 @@ impl ServingSession {
 
         let verified = VerifiedCore::open(&cfg.ingot_path, &cfg.trust_store)?;
 
-        // Reject multi-Mac lattice flags cleanly when the ingot has no multi-rank deployment.
+        // Validate multi-Mac lattice flags locally against the ingot BEFORE authorizing or opening
+        // any network sockets so local config/authorization errors never stall peer ranks.
         let requested_multi_rank = !cfg.hosts.is_empty()
             || cfg.rank.is_some()
             || cfg.rendezvous.is_some()
             || cfg.stage_only;
-        let mut distributed_runtime: Option<(
-            Box<dyn RankCoordinator>,
-            Arc<dyn CollectiveTransport>,
-            u64,
-        )> = None;
-        if requested_multi_rank {
+        let multi_rank_launch: Option<(u32, u32, &str)> = if requested_multi_rank {
             let multi_dep = verified
                 .deployments
                 .iter()
@@ -246,31 +243,20 @@ impl ServingSession {
                     )));
                 }
             }
-            if cfg.stage_only {
-                return Err(SuperalloyError::Config(
-                    "--stage-only multi-Mac core distribution requires TB5 RDMA lattice agents (M4/M5)"
-                        .to_string(),
-                ));
-            }
-            if let Some(ref rdv_raw) = cfg.rendezvous {
-                let world_size = multi_dep
-                    .deployment
-                    .tensor_parallel
-                    .max(multi_dep.ranks.len() as u32);
-                let local_rank = cfg.rank.unwrap_or(0) as u32;
-                let proposed_cap =
-                    resolve_proposed_capacity_bytes(cfg.device_ordinal, cfg.memory_limit)?;
-                let (coord, transport, agreed_cap) = bootstrap_distributed_session(
-                    world_size,
-                    local_rank,
-                    rdv_raw,
-                    &cfg.hosts,
-                    cfg.device_ordinal,
-                    proposed_cap,
-                )?;
-                distributed_runtime = Some((coord, transport, agreed_cap));
-            }
-        }
+            let rdv_raw = validate_multi_rank_launch_args(
+                requested_multi_rank,
+                cfg.stage_only,
+                cfg.rendezvous.as_deref(),
+            )?;
+            let world_size = multi_dep
+                .deployment
+                .tensor_parallel
+                .max(multi_dep.ranks.len() as u32);
+            let local_rank = cfg.rank.unwrap_or(0) as u32;
+            Some((world_size, local_rank, rdv_raw))
+        } else {
+            None
+        };
 
         let claimed_ns = verified
             .core_body
@@ -278,15 +264,38 @@ impl ServingSession {
             .as_ref()
             .map(|p| p.namespace.clone())
             .unwrap_or_default();
+        // Authorize the core BEFORE rendezvous bootstrap so an authorization error fails locally
+        // without stalling peer ranks waiting on the control channel.
         // Full streaming payload SHA-256 verification runs inside `NativeModel::load` when
         // `cfg.verify_weights == true` (even if `.verified` cache already exists).
         let authorized = verified.authorize(&claimed_ns, false)?;
+
+        let mut distributed_runtime: Option<(
+            Box<dyn RankCoordinator>,
+            Arc<dyn CollectiveTransport>,
+            u64,
+        )> = None;
+        if let Some((world_size, local_rank, rdv_raw)) = multi_rank_launch {
+            let proposed_cap =
+                resolve_proposed_capacity_bytes(cfg.device_ordinal, cfg.memory_limit)?;
+            let (coord, transport, agreed_cap) = bootstrap_distributed_session(
+                world_size,
+                local_rank,
+                rdv_raw,
+                &cfg.hosts,
+                cfg.device_ordinal,
+                proposed_cap,
+            )?;
+            distributed_runtime = Some((coord, transport, agreed_cap));
+        }
 
         let embedding_shard_dir = if cfg.ingot_path.is_dir() {
             Some(cfg.ingot_path.clone())
         } else {
             cfg.ingot_path.parent().map(Path::to_path_buf)
         };
+        // Distributed sessions always converge across asymmetric hosts as `MemoryLimit::Bytes`
+        // (the strictest rank's UMA-headroom-adjusted ceiling).
         let effective_memory_limit = match (cfg.memory_limit, distributed_runtime.as_ref()) {
             (local_lim, Some((_, _, agreed))) if *agreed > 0 => match local_lim {
                 Some(MemoryLimit::Bytes(b)) => Some(MemoryLimit::Bytes(b.min(*agreed))),
@@ -314,25 +323,35 @@ impl ServingSession {
             embedding_table_config: embedding_cfg,
             embedding_shard_dir,
         };
-        let model = NativeModel::load(&authorized, load_cfg)?;
-        if let Some(warn) = &model.fallback_cache_warning {
-            eprintln!("superalloy: warning: {warn}");
-        }
-
+        let (model, tokenizer, chat_template) = match (|| -> Result<_, SuperalloyError> {
+            let model = NativeModel::load(&authorized, load_cfg)?;
+            if let Some(warn) = &model.fallback_cache_warning {
+                eprintln!("superalloy: warning: {warn}");
+            }
+            let serving = model.serving_contract();
+            let vocab_size = serving
+                .vocab
+                .as_ref()
+                .map(|v| v.vocabulary as usize)
+                .unwrap_or(32_000);
+            let eos_ids = serving
+                .vocab
+                .as_ref()
+                .map(|v| v.eos_token_ids.clone())
+                .unwrap_or_default();
+            let tokenizer = NativeTokenizer::from_authorized_core(&authorized, vocab_size, eos_ids)?;
+            let chat_template = ChatTemplate::from_authorized_core(&authorized)?;
+            Ok((model, tokenizer, chat_template))
+        })() {
+            Ok(loaded) => loaded,
+            Err(e) => {
+                if let Some((coord, _, _)) = &distributed_runtime {
+                    coord.poison(&format!("rank load failed: {e}"));
+                }
+                return Err(e);
+            }
+        };
         let serving = model.serving_contract();
-        let vocab_size = serving
-            .vocab
-            .as_ref()
-            .map(|v| v.vocabulary as usize)
-            .unwrap_or(32_000);
-        let eos_ids = serving
-            .vocab
-            .as_ref()
-            .map(|v| v.eos_token_ids.clone())
-            .unwrap_or_default();
-
-        let tokenizer = NativeTokenizer::from_authorized_core(&authorized, vocab_size, eos_ids)?;
-        let chat_template = ChatTemplate::from_authorized_core(&authorized)?;
 
         // Optional `temper` F_NOCACHE NVMe DiskStore (UMA-native: memory_bytes == 0; non-zero
         // `prefix_cache_memory_bytes` triggers the explicit UMA MemoryStore safety refusal).
@@ -1135,6 +1154,56 @@ fn stream_write_directory_atomic(
     Ok(())
 }
 
+fn validate_multi_rank_launch_args<'a>(
+    requested_multi_rank: bool,
+    stage_only: bool,
+    rendezvous: Option<&'a str>,
+) -> Result<&'a str, SuperalloyError> {
+    if stage_only {
+        return Err(SuperalloyError::Config(
+            "--stage-only multi-Mac core distribution requires TB5 RDMA lattice agents (M4/M5)"
+                .to_string(),
+        ));
+    }
+    if requested_multi_rank {
+        rendezvous.ok_or_else(|| {
+            SuperalloyError::Config(
+                "multi-rank serving (--hosts / --rank) requires --rendezvous <IP:PORT>; refusing to fall back to single-rank execution"
+                    .to_string(),
+            )
+        })
+    } else {
+        Err(SuperalloyError::Config(
+            "validate_multi_rank_launch_args called without multi-rank request".to_string(),
+        ))
+    }
+}
+
+/// Compute the effective byte budget this rank proposes to rendezvous downward convergence.
+///
+/// Distributed sessions always converge across asymmetric hosts as `MemoryLimit::Bytes(min_cap)`
+/// (the strictest rank's ceiling). For `Reserve`, `Fraction`, and default (`None`), this subtracts
+/// `UMA_RUNTIME_HEADROOM_BYTES.max(METAL_DRIVER_MARGIN_BYTES)` so the converged byte cap never
+/// exceeds what any reserving rank permits under `plan_serving_capacity`.
+fn compute_proposed_capacity_bytes(
+    recommended_working_set: u64,
+    memory_limit: Option<MemoryLimit>,
+) -> u64 {
+    let headroom = superalloy_forge::model::UMA_RUNTIME_HEADROOM_BYTES
+        .max(superalloy_forge::model::METAL_DRIVER_MARGIN_BYTES);
+    match memory_limit {
+        Some(MemoryLimit::Bytes(b)) => b,
+        Some(MemoryLimit::Reserve(r)) => recommended_working_set
+            .saturating_sub(r)
+            .saturating_sub(headroom),
+        Some(MemoryLimit::Fraction(f)) => {
+            let scaled = ((recommended_working_set as f64) * f).round().max(0.0) as u64;
+            scaled.saturating_sub(headroom)
+        }
+        None => recommended_working_set.saturating_sub(headroom),
+    }
+}
+
 fn resolve_proposed_capacity_bytes(
     device_ordinal: u32,
     memory_limit: Option<MemoryLimit>,
@@ -1148,36 +1217,7 @@ fn resolve_proposed_capacity_bytes(
         .info()
         .map_err(|e| SuperalloyError::Forge(superalloy_forge::ForgeError::Quench(e)))?
         .recommended_max_working_set_bytes;
-    let cap = match memory_limit {
-        Some(MemoryLimit::Bytes(b)) => b,
-        Some(MemoryLimit::Reserve(r)) => rec.saturating_sub(r),
-        Some(MemoryLimit::Fraction(f)) => ((rec as f64) * f).round().max(0.0) as u64,
-        None => rec,
-    };
-    Ok(cap)
-}
-
-fn detect_routable_local_ip(target: SocketAddr) -> Result<IpAddr, SuperalloyError> {
-    let bind_addr = match target {
-        SocketAddr::V4(_) => SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
-        SocketAddr::V6(_) => SocketAddr::new(IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED), 0),
-    };
-    let sock = UdpSocket::bind(bind_addr).map_err(|e| {
-        SuperalloyError::Config(format!("failed probing local IP for {target}: {e}"))
-    })?;
-    sock.connect(target).map_err(|e| {
-        SuperalloyError::Config(format!("failed routing probe to {target}: {e}"))
-    })?;
-    let ip = sock
-        .local_addr()
-        .map_err(|e| SuperalloyError::Config(format!("failed reading local IP: {e}")))?
-        .ip();
-    if ip.is_unspecified() {
-        return Err(SuperalloyError::Config(
-            "cannot determine non-wildcard local IP for lattice data plane".to_string(),
-        ));
-    }
-    Ok(ip)
+    Ok(compute_proposed_capacity_bytes(rec, memory_limit))
 }
 
 fn bootstrap_distributed_session(
@@ -1350,7 +1390,9 @@ fn bootstrap_distributed_session(
             let local_ip = if local_rank == 0 && !rdv_addr.ip().is_unspecified() {
                 rdv_addr.ip()
             } else {
-                detect_routable_local_ip(rdv_addr)?
+                detect_routable_local_ip(rdv_addr).map_err(|e| {
+                    SuperalloyError::Config(format!("detect routable local IP failed: {e}"))
+                })?
             };
             let listeners = TcpRailListeners::bind(&[SocketAddr::new(local_ip, 0)])
                 .map_err(|e| SuperalloyError::Config(format!("bind TCP rail listener: {e}")))?;
@@ -1382,4 +1424,114 @@ fn bootstrap_distributed_session(
         .map_err(|e| SuperalloyError::Config(format!("lattice FABRIC_CHECK failed: {e}")))?;
     let agreed_cap = coord.welcome().agreed_capacity_bytes;
     Ok((Box::new(coord), transport, agreed_cap))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::{IpAddr, Ipv4Addr, TcpListener};
+
+    #[test]
+    fn multi_rank_without_rendezvous_fails_closed() {
+        let err = validate_multi_rank_launch_args(true, false, None)
+            .expect_err("multi-rank flags without --rendezvous must fail closed");
+        assert!(err.to_string().contains("--rendezvous"), "got: {err}");
+
+        assert_eq!(
+            validate_multi_rank_launch_args(true, false, Some("127.0.0.1:29500")).unwrap(),
+            "127.0.0.1:29500"
+        );
+    }
+
+    #[test]
+    fn asymmetric_reserve_and_bytes_capacity_convergence_and_fast_poison() {
+        let gib = 1024u64 * 1024 * 1024;
+        let headroom = superalloy_forge::model::UMA_RUNTIME_HEADROOM_BYTES
+            .max(superalloy_forge::model::METAL_DRIVER_MARGIN_BYTES);
+
+        // Rank 0 (64 GiB UMA) reserves 16 GiB -> 64 - 16 - headroom = 47 GiB.
+        let r0_cap = compute_proposed_capacity_bytes(64 * gib, Some(MemoryLimit::Reserve(16 * gib)));
+        assert_eq!(r0_cap, 48 * gib - headroom);
+        // Rank 1 (96 GiB UMA) sets explicit Bytes(52 GiB).
+        let r1_cap = compute_proposed_capacity_bytes(96 * gib, Some(MemoryLimit::Bytes(52 * gib)));
+        assert_eq!(r1_cap, 52 * gib);
+
+        // Bootstrap real 2-rank loopback rendezvous to verify downward convergence + fast poison.
+        let probe = TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)).unwrap();
+        let addr = probe.local_addr().unwrap();
+        drop(probe);
+
+        let endpoints = vec![
+            RankEndpoint {
+                rank: RankId(0),
+                host: "127.0.0.1".to_string(),
+                port: addr.port(),
+                device_ordinal: 0,
+            },
+            RankEndpoint {
+                rank: RankId(1),
+                host: "127.0.0.1".to_string(),
+                port: addr.port() + 1,
+                device_ordinal: 0,
+            },
+        ];
+        let ep0 = endpoints.clone();
+        let ep1 = endpoints;
+
+        let t0 = std::thread::spawn(move || {
+            let topo = WorldTopology::new(2, RankId(0), ep0).unwrap();
+            let fp = topo.fingerprint();
+            let hello = RendezvousHello {
+                rank: 0,
+                world_size: 2,
+                topology_fingerprint: fp,
+                proposed_capacity_bytes: r0_cap,
+                grant: None,
+                rail_addrs: vec![],
+                rdma_destinations: vec![],
+            };
+            let cfg = RendezvousConfig {
+                bind_or_connect: addr,
+                timeout: Duration::from_secs(5),
+                grant_policy: GrantPolicy::Disabled,
+            };
+            let coord = TcpRankCoordinator::bootstrap(topo, &cfg, hello).unwrap();
+            assert_eq!(coord.welcome().agreed_capacity_bytes, r0_cap);
+            // Simulate rank-0 load failure after bootstrap: poison must wake rank 1 fast (< 1s).
+            coord.poison("simulated rank-0 model load failure");
+        });
+
+        let t1 = std::thread::spawn(move || {
+            let topo = WorldTopology::new(2, RankId(1), ep1).unwrap();
+            let fp = topo.fingerprint();
+            let hello = RendezvousHello {
+                rank: 1,
+                world_size: 2,
+                topology_fingerprint: fp,
+                proposed_capacity_bytes: r1_cap,
+                grant: None,
+                rail_addrs: vec![],
+                rdma_destinations: vec![],
+            };
+            let cfg = RendezvousConfig {
+                bind_or_connect: addr,
+                timeout: Duration::from_secs(5),
+                grant_policy: GrantPolicy::Disabled,
+            };
+            let coord = TcpRankCoordinator::bootstrap(topo, &cfg, hello).unwrap();
+            assert_eq!(coord.welcome().agreed_capacity_bytes, r0_cap);
+            let started = std::time::Instant::now();
+            let err = coord
+                .barrier(1)
+                .expect_err("poisoned peer must fail follower barrier immediately");
+            assert!(
+                started.elapsed() < Duration::from_secs(2),
+                "expected fast fail after peer poison, waited {:?} ({err})",
+                started.elapsed()
+            );
+        });
+
+        t0.join().unwrap();
+        t1.join().unwrap();
+    }
 }

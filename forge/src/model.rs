@@ -2436,8 +2436,14 @@ fn rebase_symbolic_program(
                 dst_offset,
                 byte_len,
                 dst_byte_len,
-                barrier_before: _,
+                barrier_before,
             } => {
+                if *barrier_before != 0 {
+                    return Err(ForgeError::Contract(format!(
+                        "program `{}` collective must set barrier_before=0 (collective stages enforce their own MTLSharedEvent device barrier), got {barrier_before}",
+                        sym.name
+                    )));
+                }
                 let src = allocations.get(src_allocation_id).ok_or_else(|| {
                     ForgeError::Contract(format!(
                         "program `{}` collective src allocation {src_allocation_id} missing",
@@ -3583,7 +3589,7 @@ mod tests {
                     dst_offset: 0,
                     byte_len: 16,
                     dst_byte_len: 0,
-                    barrier_before: 2,
+                    barrier_before: 0,
                 },
                 SymbolicOp::BufferCopy {
                     src_allocation_id: 2,
@@ -3634,6 +3640,22 @@ mod tests {
             }],
         };
         assert!(rebase_symbolic_program(&odd_bf16_coll, &allocs, &tensors, 0).is_err());
+
+        let bad_barrier_coll = SerializedProgram {
+            name: "bad_barrier_coll".to_string(),
+            ops: vec![SymbolicOp::Collective {
+                kind: CollectiveOpKind::AllReduceSum,
+                dtype: CollectiveOpDtype::Bf16,
+                src_allocation_id: 1,
+                src_offset: 0,
+                dst_allocation_id: 2,
+                dst_offset: 0,
+                byte_len: 16,
+                dst_byte_len: 0,
+                barrier_before: 2,
+            }],
+        };
+        assert!(rebase_symbolic_program(&bad_barrier_coll, &allocs, &tensors, 0).is_err());
     }
 
     #[test]

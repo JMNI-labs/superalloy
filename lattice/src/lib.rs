@@ -28,8 +28,8 @@ pub use rdma::{
     RdmaDestination, RegisteredUcBuffer, UcBuffer, UcCollectiveTransport, UcLink,
 };
 pub use rendezvous::{
-    GrantPolicy, RendezvousConfig, RendezvousHello, RendezvousWelcome, TcpRankCoordinator,
-    DEFAULT_CONTROL_TIMEOUT,
+    detect_routable_local_ip, GrantPolicy, RendezvousConfig, RendezvousHello, RendezvousWelcome,
+    TcpRankCoordinator, DEFAULT_CONTROL_TIMEOUT,
 };
 pub use pool::RailThreadPool;
 pub use reduce::{reduce_sum_in_place, reduce_sum_pair, reduce_sum_rank_order};

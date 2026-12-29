@@ -835,6 +835,11 @@ pub fn compute_completion_digest(sequence: u64, records: &[CompletionRecord]) ->
         h.update((rec.status as i64).to_le_bytes());
         h.update(rec.error_code.to_le_bytes());
         h.update((rec.emitted_count as u64).to_le_bytes());
+        h.update(rec.offered_drafts.to_le_bytes());
+        h.update(rec.accepted_drafts.to_le_bytes());
+        h.update(rec.copy_offered_mask.to_le_bytes());
+        h.update(rec.draft_cache_consumed.to_le_bytes());
+        h.update(rec.verification_width.to_le_bytes());
         for &tok in &rec.tokens {
             h.update(tok.to_le_bytes());
         }

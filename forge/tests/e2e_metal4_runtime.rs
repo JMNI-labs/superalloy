@@ -9385,6 +9385,10 @@ fn e2e_metal4_two_rank_symbolic_collective_and_completion_digest() {
     diverged.tokens = vec![43];
     let d_diff = compute_completion_digest(7, &[diverged]);
     assert_ne!(d0, d_diff, "1-token divergence MUST produce distinct SHA-256 digest");
+    let mut spec_diverged = base_rec.clone();
+    spec_diverged.accepted_drafts = 1;
+    let d_spec = compute_completion_digest(7, &[spec_diverged]);
+    assert_ne!(d0, d_spec, "speculative acceptance divergence MUST produce distinct SHA-256 digest");
 
     // 2. Build two Metal 4 ingots (rank 0 fills 0x11, rank 1 fills 0x22), each containing:
     //    GPU Segment 0 (BufferFill) -> SymbolicOp::Collective(AllReduceSum U8) -> GPU Segment 1 (BufferCopy).
@@ -9422,7 +9426,7 @@ fn e2e_metal4_two_rank_symbolic_collective_and_completion_digest() {
                         dst_offset: 0,
                         byte_len: 4096,
                         dst_byte_len: 4096,
-                        barrier_before: 2,
+                        barrier_before: 0,
                     },
                     SymbolicOp::BufferCopy {
                         src_allocation_id: 3,
@@ -9630,6 +9634,10 @@ fn e2e_metal4_two_rank_symbolic_collective_and_completion_digest() {
         .submit(0, PipeliningContext::default())
         .expect_err("collective without transport must fail closed");
     assert!(err.to_string().contains("CollectiveTransport"));
+    let aux_err = exec_no_transport
+        .submit_auxiliary_program(0)
+        .expect_err("auxiliary submission must fail closed on collective programs");
+    assert!(aux_err.to_string().contains("Collective"));
 
     // Wire paired tri-rail MockRdma UcCollectiveTransports onto both Metal 4 ProgramExecutors!
     let mock = MockRdma::new();
