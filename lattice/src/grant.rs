@@ -1,4 +1,4 @@
-//! Ed25519 signed capability grants for multi-Mac `lattice` control plane authorization.
+//! Ed25519 signed capability grants and monotonic controller sets for multi-Mac `lattice`.
 
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use serde::{Deserialize, Serialize};
@@ -9,6 +9,9 @@ use crate::topology::RankId;
 
 /// Cryptographic domain separator for `lattice` signed grants.
 pub const GRANT_SIGNATURE_DOMAIN: &[u8] = b"superalloy-lattice-grant-v1";
+
+/// Cryptographic domain separator for monotonic controller-set updates.
+pub const CONTROLLER_SET_DOMAIN: &[u8] = b"superalloy-lattice-controllers-v1";
 
 /// Scoped operations authorized by a [`SignedGrant`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -98,11 +101,11 @@ pub struct SignedGrant {
     pub signature: Vec<u8>,
 }
 
-fn signing_payload(claims_bytes: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(GRANT_SIGNATURE_DOMAIN.len() + 8 + claims_bytes.len());
-    out.extend_from_slice(GRANT_SIGNATURE_DOMAIN);
-    out.extend_from_slice(&(claims_bytes.len() as u64).to_le_bytes());
-    out.extend_from_slice(claims_bytes);
+fn domain_payload(domain: &[u8], body_bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(domain.len() + 8 + body_bytes.len());
+    out.extend_from_slice(domain);
+    out.extend_from_slice(&(body_bytes.len() as u64).to_le_bytes());
+    out.extend_from_slice(body_bytes);
     out
 }
 
@@ -118,7 +121,7 @@ impl SignedGrant {
     pub fn sign(signing_key: &SigningKey, claims: &GrantClaims) -> Result<Self, LatticeError> {
         claims.validate()?;
         let claims_bytes = serde_json::to_vec(claims)?;
-        let payload = signing_payload(&claims_bytes);
+        let payload = domain_payload(GRANT_SIGNATURE_DOMAIN, &claims_bytes);
         let sig = signing_key.sign(&payload).to_bytes().to_vec();
         let fp = verifying_key_fingerprint(&signing_key.verifying_key());
         Ok(Self {
@@ -149,7 +152,7 @@ impl SignedGrant {
             ))
         })?;
         let sig = Signature::from_bytes(&sig_arr);
-        let payload = signing_payload(&self.claims_bytes);
+        let payload = domain_payload(GRANT_SIGNATURE_DOMAIN, &self.claims_bytes);
         verifying_key.verify(&payload, &sig).map_err(|e| {
             LatticeError::GrantVerification(format!("Ed25519 signature verification failed: {e}"))
         })?;
@@ -170,5 +173,140 @@ impl SignedGrant {
             )));
         }
         Ok(claims)
+    }
+
+    /// Verify this grant against any authorized key in `controllers`.
+    pub fn verify_with_controllers(
+        &self,
+        controllers: &ControllerSet,
+        now_unix_s: u64,
+    ) -> Result<GrantClaims, LatticeError> {
+        let vk = controllers
+            .find_key_by_fingerprint(&self.signer_fingerprint)
+            .ok_or_else(|| {
+                LatticeError::GrantVerification(format!(
+                    "grant signer {} is not in controller set revision {}",
+                    hex::encode(self.signer_fingerprint),
+                    controllers.revision
+                ))
+            })?;
+        self.verify(&vk, now_unix_s)
+    }
+}
+
+/// Monotonic authorized controller key set for multi-Mac cluster administration.
+///
+/// Updates advance only when signed by a key present in the previously accepted revision and
+/// carrying a strictly higher `revision` number, preventing replay or takeover by removed keys.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControllerSet {
+    pub revision: u64,
+    /// Raw 32-byte Ed25519 verifying keys authorized to sign launch grants and set updates.
+    pub verifying_keys: Vec<[u8; 32]>,
+}
+
+impl ControllerSet {
+    pub fn validate(&self) -> Result<(), LatticeError> {
+        if self.revision == 0 {
+            return Err(LatticeError::GrantVerification(
+                "controller set revision must be >= 1".to_string(),
+            ));
+        }
+        if self.verifying_keys.is_empty() {
+            return Err(LatticeError::GrantVerification(
+                "controller set must contain at least one verifying key".to_string(),
+            ));
+        }
+        for (idx, raw) in self.verifying_keys.iter().enumerate() {
+            VerifyingKey::from_bytes(raw).map_err(|e| {
+                LatticeError::GrantVerification(format!("invalid controller key at index {idx}: {e}"))
+            })?;
+        }
+        Ok(())
+    }
+
+    pub fn contains_key(&self, vk: &VerifyingKey) -> bool {
+        let target = vk.as_bytes();
+        self.verifying_keys.iter().any(|k| k == target)
+    }
+
+    pub fn find_key_by_fingerprint(&self, fp: &[u8; 32]) -> Option<VerifyingKey> {
+        for raw in &self.verifying_keys {
+            if let Ok(vk) = VerifyingKey::from_bytes(raw)
+                && &verifying_key_fingerprint(&vk) == fp
+            {
+                return Some(vk);
+            }
+        }
+        None
+    }
+}
+
+/// Signed envelope carrying a [`ControllerSet`] body verbatim as signed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SignedControllerSet {
+    pub body_bytes: Vec<u8>,
+    pub signer_key: [u8; 32],
+    pub signature: Vec<u8>,
+}
+
+impl SignedControllerSet {
+    pub fn sign(signing_key: &SigningKey, set: &ControllerSet) -> Result<Self, LatticeError> {
+        set.validate()?;
+        let body_bytes = serde_json::to_vec(set)?;
+        let payload = domain_payload(CONTROLLER_SET_DOMAIN, &body_bytes);
+        let signature = signing_key.sign(&payload).to_bytes().to_vec();
+        Ok(Self {
+            body_bytes,
+            signer_key: signing_key.verifying_key().to_bytes(),
+            signature,
+        })
+    }
+
+    /// Verify a bootstrap or update controller-set record against an optional previous set.
+    ///
+    /// - Initial record (`previous == None`): signer must be listed in its own body.
+    /// - Update record (`previous == Some(prev)`): signer must be in `prev` and `revision > prev.revision`.
+    pub fn verify(&self, previous: Option<&ControllerSet>) -> Result<ControllerSet, LatticeError> {
+        let signer_vk = VerifyingKey::from_bytes(&self.signer_key).map_err(|e| {
+            LatticeError::GrantVerification(format!("invalid controller-set signer key: {e}"))
+        })?;
+        if let Some(prev) = previous
+            && !prev.contains_key(&signer_vk)
+        {
+            return Err(LatticeError::GrantVerification(
+                "controller-set update signer is not authorized in previous revision".to_string(),
+            ));
+        }
+        let sig_arr: [u8; 64] = self.signature.as_slice().try_into().map_err(|_| {
+            LatticeError::GrantVerification(format!(
+                "invalid controller-set signature length {} (expected 64)",
+                self.signature.len()
+            ))
+        })?;
+        let sig = Signature::from_bytes(&sig_arr);
+        let payload = domain_payload(CONTROLLER_SET_DOMAIN, &self.body_bytes);
+        signer_vk.verify(&payload, &sig).map_err(|e| {
+            LatticeError::GrantVerification(format!(
+                "controller-set Ed25519 signature verification failed: {e}"
+            ))
+        })?;
+
+        let set: ControllerSet = serde_json::from_slice(&self.body_bytes)?;
+        set.validate()?;
+
+        if let Some(prev) = previous {
+            if set.revision <= prev.revision {
+                return Err(LatticeError::GrantVerification(format!(
+                    "controller-set revision {} is not strictly greater than previous {}",
+                    set.revision, prev.revision
+                )));
+            }
+        } else if !set.contains_key(&signer_vk) {
+            return Err(LatticeError::GrantVerification(
+                "bootstrap controller-set signer must be listed in its own key set".to_string(),
+            ));
+        }
+        Ok(set)
     }
 }

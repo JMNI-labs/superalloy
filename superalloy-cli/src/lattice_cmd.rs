@@ -1,0 +1,577 @@
+//! `superalloy lattice` CLI subcommands (`probe` and `bench`) for multi-Mac TB5 bring-up.
+
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::time::{Duration, Instant};
+
+use clap::{Args, Subcommand, ValueEnum};
+use serde::Serialize;
+use sha2::{Digest, Sha256};
+
+use superalloy::SuperalloyError;
+use superalloy_lattice::{
+    CollectiveDtype, CollectiveTransport, DEFAULT_MULTI_RAIL_MIN_BYTES, FabricDiagnostics,
+    GrantPolicy, LiveRdma, MAX_RAILS, RankConsensus, RankCoordinator, RankEndpoint, RankId,
+    RendezvousConfig, RendezvousHello, TcpRailListeners, TcpRailTransport, TcpRankCoordinator,
+    UcCollectiveTransport, UcLink, WorldTopology,
+};
+
+#[derive(Debug, Args)]
+pub struct LatticeArgs {
+    #[command(subcommand)]
+    pub command: LatticeCommand,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum LatticeCommand {
+    /// Inspect local Thunderbolt 5 interfaces, bridge0 loop hazards, and RDMA verbs readiness.
+    Probe(LatticeProbeArgs),
+    /// Run a multi-rank collective latency & bandwidth benchmark across 1..=6 parallel TB5 rails.
+    Bench(LatticeBenchArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct LatticeProbeArgs {
+    /// Emit machine-readable JSON diagnostics.
+    #[arg(long, default_value_t = false)]
+    pub json: bool,
+
+    /// Fail with non-zero exit if an active `bridge0` L2 loop hazard is detected.
+    #[arg(long, default_value_t = false)]
+    pub strict: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum CliTransportKind {
+    Tcp,
+    Rdma,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum CliCollectiveDtype {
+    Bf16,
+    F16,
+    F32,
+    U8,
+}
+
+impl From<CliCollectiveDtype> for CollectiveDtype {
+    fn from(v: CliCollectiveDtype) -> Self {
+        match v {
+            CliCollectiveDtype::Bf16 => CollectiveDtype::Bf16,
+            CliCollectiveDtype::F16 => CollectiveDtype::F16,
+            CliCollectiveDtype::F32 => CollectiveDtype::F32,
+            CliCollectiveDtype::U8 => CollectiveDtype::U8,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum CliBenchOp {
+    Allreduce,
+    Allgather,
+    Reducescatter,
+    All,
+}
+
+#[derive(Debug, Args)]
+pub struct LatticeBenchArgs {
+    /// Zero-based rank of this host (`0..world`).
+    #[arg(long)]
+    pub rank: u32,
+
+    /// Power-of-two world size (`2..=16`).
+    #[arg(long, default_value_t = 2)]
+    pub world: u32,
+
+    /// Rendezvous TCP address (`IP:PORT`; rank 0 binds, follower ranks connect).
+    #[arg(long, value_name = "IP:PORT")]
+    pub rendezvous: SocketAddr,
+
+    /// Comma-separated data rails: for `--transport tcp`, local bind `IP[:PORT]` per cable
+    /// (e.g. `169.254.187.189:0,169.254.81.127:0,169.254.2.187:0`); for `--transport rdma`,
+    /// local `rdma_en*` device names per peer rail.
+    #[arg(long, value_delimiter = ',', value_name = "RAIL,...")]
+    pub rails: Vec<String>,
+
+    /// Data-plane transport (`tcp` works immediately; `rdma` uses macOS `librdma.dylib` UC verbs).
+    #[arg(long, value_enum, default_value_t = CliTransportKind::Tcp)]
+    pub transport: CliTransportKind,
+
+    /// Element dtype for reductions.
+    #[arg(long, value_enum, default_value_t = CliCollectiveDtype::Bf16)]
+    pub dtype: CliCollectiveDtype,
+
+    /// Collective operation(s) to benchmark.
+    #[arg(long, value_enum, default_value_t = CliBenchOp::Allreduce)]
+    pub op: CliBenchOp,
+
+    /// Comma-separated payload byte sizes to sweep.
+    #[arg(
+        long,
+        value_delimiter = ',',
+        default_values_t = vec![4096, 16384, 65536, 262144, 1048576, 4194304]
+    )]
+    pub sizes: Vec<usize>,
+
+    /// Warmup iterations per size bucket.
+    #[arg(long, default_value_t = 10)]
+    pub warmup: usize,
+
+    /// Timed iterations per size bucket.
+    #[arg(long, default_value_t = 50)]
+    pub iters: usize,
+
+    /// Minimum payload bytes to stripe across all parallel rails.
+    #[arg(long, default_value_t = DEFAULT_MULTI_RAIL_MIN_BYTES)]
+    pub multi_rail_min_bytes: usize,
+
+    /// Control and collective timeout in seconds.
+    #[arg(long, default_value_t = 30)]
+    pub timeout_secs: u64,
+
+    /// Emit machine-readable JSON benchmark report on rank 0.
+    #[arg(long, default_value_t = false)]
+    pub json: bool,
+}
+
+#[derive(Debug, Serialize)]
+struct BenchRow {
+    op: String,
+    bytes: usize,
+    iters: usize,
+    p50_us: f64,
+    p95_us: f64,
+    p99_us: f64,
+    algbw_gbps: f64,
+    busbw_gbps: f64,
+    busbw_gbits: f64,
+    est_122_collectives_ms: f64,
+}
+
+#[derive(Debug, Serialize)]
+struct BenchReport {
+    rank: u32,
+    world: u32,
+    transport: String,
+    dtype: String,
+    rails_per_peer: usize,
+    multi_rail_min_bytes: usize,
+    fabric_check_passed: bool,
+    consensus_digest_hex: String,
+    rows: Vec<BenchRow>,
+}
+
+pub fn run_lattice(args: LatticeArgs) -> Result<(), SuperalloyError> {
+    match args.command {
+        LatticeCommand::Probe(p) => run_probe(p),
+        LatticeCommand::Bench(b) => run_bench(b),
+    }
+}
+
+fn run_probe(args: LatticeProbeArgs) -> Result<(), SuperalloyError> {
+    let diag = FabricDiagnostics::probe();
+    if args.json {
+        let out = serde_json::to_string_pretty(&diag)
+            .map_err(|e| SuperalloyError::Config(format!("failed to serialize probe: {e}")))?;
+        println!("{out}");
+    } else {
+        println!("=== superalloy lattice probe ({}) ===", diag.hostname);
+        println!(
+            "RDMA control : {} (librdma.dylib loadable: {})",
+            diag.rdma_ctl_status, diag.librdma_loadable
+        );
+        if diag.rdma_devices.is_empty() {
+            println!("RDMA devices : (none)");
+        } else {
+            println!("RDMA devices : {}", diag.rdma_devices.join(", "));
+        }
+        println!(
+            "bridge0      : present={} up={} members=[{}] loop_hazard={}",
+            diag.bridge0.present,
+            diag.bridge0.up,
+            diag.bridge0.members.join(", "),
+            diag.bridge0.loop_hazard
+        );
+        println!("Active interfaces:");
+        for iface in diag.interfaces.iter().filter(|i| i.active) {
+            let ip = iface
+                .ipv4
+                .map(|ip| ip.to_string())
+                .unwrap_or_else(|| "-".to_string());
+            let role = if iface.is_rdma_netif {
+                "rdma-netif"
+            } else if iface.is_bridge_member {
+                "bridge-member"
+            } else {
+                "ethernet/usb4"
+            };
+            println!("  {:<8} {:<16} ({role})", iface.name, ip);
+        }
+        if !diag.warnings.is_empty() {
+            println!("Warnings:");
+            for w in &diag.warnings {
+                println!("  [WARN] {w}");
+            }
+        }
+    }
+    if args.strict && diag.bridge0.loop_hazard {
+        return Err(SuperalloyError::Config(
+            "active bridge0 L2 loop hazard detected under --strict".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+fn parse_rail_bind_addrs(args: &LatticeBenchArgs) -> Result<Vec<SocketAddr>, SuperalloyError> {
+    if args.rails.is_empty() {
+        let ip = if args.rank == 0 {
+            args.rendezvous.ip()
+        } else {
+            IpAddr::V4(Ipv4Addr::UNSPECIFIED)
+        };
+        return Ok(vec![SocketAddr::new(ip, 0)]);
+    }
+    if args.rails.len() > MAX_RAILS {
+        return Err(SuperalloyError::Config(format!(
+            "requested {} rails, max supported is {MAX_RAILS}",
+            args.rails.len()
+        )));
+    }
+    let mut out = Vec::with_capacity(args.rails.len());
+    for raw in &args.rails {
+        let addr = if let Ok(sa) = raw.parse::<SocketAddr>() {
+            sa
+        } else if let Ok(ip) = raw.parse::<IpAddr>() {
+            SocketAddr::new(ip, 0)
+        } else {
+            return Err(SuperalloyError::Config(format!(
+                "invalid TCP rail bind address '{raw}' (expected IP or IP:PORT)"
+            )));
+        };
+        out.push(addr);
+    }
+    Ok(out)
+}
+
+fn percentile_us(sorted_us: &[f64], p: f64) -> f64 {
+    if sorted_us.is_empty() {
+        return 0.0;
+    }
+    let idx = ((sorted_us.len() - 1) as f64 * p).round() as usize;
+    sorted_us[idx.min(sorted_us.len() - 1)]
+}
+
+fn run_bench(args: LatticeBenchArgs) -> Result<(), SuperalloyError> {
+    if args.world < 2 || !args.world.is_power_of_two() || args.world > 16 {
+        return Err(SuperalloyError::Config(format!(
+            "--world must be a power of two in 2..=16, got {}",
+            args.world
+        )));
+    }
+    if args.rank >= args.world {
+        return Err(SuperalloyError::Config(format!(
+            "--rank {} out of bounds for --world {}",
+            args.rank, args.world
+        )));
+    }
+    if args.iters == 0 {
+        return Err(SuperalloyError::Config("--iters must be >= 1".to_string()));
+    }
+    let timeout = Duration::from_secs(args.timeout_secs.max(1));
+    let dtype: CollectiveDtype = args.dtype.into();
+
+    // Canonical deterministic topology shared by all ranks (control rendezvous is rank 0's addr).
+    let endpoints: Vec<RankEndpoint> = (0..args.world)
+        .map(|r| RankEndpoint {
+            rank: RankId(r),
+            host: if r == 0 {
+                args.rendezvous.ip().to_string()
+            } else {
+                format!("rank-{r}")
+            },
+            port: args.rendezvous.port(),
+            device_ordinal: 0,
+        })
+        .collect();
+    let topology = WorldTopology::new(args.world, RankId(args.rank), endpoints)
+        .map_err(|e| SuperalloyError::Config(e.to_string()))?;
+    let fp = topology.fingerprint();
+
+    let rdv_cfg = RendezvousConfig {
+        bind_or_connect: args.rendezvous,
+        timeout,
+        grant_policy: GrantPolicy::Disabled,
+    };
+
+    let (coordinator, transport): (TcpRankCoordinator, Box<dyn CollectiveTransport>) =
+        match args.transport {
+            CliTransportKind::Tcp => {
+                let bind_addrs = parse_rail_bind_addrs(&args)?;
+                let listeners = TcpRailListeners::bind(&bind_addrs)
+                    .map_err(|e| SuperalloyError::Config(format!("bind TCP rails: {e}")))?;
+                let hello = RendezvousHello {
+                    rank: args.rank,
+                    world_size: args.world,
+                    topology_fingerprint: fp,
+                    proposed_capacity_bytes: 0,
+                    grant: None,
+                    rail_addrs: listeners.advertised_addrs().to_vec(),
+                    rdma_destinations: vec![],
+                };
+                let coord = TcpRankCoordinator::bootstrap(topology, &rdv_cfg, hello)
+                    .map_err(|e| SuperalloyError::Config(format!("rendezvous failed: {e}")))?;
+                let tcp = TcpRailTransport::connect_mesh(
+                    args.world,
+                    args.rank,
+                    listeners,
+                    &coord.welcome().all_rail_addrs,
+                    args.multi_rail_min_bytes,
+                    timeout,
+                )
+                .map_err(|e| SuperalloyError::Config(format!("TCP rail connect failed: {e}")))?;
+                (coord, Box::new(tcp))
+            }
+            CliTransportKind::Rdma => {
+                if args.world != 2 {
+                    return Err(SuperalloyError::Config(
+                        "RDMA bench currently supports --world 2 point-to-point rails; \
+                         multi-node mesh/ring RDMA lands in Phase 2"
+                            .to_string(),
+                    ));
+                }
+                let devs = if args.rails.is_empty() {
+                    superalloy_lattice::list_live_rdma_devices().map_err(|e| {
+                        SuperalloyError::Config(format!("failed to list RDMA devices: {e}"))
+                    })?
+                } else {
+                    args.rails.clone()
+                };
+                if devs.is_empty() {
+                    return Err(SuperalloyError::Config(
+                        "no RDMA devices available (check `rdma_ctl status` and `ibv_devices`)"
+                            .to_string(),
+                    ));
+                }
+                if devs.len() > MAX_RAILS {
+                    return Err(SuperalloyError::Config(format!(
+                        "too many RDMA devices ({} > {MAX_RAILS})",
+                        devs.len()
+                    )));
+                }
+                let mut links = Vec::with_capacity(devs.len());
+                let mut dests = Vec::with_capacity(devs.len());
+                for (rail_idx, dev_name) in devs.iter().enumerate() {
+                    let psn = 1000 + args.rank * 64 + rail_idx as u32;
+                    let link = UcLink::open(LiveRdma, dev_name, psn).map_err(|e| {
+                        SuperalloyError::Config(format!("open RDMA device '{dev_name}': {e}"))
+                    })?;
+                    dests.push(link.local_destination());
+                    links.push(link);
+                }
+                let hello = RendezvousHello {
+                    rank: args.rank,
+                    world_size: args.world,
+                    topology_fingerprint: fp,
+                    proposed_capacity_bytes: 0,
+                    grant: None,
+                    rail_addrs: vec![],
+                    rdma_destinations: dests,
+                };
+                let coord = TcpRankCoordinator::bootstrap(topology, &rdv_cfg, hello)
+                    .map_err(|e| SuperalloyError::Config(format!("rendezvous failed: {e}")))?;
+                let peer = (1 - args.rank) as usize;
+                let peer_dests = &coord.welcome().all_rdma_destinations[peer];
+                if peer_dests.len() != links.len() {
+                    return Err(SuperalloyError::Config(format!(
+                        "RDMA rail count mismatch: local={} peer={}",
+                        links.len(),
+                        peer_dests.len()
+                    )));
+                }
+                for (link, peer_dst) in links.iter().zip(peer_dests.iter()) {
+                    link.connect(peer_dst).map_err(|e| {
+                        SuperalloyError::Config(format!("UC QP connect failed: {e}"))
+                    })?;
+                }
+                // Barrier ensures both ranks have transitioned QPs to RTS before posting sends.
+                coord
+                    .barrier(1)
+                    .map_err(|e| SuperalloyError::Config(format!("post-RTS barrier: {e}")))?;
+                let peer_links = if args.rank == 0 {
+                    vec![vec![], links]
+                } else {
+                    vec![links, vec![]]
+                };
+                let uc = UcCollectiveTransport::new(
+                    args.world,
+                    args.rank,
+                    peer_links,
+                    args.multi_rail_min_bytes,
+                    timeout,
+                )
+                .map_err(|e| SuperalloyError::Config(format!("UC transport init: {e}")))?;
+                (coord, Box::new(uc))
+            }
+        };
+
+    // Authenticated FABRIC_CHECK across every physical rail before timing.
+    transport
+        .fabric_check()
+        .map_err(|e| SuperalloyError::Config(format!("FABRIC_CHECK failed: {e}")))?;
+
+    let ops: Vec<(&'static str, CliBenchOp)> = match args.op {
+        CliBenchOp::Allreduce => vec![("allreduce", CliBenchOp::Allreduce)],
+        CliBenchOp::Allgather => vec![("allgather", CliBenchOp::Allgather)],
+        CliBenchOp::Reducescatter => vec![("reducescatter", CliBenchOp::Reducescatter)],
+        CliBenchOp::All => vec![
+            ("allreduce", CliBenchOp::Allreduce),
+            ("allgather", CliBenchOp::Allgather),
+            ("reducescatter", CliBenchOp::Reducescatter),
+        ],
+    };
+
+    let mut rows = Vec::new();
+    let mut seq = 10u64;
+    let mut final_hasher = Sha256::new();
+    let world_usize = args.world as usize;
+    let elem = dtype.element_bytes();
+
+    for (op_name, op_kind) in ops {
+        for &raw_size in &args.sizes {
+            let align = elem * world_usize;
+            let bytes = raw_size.max(align).div_ceil(align) * align;
+
+            let mut src = vec![0u8; bytes];
+            for (i, b) in src.iter_mut().enumerate() {
+                *b = ((i as u32 + args.rank * 17) & 0x3f) as u8;
+            }
+            let mut dst = match op_kind {
+                CliBenchOp::Allreduce => vec![0u8; bytes],
+                CliBenchOp::Allgather => vec![0u8; bytes * world_usize],
+                CliBenchOp::Reducescatter => vec![0u8; bytes / world_usize],
+                CliBenchOp::All => unreachable!(),
+            };
+
+            let run_once = |s: &[u8], d: &mut [u8]| -> Result<(), SuperalloyError> {
+                match op_kind {
+                    CliBenchOp::Allreduce => transport.all_reduce_sum(dtype, s, d),
+                    CliBenchOp::Allgather => transport.all_gather(s, d),
+                    CliBenchOp::Reducescatter => transport.reduce_scatter_sum(dtype, s, d),
+                    CliBenchOp::All => unreachable!(),
+                }
+                .map_err(|e| SuperalloyError::Config(format!("{op_name} ({bytes} B) failed: {e}")))
+            };
+
+            coordinator
+                .barrier(seq)
+                .map_err(|e| SuperalloyError::Config(format!("pre-warmup barrier: {e}")))?;
+            seq += 1;
+
+            for _ in 0..args.warmup {
+                run_once(&src, &mut dst)?;
+            }
+
+            coordinator
+                .barrier(seq)
+                .map_err(|e| SuperalloyError::Config(format!("pre-bench barrier: {e}")))?;
+            seq += 1;
+
+            let mut samples_us = Vec::with_capacity(args.iters);
+            for _ in 0..args.iters {
+                let t0 = Instant::now();
+                run_once(&src, &mut dst)?;
+                samples_us.push(t0.elapsed().as_secs_f64() * 1e6);
+            }
+            final_hasher.update(&dst[..dst.len().min(4096)]);
+
+            samples_us.sort_by(|a, b| a.total_cmp(b));
+            let p50 = percentile_us(&samples_us, 0.50);
+            let p95 = percentile_us(&samples_us, 0.95);
+            let p99 = percentile_us(&samples_us, 0.99);
+            let sec = (p50 * 1e-6).max(1e-12);
+            let wf = args.world as f64;
+            let (alg_bytes, bus_factor) = match op_kind {
+                CliBenchOp::Allreduce => (bytes as f64, 2.0 * (wf - 1.0) / wf),
+                CliBenchOp::Allgather => ((bytes * world_usize) as f64, (wf - 1.0) / wf),
+                CliBenchOp::Reducescatter => (bytes as f64, (wf - 1.0) / wf),
+                CliBenchOp::All => unreachable!(),
+            };
+            let algbw_gbps = (alg_bytes / sec) / 1e9;
+            let busbw_gbps = algbw_gbps * bus_factor;
+            rows.push(BenchRow {
+                op: op_name.to_string(),
+                bytes,
+                iters: args.iters,
+                p50_us: p50,
+                p95_us: p95,
+                p99_us: p99,
+                algbw_gbps,
+                busbw_gbps,
+                busbw_gbits: busbw_gbps * 8.0,
+                est_122_collectives_ms: (p50 * 122.0) / 1000.0,
+            });
+        }
+    }
+
+    // Verify bit-exact cross-rank consensus over the output digest.
+    let digest: [u8; 32] = final_hasher.finalize().into();
+    let vote = RankConsensus {
+        sequence: seq,
+        status_code: 0,
+        completion_digest: digest,
+    };
+    let agreed = coordinator
+        .exchange_consensus(vote)
+        .map_err(|e| SuperalloyError::Config(format!("final consensus failed: {e}")))?;
+
+    if args.rank == 0 {
+        let report = BenchReport {
+            rank: args.rank,
+            world: args.world,
+            transport: format!("{:?}", args.transport).to_lowercase(),
+            dtype: format!("{:?}", args.dtype).to_lowercase(),
+            rails_per_peer: transport.rail_count(),
+            multi_rail_min_bytes: args.multi_rail_min_bytes,
+            fabric_check_passed: true,
+            consensus_digest_hex: hex::encode(agreed.completion_digest),
+            rows,
+        };
+        if args.json {
+            let out = serde_json::to_string_pretty(&report)
+                .map_err(|e| SuperalloyError::Config(format!("serialize report: {e}")))?;
+            println!("{out}");
+        } else {
+            println!(
+                "=== superalloy lattice bench (world={}, transport={}, rails={}, dtype={}, stripe>={}B) ===",
+                report.world,
+                report.transport,
+                report.rails_per_peer,
+                report.dtype,
+                report.multi_rail_min_bytes
+            );
+            println!(
+                "FABRIC_CHECK: PASS | cross-rank consensus: PASS ({})",
+                &report.consensus_digest_hex[..16]
+            );
+            println!(
+                "{:<14} {:>10} {:>10} {:>10} {:>10} {:>10} {:>10} {:>12}",
+                "op", "bytes", "p50 (us)", "p95 (us)", "p99 (us)", "bus GB/s", "bus Gb/s", "122x (ms)"
+            );
+            for r in &report.rows {
+                println!(
+                    "{:<14} {:>10} {:>10.1} {:>10.1} {:>10.1} {:>10.2} {:>10.2} {:>12.2}",
+                    r.op,
+                    r.bytes,
+                    r.p50_us,
+                    r.p95_us,
+                    r.p99_us,
+                    r.busbw_gbps,
+                    r.busbw_gbits,
+                    r.est_122_collectives_ms
+                );
+            }
+        }
+    }
+    coordinator.shutdown();
+    Ok(())
+}

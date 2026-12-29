@@ -1,24 +1,52 @@
-//! `superalloy-lattice`: Multi-Mac signed-grant control plane and rank coordinator contract.
-//!
-//! Provides the validated single-rank M1 coordinator (zero network I/O) alongside M5-ready
-//! `WorldTopology` (TP2..=TP16) and Ed25519 `SignedGrant` capability primitives.
+//! `superalloy-lattice`: Multi-Mac signed-grant control plane, rank coordinator, and
+//! multi-rail Thunderbolt 5 TCP / UC RDMA collective transport.
 
 pub mod coordinator;
 pub mod error;
+pub mod fabric;
 pub mod grant;
+pub mod rdma;
+pub mod rendezvous;
+pub mod transport;
 pub mod topology;
 
 pub use coordinator::{CollectiveKind, RankConsensus, RankCoordinator, SingleRankCoordinator};
 pub use error::LatticeError;
+pub use fabric::{
+    BridgeStatus, FabricDiagnostics, FabricShape, LocalInterface, RailPlan, MAX_RAILS,
+    MAX_UC_QPS_PER_HOST,
+};
 pub use grant::{
-    verifying_key_fingerprint, GrantClaims, GrantScope, SignedGrant, GRANT_SIGNATURE_DOMAIN,
+    verifying_key_fingerprint, ControllerSet, GrantClaims, GrantScope, SignedControllerSet,
+    SignedGrant, CONTROLLER_SET_DOMAIN, GRANT_SIGNATURE_DOMAIN,
+};
+pub use rdma::{
+    ensure_librdma, list_live_rdma_devices, LiveRdma, MockRdma, RdmaBackend, RdmaCompletion,
+    RdmaDestination, UcBuffer, UcCollectiveTransport, UcLink,
+};
+pub use rendezvous::{
+    GrantPolicy, RendezvousConfig, RendezvousHello, RendezvousWelcome, TcpRankCoordinator,
+    DEFAULT_CONTROL_TIMEOUT,
 };
 pub use topology::{RankEndpoint, RankId, WorldTopology, MAX_WORLD_SIZE};
+pub use transport::{
+    reduce_sum_in_place, reduce_sum_rank_order, CollectiveDtype, CollectiveStats,
+    CollectiveTransport, TcpRailListeners, TcpRailTransport, DEFAULT_MULTI_RAIL_MIN_BYTES,
+    DEFAULT_RSAG_MIN_BYTES,
+};
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use ed25519_dalek::SigningKey;
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener};
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    fn free_loopback_addr() -> SocketAddr {
+        let listener = TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+            .expect("bind ephemeral loopback");
+        listener.local_addr().expect("local addr")
+    }
 
     #[test]
     fn world_topology_validation_tp1_through_tp16() {
@@ -28,7 +56,6 @@ mod tests {
         assert!(single.is_single_rank());
         assert!(single.is_leader());
 
-        // Valid TP4 topology
         let eps = (0..4)
             .map(|r| RankEndpoint {
                 rank: RankId(r),
@@ -43,7 +70,6 @@ mod tests {
         assert!(!tp4.is_leader());
         assert_eq!(tp4.endpoint(RankId(2)).unwrap().host, "studio-2.local");
 
-        // Reject non-power-of-two, 0, >16, out-of-bounds local rank, duplicates
         assert!(WorldTopology::new(0, RankId(0), vec![]).is_err());
         assert!(WorldTopology::new(
             3,
@@ -80,9 +106,10 @@ mod tests {
     }
 
     #[test]
-    fn signed_grant_sign_verify_expiry_and_tamper_rejection() {
-        let key = SigningKey::from_bytes(&[0x33u8; 32]);
-        let other_key = SigningKey::from_bytes(&[0x44u8; 32]);
+    fn signed_grant_and_monotonic_controller_set_enforce_authority() {
+        let key1 = SigningKey::from_bytes(&[0x33u8; 32]);
+        let key2 = SigningKey::from_bytes(&[0x44u8; 32]);
+        let key3 = SigningKey::from_bytes(&[0x55u8; 32]);
 
         let claims = GrantClaims {
             grant_id: "grant-001".to_string(),
@@ -95,26 +122,50 @@ mod tests {
             expires_at_unix_s: 2_000,
         };
 
-        let grant = SignedGrant::sign(&key, &claims).expect("sign grant");
+        let grant = SignedGrant::sign(&key1, &claims).expect("sign grant");
         let verified = grant
-            .verify(&key.verifying_key(), 1_500)
+            .verify(&key1.verifying_key(), 1_500)
             .expect("verify valid grant");
         assert_eq!(verified, claims);
         assert!(verified.allows_rank(RankId(3)));
         assert!(verified.allows_scope(GrantScope::Serve));
         assert!(!verified.allows_scope(GrantScope::Prepare));
-
-        // Expired grant rejected
         assert!(matches!(
-            grant.verify(&key.verifying_key(), 2_000),
+            grant.verify(&key1.verifying_key(), 2_000),
             Err(LatticeError::GrantExpired { .. })
         ));
-        // Wrong verifying key rejected
-        assert!(grant.verify(&other_key.verifying_key(), 1_500).is_err());
-        // Tampered claims rejected
+        assert!(grant.verify(&key2.verifying_key(), 1_500).is_err());
         let mut tampered = grant.clone();
         tampered.claims_bytes[0] ^= 0x01;
-        assert!(tampered.verify(&key.verifying_key(), 1_500).is_err());
+        assert!(tampered.verify(&key1.verifying_key(), 1_500).is_err());
+
+        // Monotonic controller set rotation: rev 1 (key1) -> rev 2 (key2 only) -> key1 rejected.
+        let set1 = ControllerSet {
+            revision: 1,
+            verifying_keys: vec![key1.verifying_key().to_bytes()],
+        };
+        let signed1 = SignedControllerSet::sign(&key1, &set1).expect("sign rev 1");
+        let verified1 = signed1.verify(None).expect("bootstrap rev 1");
+        assert!(grant.verify_with_controllers(&verified1, 1_500).is_ok());
+
+        let set2 = ControllerSet {
+            revision: 2,
+            verifying_keys: vec![key2.verifying_key().to_bytes()],
+        };
+        let signed2 = SignedControllerSet::sign(&key1, &set2).expect("sign rev 2 with key1");
+        let verified2 = signed2.verify(Some(&verified1)).expect("advance to rev 2");
+        assert!(grant.verify_with_controllers(&verified2, 1_500).is_err());
+
+        // Removed key1 cannot install rev 3, and replaying rev 1/2 fails.
+        let set3 = ControllerSet {
+            revision: 3,
+            verifying_keys: vec![key3.verifying_key().to_bytes()],
+        };
+        let forged3 = SignedControllerSet::sign(&key1, &set3).expect("sign rev 3 with removed key");
+        assert!(forged3.verify(Some(&verified2)).is_err());
+        assert!(signed1.verify(Some(&verified2)).is_err());
+        let valid3 = SignedControllerSet::sign(&key2, &set3).expect("sign rev 3 with key2");
+        assert_eq!(valid3.verify(Some(&verified2)).unwrap().revision, 3);
     }
 
     #[test]
@@ -134,5 +185,324 @@ mod tests {
         coord.shutdown();
         assert!(coord.is_shut_down());
         assert!(matches!(coord.barrier(3), Err(LatticeError::ShutDown)));
+    }
+
+    #[test]
+    fn rail_plan_and_bridge_loop_hazard_detection() {
+        // 2-node 3-cable (M5 Pro <-> M5 Ultra) and 2-node 6-cable fit under 10 UC QPs.
+        assert_eq!(
+            RailPlan::plan(2, 3, FabricShape::PointToPoint)
+                .unwrap()
+                .qps_per_rank,
+            3
+        );
+        assert_eq!(
+            RailPlan::plan(2, 6, FabricShape::PointToPoint)
+                .unwrap()
+                .qps_per_rank,
+            6
+        );
+        // 4-node 1-cable full mesh (3 QPs) and 4-node 2-cable ring (4 QPs) fit.
+        assert_eq!(
+            RailPlan::plan(4, 1, FabricShape::FullMesh)
+                .unwrap()
+                .qps_per_rank,
+            3
+        );
+        assert_eq!(
+            RailPlan::plan(4, 2, FabricShape::Ring).unwrap().qps_per_rank,
+            4
+        );
+        // 4-node 4-cable full mesh requires 12 UC QPs > 10 -> rejected!
+        assert!(RailPlan::plan(4, 4, FabricShape::FullMesh).is_err());
+
+        let sample_ifconfig = "\
+en1: flags=8963<UP,BROADCAST,SMART,RUNNING,PROMISC,SIMPLEX,MULTICAST> mtu 1500
+\tstatus: active
+en6: flags=8963<UP,BROADCAST,SMART,RUNNING,PROMISC,SIMPLEX,MULTICAST> mtu 1500
+\tstatus: active
+en2: flags=8963<UP,BROADCAST,SMART,RUNNING,PROMISC,SIMPLEX,MULTICAST> mtu 1500
+\tstatus: active
+bridge0: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 1500
+\tmember: en1 flags=3<LEARNING,DISCOVER>
+\tmember: en6 flags=3<LEARNING,DISCOVER>
+\tmember: en2 flags=3<LEARNING,DISCOVER>
+\tstatus: active
+en7: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 1500
+\tinet 169.254.187.189 netmask 0xffff0000 broadcast 169.254.255.255
+\tstatus: active
+anri0: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 1500
+\tstatus: active
+";
+        let (bridge, ifaces) = fabric::parse_ifconfig_snapshot(sample_ifconfig);
+        assert!(bridge.present && bridge.up && bridge.loop_hazard);
+        assert_eq!(bridge.members, vec!["en1", "en6", "en2"]);
+        assert!(ifaces.iter().any(|i| i.name == "anri0" && i.is_rdma_netif));
+        assert!(ifaces.iter().any(|i| i.name == "en7" && i.ipv4.is_some()));
+    }
+
+    #[test]
+    fn mock_rdma_tri_rail_collectives_and_stall_fault_containment() {
+        let mock = MockRdma::new();
+        let rails = 3usize;
+        let mut links_r0 = Vec::with_capacity(rails);
+        let mut links_r1 = Vec::with_capacity(rails);
+        for rail in 0..rails {
+            let l0 = UcLink::open(mock.clone(), &format!("rdma_r0_{rail}"), 10 + rail as u32)
+                .expect("open r0");
+            let l1 = UcLink::open(mock.clone(), &format!("rdma_r1_{rail}"), 20 + rail as u32)
+                .expect("open r1");
+            l0.connect(&l1.local_destination()).expect("connect r0->r1");
+            l1.connect(&l0.local_destination()).expect("connect r1->r0");
+            links_r0.push(l0);
+            links_r1.push(l1);
+        }
+        let r0_qpn0 = links_r0[0].local_destination().qp_num;
+
+        let t0 = UcCollectiveTransport::new(
+            2,
+            0,
+            vec![vec![], links_r0],
+            8 * 1024,
+            Duration::from_millis(250),
+        )
+        .expect("t0");
+        let t1 = UcCollectiveTransport::new(
+            2,
+            1,
+            vec![links_r1, vec![]],
+            8 * 1024,
+            Duration::from_millis(250),
+        )
+        .expect("t1");
+
+        // FABRIC_CHECK across all 3 rails.
+        std::thread::scope(|s| {
+            let h0 = s.spawn(|| t0.fabric_check());
+            let h1 = s.spawn(|| t1.fabric_check());
+            h0.join().unwrap().expect("r0 fabric_check");
+            h1.join().unwrap().expect("r1 fabric_check");
+        });
+
+        // Multi-rail striped AllReduceSum on 64 KiB F32 (16,384 floats across 3 rails).
+        let n_elems = 16_384usize;
+        let src0: Vec<u8> = (0..n_elems)
+            .flat_map(|i| ((i as f32) * 0.5).to_le_bytes())
+            .collect();
+        let src1: Vec<u8> = (0..n_elems)
+            .flat_map(|i| ((i as f32) * 1.5 + 1.0).to_le_bytes())
+            .collect();
+        let mut dst0 = vec![0u8; src0.len()];
+        let mut dst1 = vec![0u8; src1.len()];
+
+        std::thread::scope(|s| {
+            let h0 = s.spawn(|| t0.all_reduce_sum(CollectiveDtype::F32, &src0, &mut dst0));
+            let h1 = s.spawn(|| t1.all_reduce_sum(CollectiveDtype::F32, &src1, &mut dst1));
+            h0.join().unwrap().expect("r0 allreduce");
+            h1.join().unwrap().expect("r1 allreduce");
+        });
+        assert_eq!(dst0, dst1);
+        for i in 0..n_elems {
+            let got = f32::from_le_bytes(dst0[i * 4..(i + 1) * 4].try_into().unwrap());
+            let expected = (i as f32) * 2.0 + 1.0;
+            assert!((got - expected).abs() < 1e-4, "idx {i}: {got} != {expected}");
+        }
+
+        // AllGather + ReduceScatter round-trip.
+        let mut ag0 = vec![0u8; src0.len() * 2];
+        let mut ag1 = vec![0u8; src1.len() * 2];
+        std::thread::scope(|s| {
+            let h0 = s.spawn(|| t0.all_gather(&src0, &mut ag0));
+            let h1 = s.spawn(|| t1.all_gather(&src1, &mut ag1));
+            h0.join().unwrap().expect("r0 allgather");
+            h1.join().unwrap().expect("r1 allgather");
+        });
+        assert_eq!(ag0, ag1);
+        assert_eq!(&ag0[..src0.len()], src0.as_slice());
+        assert_eq!(&ag0[src0.len()..], src1.as_slice());
+
+        // Inject UC packet drop on rail 0 -> peer times out cleanly and poisons transport (no hang!).
+        mock.inject_drop(r0_qpn0, 1);
+        let tiny0 = [1u8; 256];
+        let tiny1 = [2u8; 256];
+        let mut out0 = [0u8; 256];
+        let mut out1 = [0u8; 256];
+        std::thread::scope(|s| {
+            let h0 = s.spawn(|| t0.all_reduce_sum(CollectiveDtype::U8, &tiny0, &mut out0));
+            let h1 = s.spawn(|| t1.all_reduce_sum(CollectiveDtype::U8, &tiny1, &mut out1));
+            let _ = h0.join().unwrap();
+            let err1 = h1.join().unwrap().expect_err("dropped UC packet must time out");
+            assert!(matches!(err1, LatticeError::Timeout { .. }), "got {err1:?}");
+        });
+        assert!(t1.is_poisoned());
+    }
+
+    #[test]
+    fn tcp_rendezvous_signed_grant_tri_rail_collectives_and_consensus_poison() {
+        let key = SigningKey::from_bytes(&[0x77u8; 32]);
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let claims = GrantClaims {
+            grant_id: "test-tp2-grant".to_string(),
+            issuer_namespace: "superalloy-official".to_string(),
+            core_id_hex: "bb".repeat(32),
+            world_size: 2,
+            allowed_ranks: vec![RankId(0), RankId(1)],
+            scopes: vec![GrantScope::Serve],
+            issued_at_unix_s: now.saturating_sub(60),
+            expires_at_unix_s: now + 600,
+        };
+        let grant = SignedGrant::sign(&key, &claims).expect("sign grant");
+        let rendezvous_addr = free_loopback_addr();
+
+        let eps = vec![
+            RankEndpoint {
+                rank: RankId(0),
+                host: "127.0.0.1".into(),
+                port: rendezvous_addr.port(),
+                device_ordinal: 0,
+            },
+            RankEndpoint {
+                rank: RankId(1),
+                host: "127.0.0.1".into(),
+                port: rendezvous_addr.port() + 1,
+                device_ordinal: 0,
+            },
+        ];
+        let topo0 = WorldTopology::new(2, RankId(0), eps.clone()).unwrap();
+        let topo1 = WorldTopology::new(2, RankId(1), eps).unwrap();
+        let fp = topo0.fingerprint();
+
+        let l0 = TcpRailListeners::bind(&[
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        ])
+        .unwrap();
+        let l1 = TcpRailListeners::bind(&[
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        ])
+        .unwrap();
+
+        let h0 = RendezvousHello {
+            rank: 0,
+            world_size: 2,
+            topology_fingerprint: fp,
+            proposed_capacity_bytes: 64 * 1024 * 1024,
+            grant: Some(grant.clone()),
+            rail_addrs: l0.advertised_addrs().to_vec(),
+            rdma_destinations: vec![],
+        };
+        let h1 = RendezvousHello {
+            rank: 1,
+            world_size: 2,
+            topology_fingerprint: fp,
+            proposed_capacity_bytes: 32 * 1024 * 1024,
+            grant: Some(grant),
+            rail_addrs: l1.advertised_addrs().to_vec(),
+            rdma_destinations: vec![],
+        };
+
+        let cfg = RendezvousConfig {
+            bind_or_connect: rendezvous_addr,
+            timeout: Duration::from_secs(5),
+            grant_policy: GrantPolicy::VerifyingKey {
+                key: key.verifying_key(),
+                required_scope: GrantScope::Serve,
+            },
+        };
+
+        let (c0, c1) = std::thread::scope(|s| {
+            let t0 = s.spawn(|| TcpRankCoordinator::bootstrap(topo0, &cfg, h0).unwrap());
+            let t1 = s.spawn(|| TcpRankCoordinator::bootstrap(topo1, &cfg, h1).unwrap());
+            (t0.join().unwrap(), t1.join().unwrap())
+        });
+        // Downward capacity convergence picks min(64 MiB, 32 MiB) = 32 MiB.
+        assert_eq!(c0.welcome().agreed_capacity_bytes, 32 * 1024 * 1024);
+        assert_eq!(c1.welcome().agreed_capacity_bytes, 32 * 1024 * 1024);
+
+        let (tr0, tr1) = std::thread::scope(|s| {
+            let a0 = c0.welcome().all_rail_addrs.clone();
+            let a1 = c1.welcome().all_rail_addrs.clone();
+            let t0 = s.spawn(move || {
+                TcpRailTransport::connect_mesh(2, 0, l0, &a0, 8 * 1024, Duration::from_secs(5))
+                    .unwrap()
+            });
+            let t1 = s.spawn(move || {
+                TcpRailTransport::connect_mesh(2, 1, l1, &a1, 8 * 1024, Duration::from_secs(5))
+                    .unwrap()
+            });
+            (t0.join().unwrap(), t1.join().unwrap())
+        });
+        assert_eq!(tr0.rail_count(), 3);
+        assert_eq!(tr1.rail_count(), 3);
+
+        // Verify FABRIC_CHECK + BF16 AllReduceSum over 3 striped TCP rails.
+        let src0: Vec<u8> = (0..16_384)
+            .flat_map(|i| ((i % 7) as f32).to_bits().to_le_bytes()[2..4].to_vec())
+            .collect();
+        let src1: Vec<u8> = (0..16_384)
+            .flat_map(|_| (2.0_f32).to_bits().to_le_bytes()[2..4].to_vec())
+            .collect();
+        let mut dst0 = vec![0u8; src0.len()];
+        let mut dst1 = vec![0u8; src1.len()];
+        std::thread::scope(|s| {
+            let h0 = s.spawn(|| {
+                tr0.fabric_check().unwrap();
+                tr0.all_reduce_sum(CollectiveDtype::Bf16, &src0, &mut dst0)
+                    .unwrap();
+            });
+            let h1 = s.spawn(|| {
+                tr1.fabric_check().unwrap();
+                tr1.all_reduce_sum(CollectiveDtype::Bf16, &src1, &mut dst1)
+                    .unwrap();
+            });
+            h0.join().unwrap();
+            h1.join().unwrap();
+        });
+        assert_eq!(dst0, dst1);
+
+        // Matching consensus succeeds; divergent consensus permanently poisons both ranks.
+        let good = RankConsensus {
+            sequence: 1,
+            status_code: 0,
+            completion_digest: [0xAB; 32],
+        };
+        let bad = RankConsensus {
+            sequence: 2,
+            status_code: 0,
+            completion_digest: [0xCD; 32],
+        };
+        let good2 = RankConsensus {
+            sequence: 2,
+            status_code: 0,
+            completion_digest: [0xAB; 32],
+        };
+        std::thread::scope(|s| {
+            let h0 = s.spawn(|| {
+                c0.barrier(1).unwrap();
+                assert_eq!(c0.exchange_consensus(good).unwrap(), good);
+                assert!(matches!(
+                    c0.exchange_consensus(good2),
+                    Err(LatticeError::ConsensusMismatch { sequence: 2, .. })
+                ));
+            });
+            let h1 = s.spawn(|| {
+                c1.barrier(1).unwrap();
+                assert_eq!(c1.exchange_consensus(good).unwrap(), good);
+                assert!(matches!(
+                    c1.exchange_consensus(bad),
+                    Err(LatticeError::ConsensusMismatch { sequence: 2, .. })
+                ));
+            });
+            h0.join().unwrap();
+            h1.join().unwrap();
+        });
+        assert!(c0.is_poisoned());
+        assert!(c1.is_poisoned());
     }
 }

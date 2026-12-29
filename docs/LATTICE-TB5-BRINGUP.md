@@ -1,0 +1,135 @@
+# Multi-Mac `lattice` Thunderbolt 5 Bring-Up & Troubleshooting Guide
+
+Operational runbook for multi-cable Thunderbolt 5 fabrics (`M5 Pro <-> M5 Ultra`, `2x M5 Ultra`, and `4x M5 Ultra`) running `superalloy lattice`.
+
+---
+
+## 1. Critical macOS Pitfall: `bridge0` L2 Broadcast Storm on Multi-Cable / Loop Topologies
+
+### Symptom
+Any time **>= 2 Thunderbolt 5 cables** connect the same pair of Macs (or 3–4 Macs form a ring/mesh), stock macOS auto-bridges all Thunderbolt ports into `bridge0` (`Thunderbolt Bridge`) **with Spanning Tree (STP) disabled**. This immediately creates a Layer-2 broadcast/multicast loop:
+- `bridge0` floods **~400,000–500,000 pkt/s (~550–650 MB/s)** across the parallel cables.
+- `kernel_task` spikes to **500%+ CPU** and exhausts **99% of kernel 16 KB mbuf clusters** (`netstat -m` reports hundreds of millions of denied allocations and `mbuf_allocpacket` log spam).
+- `mDNSResponder` pegs at **80–100% CPU**, `ifconfig` / SSH stalls, and RDMA/TCP latency degrades or risks kernel panics.
+
+### Why `networksetup -setnetworkserviceenabled "Thunderbolt Bridge" off` Is NOT Enough
+Disabling the `"Thunderbolt Bridge"` network service only removes IPv4 from `scutil --nwi`. The kernel pseudo-interface `bridge0` **remains `UP` and `RUNNING` over IPv6 link-local** with all Thunderbolt `en*` ports still in `PROMISC` mode, and the loop continues at full rate.
+
+### Immediate Fix (Works Over SSH on Headless Mac Studios)
+Remove every member port (clears `PROMISC`) and destroy `bridge0` on **every Mac in the cluster**:
+```bash
+for m in $(ifconfig bridge0 2>/dev/null | awk '/member:/{print $2}'); do
+  sudo ifconfig bridge0 deletem "$m"
+done
+sudo ifconfig bridge0 down 2>/dev/null || true
+sudo ifconfig bridge0 destroy 2>/dev/null || true
+```
+Verify recovery:
+```bash
+superalloy lattice probe --strict
+```
+*(If `mDNSResponder` stays high after `bridge0` is gone, run `sudo killall mDNSResponder`.)*
+
+### Permanent Fix (Survives Reboots & Hot-Plugs)
+- **Interactive Mac (GUI):** **System Settings -> Network -> `...` -> Manage Virtual Interfaces... -> select `Thunderbolt Bridge` -> `-` (Remove)**.
+- **Headless Mac Studio (SSH):** Install a one-time boot `LaunchDaemon` so `configd` never leaves `bridge0` active after a reboot or cable replug:
+```bash
+sudo tee /Library/LaunchDaemons/com.superalloy.disable-tb-bridge.plist >/dev/null <<'EOF'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//W3C//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>com.superalloy.disable-tb-bridge</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/bin/sh</string>
+    <string>-c</string>
+    <string>for m in $(/sbin/ifconfig bridge0 2>/dev/null | /usr/bin/awk '/member:/{print $2}'); do /sbin/ifconfig bridge0 deletem "$m"; done; /sbin/ifconfig bridge0 down 2>/dev/null; /sbin/ifconfig bridge0 destroy 2>/dev/null; exit 0</string>
+  </array>
+  <key>RunAtLoad</key><true/>
+</dict>
+</plist>
+EOF
+sudo launchctl bootstrap system /Library/LaunchDaemons/com.superalloy.disable-tb-bridge.plist
+```
+
+---
+
+## 2. Enabling RDMA over Thunderbolt 5 (`rdma_ctl enable` — One-Time per Mac)
+
+Apple intentionally restricts `rdma_ctl enable` to **macOS Recovery** (it cannot be toggled from normal macOS or over SSH). You only need to do this **once per Mac**—it persists across normal reboots.
+
+### On a MacBook Pro / Mac with a Display
+1. **Shut down** completely (`Apple menu -> Shut Down`).
+2. **Press and hold the Power / Touch ID button** until the screen says **"Loading startup options"** (~8–10 seconds), then release.
+3. Click **Options** -> **Continue** (enter your admin password if prompted).
+4. In the top menu bar, open **Utilities -> Terminal**.
+5. Run:
+   ```bash
+   rdma_ctl enable
+   ```
+   Confirm it prints `RDMA enabled` (or `enabled`), then reboot:
+   ```bash
+   reboot
+   ```
+6. Back in normal macOS, verify:
+   ```bash
+   rdma_ctl status          # should print: enabled
+   ibv_devices              # should list rdma_en* devices when TB5 cables are connected
+   superalloy lattice probe --strict
+   ```
+
+### On a Headless Mac Studio
+Because macOS Recovery has no SSH daemon, briefly plug in an HDMI monitor + USB keyboard (takes ~2 minutes total, one-time):
+1. Shut down cleanly (`ssh <studio> 'sudo shutdown -h now'`).
+2. Press and hold the rear **Power button** until the front LED turns solid amber / **"Loading startup options"** appears on screen, then release.
+3. Click **Options -> Continue -> Utilities -> Terminal**.
+4. Run `rdma_ctl enable` followed by `reboot`.
+5. Unplug the monitor/keyboard—future boots remain headless with RDMA enabled.
+
+---
+
+## 3. Apple Silicon Thunderbolt 5 RDMA Constraints (Apple TN3205)
+
+| Property | Hardware / OS Limit | `lattice` Design Consequence |
+|---|---|---|
+| **Link rate** | `80 Gb/s` TX + `80 Gb/s` RX symmetric (`160 Gb/s` full-duplex); `120 Gb/s` boost is DisplayPort video only | Stripe across **3 cables** (`240 Gb/s` each way, M5 Pro <-> M5U) or **4–6 cables** (`320–480 Gb/s`, 2x M5U); `MAX_RAILS = 6` |
+| **Enablement** | `rdma_ctl enable` in **macOS Recovery** on every Mac | TCP multi-rail transport works before rebooting; verify `ibv_devices` after Recovery toggle |
+| **Verbs / QP type** | `IBV_QPT_UC` (Unreliable Connected) only; two-sided `IBV_WR_SEND` / `post_recv` only (`max_inline_data = 0`, `IBV_MTU_1024`) | No one-sided `RDMA_WRITE`; pre-post recvs, check `ibv_query_qp` on stalls, and enforce hard per-op deadlines with fail-closed poison |
+| **Queue-pair ceiling** | **Max 10 UC QPs per host** | 2-node 3-cable uses 3 QPs; 4-node 1-cable full mesh uses 3 QPs; 4-node 2-cable ring uses 4 QPs |
+| **GID addressing** | IPv4-mapped GID (`::ffff:a.b.c.d`) published only after the TB5 interface has an IPv4 address | Assign disjoint point-to-point `/30` subnets per cable (never bridge them) |
+| **Mac Studio ports** | Use the **rear 4 TB5 ports** first (independent controllers, expose `anri*` RDMA interfaces cleanly) | Prefer rear ports over front ports for multi-cable meshes |
+
+---
+
+## 4. Quick Smoke Test & Benchmark Commands
+
+> **CRITICAL Interface Distinction (`AppleThunderboltIP` vs `AppleUSBNCM11Data`):**
+> On macOS 27 with TB5 cables connected, macOS exposes *two* sets of interfaces per cable:
+> - **`en7`/`en9`/`en10` (`AppleUSBNCM11Data`, auto-assigned `169.254.x.x`)** are low-speed USB NCM control links (~`0.16 Gb/s` / `20 MB/s` per cable). Use them only for quick control/smoke tests, **never** for performance benchmarks or TP serving.
+> - **`Thunderbolt 1/2/3/4` (`en1`/`en2`/`en6` on M5 Pro, `AppleThunderboltIP` `acio*`)** are the true **80 Gb/s** TB5 data interfaces (and back `rdma_en*` once `rdma_ctl enable` is set). Once `bridge0` is destroyed, assign disjoint `/30` point-to-point IPv4 addresses (e.g. `10.200.1.1/30 <-> 10.200.1.2/30`, `10.200.2.1/30 <-> 10.200.2.2/30`, `10.200.3.1/30 <-> 10.200.3.2/30`) to the `Thunderbolt N` ports (find exact device names via `networksetup -listallhardwareports`).
+
+1. **Preflight every node (must report `loop_hazard=false`):**
+   ```bash
+   superalloy lattice probe --strict
+   ```
+2. **Multi-rail 80 Gb/s TCP-over-TB5 benchmark (assign `/30` IPs to `Thunderbolt 1/2/3` first):**
+   ```bash
+   # Rank 0 (M5 Pro):
+   superalloy lattice bench --rank 0 --world 2 --rendezvous 192.168.50.29:29800 \
+     --rails 10.200.1.1:0,10.200.2.1:0,10.200.3.1:0 --op all
+
+   # Rank 1 (M5 Ultra):
+   superalloy lattice bench --rank 1 --world 2 --rendezvous 192.168.50.29:29800 \
+     --rails 10.200.1.2:0,10.200.2.2:0,10.200.3.2:0 --op all
+   ```
+3. **Native TB5 RDMA benchmark (after Recovery `rdma_ctl enable` on both Macs):**
+   ```bash
+   # Verify raw verbs first:
+   ibv_devices
+   ibv_uc_pingpong -d rdma_en1 -g 1
+
+   # Run multi-rail UC RDMA collectives:
+   superalloy lattice bench --rank 0 --world 2 --rendezvous 192.168.50.29:29800 \
+     --transport rdma --rails rdma_en1,rdma_en2,rdma_en6 --op all
+   ```

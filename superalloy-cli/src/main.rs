@@ -4,6 +4,8 @@
 //! Strictly ZERO environment-variable behavior toggles — all configuration comes from explicit
 //! CLI arguments or on-disk config/trust files (`~/.config/superalloy/config.toml`).
 
+mod lattice_cmd;
+
 use std::fs;
 use std::io::IsTerminal;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -160,6 +162,8 @@ enum Command {
     Temper(TemperArgs),
     /// Live Apple Silicon and serving telemetry dashboard (local Mac zero-config or multi-Mac SSH fleet).
     Pyro(PyroArgs),
+    /// Multi-Mac Thunderbolt 5 fabric diagnostics and collective microbenchmarks.
+    Lattice(lattice_cmd::LatticeArgs),
 }
 
 #[derive(Debug, Args)]
@@ -2175,6 +2179,7 @@ async fn dispatch(cli: Cli) -> Result<(), SuperalloyError> {
             }
             Ok(())
         }
+        Command::Lattice(args) => lattice_cmd::run_lattice(args),
     }
 }
 
