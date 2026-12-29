@@ -244,7 +244,6 @@ impl ServingSession {
                 }
             }
             let rdv_raw = validate_multi_rank_launch_args(
-                requested_multi_rank,
                 cfg.stage_only,
                 cfg.rendezvous.as_deref(),
             )?;
@@ -1155,7 +1154,6 @@ fn stream_write_directory_atomic(
 }
 
 fn validate_multi_rank_launch_args<'a>(
-    requested_multi_rank: bool,
     stage_only: bool,
     rendezvous: Option<&'a str>,
 ) -> Result<&'a str, SuperalloyError> {
@@ -1165,42 +1163,32 @@ fn validate_multi_rank_launch_args<'a>(
                 .to_string(),
         ));
     }
-    if requested_multi_rank {
-        rendezvous.ok_or_else(|| {
-            SuperalloyError::Config(
-                "multi-rank serving (--hosts / --rank) requires --rendezvous <IP:PORT>; refusing to fall back to single-rank execution"
-                    .to_string(),
-            )
-        })
-    } else {
-        Err(SuperalloyError::Config(
-            "validate_multi_rank_launch_args called without multi-rank request".to_string(),
-        ))
-    }
+    rendezvous.ok_or_else(|| {
+        SuperalloyError::Config(
+            "multi-rank serving (--hosts / --rank) requires --rendezvous <IP:PORT>; refusing to fall back to single-rank execution"
+                .to_string(),
+        )
+    })
 }
 
-/// Compute the effective byte budget this rank proposes to rendezvous downward convergence.
+/// Compute the gross byte ceiling this rank proposes to rendezvous downward convergence.
 ///
 /// Distributed sessions always converge across asymmetric hosts as `MemoryLimit::Bytes(min_cap)`
-/// (the strictest rank's ceiling). For `Reserve`, `Fraction`, and default (`None`), this subtracts
-/// `UMA_RUNTIME_HEADROOM_BYTES.max(METAL_DRIVER_MARGIN_BYTES)` so the converged byte cap never
-/// exceeds what any reserving rank permits under `plan_serving_capacity`.
+/// (the strictest rank's ceiling). Because `plan_serving_capacity` already subtracts
+/// `UMA_RUNTIME_HEADROOM_BYTES.max(METAL_DRIVER_MARGIN_BYTES)` when applying `MemoryLimit::Bytes`,
+/// proposing `rec - reserve` / `rec * fraction` / `rec` yields exact parity with single-rank
+/// `MemoryLimit` semantics without double-counting UMA headroom.
 fn compute_proposed_capacity_bytes(
     recommended_working_set: u64,
     memory_limit: Option<MemoryLimit>,
 ) -> u64 {
-    let headroom = superalloy_forge::model::UMA_RUNTIME_HEADROOM_BYTES
-        .max(superalloy_forge::model::METAL_DRIVER_MARGIN_BYTES);
     match memory_limit {
         Some(MemoryLimit::Bytes(b)) => b,
-        Some(MemoryLimit::Reserve(r)) => recommended_working_set
-            .saturating_sub(r)
-            .saturating_sub(headroom),
+        Some(MemoryLimit::Reserve(r)) => recommended_working_set.saturating_sub(r),
         Some(MemoryLimit::Fraction(f)) => {
-            let scaled = ((recommended_working_set as f64) * f).round().max(0.0) as u64;
-            scaled.saturating_sub(headroom)
+            ((recommended_working_set as f64) * f).round().max(0.0) as u64
         }
-        None => recommended_working_set.saturating_sub(headroom),
+        None => recommended_working_set,
     }
 }
 
@@ -1433,12 +1421,12 @@ mod tests {
 
     #[test]
     fn multi_rank_without_rendezvous_fails_closed() {
-        let err = validate_multi_rank_launch_args(true, false, None)
+        let err = validate_multi_rank_launch_args(false, None)
             .expect_err("multi-rank flags without --rendezvous must fail closed");
         assert!(err.to_string().contains("--rendezvous"), "got: {err}");
 
         assert_eq!(
-            validate_multi_rank_launch_args(true, false, Some("127.0.0.1:29500")).unwrap(),
+            validate_multi_rank_launch_args(false, Some("127.0.0.1:29500")).unwrap(),
             "127.0.0.1:29500"
         );
     }
@@ -1446,12 +1434,11 @@ mod tests {
     #[test]
     fn asymmetric_reserve_and_bytes_capacity_convergence_and_fast_poison() {
         let gib = 1024u64 * 1024 * 1024;
-        let headroom = superalloy_forge::model::UMA_RUNTIME_HEADROOM_BYTES
-            .max(superalloy_forge::model::METAL_DRIVER_MARGIN_BYTES);
 
-        // Rank 0 (64 GiB UMA) reserves 16 GiB -> 64 - 16 - headroom = 47 GiB.
+        // Rank 0 (64 GiB UMA) reserves 16 GiB -> 48 GiB gross ceiling (plan_serving_capacity
+        // subtracts UMA_RUNTIME_HEADROOM_BYTES once when applying MemoryLimit::Bytes(48 GiB)).
         let r0_cap = compute_proposed_capacity_bytes(64 * gib, Some(MemoryLimit::Reserve(16 * gib)));
-        assert_eq!(r0_cap, 48 * gib - headroom);
+        assert_eq!(r0_cap, 48 * gib);
         // Rank 1 (96 GiB UMA) sets explicit Bytes(52 GiB).
         let r1_cap = compute_proposed_capacity_bytes(96 * gib, Some(MemoryLimit::Bytes(52 * gib)));
         assert_eq!(r1_cap, 52 * gib);
