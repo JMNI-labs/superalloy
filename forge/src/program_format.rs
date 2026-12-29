@@ -41,7 +41,47 @@ pub enum SymbolicArg {
     },
 }
 
-/// Symbolic GPU operation inside a prepared `Program`.
+/// Collective operation kind embedded inside a prepared multi-rank [`SerializedProgram`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CollectiveOpKind {
+    AllReduceSum,
+    ReduceScatterSum,
+    AllGather,
+}
+
+/// Element dtype for [`SymbolicOp::Collective`] reductions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CollectiveOpDtype {
+    Bf16,
+    F16,
+    F32,
+    U8,
+}
+
+impl CollectiveOpDtype {
+    #[inline]
+    pub const fn element_bytes(self) -> usize {
+        match self {
+            Self::Bf16 | Self::F16 => 2,
+            Self::F32 => 4,
+            Self::U8 => 1,
+        }
+    }
+
+    #[inline]
+    pub const fn to_lattice(self) -> superalloy_lattice::CollectiveDtype {
+        match self {
+            Self::Bf16 => superalloy_lattice::CollectiveDtype::Bf16,
+            Self::F16 => superalloy_lattice::CollectiveDtype::F16,
+            Self::F32 => superalloy_lattice::CollectiveDtype::F32,
+            Self::U8 => superalloy_lattice::CollectiveDtype::U8,
+        }
+    }
+}
+
+/// Symbolic GPU or multi-rank collective operation inside a prepared `Program`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum SymbolicOp {
@@ -83,6 +123,25 @@ pub enum SymbolicOp {
         dst_offset: u32,
         size: u32,
         byte_value: u8,
+        #[serde(default)]
+        barrier_before: u16,
+    },
+    /// Multi-rank TB5 RDMA / TCP collective synchronization point executed on shared UMA buffers
+    /// between `MTLSharedEvent`-gated Metal GPU segments.
+    Collective {
+        kind: CollectiveOpKind,
+        dtype: CollectiveOpDtype,
+        src_allocation_id: u32,
+        #[serde(default)]
+        src_offset: u64,
+        dst_allocation_id: u32,
+        #[serde(default)]
+        dst_offset: u64,
+        /// Input slice byte length (`src`).
+        byte_len: u64,
+        /// Output slice byte length (`dst`; `0` defaults to `byte_len` for AllReduce).
+        #[serde(default)]
+        dst_byte_len: u64,
         #[serde(default)]
         barrier_before: u16,
     },

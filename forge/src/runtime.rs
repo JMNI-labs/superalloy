@@ -8,17 +8,22 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use sha2::{Digest, Sha256};
 use superalloy_ingot::proto::{
     CoreParameterSpec, DefaultSamplingParameters, FrontendContract, GraphContract, InputIndexing,
     ProgramKind, StorageClass, ValueBinding, ValueSource, VisionCapacity,
 };
 use superalloy_ingot::ResolvedSamplingRequest;
-use superalloy_lattice::{RankConsensus, RankCoordinator, SingleRankCoordinator};
+use superalloy_lattice::{
+    CollectiveTransport, RankConsensus, RankCoordinator, SingleRankCoordinator,
+};
 use superalloy_temper::HostStore;
 use tokio::sync::mpsc as tokio_mpsc;
 
 use crate::error::ForgeError;
-use crate::executor::{PipeliningContext, PoisonState, ProgramExecutor, MAX_FRAME_STAGING_BYTES};
+use crate::executor::{
+    CompletionRecord, PipeliningContext, PoisonState, ProgramExecutor, MAX_FRAME_STAGING_BYTES,
+};
 use crate::frontend::{
     ChatTemplate, CompiledGrammar, MessageCut, NativeTokenizer, OutputStart, ParsedToolCall,
     StopConfig, StreamingOutputParser,
@@ -251,6 +256,20 @@ impl EngineHandle {
         host_store: Option<Box<dyn HostStore>>,
         config: EngineConfig,
     ) -> Result<Self, ForgeError> {
+        Self::start_with_distributed(model, tokenizer, chat_template, host_store, config, None, None)
+    }
+
+    /// Start the dedicated P-core model worker thread with an optional multi-rank
+    /// [`RankCoordinator`] and [`CollectiveTransport`] (TB5 RDMA or multi-rail TCP).
+    pub fn start_with_distributed(
+        model: NativeModel,
+        tokenizer: NativeTokenizer,
+        chat_template: ChatTemplate,
+        host_store: Option<Box<dyn HostStore>>,
+        config: EngineConfig,
+        coordinator: Option<Box<dyn RankCoordinator>>,
+        collective_transport: Option<Arc<dyn CollectiveTransport>>,
+    ) -> Result<Self, ForgeError> {
         if let Some(ref alias) = config.served_model_name {
             if alias.trim().is_empty() {
                 return Err(ForgeError::InvalidRequest(
@@ -430,7 +449,7 @@ impl EngineHandle {
             .unwrap_or(staging_image_ceiling);
         let gpu_timeout_ms = (config.gpu_timeout.as_millis().max(1)) as u64;
         let device_ordinal = model.config.device_ordinal;
-        let executor = ProgramExecutor::new(
+        let mut executor = ProgramExecutor::new(
             model,
             Arc::clone(&poison),
             Arc::clone(&constrained_max_inflight),
@@ -439,6 +458,9 @@ impl EngineHandle {
             Arc::clone(&metrics.max_inflight_observed),
             Arc::clone(&metrics.pipelined_frames_total),
         );
+        if let Some(transport) = collective_transport {
+            executor = executor.with_collective_transport(transport);
+        }
 
         let (cmd_tx, cmd_rx) = mpsc::channel::<WorkerCommand>();
         let tokenizer_arc = Arc::new(tokenizer);
@@ -452,18 +474,20 @@ impl EngineHandle {
         let worker_info = Arc::clone(&info);
         let worker_tracked = Arc::clone(&tracked_ingress);
 
+        let worker_coordinator =
+            coordinator.unwrap_or_else(|| Box::new(SingleRankCoordinator::new(device_ordinal)));
+
         let handle = thread::Builder::new()
             .name("superalloy-forge-pcore".to_string())
             .spawn(move || {
                 // Pin dedicated model worker thread to Apple Silicon P-core QoS (`flux`).
                 let _ = superalloy_flux::pin_current_thread_pcore();
 
-                let coordinator = SingleRankCoordinator::new(device_ordinal);
                 let result = catch_unwind(AssertUnwindSafe(|| {
                     run_worker_loop(
                         executor,
                         scheduler,
-                        coordinator,
+                        worker_coordinator,
                         cmd_rx,
                         worker_tok,
                         worker_info,
@@ -794,11 +818,35 @@ pub fn resolve_core_parameters(
     resolve_core_parameters_with_defaults(specs, &BTreeMap::new(), requested)
 }
 
+/// Compute a deterministic SHA-256 consensus digest over all validated ABI 6 completion records
+/// for one execution fence so any single-bit divergence across ranks fails consensus immediately.
+pub fn compute_completion_digest(sequence: u64, records: &[CompletionRecord]) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(b"superalloy-abi6-completion-v1");
+    h.update(sequence.to_le_bytes());
+    h.update((records.len() as u64).to_le_bytes());
+    for rec in records {
+        h.update((rec.lane as u64).to_le_bytes());
+        h.update(rec.generation.to_le_bytes());
+        h.update(rec.submission_sequence.to_le_bytes());
+        h.update(rec.consumed_tokens.to_le_bytes());
+        h.update(rec.generated_tokens.to_le_bytes());
+        h.update(rec.token_id.to_le_bytes());
+        h.update((rec.status as i64).to_le_bytes());
+        h.update(rec.error_code.to_le_bytes());
+        h.update((rec.emitted_count as u64).to_le_bytes());
+        for &tok in &rec.tokens {
+            h.update(tok.to_le_bytes());
+        }
+    }
+    h.finalize().into()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_worker_loop(
     mut executor: ProgramExecutor,
     mut scheduler: UsefulWorkScheduler,
-    coordinator: SingleRankCoordinator,
+    coordinator: Box<dyn RankCoordinator>,
     cmd_rx: mpsc::Receiver<WorkerCommand>,
     tokenizer: Arc<NativeTokenizer>,
     info: Arc<ModelInfo>,
@@ -1568,11 +1616,11 @@ fn run_worker_loop(
 
         match completed_res {
             Ok(Some(frame)) => {
-                // Single-rank (M1) / multi-rank (M5) consensus vote check.
+                // Single-rank (M1) / multi-rank (M5) SHA-256 consensus vote check over ABI 6 records.
                 let vote = RankConsensus {
                     sequence: frame.fence,
                     status_code: 0,
-                    completion_digest: [0u8; 32],
+                    completion_digest: compute_completion_digest(frame.fence, &frame.records),
                 };
                 if let Err(e) = coordinator.exchange_consensus(vote) {
                     executor.inject_fault(format!("rank consensus failed: {e}"));
