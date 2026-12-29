@@ -36,8 +36,8 @@ pub use pool::RailThreadPool;
 pub use reduce::{reduce_sum_in_place, reduce_sum_pair, reduce_sum_rank_order};
 pub use topology::{RankEndpoint, RankId, WorldTopology, MAX_WORLD_SIZE};
 pub use transport::{
-    CollectiveDtype, CollectiveStats, CollectiveTransport, TcpRailListeners, TcpRailTransport,
-    DEFAULT_MULTI_RAIL_MIN_BYTES, DEFAULT_RSAG_MIN_BYTES,
+    CollectiveDtype, CollectiveStats, CollectiveTransport, RegisteredRegionId, TcpRailListeners,
+    TcpRailTransport, DEFAULT_MULTI_RAIL_MIN_BYTES, DEFAULT_RSAG_MIN_BYTES,
 };
 
 #[cfg(test)]

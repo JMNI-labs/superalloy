@@ -9660,15 +9660,24 @@ fn e2e_metal4_two_rank_symbolic_collective_and_completion_digest() {
             .unwrap(),
     );
 
+    let mrs_before_pin = mock.active_mr_count();
+    let t0_keep = Arc::clone(&t0);
+    let t1_keep = Arc::clone(&t1);
     let mut exec0 = ProgramExecutor::new(m0, PoisonState::new(), Arc::new(AtomicU64::new(0)))
         .unwrap()
         .with_collective_transport(t0);
     let mut exec1 = ProgramExecutor::new(m1, PoisonState::new(), Arc::new(AtomicU64::new(0)))
         .unwrap()
         .with_collective_transport(t1);
+    // Both Metal `MTLStorageModeShared` collective allocations (id 2 & 3) MUST be auto-pinned
+    // across all 3 RDMA rails per rank (2 allocs * 3 rails * 2 ranks = 12 external MRs).
+    assert_eq!(exec0.registered_collective_region_count(), 2);
+    assert_eq!(exec1.registered_collective_region_count(), 2);
+    assert_eq!(mock.active_mr_count(), mrs_before_pin + 12);
 
-    // Run both Metal 4 executors concurrently: GPU Seg 0 -> MTLSharedEvent -> RDMA AllReduce ->
-    // MTLSharedEvent -> GPU Seg 1 -> verify GPU output allocation 4 == 0x33 across all 4096 bytes!
+    // Run both Metal 4 executors concurrently: GPU Seg 0 -> MTLSharedEvent -> ZERO-COPY RDMA
+    // AllReduce straight from pinned Metal UMA buffer -> MTLSharedEvent -> GPU Seg 1 ->
+    // verify GPU output allocation 4 == 0x33 across all 4096 bytes!
     std::thread::scope(|s| {
         let h0 = s.spawn(|| {
             let f = exec0.submit(0, PipeliningContext::default()).unwrap();
@@ -9690,5 +9699,11 @@ fn e2e_metal4_two_rank_symbolic_collective_and_completion_digest() {
 
     assert!(exec0.shutdown_drain(Duration::from_secs(5)));
     assert!(exec1.shutdown_drain(Duration::from_secs(5)));
+    // Dropping both executors MUST deregister all 12 external Metal MRs while transports stay live.
+    assert_eq!(mock.active_mr_count(), mrs_before_pin);
+    drop(t0_keep);
+    drop(t1_keep);
+    // Dropping the transports MUST deregister every remaining MR (zero leaks).
+    assert_eq!(mock.active_mr_count(), 0);
     let _ = fs::remove_dir_all(&tmp);
 }

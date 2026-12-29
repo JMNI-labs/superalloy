@@ -61,6 +61,11 @@ pub struct CollectiveStats {
     pub poisoned: bool,
 }
 
+/// Opaque identifier for a caller-owned memory region pinned across a transport's RDMA
+/// protection domains (e.g. a Metal `MTLStorageModeShared` buffer registered for zero-copy DMA).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct RegisteredRegionId(pub u64);
+
 /// Transport-agnostic multi-rank collective communication surface.
 pub trait CollectiveTransport: Send + Sync {
     fn world_size(&self) -> u32;
@@ -99,6 +104,81 @@ pub trait CollectiveTransport: Send + Sync {
 
     /// Broadcast `buf` from `root` (`0..world_size`) to all ranks in-place.
     fn broadcast(&self, root: u32, buf: &mut [u8]) -> Result<(), LatticeError>;
+
+    /// Register a caller-owned 4 KiB-aligned memory region (such as a Metal `MTLStorageModeShared`
+    /// buffer) across every active RDMA protection domain for zero-copy NIC DMA.
+    ///
+    /// Returns `Ok(None)` for transports that do not use hardware memory registration (e.g. TCP).
+    ///
+    /// # Safety
+    /// `ptr..ptr+len` must remain live, pinned, and unmoved until
+    /// [`Self::deregister_external_region`] is called with the returned handle.
+    unsafe fn register_external_region(
+        &self,
+        _ptr: *mut u8,
+        _len: usize,
+    ) -> Result<Option<RegisteredRegionId>, LatticeError> {
+        Ok(None)
+    }
+
+    /// Deregister a region previously returned by [`Self::register_external_region`].
+    fn deregister_external_region(&self, _region: RegisteredRegionId) {}
+
+    /// Zero-copy send + pipelined in-slot NEON AllReduce on a pre-registered `src` region.
+    ///
+    /// # Safety
+    /// `src` must lie strictly within the memory range registered under `src_region`.
+    unsafe fn all_reduce_sum_registered_raw(
+        &self,
+        dtype: CollectiveDtype,
+        _src_region: RegisteredRegionId,
+        src: &[u8],
+        dst: &mut [u8],
+    ) -> Result<(), LatticeError> {
+        self.all_reduce_sum(dtype, src, dst)
+    }
+
+    /// Zero-copy AllGather between pre-registered `src` and `dst` regions (zero CPU staging copy).
+    ///
+    /// # Safety
+    /// `src` and `dst` must lie strictly within `src_region` and `dst_region` and must not alias.
+    unsafe fn all_gather_registered_raw(
+        &self,
+        _src_region: RegisteredRegionId,
+        src: &[u8],
+        _dst_region: RegisteredRegionId,
+        dst: &mut [u8],
+    ) -> Result<(), LatticeError> {
+        self.all_gather(src, dst)
+    }
+
+    /// Zero-copy send + pipelined in-slot NEON ReduceScatter on a pre-registered `src` region.
+    ///
+    /// # Safety
+    /// `src` must lie strictly within `src_region`.
+    unsafe fn reduce_scatter_sum_registered_raw(
+        &self,
+        dtype: CollectiveDtype,
+        _src_region: RegisteredRegionId,
+        src: &[u8],
+        dst: &mut [u8],
+    ) -> Result<(), LatticeError> {
+        self.reduce_scatter_sum(dtype, src, dst)
+    }
+
+    /// Zero-copy AllToAll between pre-registered `src` and `dst` regions (zero CPU staging copy).
+    ///
+    /// # Safety
+    /// `src` and `dst` must lie strictly within `src_region` and `dst_region` and must not alias.
+    unsafe fn all_to_all_registered_raw(
+        &self,
+        _src_region: RegisteredRegionId,
+        src: &[u8],
+        _dst_region: RegisteredRegionId,
+        dst: &mut [u8],
+    ) -> Result<(), LatticeError> {
+        self.all_to_all(src, dst)
+    }
 
     fn stats(&self) -> CollectiveStats;
 }
@@ -1361,6 +1441,59 @@ impl<B: RdmaBackend> CollectiveTransport for UcCollectiveTransport<B> {
         }
         self.bump_ops();
         Ok(())
+    }
+
+    unsafe fn register_external_region(
+        &self,
+        ptr: *mut u8,
+        len: usize,
+    ) -> Result<Option<RegisteredRegionId>, LatticeError> {
+        let id = unsafe { self.register_external_raw_id(ptr, len)? };
+        Ok(Some(RegisteredRegionId(id)))
+    }
+
+    fn deregister_external_region(&self, region: RegisteredRegionId) {
+        self.deregister_external_raw_id(region.0);
+    }
+
+    unsafe fn all_reduce_sum_registered_raw(
+        &self,
+        dtype: CollectiveDtype,
+        src_region: RegisteredRegionId,
+        src: &[u8],
+        dst: &mut [u8],
+    ) -> Result<(), LatticeError> {
+        unsafe { self.all_reduce_sum_registered_slices(dtype, src_region.0, src, dst) }
+    }
+
+    unsafe fn all_gather_registered_raw(
+        &self,
+        src_region: RegisteredRegionId,
+        src: &[u8],
+        dst_region: RegisteredRegionId,
+        dst: &mut [u8],
+    ) -> Result<(), LatticeError> {
+        unsafe { self.all_gather_registered_slices(src_region.0, src, dst_region.0, dst) }
+    }
+
+    unsafe fn reduce_scatter_sum_registered_raw(
+        &self,
+        dtype: CollectiveDtype,
+        src_region: RegisteredRegionId,
+        src: &[u8],
+        dst: &mut [u8],
+    ) -> Result<(), LatticeError> {
+        unsafe { self.reduce_scatter_sum_registered_slices(dtype, src_region.0, src, dst) }
+    }
+
+    unsafe fn all_to_all_registered_raw(
+        &self,
+        src_region: RegisteredRegionId,
+        src: &[u8],
+        dst_region: RegisteredRegionId,
+        dst: &mut [u8],
+    ) -> Result<(), LatticeError> {
+        unsafe { self.all_to_all_registered_slices(src_region.0, src, dst_region.0, dst) }
     }
 
     fn stats(&self) -> CollectiveStats {
