@@ -1710,3 +1710,67 @@ def test_encode_only_serving_contract_and_wire_enum_parity_1525() -> None:
     artifacts = _make_minimal_artifacts()
     with pytest.raises(ValueError, match="8192"):
         replace(artifacts.contract, max_sequence_tokens=1024).validate()
+
+
+def test_build_hub_config_json_fields_and_publisher(tmp_path: Path) -> None:
+    from smelt.preparation.runtime_core import build_hub_config_json
+
+    artifacts = _make_minimal_artifacts()
+    contract = artifacts.contract
+    base = build_hub_config_json(contract, hardware_identity="apple-silicon-test")
+    assert base == {
+        "architectures": ["SuperalloyIngot"],
+        "execution_abi": int(contract.execution_abi),
+        "hardware_identity": "apple-silicon-test",
+        "identity": str(contract.identity),
+        "max_sequence_tokens": int(contract.max_sequence_tokens),
+        "model_contract_version": int(contract.model_contract_version),
+        "model_id": str(contract.model_id),
+        "model_type": "superalloy_ingot",
+        "output_format": "directory",
+        "payload_format_version": int(contract.payload_format_version),
+        "target_platform": "apple-silicon-metal4",
+    }
+    assert "publisher" not in base
+
+    with_publisher = build_hub_config_json(
+        contract,
+        hardware_identity="apple-silicon-test",
+        publisher_id="pub-org",
+        output_format=IngotOutputFormat.PACKED,
+    )
+    assert with_publisher["publisher"] == "pub-org"
+    assert with_publisher["output_format"] == "packed"
+
+    # Directory export writes config.json alongside contract.pb / weights.safetensors.
+    exporter = RuntimeCoreExporter(device=M5_PRO_ROOFLINE_PROFILE)
+    result = exporter.export(
+        recipe_name="toy",
+        arm_name="bf16",
+        build_fn=lambda _loader, _dev: _make_minimal_artifacts(),
+        output_path=tmp_path / "hf_dir",
+        output_format=IngotOutputFormat.DIRECTORY,
+    )
+    config_path = tmp_path / "hf_dir" / "config.json"
+    assert config_path.is_file()
+    raw_text = config_path.read_text(encoding="utf-8")
+    assert raw_text.endswith("\n")
+    assert raw_text == (
+        json.dumps(
+            build_hub_config_json(
+                _make_minimal_artifacts().contract,
+                hardware_identity=M5_PRO_ROOFLINE_PROFILE.hardware_identity,
+            ),
+            indent=2,
+            sort_keys=True,
+        )
+        + "\n"
+    )
+    parsed = json.loads(raw_text)
+    assert parsed["architectures"] == ["SuperalloyIngot"]
+    assert parsed["model_type"] == "superalloy_ingot"
+    assert parsed["target_platform"] == "apple-silicon-metal4"
+    assert parsed["output_format"] == "directory"
+    assert "config.json" in result.emitted_files
+    assert (tmp_path / "hf_dir" / "contract.pb").is_file()
+    assert (tmp_path / "hf_dir" / "weights.safetensors").is_file()
