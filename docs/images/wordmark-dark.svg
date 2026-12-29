@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 840 120" width="840" height="120" role="img" aria-label="SUPERALLOY — Native Metal 4 Inference Engine for Apple Silicon">
+  <defs>
+    <linearGradient id="molten" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#FEF08A"/>
+      <stop offset="48%" stop-color="#F59E0B"/>
+      <stop offset="100%" stop-color="#EA580C"/>
+    </linearGradient>
+    <linearGradient id="lineFade" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#F59E0B" stop-opacity="0"/>
+      <stop offset="25%" stop-color="#F59E0B" stop-opacity="0.85"/>
+      <stop offset="75%" stop-color="#EA580C" stop-opacity="0.85"/>
+      <stop offset="100%" stop-color="#EA580C" stop-opacity="0"/>
+    </linearGradient>
+  </defs>
+  <text x="420" y="64" text-anchor="middle"
+        font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Inter', 'Segoe UI', Helvetica, Arial, sans-serif"
+        font-size="54" font-weight="800" letter-spacing="16" fill="#F8FAFC">SUPERALLOY</text>
+  <rect x="180" y="78" width="480" height="2" rx="1" fill="url(#lineFade)"/>
+  <text x="420" y="104" text-anchor="middle"
+        font-family="'SF Mono', ui-monospace, Menlo, Monaco, Consolas, monospace"
+        font-size="13" font-weight="600" letter-spacing="4.2" fill="url(#molten)">NATIVE METAL 4 INFERENCE ENGINE · APPLE SILICON</text>
+</svg>
