@@ -1376,6 +1376,7 @@ fn parse_vision(obj: &serde_json::Map<String, Value>) -> Result<VisionCapacity, 
         patch_size: opt_u64(obj, "patch_size")?.unwrap_or(0) as u32,
         image_token_id: opt_u64(obj, "image_token_id")?.unwrap_or(0) as u32,
         image_newline_token_id: opt_u64(obj, "image_newline_token_id")?.unwrap_or(0) as u32,
+        image_end_token_id: opt_u64(obj, "image_end_token_id")?.unwrap_or(0) as u32,
     })
 }
 

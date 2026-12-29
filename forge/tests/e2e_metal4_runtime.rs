@@ -5923,6 +5923,7 @@ kernel void vision_decode_step(
             patch_size: 16,
             image_token_id: 10,
             image_newline_token_id: 12,
+            image_end_token_id: 0,
         }),
         frontend: Some(FrontendContract {
             tools: None,

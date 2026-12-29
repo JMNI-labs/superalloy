@@ -523,6 +523,7 @@ mod tests {
             patch_size: 0,
             image_token_id: 0,
             image_newline_token_id: 0,
+            image_end_token_id: 0,
         });
         assert!(PreparedContract::new(s, base_allocs.clone(), vec![]).validate().is_err());
 
@@ -928,6 +929,7 @@ mod tests {
             patch_size: 0,
             image_token_id: 0,
             image_newline_token_id: 0,
+            image_end_token_id: 0,
         });
         // Missing image_preprocessor/image_layout fails.
         assert!(PreparedContract::new(s.clone(), sample_allocations(), vec![])

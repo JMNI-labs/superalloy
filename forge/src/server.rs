@@ -502,6 +502,14 @@ async fn metrics_handler(State(engine): State<EngineHandle>) -> Response {
         .into_response()
 }
 
+fn input_modalities_for_engine(engine: &EngineHandle) -> &'static [&'static str] {
+    if engine.info.vision_capacity.is_vision_enabled() {
+        &["text", "image"]
+    } else {
+        &["text"]
+    }
+}
+
 async fn list_models_handler(
     State(engine): State<EngineHandle>,
     headers: HeaderMap,
@@ -509,6 +517,7 @@ async fn list_models_handler(
     if let Err(e) = check_auth(&engine, &headers) {
         return error_response(e);
     }
+    let input_modalities = input_modalities_for_engine(&engine);
     Json(json!({
         "object": "list",
         "data": [{
@@ -523,6 +532,13 @@ async fn list_models_handler(
             "page_tokens": engine.info.page_tokens,
             "speculative_method": engine.info.speculative_method,
             "draft_tokens": engine.info.draft_tokens,
+            "input_modalities": input_modalities,
+            "superalloy": {
+                "max_model_len": engine.info.effective_max_context,
+                "max_concurrency": engine.info.max_active,
+                "prefill_chunk_size": engine.info.prefill_chunk_size,
+                "input_modalities": input_modalities,
+            },
         }]
     }))
     .into_response()
@@ -545,6 +561,7 @@ async fn get_model_handler(
     }
     let (supported_reasoning_efforts, default_reasoning_effort) =
         reasoning_effort_metadata(engine.info.frontend_contract.as_ref());
+    let input_modalities = input_modalities_for_engine(&engine);
     Json(json!({
         "id": engine.info.primary_model_id(),
         "canonical_model_id": engine.info.model_id,
@@ -557,6 +574,13 @@ async fn get_model_handler(
         "page_tokens": engine.info.page_tokens,
         "speculative_method": engine.info.speculative_method,
         "draft_tokens": engine.info.draft_tokens,
+        "input_modalities": input_modalities,
+        "superalloy": {
+            "max_model_len": engine.info.effective_max_context,
+            "max_concurrency": engine.info.max_active,
+            "prefill_chunk_size": engine.info.prefill_chunk_size,
+            "input_modalities": input_modalities,
+        },
         "supported_reasoning_efforts": supported_reasoning_efforts,
         "default_reasoning_effort": default_reasoning_effort,
     }))

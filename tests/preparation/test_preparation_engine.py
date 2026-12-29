@@ -1324,12 +1324,14 @@ def test_vision_capacity_patch_size_tokens_and_grid_thw_source() -> None:
     assert text_only.patch_size == 0
     assert text_only.image_token_id == 0
     assert text_only.image_newline_token_id == 0
+    assert text_only.image_end_token_id == 0
 
     # Non-zero new fields rejected on text-only VisionCapacity.
     for kwargs in (
         {"patch_size": 16},
         {"image_token_id": 10},
         {"image_newline_token_id": 12},
+        {"image_end_token_id": 13},
     ):
         with pytest.raises(ValueError, match="text-only VisionCapacity"):
             VisionCapacity(**kwargs).validate()
@@ -1343,6 +1345,7 @@ def test_vision_capacity_patch_size_tokens_and_grid_thw_source() -> None:
             patch_size=ok_ps,
             image_token_id=10,
             image_newline_token_id=12,
+            image_end_token_id=13,
         ).validate()
 
     for bad_ps in (1, 7, 65, 128):
@@ -1399,6 +1402,7 @@ def test_vision_capacity_patch_size_tokens_and_grid_thw_source() -> None:
             patch_size=16,
             image_token_id=10,
             image_newline_token_id=12,
+            image_end_token_id=13,
         ),
         frontend=FrontendContract(
             image_preprocessor=ImagePreprocessorKind.PATCH_MERGE,
@@ -1440,6 +1444,7 @@ def test_vision_capacity_patch_size_tokens_and_grid_thw_source() -> None:
         "patch_size": 16,
         "image_token_id": 10,
         "image_newline_token_id": 12,
+        "image_end_token_id": 13,
     }
     assert any(inp["source"] == 47 for inp in d["graphs"][0]["inputs"])
     assert len(spec.to_protobuf_bytes()) > 0

@@ -966,6 +966,7 @@ pub fn validate_vision_capacity(v: &VisionCapacity) -> Result<(), IngotError> {
             || v.patch_size != 0
             || v.image_token_id != 0
             || v.image_newline_token_id != 0
+            || v.image_end_token_id != 0
         {
             return Err(IngotError::ContractValidation(
                 "text-only VisionCapacity must encode all zeros with empty patch_capacities"
@@ -2257,6 +2258,7 @@ mod tests {
                 patch_size: 16,
                 image_token_id: 10,
                 image_newline_token_id: 12,
+                image_end_token_id: 13,
             }),
             frontend: Some(FrontendContract {
                 tools: None,
@@ -2467,6 +2469,7 @@ mod tests {
             |v: &mut VisionCapacity| v.patch_size = 16,
             |v: &mut VisionCapacity| v.image_token_id = 10,
             |v: &mut VisionCapacity| v.image_newline_token_id = 12,
+            |v: &mut VisionCapacity| v.image_end_token_id = 13,
         ] {
             let mut v = VisionCapacity::text_only();
             mutate(&mut v);

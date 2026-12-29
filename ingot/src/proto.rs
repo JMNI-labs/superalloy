@@ -95,6 +95,8 @@ pub struct VisionCapacity {
     pub image_token_id: u32,
     #[prost(uint32, tag = "8")]
     pub image_newline_token_id: u32,
+    #[prost(uint32, tag = "9")]
+    pub image_end_token_id: u32,
 }
 
 impl VisionCapacity {
@@ -109,6 +111,7 @@ impl VisionCapacity {
             patch_size: 0,
             image_token_id: 0,
             image_newline_token_id: 0,
+            image_end_token_id: 0,
         }
     }
 

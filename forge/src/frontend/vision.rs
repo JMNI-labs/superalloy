@@ -1792,6 +1792,7 @@ pub fn expand_vision_placeholder_tokens_with_cuts(
     }
     let img_tok = capacity.image_token_id;
     let nl_tok = capacity.image_newline_token_id;
+    let end_tok = capacity.image_end_token_id;
     let ppf = (capacity.patches_per_feature as usize).max(1);
     let image_limit = packed
         .image_count
@@ -1812,7 +1813,7 @@ pub fn expand_vision_placeholder_tokens_with_cuts(
         }
         if tok == img_tok && img_idx < image_limit {
             let [t, gh, gw] = packed.grid_thw[img_idx];
-            if nl_tok > 0 && ppf == 4 {
+            if (nl_tok > 0 || end_tok > 0) && ppf == 4 {
                 if gh % 2 != 0 || gw % 2 != 0 {
                     return Err(ForgeError::Contract(format!(
                         "vision image {img_idx} grid_thw=[{t}, {gh}, {gw}] must have even height and width for 2x2 patch merge with newline tokens"
@@ -1821,18 +1822,26 @@ pub fn expand_vision_placeholder_tokens_with_cuts(
                 let frames = (t as usize).max(1);
                 let rows = (gh as usize) / 2;
                 let cols = (gw as usize) / 2;
-                for _ in 0..frames {
-                    for _ in 0..rows {
+                for f in 0..frames {
+                    for r in 0..rows {
                         for _ in 0..cols {
                             out.push(img_tok);
                         }
-                        out.push(nl_tok);
+                        let is_last = (f + 1 == frames) && (r + 1 == rows);
+                        if is_last && end_tok > 0 {
+                            out.push(end_tok);
+                        } else if nl_tok > 0 {
+                            out.push(nl_tok);
+                        }
                     }
                 }
             } else {
                 let feat_count = packed.patch_counts[img_idx] / ppf;
                 for _ in 0..feat_count {
                     out.push(img_tok);
+                }
+                if end_tok > 0 {
+                    out.push(end_tok);
                 }
             }
             img_idx += 1;
@@ -1897,11 +1906,40 @@ pub fn pack_raw_images(
     let mut packed_bytes = Vec::new();
     let merge_2x2 = matches!(preprocessor, ImagePreprocessorKind::PatchMerge)
         || matches!(layout, ImageLayoutKind::MergedSpatial2x2);
+    let max_total_patches = *capacity.patch_capacities.last().ok_or_else(|| {
+        ForgeError::InvalidRequest("vision contract has empty patch_capacities".to_string())
+    })? as u32;
 
+    let mut decoded_images = Vec::with_capacity(raw_images.len());
+    let mut planned_grids = Vec::with_capacity(raw_images.len());
+    let mut total_planned: u64 = 0;
     for raw in raw_images {
         let img = decode_image_bytes(raw)?;
         let (gh, gw) = compute_patch_grid(&img, capacity, preprocessor, layout, patch_size)?;
-        let resized = resize_rgb_bilinear(&img, gw * patch_size, gh * patch_size)?;
+        total_planned += u64::from(gh) * u64::from(gw);
+        decoded_images.push(img);
+        planned_grids.push((gh, gw));
+    }
+
+    // When multiple images collectively exceed `max_total_patches`, rescale each image's
+    // cap proportionally so `sum(gh * gw) <= max_total_patches` and `abi.image_tensor`
+    // never silently truncates trailing images.
+    if raw_images.len() > 1 && total_planned > u64::from(max_total_patches) {
+        let merge_mult: u32 = if merge_2x2 { 2 } else { 1 };
+        let min_img_patches = merge_mult * merge_mult;
+        let per_img_cap = ((max_total_patches / raw_images.len() as u32) / min_img_patches)
+            .max(1)
+            * min_img_patches;
+        let mut sub_cap = capacity.clone();
+        sub_cap.patch_capacities = vec![u64::from(per_img_cap)];
+        for (idx, img) in decoded_images.iter().enumerate() {
+            planned_grids[idx] =
+                compute_patch_grid(img, &sub_cap, preprocessor, layout, patch_size)?;
+        }
+    }
+
+    for (img, (gh, gw)) in decoded_images.iter().zip(planned_grids.into_iter()) {
+        let resized = resize_rgb_bilinear(img, gw * patch_size, gh * patch_size)?;
         let ps = patch_size as usize;
         let rw = resized.width as usize;
 
@@ -2288,6 +2326,7 @@ mod tests {
             patch_size: 0,
             image_token_id: 0,
             image_newline_token_id: 0,
+            image_end_token_id: 0,
         };
 
         // DynamicPatchGrid + PatchMerge packing of 28x28 (2x2 patches of 14x14 = 4 patches)
@@ -2394,6 +2433,7 @@ mod tests {
             patch_size: 16,
             image_token_id: 10,
             image_newline_token_id: 12,
+            image_end_token_id: 0,
         };
 
         let packed = pack_image_data_uris(
@@ -2483,6 +2523,49 @@ mod tests {
         assert_eq!(
             multi_exp,
             vec![100, 10, 10, 10, 12, 10, 10, 10, 12, 200, 10, 12, 300]
+        );
+
+        // 4b. With image_end_token_id=13: rows 0..rows-2 terminate with nl_tok (12),
+        //     final row terminates with end_tok (13) (bracketed image layout).
+        let mut cap_with_end = cap_with_nl.clone();
+        cap_with_end.image_end_token_id = 13;
+        let (expanded_end, cuts_end) =
+            expand_vision_placeholder_tokens_with_cuts(&prompt, &cuts, &packed, &cap_with_end)
+                .expect("bracketed expansion with end token");
+        assert_eq!(
+            expanded_end,
+            vec![1, 2, 10, 10, 10, 12, 10, 10, 10, 13, 3, 4]
+        );
+        assert_eq!(cuts_end[0].token_offset, 2);
+        assert_eq!(cuts_end[1].token_offset, 10);
+        assert_eq!(cuts_end[2].token_offset, 12);
+
+        let multi_exp_end =
+            expand_vision_placeholder_tokens(&multi_prompt, &packed_two, &cap_with_end)
+                .expect("multi-image bracketed expansion");
+        assert_eq!(
+            multi_exp_end,
+            vec![100, 10, 10, 10, 12, 10, 10, 10, 13, 200, 10, 13, 300]
+        );
+
+        // 4c. Multi-image total-patch budget scaling: 2 large images never exceed max_patches.
+        let big_img = RgbImage::new(128, 128, vec![64u8; 128 * 128 * 3]).unwrap();
+        let big_uri = format!(
+            "data:image/png;base64,{}",
+            encode_base64(&encode_test_png(&big_img))
+        );
+        let packed_big_pair = pack_image_data_uris(
+            &[big_uri.clone(), big_uri],
+            &cap_with_end,
+            ImagePreprocessorKind::PatchMerge,
+            ImageLayoutKind::BracketedTokens,
+        )
+        .expect("pack 2 large images within budget");
+        assert_eq!(packed_big_pair.image_count, 2);
+        let total_big: usize = packed_big_pair.patch_counts.iter().sum();
+        assert!(
+            total_big <= 64,
+            "multi-image total patches ({total_big}) must fit within max_patches=64"
         );
 
         // 5. Odd gh or odd gw with nl_tok > 0 and ppf == 4 must fail closed with ForgeError::Contract.

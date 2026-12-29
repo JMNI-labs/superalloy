@@ -38,6 +38,7 @@ class VisionCapacity:
     patch_size: int = 0
     image_token_id: int = 0
     image_newline_token_id: int = 0
+    image_end_token_id: int = 0
 
     def validate(self) -> None:
         if (
@@ -46,6 +47,7 @@ class VisionCapacity:
             or self.patch_size < 0
             or self.image_token_id < 0
             or self.image_newline_token_id < 0
+            or self.image_end_token_id < 0
         ):
             raise ValueError("vision capacities must be non-negative")
         if self.max_images_per_request == 0:
@@ -55,6 +57,7 @@ class VisionCapacity:
                 or self.patch_size != 0
                 or self.image_token_id != 0
                 or self.image_newline_token_id != 0
+                or self.image_end_token_id != 0
             ):
                 raise ValueError(
                     "text-only VisionCapacity must encode all zeros with empty patch_capacities"
