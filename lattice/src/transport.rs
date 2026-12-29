@@ -942,6 +942,24 @@ impl<B: RdmaBackend> CollectiveTransport for UcCollectiveTransport<B> {
             self.bump_ops();
             return Ok(());
         }
+        if self.shape() == crate::fabric::FabricShape::Ring {
+            if (src.len() / elem).is_multiple_of(world) && src.len() >= world * elem * 64 {
+                let shard_bytes = src.len() / world;
+                let mut reduced_shard = vec![0u8; shard_bytes];
+                self.ring_reduce_scatter_sum(dtype, src, &mut reduced_shard)?;
+                self.ring_all_gather(&reduced_shard, dst)?;
+            } else {
+                // Small or non-divisible payload (e.g. 8-byte barrier): ring AllGather + rank-order reduce.
+                let mut gathered = vec![0u8; src.len() * world];
+                self.ring_all_gather(src, &mut gathered)?;
+                let contribs: Vec<&[u8]> = (0..world)
+                    .map(|p| &gathered[p * src.len()..(p + 1) * src.len()])
+                    .collect();
+                reduce_sum_rank_order(dtype, &contribs, dst)?;
+            }
+            self.bump_ops();
+            return Ok(());
+        }
         if src.len() >= DEFAULT_RSAG_MIN_BYTES && (src.len() / elem).is_multiple_of(world) {
             let shard_bytes = src.len() / world;
             let mut reduced_shard = vec![0u8; shard_bytes];
@@ -999,6 +1017,11 @@ impl<B: RdmaBackend> CollectiveTransport for UcCollectiveTransport<B> {
             self.bump_ops();
             return Ok(());
         }
+        if self.shape() == crate::fabric::FabricShape::Ring {
+            self.ring_all_gather(src, dst)?;
+            self.bump_ops();
+            return Ok(());
+        }
         let mut recv_bufs: Vec<Vec<u8>> = (0..world)
             .map(|p| if p == local { Vec::new() } else { vec![0u8; chunk] })
             .collect();
@@ -1049,6 +1072,11 @@ impl<B: RdmaBackend> CollectiveTransport for UcCollectiveTransport<B> {
             let send_shard = &src[peer * shard..(peer + 1) * shard];
             let local_shard = &src[local * shard..(local + 1) * shard];
             self.tp2_fused_exchange_reduce(peer, dtype, send_shard, local_shard, dst)?;
+            self.bump_ops();
+            return Ok(());
+        }
+        if self.shape() == crate::fabric::FabricShape::Ring {
+            self.ring_reduce_scatter_sum(dtype, src, dst)?;
             self.bump_ops();
             return Ok(());
         }

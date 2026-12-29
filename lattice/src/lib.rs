@@ -25,7 +25,7 @@ pub use grant::{
 };
 pub use rdma::{
     ensure_librdma, list_live_rdma_devices, LiveRdma, MockRdma, RdmaBackend, RdmaCompletion,
-    RdmaDestination, UcBuffer, UcCollectiveTransport, UcLink,
+    RdmaDestination, RegisteredUcBuffer, UcBuffer, UcCollectiveTransport, UcLink,
 };
 pub use rendezvous::{
     GrantPolicy, RendezvousConfig, RendezvousHello, RendezvousWelcome, TcpRankCoordinator,
@@ -734,6 +734,200 @@ Hardware Port: Thunderbolt 3\nDevice: en4\n";
                 hits.lock().unwrap()[lane] += 1;
             });
             assert_eq!(*hits.lock().unwrap(), vec![1u32; lanes]);
+        }
+    }
+
+    #[test]
+    fn zero_copy_registered_rdma_collectives_and_guards() {
+        let mock = MockRdma::new();
+        let mut r0_links = Vec::new();
+        let mut r1_links = Vec::new();
+        for r in 0..3u32 {
+            let l0 = UcLink::open(mock.clone(), &format!("rdma_r0_{r}"), 10 + r).unwrap();
+            let l1 = UcLink::open(mock.clone(), &format!("rdma_r1_{r}"), 20 + r).unwrap();
+            l0.connect(&l1.local_destination()).unwrap();
+            l1.connect(&l0.local_destination()).unwrap();
+            r0_links.push(l0);
+            r1_links.push(l1);
+        }
+        let t0 = UcCollectiveTransport::new(2, 0, vec![vec![], r0_links], 4096, Duration::from_secs(5))
+            .unwrap();
+        let t1 = UcCollectiveTransport::new(2, 1, vec![r1_links, vec![]], 4096, Duration::from_secs(5))
+            .unwrap();
+
+        // Test zero-copy AllGather, BF16 AllReduce, and ReduceScatter across 16 KiB buffers.
+        let bytes = 16_384usize;
+        let mut s0 = t0.alloc_registered(bytes).unwrap();
+        let mut s1 = t1.alloc_registered(bytes).unwrap();
+        let mut ag0 = t0.alloc_registered(bytes * 2).unwrap();
+        let mut ag1 = t1.alloc_registered(bytes * 2).unwrap();
+        let mut ar0 = t0.alloc_registered(bytes).unwrap();
+        let mut ar1 = t1.alloc_registered(bytes).unwrap();
+        let mut rs0 = t0.alloc_registered(bytes / 2).unwrap();
+        let mut rs1 = t1.alloc_registered(bytes / 2).unwrap();
+
+        for (i, ch) in s0.as_mut_slice().chunks_exact_mut(2).enumerate() {
+            let bits = (0x3f80u16).wrapping_add((i & 0x1f) as u16);
+            ch.copy_from_slice(&bits.to_le_bytes());
+        }
+        for (i, ch) in s1.as_mut_slice().chunks_exact_mut(2).enumerate() {
+            let bits = (0x3f00u16).wrapping_add((i & 0x1f) as u16);
+            ch.copy_from_slice(&bits.to_le_bytes());
+        }
+
+        // Guard: aliasing src/dst or wrong transport rejected cleanly.
+        assert!(t0.all_reduce_sum_registered(CollectiveDtype::Bf16, &s0, &mut ar1).is_err());
+
+        std::thread::scope(|s| {
+            let h0 = s.spawn(|| {
+                t0.all_gather_registered(&s0, &mut ag0).unwrap();
+                t0.all_reduce_sum_registered(CollectiveDtype::Bf16, &s0, &mut ar0).unwrap();
+                t0.reduce_scatter_sum_registered(CollectiveDtype::Bf16, &s0, &mut rs0).unwrap();
+            });
+            let h1 = s.spawn(|| {
+                t1.all_gather_registered(&s1, &mut ag1).unwrap();
+                t1.all_reduce_sum_registered(CollectiveDtype::Bf16, &s1, &mut ar1).unwrap();
+                t1.reduce_scatter_sum_registered(CollectiveDtype::Bf16, &s1, &mut rs1).unwrap();
+            });
+            h0.join().unwrap();
+            h1.join().unwrap();
+        });
+
+        assert_eq!(ag0.as_slice(), ag1.as_slice());
+        assert_eq!(&ag0.as_slice()[..bytes], s0.as_slice());
+        assert_eq!(&ag0.as_slice()[bytes..], s1.as_slice());
+        assert_eq!(ar0.as_slice(), ar1.as_slice());
+        assert_eq!(rs0.as_slice(), &ar0.as_slice()[..bytes / 2]);
+        assert_eq!(rs1.as_slice(), &ar0.as_slice()[bytes / 2..]);
+
+        // External 16 KiB-aligned UMA buffer registration + unaligned/null rejection.
+        let layout = std::alloc::Layout::from_size_align(16_384, 16_384).unwrap();
+        let raw = unsafe { std::alloc::alloc_zeroed(layout) };
+        {
+            let ext = unsafe { t0.register_external(raw, 16_384) }.expect("register external");
+            assert_eq!(ext.len(), 16_384);
+            assert!(unsafe { t0.register_external(raw.add(1), 4096) }.is_err());
+            assert!(unsafe { t0.register_external(std::ptr::null_mut(), 4096) }.is_err());
+        }
+        unsafe { std::alloc::dealloc(raw, layout) };
+    }
+
+    #[test]
+    fn four_node_ring_and_full_mesh_rdma_collectives() {
+        let mock = MockRdma::new();
+        let world = 4usize;
+
+        // 1. 4-node Ring with 3 cables per edge = 6 QPs/host (12 cables total).
+        let mut right_per_rank: Vec<Vec<UcLink<MockRdma>>> = (0..world).map(|_| Vec::new()).collect();
+        let mut left_per_rank: Vec<Vec<UcLink<MockRdma>>> = (0..world).map(|_| Vec::new()).collect();
+        for r in 0..world {
+            let next = (r + 1) % world;
+            for c in 0..3usize {
+                let lr = UcLink::open(mock.clone(), &format!("ring_r{r}_c{c}"), (r * 10 + c) as u32).unwrap();
+                let ll = UcLink::open(mock.clone(), &format!("ring_l{next}_c{c}"), (next * 10 + c) as u32).unwrap();
+                lr.connect(&ll.local_destination()).unwrap();
+                ll.connect(&lr.local_destination()).unwrap();
+                right_per_rank[r].push(lr);
+                left_per_rank[next].push(ll);
+            }
+        }
+        let ring_transports: Vec<UcCollectiveTransport<MockRdma>> = (0..world)
+            .map(|r| {
+                let ll = std::mem::take(&mut left_per_rank[r]);
+                let rl = std::mem::take(&mut right_per_rank[r]);
+                UcCollectiveTransport::new_ring(world as u32, r as u32, ll, rl, 4096, Duration::from_secs(5))
+                    .unwrap()
+            })
+            .collect();
+
+        let bytes = 8192usize;
+        let inputs: Vec<Vec<u8>> = (0..world)
+            .map(|r| {
+                let mut v = vec![0u8; bytes];
+                for (i, ch) in v.chunks_exact_mut(4).enumerate() {
+                    let val = (r as f32 + 1.0) + (i as f32) * 0.25;
+                    ch.copy_from_slice(&val.to_le_bytes());
+                }
+                v
+            })
+            .collect();
+        let mut ring_ag = vec![vec![0u8; bytes * world]; world];
+        let mut ring_ar = vec![vec![0u8; bytes]; world];
+        let mut ring_rs = vec![vec![0u8; bytes / world]; world];
+
+        std::thread::scope(|s| {
+            let mut handles = Vec::new();
+            for ((t, inp), ((ag, ar), rs)) in ring_transports
+                .iter()
+                .zip(inputs.iter())
+                .zip(ring_ag.iter_mut().zip(ring_ar.iter_mut()).zip(ring_rs.iter_mut()))
+            {
+                handles.push(s.spawn(move || {
+                    t.barrier(1).unwrap();
+                    t.all_gather(inp, ag).unwrap();
+                    t.all_reduce_sum(CollectiveDtype::F32, inp, ar).unwrap();
+                    t.reduce_scatter_sum(CollectiveDtype::F32, inp, rs).unwrap();
+                }));
+            }
+            for h in handles {
+                h.join().unwrap();
+            }
+        });
+
+        for r in 1..world {
+            assert_eq!(ring_ag[0], ring_ag[r]);
+            assert_eq!(ring_ar[0], ring_ar[r]);
+        }
+        let shard = bytes / world;
+        for r in 0..world {
+            assert_eq!(ring_rs[r], ring_ar[0][r * shard..(r + 1) * shard]);
+        }
+        // Check exact numeric sum: (1+2+3+4) + 4*(i*0.25) = 10.0 + i
+        for (i, ch) in ring_ar[0].chunks_exact(4).enumerate() {
+            let got = f32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]);
+            let expected = 10.0 + i as f32;
+            assert!((got - expected).abs() < 1e-5, "elem {i}: got {got} expected {expected}");
+        }
+
+        // 2. 4-node Full Mesh with 2 cables per pair = 6 QPs/host (12 cables total).
+        let mut mesh_links: Vec<Vec<Vec<UcLink<MockRdma>>>> = (0..world)
+            .map(|_| (0..world).map(|_| Vec::new()).collect())
+            .collect();
+        for a in 0..world {
+            for b in (a + 1)..world {
+                for c in 0..2usize {
+                    let la = UcLink::open(mock.clone(), &format!("m_{a}_{b}_{c}"), (a * 16 + b * 4 + c) as u32).unwrap();
+                    let lb = UcLink::open(mock.clone(), &format!("m_{b}_{a}_{c}"), (b * 16 + a * 4 + c) as u32).unwrap();
+                    la.connect(&lb.local_destination()).unwrap();
+                    lb.connect(&la.local_destination()).unwrap();
+                    mesh_links[a][b].push(la);
+                    mesh_links[b][a].push(lb);
+                }
+            }
+        }
+        let mesh_transports: Vec<UcCollectiveTransport<MockRdma>> = mesh_links
+            .into_iter()
+            .enumerate()
+            .map(|(r, peers)| {
+                UcCollectiveTransport::new(world as u32, r as u32, peers, 4096, Duration::from_secs(5))
+                    .unwrap()
+            })
+            .collect();
+        let mut mesh_ar = vec![vec![0u8; bytes]; world];
+        std::thread::scope(|s| {
+            let mut handles = Vec::new();
+            for ((t, inp), ar) in mesh_transports.iter().zip(inputs.iter()).zip(mesh_ar.iter_mut()) {
+                handles.push(s.spawn(move || {
+                    t.fabric_check().unwrap();
+                    t.all_reduce_sum(CollectiveDtype::F32, inp, ar).unwrap();
+                }));
+            }
+            for h in handles {
+                h.join().unwrap();
+            }
+        });
+        for r in 0..world {
+            assert_eq!(mesh_ar[r], ring_ar[0]);
         }
     }
 }

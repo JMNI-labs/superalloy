@@ -47,6 +47,12 @@ pub struct LatticeSetupArgs {
     #[arg(long, default_value_t = false)]
     pub apply: bool,
 
+    /// Install `/Library/LaunchDaemons/com.superalloy.disable-tb-bridge.plist` (`RunAtLoad` +
+    /// `WatchPaths` on `preferences.plist`) so macOS never leaves `bridge0` active after reboots
+    /// or cable hot-plugs (printed unless combined with `--apply`).
+    #[arg(long, default_value_t = false)]
+    pub persist: bool,
+
     /// Emit machine-readable JSON topology and IP plan.
     #[arg(long, default_value_t = false)]
     pub json: bool,
@@ -159,6 +165,11 @@ pub struct LatticeBenchArgs {
     #[arg(long, default_value_t = 30)]
     pub timeout_secs: u64,
 
+    /// Use explicitly pre-registered 16 KiB-aligned zero-copy RDMA buffers (`RegisteredUcBuffer`),
+    /// matching Phase-2 Metal `MTLStorageModeShared` direct-DMA collectives (`--transport rdma|auto`).
+    #[arg(long, default_value_t = false)]
+    pub zero_copy: bool,
+
     /// Emit machine-readable JSON benchmark report on rank 0.
     #[arg(long, default_value_t = false)]
     pub json: bool,
@@ -269,6 +280,38 @@ fn collect_host_tb_snapshot(host: &str) -> Result<HostTbSnapshot, SuperalloyErro
     })
 }
 
+const BRIDGE0_DAEMON_PLIST_PATH: &str = "/Library/LaunchDaemons/com.superalloy.disable-tb-bridge.plist";
+
+fn bridge0_persist_install_command() -> String {
+    let plist = concat!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n",
+        "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n",
+        "<plist version=\"1.0\">\n",
+        "<dict>\n",
+        "  <key>Label</key><string>com.superalloy.disable-tb-bridge</string>\n",
+        "  <key>ProgramArguments</key>\n",
+        "  <array>\n",
+        "    <string>/bin/sh</string>\n",
+        "    <string>-c</string>\n",
+        "    <string>for m in $(/sbin/ifconfig bridge0 2&gt;/dev/null | /usr/bin/awk '/member:/{print $2}'); do /sbin/ifconfig bridge0 deletem \"$m\"; done; /sbin/ifconfig bridge0 down 2&gt;/dev/null; /sbin/ifconfig bridge0 destroy 2&gt;/dev/null; exit 0</string>\n",
+        "  </array>\n",
+        "  <key>RunAtLoad</key><true/>\n",
+        "  <key>WatchPaths</key>\n",
+        "  <array>\n",
+        "    <string>/Library/Preferences/SystemConfiguration/preferences.plist</string>\n",
+        "  </array>\n",
+        "</dict>\n",
+        "</plist>\n"
+    );
+    format!(
+        "printf '%s' '{}' | sudo tee {BRIDGE0_DAEMON_PLIST_PATH} >/dev/null && \
+         sudo chmod 644 {BRIDGE0_DAEMON_PLIST_PATH} && \
+         (sudo launchctl bootout system {BRIDGE0_DAEMON_PLIST_PATH} 2>/dev/null || true) && \
+         sudo launchctl bootstrap system {BRIDGE0_DAEMON_PLIST_PATH}",
+        plist.replace('\'', "'\\''")
+    )
+}
+
 fn run_setup(args: LatticeSetupArgs) -> Result<(), SuperalloyError> {
     if args.hosts.len() < 2 {
         return Err(SuperalloyError::Config(
@@ -279,8 +322,15 @@ fn run_setup(args: LatticeSetupArgs) -> Result<(), SuperalloyError> {
     for host in &args.hosts {
         snapshots.push(collect_host_tb_snapshot(host)?);
     }
-    let plan = plan_cluster_tb5_links(&snapshots, &args.subnet_prefix)
+    let mut plan = plan_cluster_tb5_links(&snapshots, &args.subnet_prefix)
         .map_err(|e| SuperalloyError::Config(e.to_string()))?;
+
+    if args.persist {
+        let persist_cmd = bridge0_persist_install_command();
+        for host_plan in &mut plan.hosts {
+            host_plan.commands.push(persist_cmd.clone());
+        }
+    }
 
     if args.apply {
         for host_plan in &plan.hosts {
@@ -540,6 +590,44 @@ fn percentile_us(sorted_us: &[f64], p: f64) -> f64 {
     sorted_us[idx.min(sorted_us.len() - 1)]
 }
 
+enum BenchTransport {
+    Tcp(TcpRailTransport),
+    Rdma(UcCollectiveTransport<LiveRdma>),
+}
+
+impl BenchTransport {
+    fn as_collective(&self) -> &dyn CollectiveTransport {
+        match self {
+            Self::Tcp(t) => t,
+            Self::Rdma(r) => r,
+        }
+    }
+}
+
+fn fill_bench_input(dtype: CollectiveDtype, rank: u32, buf: &mut [u8]) {
+    match dtype {
+        CollectiveDtype::Bf16 => {
+            // Realistic normal BF16 activations in ~[0.25, 2.0) (avoiding synthetic
+            // denormal bit patterns that never appear in real transformer hidden states).
+            for (idx, chunk) in buf.chunks_exact_mut(2).enumerate() {
+                let bits: u16 = 0x3e80 + (((idx as u32 + rank * 17) & 0x7f) as u16);
+                chunk.copy_from_slice(&bits.to_le_bytes());
+            }
+        }
+        CollectiveDtype::F32 => {
+            for (idx, chunk) in buf.chunks_exact_mut(4).enumerate() {
+                let val = 0.25 + (((idx as u32 + rank * 17) & 0x7f) as f32) * 0.01;
+                chunk.copy_from_slice(&val.to_le_bytes());
+            }
+        }
+        CollectiveDtype::F16 | CollectiveDtype::U8 => {
+            for (i, b) in buf.iter_mut().enumerate() {
+                *b = ((i as u32 + rank * 17) & 0x3f) as u8;
+            }
+        }
+    }
+}
+
 fn run_bench(args: LatticeBenchArgs) -> Result<(), SuperalloyError> {
     if args.world < 2 || !args.world.is_power_of_two() || args.world > 16 {
         return Err(SuperalloyError::Config(format!(
@@ -600,7 +688,14 @@ fn run_bench(args: LatticeBenchArgs) -> Result<(), SuperalloyError> {
         other => other,
     };
 
-    let (coordinator, transport): (TcpRankCoordinator, Box<dyn CollectiveTransport>) =
+    if args.zero_copy && matches!(resolved_transport, CliTransportKind::Tcp) {
+        return Err(SuperalloyError::Config(
+            "--zero-copy requires native TB5 RDMA (`--transport rdma` or `--transport auto` with rdma_ctl enabled)"
+                .to_string(),
+        ));
+    }
+
+    let (coordinator, bench_transport): (TcpRankCoordinator, BenchTransport) =
         match resolved_transport {
             CliTransportKind::Tcp | CliTransportKind::Auto => {
                 let bind_addrs = parse_rail_bind_addrs(&args)?;
@@ -626,7 +721,7 @@ fn run_bench(args: LatticeBenchArgs) -> Result<(), SuperalloyError> {
                     timeout,
                 )
                 .map_err(|e| SuperalloyError::Config(format!("TCP rail connect failed: {e}")))?;
-                (coord, Box::new(tcp))
+                (coord, BenchTransport::Tcp(tcp))
             }
             CliTransportKind::Rdma => {
                 if args.world != 2 {
@@ -794,10 +889,11 @@ fn run_bench(args: LatticeBenchArgs) -> Result<(), SuperalloyError> {
                 )
                 .map_err(|e| SuperalloyError::Config(format!("UC transport init: {e}")))?
                 .with_streams_per_rail(streams_per_rail);
-                (coord, Box::new(uc))
+                (coord, BenchTransport::Rdma(uc))
             }
         };
 
+    let transport = bench_transport.as_collective();
     // Authenticated FABRIC_CHECK across every physical rail before timing.
     transport
         .fabric_check()
@@ -825,71 +921,102 @@ fn run_bench(args: LatticeBenchArgs) -> Result<(), SuperalloyError> {
             let align = elem * world_usize;
             let bytes = raw_size.max(align).div_ceil(align) * align;
 
-            let mut src = vec![0u8; bytes];
-            match dtype {
-                CollectiveDtype::Bf16 => {
-                    // Realistic normal BF16 activations in ~[0.25, 2.0) (avoiding synthetic
-                    // denormal bit patterns that never appear in real transformer hidden states).
-                    for (idx, chunk) in src.chunks_exact_mut(2).enumerate() {
-                        let bits: u16 = 0x3e80 + (((idx as u32 + args.rank * 17) & 0x7f) as u16);
-                        chunk.copy_from_slice(&bits.to_le_bytes());
-                    }
-                }
-                CollectiveDtype::F32 => {
-                    for (idx, chunk) in src.chunks_exact_mut(4).enumerate() {
-                        let val = 0.25 + (((idx as u32 + args.rank * 17) & 0x7f) as f32) * 0.01;
-                        chunk.copy_from_slice(&val.to_le_bytes());
-                    }
-                }
-                CollectiveDtype::F16 | CollectiveDtype::U8 => {
-                    for (i, b) in src.iter_mut().enumerate() {
-                        *b = ((i as u32 + args.rank * 17) & 0x3f) as u8;
-                    }
-                }
-            }
-            let mut dst = match op_kind {
-                CliBenchOp::Allreduce => vec![0u8; bytes],
-                CliBenchOp::Allgather => vec![0u8; bytes * world_usize],
-                CliBenchOp::Reducescatter => vec![0u8; bytes / world_usize],
+            let dst_bytes = match op_kind {
+                CliBenchOp::Allreduce => bytes,
+                CliBenchOp::Allgather => bytes * world_usize,
+                CliBenchOp::Reducescatter => bytes / world_usize,
                 CliBenchOp::All => unreachable!(),
             };
 
-            let run_once = |s: &[u8], d: &mut [u8]| -> Result<(), SuperalloyError> {
-                match op_kind {
-                    CliBenchOp::Allreduce => transport.all_reduce_sum(dtype, s, d),
-                    CliBenchOp::Allgather => transport.all_gather(s, d),
-                    CliBenchOp::Reducescatter => transport.reduce_scatter_sum(dtype, s, d),
-                    CliBenchOp::All => unreachable!(),
-                }
-                .map_err(|e| SuperalloyError::Config(format!("{op_name} ({bytes} B) failed: {e}")))
-            };
-
-            coordinator
-                .barrier(seq)
-                .map_err(|e| SuperalloyError::Config(format!("pre-warmup barrier: {e}")))?;
-            seq += 1;
-
-            for _ in 0..args.warmup {
-                run_once(&src, &mut dst)?;
-            }
-
-            coordinator
-                .barrier(seq)
-                .map_err(|e| SuperalloyError::Config(format!("pre-bench barrier: {e}")))?;
-            seq += 1;
-            // Tight data-plane barrier eliminates LAN/Wi-Fi TCP barrier skew (~4 ms) on iter 0!
-            transport
-                .barrier(seq)
-                .map_err(|e| SuperalloyError::Config(format!("pre-bench fabric barrier: {e}")))?;
-            seq += 1;
-
             let mut samples_us = Vec::with_capacity(args.iters);
-            for _ in 0..args.iters {
-                let t0 = Instant::now();
-                run_once(&src, &mut dst)?;
-                samples_us.push(t0.elapsed().as_secs_f64() * 1e6);
+            if args.zero_copy {
+                let BenchTransport::Rdma(uc) = &bench_transport else {
+                    unreachable!("--zero-copy validated for RDMA");
+                };
+                let mut src = uc
+                    .alloc_registered(bytes)
+                    .map_err(|e| SuperalloyError::Config(format!("alloc registered src: {e}")))?;
+                fill_bench_input(dtype, args.rank, src.as_mut_slice());
+                let mut dst = uc
+                    .alloc_registered(dst_bytes)
+                    .map_err(|e| SuperalloyError::Config(format!("alloc registered dst: {e}")))?;
+
+                let run_zc = |s: &superalloy_lattice::RegisteredUcBuffer<'_, LiveRdma>,
+                              d: &mut superalloy_lattice::RegisteredUcBuffer<'_, LiveRdma>|
+                 -> Result<(), SuperalloyError> {
+                    match op_kind {
+                        CliBenchOp::Allreduce => uc.all_reduce_sum_registered(dtype, s, d),
+                        CliBenchOp::Allgather => uc.all_gather_registered(s, d),
+                        CliBenchOp::Reducescatter => uc.reduce_scatter_sum_registered(dtype, s, d),
+                        CliBenchOp::All => unreachable!(),
+                    }
+                    .map_err(|e| {
+                        SuperalloyError::Config(format!("{op_name} zero-copy ({bytes} B) failed: {e}"))
+                    })
+                };
+
+                coordinator
+                    .barrier(seq)
+                    .map_err(|e| SuperalloyError::Config(format!("pre-warmup barrier: {e}")))?;
+                seq += 1;
+                for _ in 0..args.warmup {
+                    run_zc(&src, &mut dst)?;
+                }
+                coordinator
+                    .barrier(seq)
+                    .map_err(|e| SuperalloyError::Config(format!("pre-bench barrier: {e}")))?;
+                seq += 1;
+                transport
+                    .barrier(seq)
+                    .map_err(|e| SuperalloyError::Config(format!("pre-bench fabric barrier: {e}")))?;
+                seq += 1;
+                for _ in 0..args.iters {
+                    let t0 = Instant::now();
+                    run_zc(&src, &mut dst)?;
+                    samples_us.push(t0.elapsed().as_secs_f64() * 1e6);
+                }
+                let out_slice = dst.as_slice();
+                final_hasher.update(&out_slice[..out_slice.len().min(4096)]);
+            } else {
+                let mut src = vec![0u8; bytes];
+                fill_bench_input(dtype, args.rank, &mut src);
+                let mut dst = vec![0u8; dst_bytes];
+
+                let run_once = |s: &[u8], d: &mut [u8]| -> Result<(), SuperalloyError> {
+                    match op_kind {
+                        CliBenchOp::Allreduce => transport.all_reduce_sum(dtype, s, d),
+                        CliBenchOp::Allgather => transport.all_gather(s, d),
+                        CliBenchOp::Reducescatter => transport.reduce_scatter_sum(dtype, s, d),
+                        CliBenchOp::All => unreachable!(),
+                    }
+                    .map_err(|e| {
+                        SuperalloyError::Config(format!("{op_name} ({bytes} B) failed: {e}"))
+                    })
+                };
+
+                coordinator
+                    .barrier(seq)
+                    .map_err(|e| SuperalloyError::Config(format!("pre-warmup barrier: {e}")))?;
+                seq += 1;
+                for _ in 0..args.warmup {
+                    run_once(&src, &mut dst)?;
+                }
+                coordinator
+                    .barrier(seq)
+                    .map_err(|e| SuperalloyError::Config(format!("pre-bench barrier: {e}")))?;
+                seq += 1;
+                // Tight data-plane barrier eliminates LAN/Wi-Fi TCP barrier skew (~4 ms) on iter 0!
+                transport
+                    .barrier(seq)
+                    .map_err(|e| SuperalloyError::Config(format!("pre-bench fabric barrier: {e}")))?;
+                seq += 1;
+                for _ in 0..args.iters {
+                    let t0 = Instant::now();
+                    run_once(&src, &mut dst)?;
+                    samples_us.push(t0.elapsed().as_secs_f64() * 1e6);
+                }
+                final_hasher.update(&dst[..dst.len().min(4096)]);
             }
-            final_hasher.update(&dst[..dst.len().min(4096)]);
 
             samples_us.sort_by(|a, b| a.total_cmp(b));
             let p50 = percentile_us(&samples_us, 0.50);
