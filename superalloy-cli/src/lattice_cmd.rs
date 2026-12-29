@@ -172,6 +172,13 @@ pub struct LatticeBenchArgs {
     #[arg(long, default_value_t = false)]
     pub zero_copy: bool,
 
+    /// Allocate real Metal 4 `MTLStorageModeShared` GPU buffers via `superalloy-quench`, pin them
+    /// directly onto the TB5 RDMA HCA via `register_external`, verify end-to-end GPU ->
+    /// `MTLSharedEvent` -> zero-copy RDMA -> GPU coherence, and benchmark directly on Metal memory
+    /// (implies `--zero-copy`, requires `--transport rdma|auto`).
+    #[arg(long, default_value_t = false)]
+    pub metal: bool,
+
     /// Emit machine-readable JSON benchmark report on rank 0.
     #[arg(long, default_value_t = false)]
     pub json: bool,
@@ -670,9 +677,10 @@ fn run_bench(args: LatticeBenchArgs) -> Result<(), SuperalloyError> {
         other => other,
     };
 
-    if args.zero_copy && matches!(resolved_transport, CliTransportKind::Tcp) {
+    let use_zero_copy = args.zero_copy || args.metal;
+    if use_zero_copy && matches!(resolved_transport, CliTransportKind::Tcp) {
         return Err(SuperalloyError::Config(
-            "--zero-copy requires native TB5 RDMA (`--transport rdma` or `--transport auto` with rdma_ctl enabled)"
+            "--zero-copy / --metal requires native TB5 RDMA (`--transport rdma` or `--transport auto` with rdma_ctl enabled)"
                 .to_string(),
         ));
     }
@@ -881,6 +889,55 @@ fn run_bench(args: LatticeBenchArgs) -> Result<(), SuperalloyError> {
         .fabric_check()
         .map_err(|e| SuperalloyError::Config(format!("FABRIC_CHECK failed: {e}")))?;
 
+    // Optional `--metal`: open real Metal 4 device, prove GPU -> MTLSharedEvent -> zero-copy
+    // TB5 RDMA -> MTLSharedEvent -> GPU coherence live, and allocate ONE persistent pair of
+    // `MTLStorageModeShared` Metal buffers pinned ONCE for the entire sweep (matching
+    // `ProgramExecutor`'s persistent allocation lifecycle!).
+    let world_usize = args.world as usize;
+    let elem = dtype.element_bytes();
+    let align = elem * world_usize;
+    let max_bench_bytes = args
+        .sizes
+        .iter()
+        .copied()
+        .map(|s| s.max(align).div_ceil(align) * align)
+        .max()
+        .unwrap_or(64 * 1024);
+    let _metal_device_and_bufs = if args.metal {
+        let BenchTransport::Rdma(uc) = &bench_transport else {
+            unreachable!("--metal validated for RDMA");
+        };
+        let dev = superalloy_quench::Device::open(0)
+            .map_err(|e| SuperalloyError::Config(format!("open Metal 4 device 0: {e}")))?;
+        verify_metal4_gpu_to_tb5_dma(&dev, uc, args.rank, args.world)?;
+        let src_alloc = max_bench_bytes.max(64 * 1024);
+        let dst_alloc = (max_bench_bytes * world_usize).max(64 * 1024);
+        let src_mtl = dev
+            .alloc_buffer(src_alloc)
+            .map_err(|e| SuperalloyError::Config(format!("Metal alloc persistent src: {e}")))?;
+        let dst_mtl = dev
+            .alloc_buffer(dst_alloc)
+            .map_err(|e| SuperalloyError::Config(format!("Metal alloc persistent dst: {e}")))?;
+        Some((dev, src_mtl, dst_mtl))
+    } else {
+        None
+    };
+    // Declared AFTER `_metal_device_and_bufs` so RDMA MRs strictly deregister BEFORE Metal drops!
+    let mut metal_pinned = if let Some((_, src_mtl, dst_mtl)) = &_metal_device_and_bufs {
+        let BenchTransport::Rdma(uc) = &bench_transport else {
+            unreachable!("--metal validated for RDMA");
+        };
+        let s = unsafe { uc.register_external(src_mtl.contents_ptr(), src_mtl.len()) }.map_err(
+            |e| SuperalloyError::Config(format!("pin persistent Metal src buffer: {e}")),
+        )?;
+        let d = unsafe { uc.register_external(dst_mtl.contents_ptr(), dst_mtl.len()) }.map_err(
+            |e| SuperalloyError::Config(format!("pin persistent Metal dst buffer: {e}")),
+        )?;
+        Some((s, d))
+    } else {
+        None
+    };
+
     let ops: Vec<(&'static str, CliBenchOp)> = match args.op {
         CliBenchOp::Allreduce => vec![("allreduce", CliBenchOp::Allreduce)],
         CliBenchOp::Allgather => vec![("allgather", CliBenchOp::Allgather)],
@@ -899,12 +956,9 @@ fn run_bench(args: LatticeBenchArgs) -> Result<(), SuperalloyError> {
     let mut rows = Vec::new();
     let mut seq = 10u64;
     let mut final_hasher = Sha256::new();
-    let world_usize = args.world as usize;
-    let elem = dtype.element_bytes();
 
     for (op_name, op_kind) in ops {
         for &raw_size in &args.sizes {
-            let align = elem * world_usize;
             let bytes = raw_size.max(align).div_ceil(align) * align;
 
             let dst_bytes = match op_kind {
@@ -915,31 +969,58 @@ fn run_bench(args: LatticeBenchArgs) -> Result<(), SuperalloyError> {
             };
 
             let mut samples_us = Vec::with_capacity(args.iters);
-            if args.zero_copy {
+            if use_zero_copy {
                 let BenchTransport::Rdma(uc) = &bench_transport else {
                     unreachable!("--zero-copy validated for RDMA");
                 };
-                let mut src = uc
-                    .alloc_registered(bytes)
-                    .map_err(|e| SuperalloyError::Config(format!("alloc registered src: {e}")))?;
-                fill_bench_input(dtype, args.rank, src.as_mut_slice());
-                let mut dst = uc
-                    .alloc_registered(dst_bytes)
-                    .map_err(|e| SuperalloyError::Config(format!("alloc registered dst: {e}")))?;
+                let mut owned_pair = if metal_pinned.is_none() {
+                    let s = uc.alloc_registered(bytes).map_err(|e| {
+                        SuperalloyError::Config(format!("alloc registered src: {e}"))
+                    })?;
+                    let d = uc.alloc_registered(dst_bytes).map_err(|e| {
+                        SuperalloyError::Config(format!("alloc registered dst: {e}"))
+                    })?;
+                    Some((s, d))
+                } else {
+                    None
+                };
+                let (src, dst) = if let Some((s, d)) = metal_pinned.as_mut() {
+                    (s, d)
+                } else {
+                    let (s, d) = owned_pair.as_mut().unwrap();
+                    (s, d)
+                };
+                fill_bench_input(dtype, args.rank, &mut src.as_mut_slice()[..bytes]);
                 if op_kind == CliBenchOp::Broadcast && args.rank == 0 {
-                    fill_bench_input(dtype, 0, dst.as_mut_slice());
+                    fill_bench_input(dtype, 0, &mut dst.as_mut_slice()[..dst_bytes]);
                 }
 
                 let run_zc = |s: &superalloy_lattice::RegisteredUcBuffer<'_, LiveRdma>,
                               d: &mut superalloy_lattice::RegisteredUcBuffer<'_, LiveRdma>|
                  -> Result<(), SuperalloyError> {
-                    match op_kind {
-                        CliBenchOp::Allreduce => uc.all_reduce_sum_registered(dtype, s, d),
-                        CliBenchOp::Allgather => uc.all_gather_registered(s, d),
-                        CliBenchOp::Reducescatter => uc.reduce_scatter_sum_registered(dtype, s, d),
-                        CliBenchOp::Alltoall => uc.all_to_all_registered(s, d),
-                        CliBenchOp::Broadcast => uc.broadcast_registered(0, d),
-                        CliBenchOp::All => unreachable!(),
+                    let s_id = s.region_id();
+                    let d_id = d.region_id();
+                    let s_sl = &s.as_slice()[..bytes];
+                    let d_sl = &mut d.as_mut_slice()[..dst_bytes];
+                    unsafe {
+                        match op_kind {
+                            CliBenchOp::Allreduce => {
+                                uc.all_reduce_sum_registered_slices(dtype, s_id, s_sl, d_sl)
+                            }
+                            CliBenchOp::Allgather => {
+                                uc.all_gather_registered_slices(s_id, s_sl, d_id, d_sl)
+                            }
+                            CliBenchOp::Reducescatter => {
+                                uc.reduce_scatter_sum_registered_slices(dtype, s_id, s_sl, d_sl)
+                            }
+                            CliBenchOp::Alltoall => {
+                                uc.all_to_all_registered_slices(s_id, s_sl, d_id, d_sl)
+                            }
+                            CliBenchOp::Broadcast => {
+                                uc.broadcast_registered_slices(0, d_id, d_sl)
+                            }
+                            CliBenchOp::All => unreachable!(),
+                        }
                     }
                     .map_err(|e| {
                         SuperalloyError::Config(format!("{op_name} zero-copy ({bytes} B) failed: {e}"))
@@ -951,7 +1032,7 @@ fn run_bench(args: LatticeBenchArgs) -> Result<(), SuperalloyError> {
                     .map_err(|e| SuperalloyError::Config(format!("pre-warmup barrier: {e}")))?;
                 seq += 1;
                 for _ in 0..args.warmup {
-                    run_zc(&src, &mut dst)?;
+                    run_zc(src, dst)?;
                 }
                 coordinator
                     .barrier(seq)
@@ -963,10 +1044,10 @@ fn run_bench(args: LatticeBenchArgs) -> Result<(), SuperalloyError> {
                 seq += 1;
                 for _ in 0..args.iters {
                     let t0 = Instant::now();
-                    run_zc(&src, &mut dst)?;
+                    run_zc(src, dst)?;
                     samples_us.push(t0.elapsed().as_secs_f64() * 1e6);
                 }
-                let out_slice = dst.as_slice();
+                let out_slice = &dst.as_slice()[..dst_bytes];
                 if op_kind == CliBenchOp::Alltoall {
                     let shard = bytes / world_usize;
                     let check_len = shard.min(4096);
@@ -1119,7 +1200,12 @@ fn run_bench(args: LatticeBenchArgs) -> Result<(), SuperalloyError> {
                 report.multi_rail_min_bytes
             );
             println!(
-                "FABRIC_CHECK: PASS | cross-rank consensus: PASS ({})",
+                "FABRIC_CHECK: PASS | {}cross-rank consensus: PASS ({})",
+                if args.metal {
+                    "METAL4_ZERO_COPY_DMA: PASS | "
+                } else {
+                    ""
+                },
                 &report.consensus_digest_hex[..16]
             );
             println!(
@@ -1142,5 +1228,124 @@ fn run_bench(args: LatticeBenchArgs) -> Result<(), SuperalloyError> {
         }
     }
     coordinator.shutdown();
+    Ok(())
+}
+
+/// Live Metal 4 GPU <-> TB5 RDMA direct zero-copy coherence test:
+/// 1. Allocates real `MTLStorageModeShared` GPU buffers (`src`, `dst`, `verify`, 64 KiB each).
+/// 2. Pins `src` and `dst` directly with the TB5 RDMA HCA via `register_external`.
+/// 3. Runs Metal 4 GPU `BufferFill` (`src` = `0x11 + rank * 0x11`) -> `MTLSharedEvent` wait ->
+///    Zero-Copy TB5 RDMA `AllReduceSum(U8)` directly out of `src` into `dst` -> Release fence ->
+///    Metal 4 GPU `BufferCopy` (`dst` -> `verify`) -> `MTLSharedEvent` wait -> verifies every byte!
+fn verify_metal4_gpu_to_tb5_dma(
+    device: &superalloy_quench::Device,
+    uc: &UcCollectiveTransport<LiveRdma>,
+    rank: u32,
+    world: u32,
+) -> Result<(), SuperalloyError> {
+    use superalloy_quench::{BarrierMode, Program};
+
+    const LEN: usize = 64 * 1024;
+    let queue = device
+        .create_queue("superalloy.lattice.metal_verify")
+        .map_err(|e| SuperalloyError::Config(format!("Metal create_queue: {e}")))?;
+    let alloc = device
+        .create_allocator("superalloy.lattice.metal_verify.alloc")
+        .map_err(|e| SuperalloyError::Config(format!("Metal create_allocator: {e}")))?;
+    let cb0 = device
+        .create_command_buffer("superalloy.lattice.metal_verify.cb0")
+        .map_err(|e| SuperalloyError::Config(format!("Metal create_command_buffer: {e}")))?;
+    let cb1 = device
+        .create_command_buffer("superalloy.lattice.metal_verify.cb1")
+        .map_err(|e| SuperalloyError::Config(format!("Metal create_command_buffer: {e}")))?;
+    let gpu_ev = device
+        .create_shared_event(0)
+        .map_err(|e| SuperalloyError::Config(format!("Metal create_shared_event: {e}")))?;
+
+    let src_mtl = device
+        .alloc_buffer(LEN)
+        .map_err(|e| SuperalloyError::Config(format!("Metal alloc src: {e}")))?;
+    let dst_mtl = device
+        .alloc_buffer(LEN)
+        .map_err(|e| SuperalloyError::Config(format!("Metal alloc dst: {e}")))?;
+    let verify_mtl = device
+        .alloc_buffer(LEN)
+        .map_err(|e| SuperalloyError::Config(format!("Metal alloc verify: {e}")))?;
+
+    let res_set = device
+        .create_residency_set(8, "superalloy.lattice.metal_verify.res")
+        .map_err(|e| SuperalloyError::Config(format!("Metal residency set: {e}")))?;
+    res_set
+        .add_buffers(&[&src_mtl, &dst_mtl, &verify_mtl])
+        .and_then(|()| res_set.commit())
+        .and_then(|()| res_set.request_residency())
+        .and_then(|()| queue.add_residency_set(&res_set))
+        .map_err(|e| SuperalloyError::Config(format!("Metal residency commit: {e}")))?;
+
+    let fill_byte = ((rank + 1) * 0x11) as u8;
+    let mut seg0 = Program::with_capacity(1, 0);
+    seg0.push_buffer_fill(&src_mtl, 0, LEN as u32, fill_byte, BarrierMode::DeviceFlush);
+
+    let mut seg1 = Program::with_capacity(1, 0);
+    seg1.push_buffer_copy(&dst_mtl, 0, &verify_mtl, 0, LEN as u32, BarrierMode::DeviceFlush);
+
+    // Pin Metal `MTLStorageModeShared` GPU buffers directly onto the TB5 RDMA HCA.
+    let src_reg = unsafe { uc.register_external(src_mtl.contents_ptr(), LEN) }.map_err(|e| {
+        SuperalloyError::Config(format!("TB5 RDMA pin on Metal src buffer failed: {e}"))
+    })?;
+    let mut dst_reg = unsafe { uc.register_external(dst_mtl.contents_ptr(), LEN) }.map_err(|e| {
+        SuperalloyError::Config(format!("TB5 RDMA pin on Metal dst buffer failed: {e}"))
+    })?;
+
+    // GPU Segment 0: fill `src_mtl` on Metal GPU and signal `gpu_ev = 1`.
+    queue
+        .submit_program_raw(
+            &alloc,
+            &[cb0.raw_ptr()],
+            0,
+            &[],
+            &seg0,
+            None,
+            Some((&gpu_ev, 1)),
+            None,
+        )
+        .map_err(|e| SuperalloyError::Config(format!("Metal seg0 submit: {e}")))?;
+    gpu_ev
+        .wait(1, 10_000)
+        .map_err(|e| SuperalloyError::Config(format!("Metal seg0 wait: {e}")))?;
+
+    // Zero-Copy TB5 RDMA AllReduceSum(U8) directly out of `src_mtl` into `dst_mtl`.
+    uc.all_reduce_sum_registered(CollectiveDtype::U8, &src_reg, &mut dst_reg)
+        .map_err(|e| SuperalloyError::Config(format!("Metal zero-copy RDMA AllReduce failed: {e}")))?;
+    std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
+
+    // GPU Segment 1: copy RDMA output `dst_mtl` -> `verify_mtl` on Metal GPU and signal `gpu_ev = 2`.
+    queue
+        .submit_program_raw(
+            &alloc,
+            &[cb1.raw_ptr()],
+            0,
+            &[],
+            &seg1,
+            None,
+            Some((&gpu_ev, 2)),
+            None,
+        )
+        .map_err(|e| SuperalloyError::Config(format!("Metal seg1 submit: {e}")))?;
+    gpu_ev
+        .wait(2, 10_000)
+        .map_err(|e| SuperalloyError::Config(format!("Metal seg1 wait: {e}")))?;
+
+    // Explicitly deregister RDMA MRs BEFORE Metal buffers drop.
+    drop(src_reg);
+    drop(dst_reg);
+
+    let expected: u8 = (0..world).map(|r| ((r + 1) * 0x11) as u8).fold(0u8, u8::wrapping_add);
+    if !verify_mtl.as_bytes().iter().all(|&b| b == expected) {
+        return Err(SuperalloyError::Config(format!(
+            "Metal 4 GPU <-> TB5 RDMA zero-copy coherence mismatch (expected 0x{expected:02x}, got 0x{:02x})",
+            verify_mtl.as_bytes()[0]
+        )));
+    }
     Ok(())
 }

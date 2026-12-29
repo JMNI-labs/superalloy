@@ -48,6 +48,7 @@ pub enum CollectiveOpKind {
     AllReduceSum,
     ReduceScatterSum,
     AllGather,
+    AllToAll,
 }
 
 /// Element dtype for [`SymbolicOp::Collective`] reductions.

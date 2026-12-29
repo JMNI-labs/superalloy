@@ -2604,6 +2604,34 @@ impl<B: RdmaBackend> UcCollectiveTransport<B> {
         })
     }
 
+    /// Register a caller-owned 4 KiB-aligned region and return its raw `region_id` (used by
+    /// object-safe [`crate::transport::CollectiveTransport::register_external_region`]).
+    ///
+    /// # Safety
+    /// `ptr..ptr+len` must stay valid, pinned, and unmoved until
+    /// [`Self::deregister_external_raw_id`] is called with the returned id.
+    pub unsafe fn register_external_raw_id(
+        &self,
+        ptr: *mut u8,
+        len: usize,
+    ) -> Result<u64, LatticeError> {
+        self.ensure_healthy()?;
+        if ptr.is_null() || len == 0 || !(ptr as usize).is_multiple_of(4096) {
+            return Err(LatticeError::Transport(
+                "external zero-copy RDMA buffer must be non-null, non-empty, and 4 KiB-aligned"
+                    .to_string(),
+            ));
+        }
+        let region_id = self.next_region_id.fetch_add(1, Ordering::Relaxed);
+        unsafe { self.register_region_all(region_id, ptr, len)? };
+        Ok(region_id)
+    }
+
+    /// Deregister a region previously created via [`Self::register_external_raw_id`].
+    pub fn deregister_external_raw_id(&self, region_id: u64) {
+        self.deregister_region_all(region_id);
+    }
+
     /// Zero-copy register a caller-owned 4 KiB-aligned UMA buffer (e.g. Metal `MTLStorageModeShared`)
     /// across every active UC link.
     ///
@@ -2615,15 +2643,7 @@ impl<B: RdmaBackend> UcCollectiveTransport<B> {
         ptr: *mut u8,
         len: usize,
     ) -> Result<RegisteredUcBuffer<'_, B>, LatticeError> {
-        self.ensure_healthy()?;
-        if ptr.is_null() || len == 0 || !(ptr as usize).is_multiple_of(4096) {
-            return Err(LatticeError::Transport(
-                "external zero-copy RDMA buffer must be non-null, non-empty, and 4 KiB-aligned"
-                    .to_string(),
-            ));
-        }
-        let region_id = self.next_region_id.fetch_add(1, Ordering::Relaxed);
-        unsafe { self.register_region_all(region_id, ptr, len)? };
+        let region_id = unsafe { self.register_external_raw_id(ptr, len)? };
         Ok(RegisteredUcBuffer {
             transport: self,
             transport_id: self.transport_id,
@@ -3370,52 +3390,37 @@ impl<B: RdmaBackend> UcCollectiveTransport<B> {
         res
     }
 
-    /// Zero-copy TP2 AllGather between explicitly registered [`RegisteredUcBuffer`]s.
+    /// Zero-copy TP2 AllGather on pre-registered slice ranges (shared by
+    /// [`Self::all_gather_registered`] and `CollectiveTransport::all_gather_registered_raw`).
     ///
-    /// DMAs directly from `src` into `dst[peer * chunk ..]` across active TB5 QPs with zero CPU
-    /// staging copies, overlapping the local slice copy behind initial posted WRs. Falls back
-    /// cleanly to [`CollectiveTransport::all_gather`] for `world > 2`.
-    pub fn all_gather_registered(
+    /// # Safety
+    /// `src` and `dst` must lie strictly inside `src_region_id` and `dst_region_id` and not alias.
+    pub unsafe fn all_gather_registered_slices(
         &self,
-        src: &RegisteredUcBuffer<'_, B>,
-        dst: &mut RegisteredUcBuffer<'_, B>,
+        src_region_id: u64,
+        src_slice: &[u8],
+        dst_region_id: u64,
+        dst_slice: &mut [u8],
     ) -> Result<(), LatticeError> {
         self.ensure_healthy()?;
-        if src.transport_id != self.transport_id || dst.transport_id != self.transport_id {
-            return Err(LatticeError::Protocol(
-                "RegisteredUcBuffer belongs to a different UcCollectiveTransport".to_string(),
-            ));
-        }
-        if src.region_id == dst.region_id {
-            return Err(LatticeError::Protocol(
-                "all_gather_registered requires distinct src and dst buffers".to_string(),
-            ));
-        }
         let world = self.world_size as usize;
         let local = self.local_rank as usize;
-        let chunk = src.len();
-        if dst.len() != chunk * world {
+        let chunk = src_slice.len();
+        if dst_slice.len() != chunk * world {
             return Err(LatticeError::Protocol(format!(
                 "UC all_gather_registered output length {} != {} * {world}",
-                dst.len(),
+                dst_slice.len(),
                 chunk
             )));
         }
         if world != 2 {
-            return crate::transport::CollectiveTransport::all_gather(
-                self,
-                src.as_slice(),
-                dst.as_mut_slice(),
-            );
+            return crate::transport::CollectiveTransport::all_gather(self, src_slice, dst_slice);
         }
         let peer = 1 - local;
         let links = &self.peer_links[peer];
         let active_rails = self.active_rails_for(chunk);
         let timeout = self.op_timeout;
-        let send_id = src.region_id;
-        let recv_id = dst.region_id;
-        let src_slice = src.as_slice();
-        let (first, second) = dst.as_mut_slice().split_at_mut(chunk);
+        let (first, second) = dst_slice.split_at_mut(chunk);
         let (local_out, peer_out) = if local == 0 {
             (first, second)
         } else {
@@ -3427,9 +3432,9 @@ impl<B: RdmaBackend> UcCollectiveTransport<B> {
                 .map_err(|_| LatticeError::Transport("UC link mutex poisoned".into()))
                 .and_then(|mut g| unsafe {
                     g.exchange_registered_bytes(
-                        send_id,
+                        src_region_id,
                         src_slice.as_ptr(),
-                        recv_id,
+                        dst_region_id,
                         peer_out.as_mut_ptr(),
                         chunk,
                         Some((src_slice, local_out)),
@@ -3460,9 +3465,9 @@ impl<B: RdmaBackend> UcCollectiveTransport<B> {
                     .map_err(|_| LatticeError::Transport("UC link mutex poisoned".into()))
                     .and_then(|mut g| unsafe {
                         g.exchange_registered_bytes(
-                            send_id,
+                            src_region_id,
                             (src_base as *const u8).add(off),
-                            recv_id,
+                            dst_region_id,
                             (peer_base as *mut u8).add(off),
                             len,
                             Some((s_local_slice, l_slice)),
@@ -3489,6 +3494,37 @@ impl<B: RdmaBackend> UcCollectiveTransport<B> {
             self.bump_ops();
         }
         res
+    }
+
+    /// Zero-copy TP2 AllGather between explicitly registered [`RegisteredUcBuffer`]s.
+    ///
+    /// DMAs directly from `src` into `dst[peer * chunk ..]` across active TB5 QPs with zero CPU
+    /// staging copies, overlapping the local slice copy behind initial posted WRs. Falls back
+    /// cleanly to [`CollectiveTransport::all_gather`] for `world > 2`.
+    pub fn all_gather_registered(
+        &self,
+        src: &RegisteredUcBuffer<'_, B>,
+        dst: &mut RegisteredUcBuffer<'_, B>,
+    ) -> Result<(), LatticeError> {
+        self.ensure_healthy()?;
+        if src.transport_id != self.transport_id || dst.transport_id != self.transport_id {
+            return Err(LatticeError::Protocol(
+                "RegisteredUcBuffer belongs to a different UcCollectiveTransport".to_string(),
+            ));
+        }
+        if src.region_id == dst.region_id {
+            return Err(LatticeError::Protocol(
+                "all_gather_registered requires distinct src and dst buffers".to_string(),
+            ));
+        }
+        unsafe {
+            self.all_gather_registered_slices(
+                src.region_id,
+                src.as_slice(),
+                dst.region_id,
+                dst.as_mut_slice(),
+            )
+        }
     }
 
     fn tp2_fused_exchange_reduce_registered(
@@ -3583,6 +3619,27 @@ impl<B: RdmaBackend> UcCollectiveTransport<B> {
         res
     }
 
+    /// Zero-copy send + pipelined in-slot HW-NEON AllReduce on a pre-registered `src` slice.
+    ///
+    /// # Safety
+    /// `src` must lie strictly within `src_region_id`.
+    pub unsafe fn all_reduce_sum_registered_slices(
+        &self,
+        dtype: crate::transport::CollectiveDtype,
+        src_region_id: u64,
+        src: &[u8],
+        dst: &mut [u8],
+    ) -> Result<(), LatticeError> {
+        self.ensure_healthy()?;
+        if self.world_size != 2 {
+            return crate::transport::CollectiveTransport::all_reduce_sum(self, dtype, src, dst);
+        }
+        let peer = (1 - self.local_rank) as usize;
+        self.tp2_fused_exchange_reduce_registered(peer, dtype, src_region_id, src, src, dst)?;
+        self.bump_ops();
+        Ok(())
+    }
+
     /// Zero-copy send + pipelined in-slot HW-NEON BF16/F32 AllReduce on registered buffers.
     pub fn all_reduce_sum_registered(
         &self,
@@ -3601,17 +3658,49 @@ impl<B: RdmaBackend> UcCollectiveTransport<B> {
                 "all_reduce_sum_registered requires distinct src and dst buffers".to_string(),
             ));
         }
-        if self.world_size != 2 {
-            return crate::transport::CollectiveTransport::all_reduce_sum(
-                self,
-                dtype,
-                src.as_slice(),
-                dst.as_mut_slice(),
+        unsafe {
+            self.all_reduce_sum_registered_slices(dtype, src.region_id, src.as_slice(), dst.as_mut_slice())
+        }
+    }
+
+    /// Zero-copy send + pipelined in-slot HW-NEON ReduceScatter on a pre-registered `src` slice.
+    ///
+    /// # Safety
+    /// `src` must lie strictly within `src_region_id`.
+    pub unsafe fn reduce_scatter_sum_registered_slices(
+        &self,
+        dtype: crate::transport::CollectiveDtype,
+        src_region_id: u64,
+        src: &[u8],
+        dst: &mut [u8],
+    ) -> Result<(), LatticeError> {
+        self.ensure_healthy()?;
+        let world = self.world_size as usize;
+        let local = self.local_rank as usize;
+        let shard = dst.len();
+        if src.len() != shard * world || !shard.is_multiple_of(dtype.element_bytes()) {
+            return Err(LatticeError::Protocol(format!(
+                "UC reduce_scatter_sum_registered invalid sizes: src={} dst={} world={world}",
+                src.len(),
+                shard
+            )));
+        }
+        if world != 2 {
+            return crate::transport::CollectiveTransport::reduce_scatter_sum(
+                self, dtype, src, dst,
             );
         }
-        let peer = (1 - self.local_rank) as usize;
-        let s = src.as_slice();
-        self.tp2_fused_exchange_reduce_registered(peer, dtype, src.region_id, s, s, dst.as_mut_slice())?;
+        let peer = 1 - local;
+        let send_shard = &src[peer * shard..(peer + 1) * shard];
+        let local_shard = &src[local * shard..(local + 1) * shard];
+        self.tp2_fused_exchange_reduce_registered(
+            peer,
+            dtype,
+            src_region_id,
+            send_shard,
+            local_shard,
+            dst,
+        )?;
         self.bump_ops();
         Ok(())
     }
@@ -3634,88 +3723,48 @@ impl<B: RdmaBackend> UcCollectiveTransport<B> {
                 "reduce_scatter_sum_registered requires distinct src and dst buffers".to_string(),
             ));
         }
-        let world = self.world_size as usize;
-        let local = self.local_rank as usize;
-        let shard = dst.len();
-        if src.len() != shard * world || !shard.is_multiple_of(dtype.element_bytes()) {
-            return Err(LatticeError::Protocol(format!(
-                "UC reduce_scatter_sum_registered invalid sizes: src={} dst={} world={world}",
-                src.len(),
-                shard
-            )));
-        }
-        if world != 2 {
-            return crate::transport::CollectiveTransport::reduce_scatter_sum(
-                self,
+        unsafe {
+            self.reduce_scatter_sum_registered_slices(
                 dtype,
+                src.region_id,
                 src.as_slice(),
                 dst.as_mut_slice(),
-            );
+            )
         }
-        let peer = 1 - local;
-        let s = src.as_slice();
-        let send_shard = &s[peer * shard..(peer + 1) * shard];
-        let local_shard = &s[local * shard..(local + 1) * shard];
-        self.tp2_fused_exchange_reduce_registered(
-            peer,
-            dtype,
-            src.region_id,
-            send_shard,
-            local_shard,
-            dst.as_mut_slice(),
-        )?;
-        self.bump_ops();
-        Ok(())
     }
 
-    /// Zero-copy TP2 AllToAll between explicitly registered [`RegisteredUcBuffer`]s.
+    /// Zero-copy TP2 AllToAll on pre-registered slice ranges.
     ///
-    /// DMAs `src[peer * chunk ..]` directly into `dst[peer * chunk ..]` while overlapping the
-    /// local `dst[local * chunk ..]` copy behind initial posted WRs. Falls back cleanly to
-    /// [`CollectiveTransport::all_to_all`] for `world > 2`.
-    pub fn all_to_all_registered(
+    /// # Safety
+    /// `src` and `dst` must lie strictly inside `src_region_id` and `dst_region_id` and not alias.
+    pub unsafe fn all_to_all_registered_slices(
         &self,
-        src: &RegisteredUcBuffer<'_, B>,
-        dst: &mut RegisteredUcBuffer<'_, B>,
+        src_region_id: u64,
+        src_slice: &[u8],
+        dst_region_id: u64,
+        dst_slice: &mut [u8],
     ) -> Result<(), LatticeError> {
         self.ensure_healthy()?;
-        if src.transport_id != self.transport_id || dst.transport_id != self.transport_id {
-            return Err(LatticeError::Protocol(
-                "RegisteredUcBuffer belongs to a different UcCollectiveTransport".to_string(),
-            ));
-        }
-        if src.region_id == dst.region_id {
-            return Err(LatticeError::Protocol(
-                "all_to_all_registered requires distinct src and dst buffers".to_string(),
-            ));
-        }
         let world = self.world_size as usize;
         let local = self.local_rank as usize;
-        if src.len() != dst.len() || !src.len().is_multiple_of(world) {
+        if src_slice.len() != dst_slice.len() || !src_slice.len().is_multiple_of(world) {
             return Err(LatticeError::Protocol(format!(
                 "UC all_to_all_registered invalid sizes: src={} dst={} world={world}",
-                src.len(),
-                dst.len()
+                src_slice.len(),
+                dst_slice.len()
             )));
         }
         if world != 2 {
-            return crate::transport::CollectiveTransport::all_to_all(
-                self,
-                src.as_slice(),
-                dst.as_mut_slice(),
-            );
+            return crate::transport::CollectiveTransport::all_to_all(self, src_slice, dst_slice);
         }
-        let chunk = src.len() / 2;
+        let chunk = src_slice.len() / 2;
         let peer = 1 - local;
         let links = &self.peer_links[peer];
         let active_rails = self.active_rails_for(chunk);
         let timeout = self.op_timeout;
-        let send_id = src.region_id;
-        let recv_id = dst.region_id;
-        let src_slice = src.as_slice();
         let src_for_peer = &src_slice[peer * chunk..(peer + 1) * chunk];
         let src_for_local = &src_slice[local * chunk..(local + 1) * chunk];
-        let (first, second) = dst.as_mut_slice().split_at_mut(chunk);
+        let (first, second) = dst_slice.split_at_mut(chunk);
         let (local_out, peer_out) = if local == 0 {
             (first, second)
         } else {
@@ -3727,9 +3776,9 @@ impl<B: RdmaBackend> UcCollectiveTransport<B> {
                 .map_err(|_| LatticeError::Transport("UC link mutex poisoned".into()))
                 .and_then(|mut g| unsafe {
                     g.exchange_registered_bytes(
-                        send_id,
+                        src_region_id,
                         src_for_peer.as_ptr(),
-                        recv_id,
+                        dst_region_id,
                         peer_out.as_mut_ptr(),
                         chunk,
                         Some((src_for_local, local_out)),
@@ -3761,9 +3810,9 @@ impl<B: RdmaBackend> UcCollectiveTransport<B> {
                     .map_err(|_| LatticeError::Transport("UC link mutex poisoned".into()))
                     .and_then(|mut g| unsafe {
                         g.exchange_registered_bytes(
-                            send_id,
+                            src_region_id,
                             (src_peer_base as *const u8).add(off),
-                            recv_id,
+                            dst_region_id,
                             (peer_out_base as *mut u8).add(off),
                             len,
                             Some((s_loc, d_loc)),
@@ -3792,20 +3841,48 @@ impl<B: RdmaBackend> UcCollectiveTransport<B> {
         res
     }
 
-    /// Zero-copy TP2 Broadcast directly out of `root`'s registered buffer into peer's registered
-    /// buffer (one-way send-only / recv-only DMA — zero CPU copies and half the PCIe/TB5 traffic
-    /// of a symmetric exchange). Falls back cleanly to [`CollectiveTransport::broadcast`] for `world > 2`.
-    pub fn broadcast_registered(
+    /// Zero-copy TP2 AllToAll between explicitly registered [`RegisteredUcBuffer`]s.
+    ///
+    /// DMAs `src[peer * chunk ..]` directly into `dst[peer * chunk ..]` while overlapping the
+    /// local `dst[local * chunk ..]` copy behind initial posted WRs. Falls back cleanly to
+    /// [`CollectiveTransport::all_to_all`] for `world > 2`.
+    pub fn all_to_all_registered(
         &self,
-        root: u32,
-        buf: &mut RegisteredUcBuffer<'_, B>,
+        src: &RegisteredUcBuffer<'_, B>,
+        dst: &mut RegisteredUcBuffer<'_, B>,
     ) -> Result<(), LatticeError> {
         self.ensure_healthy()?;
-        if buf.transport_id != self.transport_id {
+        if src.transport_id != self.transport_id || dst.transport_id != self.transport_id {
             return Err(LatticeError::Protocol(
                 "RegisteredUcBuffer belongs to a different UcCollectiveTransport".to_string(),
             ));
         }
+        if src.region_id == dst.region_id {
+            return Err(LatticeError::Protocol(
+                "all_to_all_registered requires distinct src and dst buffers".to_string(),
+            ));
+        }
+        unsafe {
+            self.all_to_all_registered_slices(
+                src.region_id,
+                src.as_slice(),
+                dst.region_id,
+                dst.as_mut_slice(),
+            )
+        }
+    }
+
+    /// Zero-copy TP2 Broadcast on a pre-registered slice range.
+    ///
+    /// # Safety
+    /// `buf` must lie strictly inside `region_id`.
+    pub unsafe fn broadcast_registered_slices(
+        &self,
+        root: u32,
+        region_id: u64,
+        buf: &mut [u8],
+    ) -> Result<(), LatticeError> {
+        self.ensure_healthy()?;
         if root >= self.world_size {
             return Err(LatticeError::InvalidTopology(format!(
                 "broadcast root {root} >= world_size {}",
@@ -3813,7 +3890,7 @@ impl<B: RdmaBackend> UcCollectiveTransport<B> {
             )));
         }
         if self.world_size != 2 {
-            return crate::transport::CollectiveTransport::broadcast(self, root, buf.as_mut_slice());
+            return crate::transport::CollectiveTransport::broadcast(self, root, buf);
         }
         let total = buf.len();
         if total == 0 {
@@ -3829,8 +3906,7 @@ impl<B: RdmaBackend> UcCollectiveTransport<B> {
             self.broadcast_ready_sync(root)?;
         }
         let timeout = self.op_timeout;
-        let region_id = buf.region_id;
-        let buf_ptr = buf.as_mut_slice().as_mut_ptr() as usize;
+        let buf_ptr = buf.as_mut_ptr() as usize;
         let res = if active_rails == 1 {
             links[0]
                 .lock()
@@ -3902,6 +3978,23 @@ impl<B: RdmaBackend> UcCollectiveTransport<B> {
             self.bump_ops();
         }
         res
+    }
+
+    /// Zero-copy TP2 Broadcast directly out of `root`'s registered buffer into peer's registered
+    /// buffer (one-way send-only / recv-only DMA — zero CPU copies and half the PCIe/TB5 traffic
+    /// of a symmetric exchange). Falls back cleanly to [`CollectiveTransport::broadcast`] for `world > 2`.
+    pub fn broadcast_registered(
+        &self,
+        root: u32,
+        buf: &mut RegisteredUcBuffer<'_, B>,
+    ) -> Result<(), LatticeError> {
+        self.ensure_healthy()?;
+        if buf.transport_id != self.transport_id {
+            return Err(LatticeError::Protocol(
+                "RegisteredUcBuffer belongs to a different UcCollectiveTransport".to_string(),
+            ));
+        }
+        unsafe { self.broadcast_registered_slices(root, buf.region_id, buf.as_mut_slice()) }
     }
 
     /// Simultaneous unidirectional Ring step: stripe `send_buf` to `right_peer` while striping

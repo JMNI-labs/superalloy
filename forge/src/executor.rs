@@ -3,14 +3,14 @@
 //! record validator, GPU timestamping, permanent `Poisoned` fail-stop, and unconfirmed-drain
 //! resource retention (`std::mem::forget`).
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::{c_char, c_void, CStr};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use superalloy_ingot::proto::ProgramKind;
-use superalloy_lattice::CollectiveTransport;
+use superalloy_lattice::{CollectiveTransport, RegisteredRegionId};
 use superalloy_quench::ffi::QuenchStatus;
 use superalloy_quench::{
     ticks_to_us, Buffer, CommandAllocator, CommandBuffer, CounterHeap, Program, ResidencySet,
@@ -425,8 +425,29 @@ impl Drop for EventStageGuard<'_> {
     }
 }
 
+/// RAII guard deregistering an externally pinned Metal `MTLStorageModeShared` buffer from the
+/// RDMA transport's protection domains on drop.
+///
+/// Stored BEFORE `model: Option<NativeModel>` on [`ProgramExecutor`] so Rust's strict
+/// top-to-bottom drop order guarantees every RDMA MR is deregistered before any Metal buffer is
+/// freed.
+struct ExternalRegionGuard {
+    transport: Arc<dyn CollectiveTransport>,
+    region: RegisteredRegionId,
+}
+
+impl Drop for ExternalRegionGuard {
+    fn drop(&mut self) {
+        self.transport.deregister_external_region(self.region);
+    }
+}
+
 /// Double-buffered Metal 4 program replay executor owning `NativeModel` and all Metal 4 sync objects.
 pub struct ProgramExecutor {
+    /// SAFETY (drop order): MUST remain declared BEFORE `model` so every externally pinned RDMA
+    /// memory region (`MTLStorageModeShared`) is deregistered before `NativeModel` drops its
+    /// underlying `MTLBuffer`s.
+    registered_collective_regions: HashMap<u32, ExternalRegionGuard>,
     model: Option<NativeModel>,
     allocators: [CommandAllocator; COMPLETION_FRAMES],
     cmd_bufs: [Vec<CommandBuffer>; COMPLETION_FRAMES],
@@ -612,6 +633,7 @@ impl ProgramExecutor {
         });
 
         Ok(Self {
+            registered_collective_regions: HashMap::new(),
             model: Some(model),
             allocators: [alloc0, alloc1],
             cmd_bufs: [cbs0, cbs1],
@@ -662,13 +684,58 @@ impl ProgramExecutor {
     }
 
     /// Attach a multi-rank [`CollectiveTransport`] (TB5 RDMA or multi-rail TCP) for programs
-    /// containing [`crate::program_format::SymbolicOp::Collective`] stages.
+    /// containing [`crate::program_format::SymbolicOp::Collective`] stages, and automatically pin
+    /// all referenced `MTLStorageModeShared` Metal allocations for zero-copy NIC DMA when
+    /// supported by the transport.
     pub fn with_collective_transport(
         mut self,
         transport: Arc<dyn CollectiveTransport>,
     ) -> Self {
+        self.registered_collective_regions.clear();
+        let mut alloc_ids = HashSet::new();
+        for prog in self.model().programs() {
+            for st in &prog.collective_stages {
+                alloc_ids.insert(st.src_allocation_id);
+                alloc_ids.insert(st.dst_allocation_id);
+            }
+        }
+        for alloc_id in alloc_ids {
+            if let Some(alloc) = self.model().allocation(alloc_id) {
+                let ptr = alloc.buffer.contents_ptr();
+                let len = alloc.buffer.len();
+                if !ptr.is_null() && len > 0 && (ptr as usize).is_multiple_of(4096) {
+                    // SAFETY: `alloc.buffer` is owned by `self.model` (dropped AFTER
+                    // `self.registered_collective_regions`) and never resized or relocated.
+                    match unsafe { transport.register_external_region(ptr, len) } {
+                        Ok(Some(region)) => {
+                            self.registered_collective_regions.insert(
+                                alloc_id,
+                                ExternalRegionGuard {
+                                    transport: Arc::clone(&transport),
+                                    region,
+                                },
+                            );
+                        }
+                        Ok(None) => {}
+                        Err(e) => {
+                            eprintln!(
+                                "superalloy-forge: warning: skipping zero-copy RDMA MR pin for \
+                                 allocation {alloc_id} ({len} B): {e}; falling back to staged RDMA"
+                            );
+                        }
+                    }
+                }
+            }
+        }
         self.collective_transport = Some(transport);
         self
+    }
+
+    /// Number of persistent Metal `MTLStorageModeShared` allocations currently pinned with the
+    /// RDMA transport for zero-copy NIC-to-UMA collective DMA.
+    #[inline]
+    pub fn registered_collective_region_count(&self) -> usize {
+        self.registered_collective_regions.len()
     }
 
     pub fn model(&self) -> &NativeModel {
@@ -2074,7 +2141,13 @@ impl ProgramExecutor {
             }
             let step_res = {
                 let model = self.model.as_mut().expect("NativeModel present");
-                execute_collective_stage(model, st, transport.as_ref(), &mut self.collective_bounce)
+                execute_collective_stage(
+                    model,
+                    st,
+                    transport.as_ref(),
+                    &self.registered_collective_regions,
+                    &mut self.collective_bounce,
+                )
             };
             if let Err(e) = step_res {
                 coll_res = Err(e);
@@ -2382,13 +2455,14 @@ fn build_staged_program_into(
 
 /// Execute one [`CollectiveStage`] directly against `MTLStorageModeShared` UMA buffers.
 ///
-/// Uses zero-copy disjoint slices whenever `(src_allocation_id, src_offset..)` and
-/// `(dst_allocation_id, dst_offset..)` do not overlap; falls back to the pre-allocated
-/// `bounce` buffer only for in-place overlapping `(src, dst)` collectives.
+/// Uses zero-copy NIC-to-UMA RDMA transfers whenever `(src, dst)` are disjoint and their
+/// underlying Metal buffers were pinned in `registered_regions`; falls back cleanly to staged
+/// zero-copy UMA slices or the pre-allocated `bounce` buffer for in-place overlapping ranges.
 fn execute_collective_stage(
     model: &mut NativeModel,
     stage: &CollectiveStage,
     transport: &dyn CollectiveTransport,
+    registered_regions: &HashMap<u32, ExternalRegionGuard>,
     bounce: &mut Vec<u8>,
 ) -> Result<(), ForgeError> {
     let src_end = stage
@@ -2405,11 +2479,12 @@ fn execute_collective_stage(
         && stage.dst_offset < src_end;
 
     let dtype = stage.dtype.to_lattice();
-    let run_op = |src: &[u8], dst: &mut [u8]| -> Result<(), ForgeError> {
+    let run_staged = |src: &[u8], dst: &mut [u8]| -> Result<(), ForgeError> {
         let res = match stage.kind {
             CollectiveOpKind::AllReduceSum => transport.all_reduce_sum(dtype, src, dst),
             CollectiveOpKind::ReduceScatterSum => transport.reduce_scatter_sum(dtype, src, dst),
             CollectiveOpKind::AllGather => transport.all_gather(src, dst),
+            CollectiveOpKind::AllToAll => transport.all_to_all(src, dst),
         };
         res.map_err(|e| ForgeError::Poisoned(format!("lattice collective {:?} failed: {e}", stage.kind)))
     };
@@ -2446,7 +2521,7 @@ fn execute_collective_stage(
                 dst_all.len()
             )));
         }
-        run_op(bounce.as_slice(), &mut dst_all[stage.dst_offset..dst_end])
+        run_staged(bounce.as_slice(), &mut dst_all[stage.dst_offset..dst_end])
     } else {
         // Proven disjoint: either different Metal allocations or non-overlapping ranges within one.
         let (src_ptr, src_len) = {
@@ -2485,6 +2560,24 @@ fn execute_collective_stage(
         // `MTLStorageModeShared` buffers owned by `model` for the duration of this call.
         let src_slice = unsafe { std::slice::from_raw_parts(src_ptr.add(stage.src_offset), src_len) };
         let dst_slice = &mut dst_all[stage.dst_offset..dst_end];
-        run_op(src_slice, dst_slice)
+        let src_reg = registered_regions.get(&stage.src_allocation_id).map(|g| g.region);
+        let dst_reg = registered_regions.get(&stage.dst_allocation_id).map(|g| g.region);
+
+        let res = match (stage.kind, src_reg, dst_reg) {
+            (CollectiveOpKind::AllReduceSum, Some(sr), _) => unsafe {
+                transport.all_reduce_sum_registered_raw(dtype, sr, src_slice, dst_slice)
+            },
+            (CollectiveOpKind::ReduceScatterSum, Some(sr), _) => unsafe {
+                transport.reduce_scatter_sum_registered_raw(dtype, sr, src_slice, dst_slice)
+            },
+            (CollectiveOpKind::AllGather, Some(sr), Some(dr)) => unsafe {
+                transport.all_gather_registered_raw(sr, src_slice, dr, dst_slice)
+            },
+            (CollectiveOpKind::AllToAll, Some(sr), Some(dr)) => unsafe {
+                transport.all_to_all_registered_raw(sr, src_slice, dr, dst_slice)
+            },
+            _ => return run_staged(src_slice, dst_slice),
+        };
+        res.map_err(|e| ForgeError::Poisoned(format!("lattice collective {:?} failed: {e}", stage.kind)))
     }
 }

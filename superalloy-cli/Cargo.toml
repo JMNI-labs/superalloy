@@ -24,6 +24,7 @@ superalloy-forge = { path = "../forge" }
 superalloy-ingot = { path = "../ingot" }
 superalloy-lattice = { path = "../lattice" }
 superalloy-pyrometer = { path = "../pyrometer" }
+superalloy-quench = { path = "../quench" }
 superalloy-temper-mgr = { path = "../temper-mgr" }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal"] }
 
