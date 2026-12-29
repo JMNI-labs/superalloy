@@ -885,7 +885,7 @@ mod tests {
         let mut app = rich_app();
         app.page = Page::Serve;
         let text = draw_app(&mut app, 140, 44, 101);
-        assert!(text.contains("superalloy top"), "{text}");
+        assert!(text.contains("superalloy pyro"), "{text}");
         assert!(text.contains("3 serve"));
         assert!(text.contains("groups"));
         assert!(text.contains("demo-model"));

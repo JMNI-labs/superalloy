@@ -1,5 +1,5 @@
 //! UI state, input handling, persisted preferences, and the runtime for
-//! `superalloy top` (`superalloy-pyrometer`).
+//! `superalloy pyro` (`superalloy-pyrometer`).
 
 use std::collections::BTreeSet;
 use std::io;
@@ -947,7 +947,7 @@ fn save_state_to(path: &Path, state: &PersistedState) -> anyhow::Result<()> {
 // Public entry points
 // ---------------------------------------------------------------------------
 
-/// Options for launching the `superalloy top` TUI or one-shot snapshot.
+/// Options for launching the `superalloy pyro` TUI or one-shot snapshot.
 #[derive(Debug, Clone)]
 pub struct TopOptions {
     pub config_path: Option<PathBuf>,
@@ -1101,7 +1101,7 @@ fn render_once_text(
     }
     let mut out = String::new();
     out.push_str(&format!(
-        "superalloy top · snapshot · {} node{} · {live} live · {stale} stale · {down} down\n\n",
+        "superalloy pyro · snapshot · {} node{} · {live} live · {stale} stale · {down} down\n\n",
         nodes.len(),
         if nodes.len() == 1 { "" } else { "s" }
     ));
@@ -1985,7 +1985,7 @@ mod tests {
         cluster.push_error("studio-r0", "ssh timeout");
 
         let text = render_once_text(&cluster, &nodes, 1.0, 101);
-        assert!(text.contains("superalloy top · snapshot"), "{text}");
+        assert!(text.contains("superalloy pyro · snapshot"), "{text}");
         assert!(text.contains("2 nodes"));
         assert!(text.contains("1 live"));
         assert!(text.contains("1 down"));

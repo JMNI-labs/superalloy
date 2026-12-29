@@ -159,17 +159,16 @@ enum Command {
     #[command(visible_alias = "cache-server")]
     Temper(TemperArgs),
     /// Live Apple Silicon and serving telemetry dashboard (local Mac zero-config or multi-Mac SSH fleet).
-    #[command(visible_alias = "monitor")]
-    Top(TopArgs),
+    Pyro(PyroArgs),
 }
 
 #[derive(Debug, Args)]
-struct TopArgs {
+struct PyroArgs {
     /// Serving metrics base URL when running zero-config on the local Mac.
     #[arg(long, default_value = "http://127.0.0.1:8080", value_name = "URL")]
     url: String,
 
-    /// Optional multi-Mac fleet TOML config (`./superalloy-top.toml` or `~/.config/superalloy/top.toml` checked automatically when omitted).
+    /// Optional multi-Mac fleet TOML config (`./superalloy-pyro.toml` or `~/.config/superalloy/pyro.toml` checked automatically when omitted).
     #[arg(long, value_name = "PATH")]
     config: Option<PathBuf>,
 
@@ -187,7 +186,7 @@ struct TopArgs {
 
     /// Starting page (`serve`, `node`, `cluster`).
     #[arg(long, value_enum)]
-    page: Option<CliTopPage>,
+    page: Option<CliPyroPage>,
 
     /// Poll once, print snapshot, and exit.
     #[arg(long, default_value_t = false)]
@@ -207,18 +206,18 @@ struct TopArgs {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
-enum CliTopPage {
+enum CliPyroPage {
     Serve,
     Node,
     Cluster,
 }
 
-impl From<CliTopPage> for superalloy_pyrometer::Page {
-    fn from(page: CliTopPage) -> Self {
+impl From<CliPyroPage> for superalloy_pyrometer::Page {
+    fn from(page: CliPyroPage) -> Self {
         match page {
-            CliTopPage::Serve => superalloy_pyrometer::Page::Serve,
-            CliTopPage::Node => superalloy_pyrometer::Page::Node,
-            CliTopPage::Cluster => superalloy_pyrometer::Page::Cluster,
+            CliPyroPage::Serve => superalloy_pyrometer::Page::Serve,
+            CliPyroPage::Node => superalloy_pyrometer::Page::Node,
+            CliPyroPage::Cluster => superalloy_pyrometer::Page::Cluster,
         }
     }
 }
@@ -2153,7 +2152,7 @@ async fn dispatch(cli: Cli) -> Result<(), SuperalloyError> {
             eprintln!("temper broker stopped cleanly");
             Ok(())
         }
-        Command::Top(args) => {
+        Command::Pyro(args) => {
             let opts = superalloy_pyrometer::TopOptions {
                 config_path: args.config,
                 metrics_url: args.url,
@@ -2528,10 +2527,10 @@ mod tests {
     }
 
     #[test]
-    fn cli_top_parses_zero_config_defaults() {
-        let cli = Cli::try_parse_from(["superalloy", "top"]).expect("parse top defaults");
-        let Command::Top(args) = cli.command else {
-            panic!("expected Top");
+    fn cli_pyro_parses_zero_config_defaults() {
+        let cli = Cli::try_parse_from(["superalloy", "pyro"]).expect("parse pyro defaults");
+        let Command::Pyro(args) = cli.command else {
+            panic!("expected Pyro");
         };
         assert_eq!(args.url, "http://127.0.0.1:8080");
         assert!(args.config.is_none());
@@ -2546,14 +2545,18 @@ mod tests {
     }
 
     #[test]
-    fn cli_monitor_alias_parses_every_top_flag() {
+    fn cli_pyro_parses_every_flag_and_rejects_removed_aliases() {
         let cli = Cli::try_parse_from([
             "superalloy",
-            "monitor",
+            "pyro",
             "--url",
             "http://127.0.0.1:9000",
+            "--config",
+            "/tmp/fleet.toml",
             "--interval",
             "0.5",
+            "--cluster",
+            "studio",
             "--theme",
             "nord",
             "--page",
@@ -2563,18 +2566,30 @@ mod tests {
             "--fresh",
             "--no-mouse",
         ])
-        .expect("parse monitor alias");
-        let Command::Top(args) = cli.command else {
-            panic!("expected Top");
+        .expect("parse pyro");
+        let Command::Pyro(args) = cli.command else {
+            panic!("expected Pyro");
         };
         assert_eq!(args.url, "http://127.0.0.1:9000");
+        assert_eq!(
+            args.config.as_deref(),
+            Some(std::path::Path::new("/tmp/fleet.toml"))
+        );
         assert_eq!(args.interval, Some(0.5));
+        assert_eq!(args.cluster.as_deref(), Some("studio"));
         assert_eq!(args.theme.as_deref(), Some("nord"));
-        assert_eq!(args.page, Some(CliTopPage::Serve));
+        assert_eq!(args.page, Some(CliPyroPage::Serve));
         assert!(args.once);
         assert!(args.json);
         assert!(args.fresh);
         assert!(args.no_mouse);
+
+        for removed in ["top", "monitor"] {
+            assert!(
+                Cli::try_parse_from(["superalloy", removed]).is_err(),
+                "{removed} alias should be removed"
+            );
+        }
     }
 
     #[test]

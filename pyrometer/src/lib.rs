@@ -2,7 +2,7 @@
 //!
 //! The crate core models node configuration, rich Apple Silicon + serving samples,
 //! and the probe scripts/parsers shared by local and remote macOS nodes. The
-//! `app` and `ui` modules add the interactive dashboard (`superalloy top`).
+//! `app` and `ui` modules add the interactive dashboard (`superalloy pyro`).
 
 pub mod app;
 pub mod config;
@@ -16,6 +16,8 @@ pub mod theme;
 pub mod ui;
 
 pub use app::{AppState, ClusterView, TopOptions, run_once, run_tui};
+/// Backwards-compatible alias for [`TopOptions`].
+pub type PyroOptions = TopOptions;
 pub use config::{AlertThresholds, NodeConfig, TopConfig};
 pub use graph::{
     BrailleAreaChart, DualBrailleChart, GraphPalette, MultiSeriesChart, fmt_bytes,

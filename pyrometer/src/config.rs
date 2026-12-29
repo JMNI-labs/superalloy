@@ -1,4 +1,4 @@
-//! Configuration for `superalloy top` (`superalloy-pyrometer`).
+//! Configuration for `superalloy pyro` (`superalloy-pyrometer`).
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -16,7 +16,7 @@ pub const MAX_INTERVAL_SECS: f64 = 10.0;
 /// Default poll interval in seconds.
 pub const DEFAULT_INTERVAL_SECS: f64 = 1.0;
 /// Project-local config file name checked relative to the current directory.
-pub const LOCAL_CONFIG_FILE_NAME: &str = "superalloy-top.toml";
+pub const LOCAL_PYRO_CONFIG_FILE_NAME: &str = "superalloy-pyro.toml";
 /// Default cluster name when a node omits its `cluster` field.
 pub const DEFAULT_CLUSTER: &str = "local";
 
@@ -106,7 +106,7 @@ impl NodeConfig {
     }
 }
 
-/// Top-level configuration for `superalloy top`.
+/// Top-level configuration for `superalloy pyro`.
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct TopConfig {
@@ -151,7 +151,7 @@ impl TopConfig {
     }
 
     /// Loads config from `path` when given, otherwise probes
-    /// `./superalloy-top.toml` then `~/.config/superalloy/top.toml`, and
+    /// `./superalloy-pyro.toml` then `~/.config/superalloy/pyro.toml`, and
     /// otherwise returns a zero-config local default.
     ///
     /// Returns the parsed config and the file path it came from, if any.
@@ -277,13 +277,13 @@ fn clamp_interval(interval: f64) -> f64 {
 }
 
 fn default_config_candidates() -> Vec<PathBuf> {
-    let mut candidates = vec![PathBuf::from(LOCAL_CONFIG_FILE_NAME)];
+    let mut candidates = vec![PathBuf::from(LOCAL_PYRO_CONFIG_FILE_NAME)];
     if let Some(home) = std::env::var_os("HOME") {
         candidates.push(
             PathBuf::from(home)
                 .join(".config")
                 .join("superalloy")
-                .join("top.toml"),
+                .join("pyro.toml"),
         );
     }
     candidates
