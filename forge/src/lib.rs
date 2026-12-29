@@ -45,17 +45,17 @@ pub use ple_store::{
     PLE_FORMAT_VERSION, PLE_MAGIC, ROW_CACHE_SET_WAYS,
 };
 pub use model::{
-    plan_dynamic_sizing, DynamicCacheSizing, EmbeddingTableStage, LiveAllocation, ModelLoadConfig,
-    NativeModel, PreparedProgram, TransportLayout, ALLOC_COMPLETION_RECORDS, ALLOC_FRAME_INDEX,
-    ALLOC_SUBMISSION_SEQUENCE, DEFAULT_OPS_PER_CB_SPLIT, METAL_DRIVER_MARGIN_BYTES,
-    UMA_RUNTIME_HEADROOM_BYTES,
+    plan_dynamic_sizing, CollectiveStage, DynamicCacheSizing, EmbeddingTableStage, LiveAllocation,
+    ModelLoadConfig, NativeModel, PreparedProgram, TransportLayout, ALLOC_COMPLETION_RECORDS,
+    ALLOC_FRAME_INDEX, ALLOC_SUBMISSION_SEQUENCE, DEFAULT_OPS_PER_CB_SPLIT,
+    METAL_DRIVER_MARGIN_BYTES, UMA_RUNTIME_HEADROOM_BYTES,
 };
 pub use program_format::{
-    PipelineSpec, SerializedProgram, SerializedProgramBundle, SymbolicArg, SymbolicOp,
-    PROGRAM_BUNDLE_VERSION,
+    CollectiveOpDtype, CollectiveOpKind, PipelineSpec, SerializedProgram, SerializedProgramBundle,
+    SymbolicArg, SymbolicOp, PROGRAM_BUNDLE_VERSION,
 };
 pub use runtime::{
-    resolve_core_parameters, resolve_core_parameters_with_defaults,
+    compute_completion_digest, resolve_core_parameters, resolve_core_parameters_with_defaults,
     validate_core_parameter_overrides, EngineConfig, EngineHandle, InferenceRequest, ModelInfo,
     StreamEvent,
 };

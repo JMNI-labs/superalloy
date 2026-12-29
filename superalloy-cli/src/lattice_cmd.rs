@@ -1,6 +1,6 @@
 //! `superalloy lattice` CLI subcommands (`probe` and `bench`) for multi-Mac TB5 bring-up.
 
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
+use std::net::{IpAddr, SocketAddr};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
@@ -10,11 +10,11 @@ use sha2::{Digest, Sha256};
 
 use superalloy::SuperalloyError;
 use superalloy_lattice::{
-    CollectiveDtype, CollectiveTransport, DEFAULT_MULTI_RAIL_MIN_BYTES, FabricDiagnostics,
-    GrantPolicy, HostTbSnapshot, LiveRdma, MAX_RAILS, RankConsensus, RankCoordinator, RankEndpoint,
-    RankId, RdmaBackend, RendezvousConfig, RendezvousHello, TcpRailListeners, TcpRailTransport,
-    TcpRankCoordinator, UcCollectiveTransport, UcLink, WorldTopology, parse_hardware_ports,
-    parse_thunderbolt_ports, plan_cluster_tb5_links,
+    detect_routable_local_ip, CollectiveDtype, CollectiveTransport, DEFAULT_MULTI_RAIL_MIN_BYTES,
+    FabricDiagnostics, GrantPolicy, HostTbSnapshot, LiveRdma, MAX_RAILS, RankConsensus,
+    RankCoordinator, RankEndpoint, RankId, RdmaBackend, RendezvousConfig, RendezvousHello,
+    TcpRailListeners, TcpRailTransport, TcpRankCoordinator, UcCollectiveTransport, UcLink,
+    WorldTopology, parse_hardware_ports, parse_thunderbolt_ports, plan_cluster_tb5_links,
 };
 
 #[derive(Debug, Args)]
@@ -503,30 +503,6 @@ fn run_probe(args: LatticeProbeArgs) -> Result<(), SuperalloyError> {
     Ok(())
 }
 
-fn detect_routable_local_ip(target: SocketAddr) -> Result<IpAddr, SuperalloyError> {
-    let bind_addr = match target {
-        SocketAddr::V4(_) => SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
-        SocketAddr::V6(_) => SocketAddr::new(IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED), 0),
-    };
-    let sock = UdpSocket::bind(bind_addr).map_err(|e| {
-        SuperalloyError::Config(format!("failed probing local IP for {target}: {e}"))
-    })?;
-    sock.connect(target).map_err(|e| {
-        SuperalloyError::Config(format!("failed routing probe to {target}: {e}"))
-    })?;
-    let local_ip = sock
-        .local_addr()
-        .map_err(|e| SuperalloyError::Config(format!("failed reading probed local IP: {e}")))?
-        .ip();
-    if local_ip.is_unspecified() {
-        return Err(SuperalloyError::Config(
-            "cannot determine non-wildcard local IP for default rail; pass --rails <IP:PORT,...>"
-                .to_string(),
-        ));
-    }
-    Ok(local_ip)
-}
-
 fn parse_rail_bind_addrs(args: &LatticeBenchArgs) -> Result<Vec<SocketAddr>, SuperalloyError> {
     let streams_per_rail = args.streams_per_rail.unwrap_or(1);
     if !(1..=4).contains(&streams_per_rail) {
@@ -538,7 +514,11 @@ fn parse_rail_bind_addrs(args: &LatticeBenchArgs) -> Result<Vec<SocketAddr>, Sup
         let ip = if args.rank == 0 && !args.rendezvous.ip().is_unspecified() {
             args.rendezvous.ip()
         } else {
-            detect_routable_local_ip(args.rendezvous)?
+            detect_routable_local_ip(args.rendezvous).map_err(|e| {
+                SuperalloyError::Config(format!(
+                    "{e}; pass --rails <IP:PORT,...>"
+                ))
+            })?
         };
         vec![SocketAddr::new(ip, 0)]
     } else {

@@ -1,7 +1,7 @@
 //! Authenticated TCP rendezvous, downward capacity convergence, and multi-rank `RankCoordinator`.
 
 use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -109,6 +109,31 @@ impl RendezvousConfig {
             grant_policy: GrantPolicy::Disabled,
         }
     }
+}
+
+/// Probe the local non-wildcard IP address the OS routes toward `target` via an ephemeral UDP
+/// socket (zero network packets sent).
+pub fn detect_routable_local_ip(target: SocketAddr) -> Result<IpAddr, LatticeError> {
+    let bind_addr = match target {
+        SocketAddr::V4(_) => SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
+        SocketAddr::V6(_) => SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0),
+    };
+    let sock = UdpSocket::bind(bind_addr).map_err(|e| {
+        LatticeError::Transport(format!("failed probing local IP for {target}: {e}"))
+    })?;
+    sock.connect(target).map_err(|e| {
+        LatticeError::Transport(format!("failed routing probe to {target}: {e}"))
+    })?;
+    let local_ip = sock
+        .local_addr()
+        .map_err(|e| LatticeError::Transport(format!("failed reading probed local IP: {e}")))?
+        .ip();
+    if local_ip.is_unspecified() {
+        return Err(LatticeError::Transport(
+            "cannot determine non-wildcard local IP for lattice data plane".to_string(),
+        ));
+    }
+    Ok(local_ip)
 }
 
 pub(crate) fn configure_control_stream(
@@ -805,5 +830,30 @@ impl RankCoordinator for TcpRankCoordinator {
 
     fn shutdown(&self) {
         self.shut_down.store(true, Ordering::Release);
+    }
+
+    fn poison(&self, detail: &str) {
+        self.poisoned.store(true, Ordering::Release);
+        self.shut_down.store(true, Ordering::Release);
+        let msg = ControlMessage::Poison {
+            sequence: self.last_sequence.load(Ordering::Acquire),
+            detail: detail.to_string(),
+        };
+        match &self.role {
+            CoordinatorRole::Leader { peers } => {
+                for peer_mutex in peers {
+                    if let Ok(mut stream) = peer_mutex.lock() {
+                        let _ = send_frame(&mut stream, &msg);
+                        let _ = stream.shutdown(Shutdown::Both);
+                    }
+                }
+            }
+            CoordinatorRole::Follower { leader } => {
+                if let Ok(mut stream) = leader.lock() {
+                    let _ = send_frame(&mut stream, &msg);
+                    let _ = stream.shutdown(Shutdown::Both);
+                }
+            }
+        }
     }
 }

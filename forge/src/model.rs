@@ -28,7 +28,10 @@ use crate::limits::{
     MemoryLimit, DEFAULT_MIN_CACHED_TOKENS_PER_ACTIVE,
 };
 use crate::ple_store::{EmbeddingTableRuntimeConfig, EmbeddingTableStore, MAX_PLE_STAGING_BYTES};
-use crate::program_format::{SerializedProgram, SerializedProgramBundle, SymbolicArg, SymbolicOp};
+use crate::program_format::{
+    CollectiveOpDtype, CollectiveOpKind, SerializedProgram, SerializedProgramBundle, SymbolicArg,
+    SymbolicOp,
+};
 
 /// Metal driver safety margin preserved when sizing dynamic `STATE_ROWS` and `KV_PAGES` (64 MiB).
 pub const METAL_DRIVER_MARGIN_BYTES: u64 = 64 * 1024 * 1024;
@@ -129,11 +132,30 @@ pub struct EmbeddingTableStage {
     pub first_use_op: usize,
 }
 
+/// One validated multi-rank collective boundary extracted from [`SymbolicOp::Collective`] during
+/// `NativeModel::load`. Executed on UMA `MTLStorageModeShared` buffers between `MTLSharedEvent`-
+/// gated Metal GPU segments.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CollectiveStage {
+    /// Index in `quench_program` immediately after which this collective runs (`0..=quench_program.len()`).
+    pub before_gpu_op: usize,
+    pub kind: CollectiveOpKind,
+    pub dtype: CollectiveOpDtype,
+    pub src_allocation_id: u32,
+    pub src_offset: usize,
+    pub dst_allocation_id: u32,
+    pub dst_offset: usize,
+    pub src_bytes: usize,
+    pub dst_bytes: usize,
+}
+
 /// Rebased, zero-allocation prepared serving program ready for direct replay on `MTL4CommandQueue`.
 pub struct PreparedProgram {
     pub contract: GraphContract,
     pub kind: ProgramKind,
     pub quench_program: Program,
+    /// Strictly non-decreasing multi-rank collective boundaries (`before_gpu_op` in `0..=quench_program.len()`).
+    pub collective_stages: Vec<CollectiveStage>,
     /// Strictly ascending `(table_id, first_use_op)` stages for recipe-free layer-pipelined
     /// `MTLSharedEvent` multi-table SSD gather (empty unless `>= 2` distinct embedding tables
     /// have strictly increasing `first_use_op`s).
@@ -525,7 +547,14 @@ impl NativeModel {
 
             for tp in &serving.startup_tuning {
                 if let Some(sym_prog) = serialized_by_name.get(tp.name.as_str()) {
-                    let live_prog = rebase_symbolic_program(sym_prog, &allocations, &tensors, pipelines.len())?;
+                    let (live_prog, startup_collectives) =
+                        rebase_symbolic_program(sym_prog, &allocations, &tensors, pipelines.len())?;
+                    if !startup_collectives.is_empty() {
+                        return Err(ForgeError::Contract(format!(
+                            "StartupTuning `{}` cannot contain SymbolicOp::Collective ops",
+                            tp.name
+                        )));
+                    }
                     tune_seq += 1;
                     queue.submit_program_raw(
                         &tune_alloc,
@@ -577,29 +606,35 @@ impl NativeModel {
             })?;
             let (
                 quench_program,
+                collective_stages,
                 embedding_pipeline_stages,
                 fused_draft_ready_op,
                 fused_draft_tokens_binding,
             ) = if let Some(sym_prog) = serialized_by_name.get(graph.name.as_str()) {
-                let qp =
+                let (qp, coll_stages) =
                     rebase_symbolic_program(sym_prog, &allocations, &tensors, pipelines.len())?;
-                let stages =
-                    compute_embedding_pipeline_stages(graph, sym_prog, &serving.tensors);
-                let fused = compute_fused_draft_ready_op(
-                    graph,
-                    sym_prog,
-                    &serving.tensors,
-                    &stages,
-                );
-                let (ready_op, dt_binding) = match fused {
-                    Some((op, binding)) => (Some(op), Some(binding)),
-                    None => (None, None),
+                let (stages, ready_op, dt_binding) = if coll_stages.is_empty() {
+                    let stages =
+                        compute_embedding_pipeline_stages(graph, sym_prog, &serving.tensors);
+                    let fused = compute_fused_draft_ready_op(
+                        graph,
+                        sym_prog,
+                        &serving.tensors,
+                        &stages,
+                    );
+                    let (ready_op, dt_binding) = match fused {
+                        Some((op, binding)) => (Some(op), Some(binding)),
+                        None => (None, None),
+                    };
+                    (stages, ready_op, dt_binding)
+                } else {
+                    (Vec::new(), None, None)
                 };
-                (qp, stages, ready_op, dt_binding)
+                (qp, coll_stages, stages, ready_op, dt_binding)
             } else {
                 // Rebase any graph-level symbolic arg bindings (validated contract metadata).
                 validate_graph_arg_bindings(graph, &allocations, &tensors)?;
-                (Program::new(), Vec::new(), None, None)
+                (Program::new(), Vec::new(), Vec::new(), None, None)
             };
             let idx = programs.len();
             program_index_by_name.insert(graph.name.clone(), idx);
@@ -607,6 +642,7 @@ impl NativeModel {
                 contract: graph.clone(),
                 kind,
                 quench_program,
+                collective_stages,
                 embedding_pipeline_stages,
                 fused_draft_ready_op,
                 fused_draft_tokens_binding,
@@ -2201,8 +2237,9 @@ fn rebase_symbolic_program(
     allocations: &HashMap<u32, LiveAllocation>,
     tensors: &HashMap<u32, Tensor>,
     pipeline_count: usize,
-) -> Result<Program, ForgeError> {
+) -> Result<(Program, Vec<CollectiveStage>), ForgeError> {
     let mut prog = Program::with_capacity(sym.ops.len(), sym.ops.len() * 4);
+    let mut collective_stages = Vec::new();
     for op in &sym.ops {
         match op {
             SymbolicOp::ComputeDispatch {
@@ -2390,9 +2427,94 @@ fn rebase_symbolic_program(
                     barrier_from_u16(*barrier_before)?,
                 );
             }
+            SymbolicOp::Collective {
+                kind,
+                dtype,
+                src_allocation_id,
+                src_offset,
+                dst_allocation_id,
+                dst_offset,
+                byte_len,
+                dst_byte_len,
+                barrier_before,
+            } => {
+                if *barrier_before != 0 {
+                    return Err(ForgeError::Contract(format!(
+                        "program `{}` collective must set barrier_before=0 (collective stages enforce their own MTLSharedEvent device barrier), got {barrier_before}",
+                        sym.name
+                    )));
+                }
+                let src = allocations.get(src_allocation_id).ok_or_else(|| {
+                    ForgeError::Contract(format!(
+                        "program `{}` collective src allocation {src_allocation_id} missing",
+                        sym.name
+                    ))
+                })?;
+                let dst = allocations.get(dst_allocation_id).ok_or_else(|| {
+                    ForgeError::Contract(format!(
+                        "program `{}` collective dst allocation {dst_allocation_id} missing",
+                        sym.name
+                    ))
+                })?;
+                let effective_dst_bytes = if *dst_byte_len == 0 {
+                    *byte_len
+                } else {
+                    *dst_byte_len
+                };
+                let elem = dtype.element_bytes() as u64;
+                if *byte_len == 0
+                    || effective_dst_bytes == 0
+                    || !byte_len.is_multiple_of(elem)
+                    || !effective_dst_bytes.is_multiple_of(elem)
+                {
+                    return Err(ForgeError::Contract(format!(
+                        "program `{}` collective invalid byte lengths src={byte_len} dst={effective_dst_bytes} for {dtype:?}",
+                        sym.name
+                    )));
+                }
+                let src_end = src_offset.checked_add(*byte_len).ok_or_else(|| {
+                    ForgeError::Contract(format!(
+                        "program `{}` collective src range overflow",
+                        sym.name
+                    ))
+                })?;
+                if src_end > src.buffer.len() as u64 {
+                    return Err(ForgeError::Contract(format!(
+                        "program `{}` collective src [{src_offset}..{src_end}) exceeds allocation `{}` len {}",
+                        sym.name,
+                        src.name,
+                        src.buffer.len()
+                    )));
+                }
+                let dst_end = dst_offset.checked_add(effective_dst_bytes).ok_or_else(|| {
+                    ForgeError::Contract(format!(
+                        "program `{}` collective dst range overflow",
+                        sym.name
+                    ))
+                })?;
+                if dst_end > dst.buffer.len() as u64 {
+                    return Err(ForgeError::Contract(format!(
+                        "program `{}` collective dst [{dst_offset}..{dst_end}) exceeds allocation `{}` len {}",
+                        sym.name,
+                        dst.name,
+                        dst.buffer.len()
+                    )));
+                }
+                collective_stages.push(CollectiveStage {
+                    before_gpu_op: prog.len(),
+                    kind: *kind,
+                    dtype: *dtype,
+                    src_allocation_id: *src_allocation_id,
+                    src_offset: *src_offset as usize,
+                    dst_allocation_id: *dst_allocation_id,
+                    dst_offset: *dst_offset as usize,
+                    src_bytes: *byte_len as usize,
+                    dst_bytes: effective_dst_bytes as usize,
+                });
+            }
         }
     }
-    Ok(prog)
+    Ok((prog, collective_stages))
 }
 
 /// Recipe-free inspection of a serialized program to find the earliest op index `first_use_op`
@@ -2513,6 +2635,14 @@ pub(crate) fn compute_embedding_pipeline_stages(
             } => {
                 record_alloc(&mut first_use, *dst_allocation_id, op_idx);
             }
+            SymbolicOp::Collective {
+                src_allocation_id,
+                dst_allocation_id,
+                ..
+            } => {
+                record_alloc(&mut first_use, *src_allocation_id, op_idx);
+                record_alloc(&mut first_use, *dst_allocation_id, op_idx);
+            }
         }
     }
 
@@ -2606,6 +2736,11 @@ pub(crate) fn compute_fused_draft_ready_op(
             SymbolicOp::BufferFill {
                 dst_allocation_id, ..
             } => *dst_allocation_id == draft_alloc_id,
+            SymbolicOp::Collective {
+                src_allocation_id,
+                dst_allocation_id,
+                ..
+            } => *src_allocation_id == draft_alloc_id || *dst_allocation_id == draft_alloc_id,
         };
         if touches {
             last_draft_op = Some(op_idx);
@@ -3421,8 +3556,9 @@ mod tests {
                 }],
             }],
         };
-        let rebased = rebase_symbolic_program(&ok_ind, &allocs, &tensors, 1)
+        let (rebased, coll_stages) = rebase_symbolic_program(&ok_ind, &allocs, &tensors, 1)
             .expect("exact-boundary indirect dispatch must succeed");
+        assert!(coll_stages.is_empty());
         assert_eq!(rebased.ops().len(), 1);
         assert_eq!(
             rebased.ops()[0].op_type,
@@ -3432,6 +3568,94 @@ mod tests {
         let encoded_addr = (rebased.ops()[0].grid[0] as u64)
             | ((rebased.ops()[0].grid[1] as u64) << 32);
         assert_eq!(encoded_addr, expected_addr);
+
+        // Phase 2B: validate SymbolicOp::Collective rebasing + bounds + alignment guards.
+        let ok_coll = SerializedProgram {
+            name: "ok_coll".to_string(),
+            ops: vec![
+                SymbolicOp::BufferFill {
+                    dst_allocation_id: 1,
+                    dst_offset: 0,
+                    size: 16,
+                    byte_value: 1,
+                    barrier_before: 0,
+                },
+                SymbolicOp::Collective {
+                    kind: CollectiveOpKind::AllReduceSum,
+                    dtype: CollectiveOpDtype::Bf16,
+                    src_allocation_id: 1,
+                    src_offset: 0,
+                    dst_allocation_id: 2,
+                    dst_offset: 0,
+                    byte_len: 16,
+                    dst_byte_len: 0,
+                    barrier_before: 0,
+                },
+                SymbolicOp::BufferCopy {
+                    src_allocation_id: 2,
+                    src_offset: 0,
+                    dst_allocation_id: 1,
+                    dst_offset: 0,
+                    size: 16,
+                    barrier_before: 2,
+                },
+            ],
+        };
+        let (coll_prog, stages) =
+            rebase_symbolic_program(&ok_coll, &allocs, &tensors, 0).expect("valid collective");
+        assert_eq!(coll_prog.len(), 2);
+        assert_eq!(stages.len(), 1);
+        assert_eq!(stages[0].before_gpu_op, 1);
+        assert_eq!(stages[0].src_bytes, 16);
+        assert_eq!(stages[0].dst_bytes, 16);
+
+        let oob_coll = SerializedProgram {
+            name: "oob_coll".to_string(),
+            ops: vec![SymbolicOp::Collective {
+                kind: CollectiveOpKind::AllReduceSum,
+                dtype: CollectiveOpDtype::Bf16,
+                src_allocation_id: 1,
+                src_offset: 56,
+                dst_allocation_id: 2,
+                dst_offset: 0,
+                byte_len: 16,
+                dst_byte_len: 0,
+                barrier_before: 0,
+            }],
+        };
+        assert!(rebase_symbolic_program(&oob_coll, &allocs, &tensors, 0).is_err());
+
+        let odd_bf16_coll = SerializedProgram {
+            name: "odd_coll".to_string(),
+            ops: vec![SymbolicOp::Collective {
+                kind: CollectiveOpKind::AllReduceSum,
+                dtype: CollectiveOpDtype::Bf16,
+                src_allocation_id: 1,
+                src_offset: 0,
+                dst_allocation_id: 2,
+                dst_offset: 0,
+                byte_len: 15,
+                dst_byte_len: 0,
+                barrier_before: 0,
+            }],
+        };
+        assert!(rebase_symbolic_program(&odd_bf16_coll, &allocs, &tensors, 0).is_err());
+
+        let bad_barrier_coll = SerializedProgram {
+            name: "bad_barrier_coll".to_string(),
+            ops: vec![SymbolicOp::Collective {
+                kind: CollectiveOpKind::AllReduceSum,
+                dtype: CollectiveOpDtype::Bf16,
+                src_allocation_id: 1,
+                src_offset: 0,
+                dst_allocation_id: 2,
+                dst_offset: 0,
+                byte_len: 16,
+                dst_byte_len: 0,
+                barrier_before: 2,
+            }],
+        };
+        assert!(rebase_symbolic_program(&bad_barrier_coll, &allocs, &tensors, 0).is_err());
     }
 
     #[test]

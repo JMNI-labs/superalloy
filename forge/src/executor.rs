@@ -10,6 +10,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use superalloy_ingot::proto::ProgramKind;
+use superalloy_lattice::CollectiveTransport;
 use superalloy_quench::ffi::QuenchStatus;
 use superalloy_quench::{
     ticks_to_us, Buffer, CommandAllocator, CommandBuffer, CounterHeap, Program, ResidencySet,
@@ -17,7 +18,8 @@ use superalloy_quench::{
 };
 
 use crate::error::ForgeError;
-use crate::model::NativeModel;
+use crate::model::{CollectiveStage, NativeModel};
+use crate::program_format::CollectiveOpKind;
 
 /// Execution ABI 6 double-buffer frame count.
 pub const COMPLETION_FRAMES: usize = 2;
@@ -449,6 +451,18 @@ pub struct ProgramExecutor {
     /// from UMA and gather multi-table embeddings while GPU executes Layer 0 immediately.
     draft_done_event: SharedEvent,
     draft_done_seq: u64,
+    /// Bidirectional `MTLSharedEvent` mailbox pair for multi-rank `SymbolicOp::Collective`
+    /// segments: GPU signals `collective_gpu_done_event` when `src` is ready in shared UMA,
+    /// CPU/TB5 RDMA executes the collective and signals `collective_cpu_done_event` to unblock
+    /// the next Metal segment.
+    collective_gpu_done_event: SharedEvent,
+    collective_cpu_done_event: SharedEvent,
+    collective_gpu_seq: u64,
+    collective_cpu_seq: u64,
+    collective_transport: Option<Arc<dyn CollectiveTransport>>,
+    /// Reusable bounce buffer used only when a `SymbolicOp::Collective` operates in-place on
+    /// overlapping `(src, dst)` UMA ranges (zero steady-state heap allocation).
+    collective_bounce: Vec<u8>,
     counter_heap: CounterHeap,
     timestamp_buf: Buffer,
     next_fence: u64,
@@ -530,6 +544,7 @@ impl ProgramExecutor {
             .map(|p| {
                 let n_ops = p.quench_program.len().max(1);
                 let stage_extra = p.embedding_pipeline_stages.len()
+                    + p.collective_stages.len()
                     + 1
                     + usize::from(p.fused_draft_ready_op.is_some());
                 if split == 0 {
@@ -564,6 +579,8 @@ impl ProgramExecutor {
         let shared_event = model.device.create_shared_event(0)?;
         let pipelined_embed_event = model.device.create_shared_event(0)?;
         let draft_done_event = model.device.create_shared_event(0)?;
+        let collective_gpu_done_event = model.device.create_shared_event(0)?;
+        let collective_cpu_done_event = model.device.create_shared_event(0)?;
         // 4 timestamp slots: [0, 1] for frame 0 start/end, [2, 3] for frame 1 start/end.
         let counter_heap = model
             .device
@@ -609,6 +626,12 @@ impl ProgramExecutor {
             pipelined_embed_seq: 0,
             draft_done_event,
             draft_done_seq: 0,
+            collective_gpu_done_event,
+            collective_cpu_done_event,
+            collective_gpu_seq: 0,
+            collective_cpu_seq: 0,
+            collective_transport: None,
+            collective_bounce: Vec::new(),
             counter_heap,
             timestamp_buf,
             next_fence: 0,
@@ -635,6 +658,16 @@ impl ProgramExecutor {
     ) -> Self {
         self.max_inflight_observed = max_inflight_observed;
         self.pipelined_frames_total = pipelined_frames_total;
+        self
+    }
+
+    /// Attach a multi-rank [`CollectiveTransport`] (TB5 RDMA or multi-rail TCP) for programs
+    /// containing [`crate::program_format::SymbolicOp::Collective`] stages.
+    pub fn with_collective_transport(
+        mut self,
+        transport: Arc<dyn CollectiveTransport>,
+    ) -> Self {
+        self.collective_transport = Some(transport);
         self
     }
 
@@ -908,6 +941,16 @@ impl ProgramExecutor {
             return Err(ForgeError::Contract(format!(
                 "invalid auxiliary program_index {program_index}"
             )));
+        }
+        if !self.model().programs()[program_index]
+            .collective_stages
+            .is_empty()
+        {
+            self.pending_copies.clear();
+            self.staging_cursor = 0;
+            return Err(ForgeError::Contract(
+                "auxiliary programs must not contain SymbolicOp::Collective stages".to_string(),
+            ));
         }
 
         let frame_index = self.next_frame;
@@ -1188,6 +1231,18 @@ impl ProgramExecutor {
                 self.completed_fence,
                 self.next_fence
             )));
+        }
+        if program_index < self.model().programs().len()
+            && !self.model().programs()[program_index]
+                .collective_stages
+                .is_empty()
+        {
+            self.pending_copies.clear();
+            self.staging_cursor = 0;
+            return Err(ForgeError::Contract(
+                "pipelined embedding/draft segment submission does not support SymbolicOp::Collective stages"
+                    .to_string(),
+            ));
         }
         let min_stages = if fused_draft_ready_op.is_some() { 1 } else { 2 };
         if stage_split_ops.len() < min_stages
@@ -1563,6 +1618,20 @@ impl ProgramExecutor {
             ));
         }
 
+        if !self.model().programs()[program_index]
+            .collective_stages
+            .is_empty()
+        {
+            return self.submit_with_collectives(
+                program_index,
+                kind,
+                was_constrained,
+                was_exclusive,
+                extra_gpu_ns,
+                extra_wall_ns,
+            );
+        }
+
         let frame_index = self.next_frame;
 
         // Safe allocator reset ONLY when no in-flight frame is using `frame_index`.
@@ -1744,6 +1813,330 @@ impl ProgramExecutor {
                 .fetch_max(depth, Ordering::AcqRel);
         }
 
+        Ok(fence)
+    }
+
+    /// Execute a prepared `Program` containing one or more [`CollectiveStage`]s by splitting
+    /// GPU execution at each collective boundary with bidirectional `MTLSharedEvent`s:
+    /// - GPU segment `k` runs up to `stage.before_gpu_op`, then signals `collective_gpu_done_event`.
+    /// - CPU/TB5 RDMA waits on `collective_gpu_done_event`, executes the collective directly on
+    ///   `MTLStorageModeShared` UMA buffers, and signals `collective_cpu_done_event` via RAII
+    ///   [`EventStageGuard`] to unblock GPU segment `k + 1`.
+    fn submit_with_collectives(
+        &mut self,
+        program_index: usize,
+        kind: ProgramKind,
+        was_constrained: bool,
+        was_exclusive: bool,
+        extra_gpu_ns: u64,
+        extra_wall_ns: u64,
+    ) -> Result<u64, ForgeError> {
+        let transport = self.collective_transport.clone().ok_or_else(|| {
+            self.pending_copies.clear();
+            self.staging_cursor = 0;
+            ForgeError::Contract(
+                "program contains SymbolicOp::Collective stages but no CollectiveTransport is attached"
+                    .to_string(),
+            )
+        })?;
+
+        // Multi-rank collectives operate on shared UMA activation buffers; wait for any prior
+        // frame to finish before mutating shared buffers so frames never alias.
+        let was_isolated = self.inflight.is_empty();
+        if !was_isolated && self.next_fence > self.completed_fence {
+            if let Err(e) = self.shared_event.wait(self.next_fence, 60_000) {
+                self.pending_copies.clear();
+                self.staging_cursor = 0;
+                self.poison
+                    .poison(format!("GPU drain before collective step failed: {e}"));
+                return Err(ForgeError::Poisoned(e.to_string()));
+            }
+            self.completed_fence = self.next_fence;
+        }
+
+        let frame_index = self.next_frame;
+        if let Err(e) = self.allocators[frame_index].reset() {
+            self.pending_copies.clear();
+            self.staging_cursor = 0;
+            self.poison.poison(format!("allocator reset failed: {e}"));
+            return Err(ForgeError::Poisoned(e.to_string()));
+        }
+
+        let fence = self.next_fence + 1;
+        let (frame_alloc, seq_alloc, poison_scratch, ops_split, total_ops, stages) = {
+            let m = self.model();
+            let prog = &m.programs()[program_index];
+            let eff_split = if matches!(kind, ProgramKind::Decode | ProgramKind::Speculative) {
+                0
+            } else {
+                m.config.ops_per_cb_split
+            };
+            (
+                m.transport.frame_index_alloc,
+                m.transport.submission_seq_alloc,
+                m.config.poison_scratch,
+                eff_split,
+                prog.quench_program.len(),
+                prog.collective_stages.clone(),
+            )
+        };
+
+        if let Some((alloc_id, off)) = frame_alloc {
+            if let Err(e) =
+                self.stage_input_write(alloc_id, off, &(frame_index as i32).to_le_bytes())
+            {
+                self.pending_copies.clear();
+                self.staging_cursor = 0;
+                return Err(e);
+            }
+        }
+        if let Some((alloc_id, off)) = seq_alloc {
+            if let Err(e) = self.stage_input_write(alloc_id, off, &(fence as i64).to_le_bytes()) {
+                self.pending_copies.clear();
+                self.staging_cursor = 0;
+                return Err(e);
+            }
+        }
+        if poison_scratch {
+            self.model_mut().poison_scratch_arenas();
+        }
+        if let Err(e) = self.flush_pending_copies_direct_uma(frame_index) {
+            self.pending_copies.clear();
+            self.staging_cursor = 0;
+            return Err(e);
+        }
+        self.staging_cursor = 0;
+
+        // Build alternating GPU segments around every collective boundary.
+        struct CollGpuSeg {
+            start: usize,
+            end: usize,
+            wait_cpu_val: Option<u64>,
+            signal_gpu_val: Option<u64>,
+            signal_final_fence: bool,
+            cbs_needed: usize,
+        }
+        let cbs_for = |len: usize| -> usize {
+            if len == 0 {
+                0
+            } else if ops_split == 0 {
+                1
+            } else {
+                len.div_ceil(ops_split as usize).max(1)
+            }
+        };
+
+        let base_cpu_seq = self.collective_cpu_seq;
+        let mut cur_gpu_seq = self.collective_gpu_seq;
+        let mut cur_cpu_seq = base_cpu_seq;
+        let mut gpu_segs: Vec<CollGpuSeg> = Vec::with_capacity(stages.len() + 1);
+        let mut stage_sync: Vec<(Option<u64>, bool)> = Vec::with_capacity(stages.len());
+
+        let mut op_cursor = 0usize;
+        let mut pending_cpu_wait: Option<u64> = None;
+        for (idx, st) in stages.iter().enumerate() {
+            let gpu_wait_val = if st.before_gpu_op > op_cursor {
+                cur_gpu_seq += 1;
+                let sig = cur_gpu_seq;
+                gpu_segs.push(CollGpuSeg {
+                    start: op_cursor,
+                    end: st.before_gpu_op,
+                    wait_cpu_val: pending_cpu_wait.take(),
+                    signal_gpu_val: Some(sig),
+                    signal_final_fence: false,
+                    cbs_needed: cbs_for(st.before_gpu_op - op_cursor),
+                });
+                op_cursor = st.before_gpu_op;
+                Some(sig)
+            } else {
+                None
+            };
+            let has_more_gpu = op_cursor < total_ops;
+            let next_is_same_op = stages
+                .get(idx + 1)
+                .is_some_and(|nxt| nxt.before_gpu_op == op_cursor);
+            let signals_cpu = has_more_gpu && !next_is_same_op;
+            if signals_cpu {
+                cur_cpu_seq += 1;
+                pending_cpu_wait = Some(cur_cpu_seq);
+            }
+            stage_sync.push((gpu_wait_val, signals_cpu));
+        }
+
+        let has_trailing_gpu = op_cursor < total_ops;
+        if has_trailing_gpu {
+            gpu_segs.push(CollGpuSeg {
+                start: op_cursor,
+                end: total_ops,
+                wait_cpu_val: pending_cpu_wait.take(),
+                signal_gpu_val: None,
+                signal_final_fence: true,
+                cbs_needed: cbs_for(total_ops - op_cursor),
+            });
+        }
+        self.collective_gpu_seq = cur_gpu_seq;
+        self.collective_cpu_seq = cur_cpu_seq;
+
+        let total_cbs_needed: usize = gpu_segs.iter().map(|s| s.cbs_needed).sum();
+        if total_cbs_needed > self.cmd_bufs[frame_index].len() {
+            let cur = self.cmd_bufs[frame_index].len();
+            let model_ref = self.model.as_ref().unwrap();
+            for i in cur..total_cbs_needed {
+                let cb = model_ref
+                    .device
+                    .create_command_buffer(&format!("superalloy.forge.cb.f{frame_index}.{i}"))?;
+                self.cmd_buf_ptrs[frame_index].push(cb.raw_ptr());
+                self.cmd_bufs[frame_index].push(cb);
+            }
+        }
+
+        let ts_start_idx = (frame_index as u32) * 2;
+        let ts_resolve_addr = self.timestamp_buf.gpu_address() + (frame_index as u64) * 16;
+        let err_ctx_ptr = (&*self.async_err_ctx as *const AsyncErrorContext) as *mut c_void;
+        let submitted_at = Instant::now();
+
+        // Install RAII guard covering contiguous CPU->GPU stages `(base_cpu_seq+1..=cur_cpu_seq)`
+        // so any error or panic unconditionally unblocks the Metal command queue, while happy-path
+        // `signal_next()` issues an ARM64 Release fence before signaling each GPU segment.
+        let mut stage_guard = EventStageGuard::new(
+            &self.collective_cpu_done_event,
+            base_cpu_seq + 1,
+            cur_cpu_seq,
+        );
+
+        let submit_res: Result<(), superalloy_quench::QuenchError> = {
+            let model = self.model.as_ref().unwrap();
+            let base_prog = &model.programs()[program_index].quench_program;
+            let mut cb_cursor = 0usize;
+            let mut res = Ok(());
+            for (seg_idx, seg) in gpu_segs.iter().enumerate() {
+                if let Some(wait_val) = seg.wait_cpu_val {
+                    if let Err(e) = model
+                        .queue
+                        .wait_event(&self.collective_cpu_done_event, wait_val)
+                    {
+                        res = Err(e);
+                        break;
+                    }
+                }
+                let is_first = seg_idx == 0;
+                let is_last = seg_idx + 1 == gpu_segs.len();
+                let ts_flags = (u32::from(is_first)) | (u32::from(is_last) << 1);
+                let force_leading_device_barrier = !is_first || seg.wait_cpu_val.is_some();
+                let seg_cb_ptrs =
+                    &self.cmd_buf_ptrs[frame_index][cb_cursor..cb_cursor + seg.cbs_needed];
+                cb_cursor += seg.cbs_needed;
+                let seg_fence = if let Some(gpu_sig) = seg.signal_gpu_val {
+                    Some((&self.collective_gpu_done_event, gpu_sig))
+                } else if seg.signal_final_fence {
+                    Some((&self.shared_event, fence))
+                } else {
+                    None
+                };
+                if let Err(e) = model.queue.submit_program_segment_raw(
+                    &self.allocators[frame_index],
+                    seg_cb_ptrs,
+                    ops_split,
+                    model.pipeline_ptrs(),
+                    base_prog,
+                    seg.start..seg.end,
+                    Some((&self.counter_heap, ts_start_idx, ts_resolve_addr)),
+                    ts_flags,
+                    force_leading_device_barrier,
+                    seg_fence,
+                    Some((metal_commit_error_cb, err_ctx_ptr)),
+                ) {
+                    res = Err(e);
+                    break;
+                }
+            }
+            res
+        };
+
+        if let Err(e) = submit_res {
+            drop(stage_guard);
+            self.poison
+                .poison(format!("Metal 4 segmented collective submit failed: {e}"));
+            return Err(ForgeError::Poisoned(e.to_string()));
+        }
+
+        // Execute each collective stage synchronously against shared UMA buffers as each GPU
+        // producer segment signals `collective_gpu_done_event`, then unblock the next GPU segment.
+        let mut coll_res: Result<(), ForgeError> = Ok(());
+        for (st, &(gpu_wait_val, signals_cpu)) in stages.iter().zip(stage_sync.iter()) {
+            if let Some(wait_val) = gpu_wait_val {
+                if let Err(e) = self.collective_gpu_done_event.wait(wait_val, 30_000) {
+                    coll_res = Err(ForgeError::Poisoned(format!(
+                        "collective GPU wait(seq={wait_val}) failed: {e}"
+                    )));
+                    break;
+                }
+            }
+            let step_res = {
+                let model = self.model.as_mut().expect("NativeModel present");
+                execute_collective_stage(model, st, transport.as_ref(), &mut self.collective_bounce)
+            };
+            if let Err(e) = step_res {
+                coll_res = Err(e);
+                break;
+            }
+            if signals_cpu {
+                if let Err(e) = stage_guard.signal_next() {
+                    coll_res = Err(ForgeError::Poisoned(format!(
+                        "collective CPU->GPU event signal failed: {e}"
+                    )));
+                    break;
+                }
+            }
+        }
+        drop(stage_guard);
+
+        if let Err(e) = coll_res {
+            if has_trailing_gpu {
+                let _ = self.shared_event.wait(fence, 5_000);
+                self.completed_fence = self
+                    .completed_fence
+                    .max(self.shared_event.signaled_value());
+            }
+            self.poison.poison(format!("collective execution failed: {e}"));
+            return Err(ForgeError::Poisoned(e.to_string()));
+        }
+
+        if !has_trailing_gpu {
+            let model = self.model.as_ref().unwrap();
+            if let Err(e) = model.queue.signal_event(&self.shared_event, fence) {
+                self.poison
+                    .poison(format!("Metal 4 post-collective fence signal failed: {e}"));
+                return Err(ForgeError::Poisoned(e.to_string()));
+            }
+        }
+
+        self.next_fence = fence;
+        self.next_frame = (frame_index + 1) % COMPLETION_FRAMES;
+        self.last_program_kind = Some(kind);
+        self.inflight.push_back(InflightFrame {
+            frame_index,
+            fence,
+            program_index,
+            submitted_at,
+            was_isolated,
+            was_constrained,
+            was_exclusive,
+            extra_gpu_ns,
+            extra_wall_ns,
+        });
+        let depth = self.inflight.len() as u64;
+        self.max_inflight_observed
+            .fetch_max(depth, Ordering::AcqRel);
+        if depth >= 2 {
+            self.pipelined_frames_total
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        if was_constrained {
+            debug_assert!(depth <= 1, "constrained inflight depth exceeded 1");
+            self.constrained_max_inflight
+                .fetch_max(depth, Ordering::AcqRel);
+        }
         Ok(fence)
     }
 
@@ -1985,4 +2378,113 @@ fn build_staged_program_into(
     }
     out.append_program_with_first_barrier(base_prog, BarrierMode::DeviceFlush);
     Ok(())
+}
+
+/// Execute one [`CollectiveStage`] directly against `MTLStorageModeShared` UMA buffers.
+///
+/// Uses zero-copy disjoint slices whenever `(src_allocation_id, src_offset..)` and
+/// `(dst_allocation_id, dst_offset..)` do not overlap; falls back to the pre-allocated
+/// `bounce` buffer only for in-place overlapping `(src, dst)` collectives.
+fn execute_collective_stage(
+    model: &mut NativeModel,
+    stage: &CollectiveStage,
+    transport: &dyn CollectiveTransport,
+    bounce: &mut Vec<u8>,
+) -> Result<(), ForgeError> {
+    let src_end = stage
+        .src_offset
+        .checked_add(stage.src_bytes)
+        .ok_or_else(|| ForgeError::Contract("collective src range overflow".to_string()))?;
+    let dst_end = stage
+        .dst_offset
+        .checked_add(stage.dst_bytes)
+        .ok_or_else(|| ForgeError::Contract("collective dst range overflow".to_string()))?;
+
+    let overlaps = stage.src_allocation_id == stage.dst_allocation_id
+        && stage.src_offset < dst_end
+        && stage.dst_offset < src_end;
+
+    let dtype = stage.dtype.to_lattice();
+    let run_op = |src: &[u8], dst: &mut [u8]| -> Result<(), ForgeError> {
+        let res = match stage.kind {
+            CollectiveOpKind::AllReduceSum => transport.all_reduce_sum(dtype, src, dst),
+            CollectiveOpKind::ReduceScatterSum => transport.reduce_scatter_sum(dtype, src, dst),
+            CollectiveOpKind::AllGather => transport.all_gather(src, dst),
+        };
+        res.map_err(|e| ForgeError::Poisoned(format!("lattice collective {:?} failed: {e}", stage.kind)))
+    };
+
+    if overlaps {
+        let src_alloc = model.allocation(stage.src_allocation_id).ok_or_else(|| {
+            ForgeError::Contract(format!(
+                "collective src allocation {} missing",
+                stage.src_allocation_id
+            ))
+        })?;
+        let src_all = src_alloc.buffer.as_bytes();
+        if src_end > src_all.len() {
+            return Err(ForgeError::Contract(format!(
+                "collective src [{}..{src_end}) exceeds allocation len {}",
+                stage.src_offset,
+                src_all.len()
+            )));
+        }
+        bounce.clear();
+        bounce.extend_from_slice(&src_all[stage.src_offset..src_end]);
+
+        let dst_alloc = model.allocation_mut(stage.dst_allocation_id).ok_or_else(|| {
+            ForgeError::Contract(format!(
+                "collective dst allocation {} missing",
+                stage.dst_allocation_id
+            ))
+        })?;
+        let dst_all = dst_alloc.buffer.as_bytes_mut();
+        if dst_end > dst_all.len() {
+            return Err(ForgeError::Contract(format!(
+                "collective dst [{}..{dst_end}) exceeds allocation len {}",
+                stage.dst_offset,
+                dst_all.len()
+            )));
+        }
+        run_op(bounce.as_slice(), &mut dst_all[stage.dst_offset..dst_end])
+    } else {
+        // Proven disjoint: either different Metal allocations or non-overlapping ranges within one.
+        let (src_ptr, src_len) = {
+            let src_alloc = model.allocation(stage.src_allocation_id).ok_or_else(|| {
+                ForgeError::Contract(format!(
+                    "collective src allocation {} missing",
+                    stage.src_allocation_id
+                ))
+            })?;
+            let bytes = src_alloc.buffer.as_bytes();
+            if src_end > bytes.len() {
+                return Err(ForgeError::Contract(format!(
+                    "collective src [{}..{src_end}) exceeds allocation len {}",
+                    stage.src_offset,
+                    bytes.len()
+                )));
+            }
+            (bytes.as_ptr(), stage.src_bytes)
+        };
+        let dst_alloc = model.allocation_mut(stage.dst_allocation_id).ok_or_else(|| {
+            ForgeError::Contract(format!(
+                "collective dst allocation {} missing",
+                stage.dst_allocation_id
+            ))
+        })?;
+        let dst_all = dst_alloc.buffer.as_bytes_mut();
+        if dst_end > dst_all.len() {
+            return Err(ForgeError::Contract(format!(
+                "collective dst [{}..{dst_end}) exceeds allocation len {}",
+                stage.dst_offset,
+                dst_all.len()
+            )));
+        }
+        // SAFETY: `overlaps == false` above guarantees `[src_offset..src_end)` and
+        // `[dst_offset..dst_end)` are strictly disjoint UMA byte slices backed by live Metal
+        // `MTLStorageModeShared` buffers owned by `model` for the duration of this call.
+        let src_slice = unsafe { std::slice::from_raw_parts(src_ptr.add(stage.src_offset), src_len) };
+        let dst_slice = &mut dst_all[stage.dst_offset..dst_end];
+        run_op(src_slice, dst_slice)
+    }
 }

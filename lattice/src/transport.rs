@@ -433,7 +433,7 @@ impl TcpRailTransport {
             }
         }
 
-        let pool_workers = rails.saturating_sub(1);
+        let pool_workers = ((world_size as usize - 1) * rails).saturating_sub(1);
         let scratch = (0..world_size as usize).map(|_| Vec::new()).collect();
 
         Ok(Self {
@@ -457,57 +457,6 @@ impl TcpRailTransport {
             ));
         }
         Ok(())
-    }
-
-    /// Striped exchange with one peer over `1..=rails_per_peer` persistent workers.
-    fn exchange_with_peer_aligned(
-        &self,
-        peer: usize,
-        elem_bytes: usize,
-        send_buf: &[u8],
-        recv_buf: &mut [u8],
-    ) -> Result<(), LatticeError> {
-        self.ensure_healthy()?;
-        let links = &self.peer_rails[peer];
-        let active_rails = if send_buf.len() >= self.multi_rail_min_bytes {
-            self.rails_per_peer
-        } else {
-            1
-        };
-        let total = send_buf.len();
-        let res = if active_rails == 1 {
-            links[0].exchange(send_buf, recv_buf)
-        } else {
-            let first_err: Mutex<Option<LatticeError>> = Mutex::new(None);
-            let recv_base = recv_buf.as_mut_ptr() as usize;
-            self.rail_pool.run(active_rails, |r| {
-                let (off, len) = stripe_bounds(total, elem_bytes, r, active_rails);
-                if len == 0 {
-                    return;
-                }
-                let s_slice = &send_buf[off..off + len];
-                let r_slice = unsafe {
-                    std::slice::from_raw_parts_mut((recv_base as *mut u8).add(off), len)
-                };
-                if let Err(e) = links[r].exchange(s_slice, r_slice) {
-                    let mut g = first_err.lock().unwrap();
-                    if g.is_none() {
-                        *g = Some(e);
-                    }
-                }
-            });
-            match first_err.into_inner().unwrap() {
-                Some(e) => Err(e),
-                None => Ok(()),
-            }
-        };
-        if res.is_err() {
-            self.poisoned.store(true, Ordering::Release);
-        } else {
-            self.bytes_transferred
-                .fetch_add((total * 2) as u64, Ordering::Relaxed);
-        }
-        res
     }
 
     /// Fused TP2 fast path: each persistent rail worker exchanges its stripe AND immediately runs
@@ -594,7 +543,8 @@ impl TcpRailTransport {
         res
     }
 
-    /// Exchange pairwise slices with all peers in parallel into reusable scratch buffers (world > 2).
+    /// Exchange pairwise slices with all peers in parallel in a single `RailThreadPool` epoch
+    /// (zero OS thread spawns and deadlock-free across all `world` ranks).
     fn exchange_all_peers_into<'a, F>(
         &self,
         elem_bytes: usize,
@@ -612,27 +562,48 @@ impl TcpRailTransport {
                 buf.resize(chunk_bytes, 0);
             }
         }
-        let res = std::thread::scope(|scope| {
-            let mut handles = Vec::with_capacity(world - 1);
-            for (peer, r_buf) in recv_bufs.iter_mut().enumerate() {
-                if peer == local {
-                    continue;
+        if chunk_bytes == 0 {
+            return Ok(());
+        }
+        let peers: Vec<usize> = (0..world).filter(|&p| p != local).collect();
+        let recv_ptrs: Vec<usize> = recv_bufs
+            .iter_mut()
+            .map(|b| b.as_mut_ptr() as usize)
+            .collect();
+        let active_rails = if chunk_bytes >= self.multi_rail_min_bytes {
+            self.rails_per_peer
+        } else {
+            1
+        };
+        let first_err: Mutex<Option<LatticeError>> = Mutex::new(None);
+        self.rail_pool.run(peers.len() * active_rails, |lane| {
+            let peer = peers[lane / active_rails];
+            let r = lane % active_rails;
+            let (off, len) = stripe_bounds(chunk_bytes, elem_bytes, r, active_rails);
+            if len == 0 {
+                return;
+            }
+            let s_all = send_for_peer(peer);
+            let s_slice = &s_all[off..off + len];
+            let r_slice = unsafe {
+                std::slice::from_raw_parts_mut((recv_ptrs[peer] as *mut u8).add(off), len)
+            };
+            if let Err(e) = self.peer_rails[peer][r].exchange(s_slice, r_slice) {
+                let mut g = first_err.lock().unwrap();
+                if g.is_none() {
+                    *g = Some(e);
                 }
-                let s_slice = send_for_peer(peer);
-                let r_slice = &mut r_buf[..chunk_bytes];
-                handles.push(scope.spawn(move || {
-                    self.exchange_with_peer_aligned(peer, elem_bytes, s_slice, r_slice)
-                }));
             }
-            for h in handles {
-                h.join().map_err(|_| {
-                    LatticeError::Transport("peer exchange worker thread panicked".into())
-                })??;
-            }
-            Ok(())
         });
+        let res = match first_err.into_inner().unwrap() {
+            Some(e) => Err(e),
+            None => Ok(()),
+        };
         if res.is_err() {
             self.poisoned.store(true, Ordering::Release);
+        } else {
+            self.bytes_transferred
+                .fetch_add((chunk_bytes * 2 * peers.len()) as u64, Ordering::Relaxed);
         }
         res
     }
@@ -971,20 +942,7 @@ impl<B: RdmaBackend> CollectiveTransport for UcCollectiveTransport<B> {
         let mut recv_bufs: Vec<Vec<u8>> = (0..world)
             .map(|p| if p == local { Vec::new() } else { vec![0u8; src.len()] })
             .collect();
-        std::thread::scope(|scope| {
-            let mut handles = Vec::with_capacity(world - 1);
-            for (peer, r_buf) in recv_bufs.iter_mut().enumerate() {
-                if peer == local {
-                    continue;
-                }
-                handles.push(scope.spawn(move || self.exchange_with_peer(peer, src, r_buf)));
-            }
-            for h in handles {
-                h.join()
-                    .map_err(|_| LatticeError::Transport("UC peer worker panicked".into()))??;
-            }
-            Ok::<_, LatticeError>(())
-        })?;
+        self.exchange_all_peers(|_| src, &mut recv_bufs, src.len())?;
 
         let contribs: Vec<&[u8]> = (0..world)
             .map(|p| if p == local { src } else { recv_bufs[p].as_slice() })
@@ -1025,20 +983,7 @@ impl<B: RdmaBackend> CollectiveTransport for UcCollectiveTransport<B> {
         let mut recv_bufs: Vec<Vec<u8>> = (0..world)
             .map(|p| if p == local { Vec::new() } else { vec![0u8; chunk] })
             .collect();
-        std::thread::scope(|scope| {
-            let mut handles = Vec::with_capacity(world - 1);
-            for (peer, r_buf) in recv_bufs.iter_mut().enumerate() {
-                if peer == local {
-                    continue;
-                }
-                handles.push(scope.spawn(move || self.exchange_with_peer(peer, src, r_buf)));
-            }
-            for h in handles {
-                h.join()
-                    .map_err(|_| LatticeError::Transport("UC peer worker panicked".into()))??;
-            }
-            Ok::<_, LatticeError>(())
-        })?;
+        self.exchange_all_peers(|_| src, &mut recv_bufs, chunk)?;
         for (p, r_buf) in recv_bufs.iter().enumerate() {
             let out_slice = &mut dst[p * chunk..(p + 1) * chunk];
             if p == local {
@@ -1083,21 +1028,11 @@ impl<B: RdmaBackend> CollectiveTransport for UcCollectiveTransport<B> {
         let mut recv_bufs: Vec<Vec<u8>> = (0..world)
             .map(|p| if p == local { Vec::new() } else { vec![0u8; shard] })
             .collect();
-        std::thread::scope(|scope| {
-            let mut handles = Vec::with_capacity(world - 1);
-            for (peer, r_buf) in recv_bufs.iter_mut().enumerate() {
-                if peer == local {
-                    continue;
-                }
-                let s_slice = &src[peer * shard..(peer + 1) * shard];
-                handles.push(scope.spawn(move || self.exchange_with_peer(peer, s_slice, r_buf)));
-            }
-            for h in handles {
-                h.join()
-                    .map_err(|_| LatticeError::Transport("UC peer worker panicked".into()))??;
-            }
-            Ok::<_, LatticeError>(())
-        })?;
+        self.exchange_all_peers(
+            |peer| &src[peer * shard..(peer + 1) * shard],
+            &mut recv_bufs,
+            shard,
+        )?;
         let local_shard = &src[local * shard..(local + 1) * shard];
         let contribs: Vec<&[u8]> = (0..world)
             .map(|p| {

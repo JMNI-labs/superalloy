@@ -2396,7 +2396,9 @@ impl<B: RdmaBackend> UcCollectiveTransport<B> {
             bytes_transferred: AtomicU64::new(0),
             next_region_id: AtomicU64::new(1),
             peer_links: wrapped,
-            rail_pool: RailThreadPool::new(rails_per_peer.saturating_sub(1)),
+            // Size pool for all `total_qps` so FullMesh dispatches all peers × rails in one epoch
+            // (zero OS thread spawns and zero multi-peer `dispatch_lock` cycle deadlocks!).
+            rail_pool: RailThreadPool::new(total_qps.saturating_sub(1)),
         })
     }
 
@@ -2663,6 +2665,82 @@ impl<B: RdmaBackend> UcCollectiveTransport<B> {
         } else {
             self.bytes_transferred
                 .fetch_add((total * 2) as u64, Ordering::Relaxed);
+        }
+        res
+    }
+
+    /// Exchange `chunk_bytes` simultaneously with every peer in a FullMesh in a single
+    /// `RailThreadPool` epoch (zero OS thread spawns, deadlock-free across all `world` ranks).
+    pub fn exchange_all_peers<'a, F>(
+        &self,
+        send_for_peer: F,
+        recv_bufs: &mut [Vec<u8>],
+        chunk_bytes: usize,
+    ) -> Result<(), LatticeError>
+    where
+        F: Fn(usize) -> &'a [u8] + Sync,
+    {
+        self.ensure_healthy()?;
+        let world = self.world_size as usize;
+        let local = self.local_rank as usize;
+        if recv_bufs.len() != world {
+            return Err(LatticeError::InvalidTopology(format!(
+                "exchange_all_peers recv_bufs len {} != world {world}",
+                recv_bufs.len()
+            )));
+        }
+        for (p, buf) in recv_bufs.iter_mut().enumerate() {
+            if p != local && buf.len() < chunk_bytes {
+                buf.resize(chunk_bytes, 0);
+            }
+        }
+        if chunk_bytes == 0 {
+            return Ok(());
+        }
+        let peers: Vec<usize> = (0..world).filter(|&p| p != local).collect();
+        let recv_ptrs: Vec<usize> = recv_bufs
+            .iter_mut()
+            .map(|b| b.as_mut_ptr() as usize)
+            .collect();
+        let active_rails = self.active_rails_for(chunk_bytes);
+        let base = chunk_bytes / active_rails;
+        let rem = chunk_bytes % active_rails;
+        let timeout = self.op_timeout;
+        let first_err: Mutex<Option<LatticeError>> = Mutex::new(None);
+
+        self.rail_pool.run(peers.len() * active_rails, |lane| {
+            let peer = peers[lane / active_rails];
+            let r = lane % active_rails;
+            let off = r * base + r.min(rem);
+            let len = base + usize::from(r < rem);
+            if len == 0 {
+                return;
+            }
+            let s_all = send_for_peer(peer);
+            let s_slice = &s_all[off..off + len];
+            let r_slice = unsafe {
+                std::slice::from_raw_parts_mut((recv_ptrs[peer] as *mut u8).add(off), len)
+            };
+            let step = self.peer_links[peer][r]
+                .lock()
+                .map_err(|_| LatticeError::Transport("UC link mutex poisoned".into()))
+                .and_then(|mut g| g.exchange_bytes(s_slice, r_slice, timeout));
+            if let Err(e) = step {
+                let mut g = first_err.lock().unwrap();
+                if g.is_none() {
+                    *g = Some(e);
+                }
+            }
+        });
+        let res = match first_err.into_inner().unwrap() {
+            Some(e) => Err(e),
+            None => Ok(()),
+        };
+        if res.is_err() {
+            self.poisoned.store(true, Ordering::Release);
+        } else {
+            self.bytes_transferred
+                .fetch_add((chunk_bytes * 2 * peers.len()) as u64, Ordering::Relaxed);
         }
         res
     }

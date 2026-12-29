@@ -9350,3 +9350,345 @@ kernel void fused_verify_t1_and_complete(
     .await;
     assert_eq!(out, "ABCDE");
 }
+
+#[test]
+fn e2e_metal4_two_rank_symbolic_collective_and_completion_digest() {
+    use std::sync::Arc;
+    use superalloy_forge::{
+        compute_completion_digest, CollectiveOpDtype, CollectiveOpKind, CompletionRecord,
+        CompletionStatus,
+    };
+    use superalloy_lattice::{MockRdma, UcCollectiveTransport, UcLink};
+
+    // 1. Verify compute_completion_digest determinism and 1-bit divergence detection.
+    let base_rec = CompletionRecord {
+        lane: 0,
+        generation: 1,
+        submission_sequence: 7,
+        consumed_tokens: 16,
+        generated_tokens: 3,
+        token_id: 42,
+        status: CompletionStatus::Running,
+        error_code: 0,
+        emitted_count: 1,
+        offered_drafts: 0,
+        accepted_drafts: 0,
+        copy_offered_mask: 0,
+        draft_cache_consumed: -1,
+        verification_width: 1,
+        tokens: vec![42],
+    };
+    let d0 = compute_completion_digest(7, std::slice::from_ref(&base_rec));
+    let d1 = compute_completion_digest(7, std::slice::from_ref(&base_rec));
+    assert_eq!(d0, d1);
+    let mut diverged = base_rec.clone();
+    diverged.tokens = vec![43];
+    let d_diff = compute_completion_digest(7, &[diverged]);
+    assert_ne!(d0, d_diff, "1-token divergence MUST produce distinct SHA-256 digest");
+    let mut spec_diverged = base_rec.clone();
+    spec_diverged.accepted_drafts = 1;
+    let d_spec = compute_completion_digest(7, &[spec_diverged]);
+    assert_ne!(d0, d_spec, "speculative acceptance divergence MUST produce distinct SHA-256 digest");
+
+    // 2. Build two Metal 4 ingots (rank 0 fills 0x11, rank 1 fills 0x22), each containing:
+    //    GPU Segment 0 (BufferFill) -> SymbolicOp::Collective(AllReduceSum U8) -> GPU Segment 1 (BufferCopy).
+    let build_rank_ingot = |dir: &PathBuf, fill_byte: u8| -> (PathBuf, PublisherTrustStore) {
+        let key = SigningKey::from_bytes(&[0x5Au8; 32]);
+        let mut trust = PublisherTrustStore::new();
+        trust
+            .add_profile(PublisherProfile {
+                name: "Test".to_string(),
+                namespace: "test".to_string(),
+                public_key: key.verifying_key().to_bytes(),
+                development: true,
+            })
+            .expect("add profile");
+
+        let bundle = SerializedProgramBundle {
+            version: PROGRAM_BUNDLE_VERSION,
+            pipelines: vec![],
+            programs: vec![SerializedProgram {
+                name: "tp2_step".to_string(),
+                ops: vec![
+                    SymbolicOp::BufferFill {
+                        dst_allocation_id: 2,
+                        dst_offset: 0,
+                        size: 4096,
+                        byte_value: fill_byte,
+                        barrier_before: 0,
+                    },
+                    SymbolicOp::Collective {
+                        kind: CollectiveOpKind::AllReduceSum,
+                        dtype: CollectiveOpDtype::U8,
+                        src_allocation_id: 2,
+                        src_offset: 0,
+                        dst_allocation_id: 3,
+                        dst_offset: 0,
+                        byte_len: 4096,
+                        dst_byte_len: 4096,
+                        barrier_before: 0,
+                    },
+                    SymbolicOp::BufferCopy {
+                        src_allocation_id: 3,
+                        src_offset: 0,
+                        dst_allocation_id: 4,
+                        dst_offset: 0,
+                        size: 4096,
+                        barrier_before: 2,
+                    },
+                ],
+            }],
+        };
+        let enc_prog = encode_executable(
+            1,
+            ExecutableKind::Program,
+            &bundle.to_bytes().expect("serialize tp2 bundle"),
+        )
+        .expect("encode tp2 program");
+
+        let serving = ServingContract {
+            model_id: "test/tp2-collective".to_string(),
+            identity: "tp2-collective-v1".to_string(),
+            execution_abi: 6,
+            model_contract_version: 3,
+            payload_format_version: SUPPORTED_PAYLOAD_FORMAT_VERSION,
+            vocab: Some(VocabContract {
+                vocabulary: 256,
+                input_vocabulary: 256,
+                eos_token_ids: vec![0],
+                rejected_tokens: vec![],
+            }),
+            sampling_defaults: Some(DefaultSamplingParameters {
+                seed: Some(42),
+                temperature: 0.7,
+                top_k: 40,
+                top_p: 0.95,
+                min_p: 0.0,
+                repetition_penalty: 1.0,
+                presence_penalty: 0.0,
+                frequency_penalty: 0.0,
+                ranges: None,
+            }),
+            vision: Some(VisionCapacity::text_only()),
+            frontend: None,
+            cache_geometry: Some(CacheGeometry {
+                page_tokens: 16,
+                planes: vec![PagePlane {
+                    name: "kv.layer0.k".to_string(),
+                    unit_bytes: 4096,
+                }],
+                row_plane_name: "continuation.rows".to_string(),
+                row_bytes: 1024,
+            }),
+            continuation: Some(ContinuationLayout {
+                row_bytes: 1024,
+                regions: vec![StateRegion {
+                    name: "final_hidden".to_string(),
+                    offset_bytes: 0,
+                    size_bytes: 1024,
+                }],
+                state_rows_per_request: 1,
+            }),
+            max_active: 1,
+            max_sequence_tokens: 128,
+            prefill_chunk_size: 16,
+            page_tokens: 16,
+            completion_token_capacity: 1,
+            reserve_bytes: Some(32 * 1024 * 1024),
+            embedding_tables: vec![],
+            graphs: vec![GraphContract {
+                name: "tp2_step".to_string(),
+                kind: ProgramKind::Decode as i32,
+                batch_capacity: 1,
+                token_capacity: 1,
+                packed_token_capacity: 1,
+                state_rows_per_request: 1,
+                ..GraphContract::default()
+            }],
+            startup_tuning: vec![],
+            tensors: vec![],
+            core_parameters: vec![],
+            speculative: None,
+        };
+
+        let alloc = |id: u32, name: &str| Allocation {
+            id,
+            name: name.to_string(),
+            storage_class: StorageClass::RetainedStorage as i32,
+            nbytes: 4096,
+            alignment: 256,
+            sizing: None,
+            relocations: vec![],
+        };
+        let rank_body = RankBody {
+            rank: 0,
+            deployment_id: "tp1".to_string(),
+            allocations: vec![
+                alloc(1, ALLOC_COMPLETION_RECORDS),
+                alloc(2, "coll_src"),
+                alloc(3, "coll_dst"),
+                alloc(4, "gpu_out"),
+                Allocation {
+                    id: 5,
+                    name: "continuation.rows".to_string(),
+                    storage_class: StorageClass::RetainedStorage as i32,
+                    nbytes: 0,
+                    alignment: 256,
+                    sizing: Some(DynamicSizing {
+                        group: DynamicCapacityGroup::StateRows as i32,
+                        unit_bytes: 1024,
+                        maximum: 16,
+                    }),
+                    relocations: vec![],
+                },
+                Allocation {
+                    id: 6,
+                    name: "kv.layer0.k".to_string(),
+                    storage_class: StorageClass::RetainedStorage as i32,
+                    nbytes: 0,
+                    alignment: 16_384,
+                    sizing: Some(DynamicSizing {
+                        group: DynamicCapacityGroup::KvPages as i32,
+                        unit_bytes: 4096,
+                        maximum: 64,
+                    }),
+                    relocations: vec![],
+                },
+            ],
+            initializers: vec![],
+            payloads: vec![PayloadDescriptor {
+                id: enc_prog.payload_id.to_vec(),
+                nbytes: enc_prog.compressed_bytes.len() as u64,
+            }],
+            resources: vec![enc_prog.resource],
+        };
+        let dep_body = DeploymentBody {
+            deployment_id: "tp1".to_string(),
+            tensor_parallel: 1,
+            contract: Some(serving),
+            payloads: vec![],
+            ranks: vec![],
+        };
+        let core_body = CoreBody {
+            format_version: SUPPORTED_PAYLOAD_FORMAT_VERSION,
+            core_id: vec![fill_byte; 32],
+            model_identity: "tp2-collective-v1".to_string(),
+            hardware_identity: "apple10".to_string(),
+            publisher: Some(PublisherMetadata {
+                namespace: "test".to_string(),
+                official_source: "https://example.invalid/test/tp2".to_string(),
+                development: true,
+                license_name: "Apache-2.0".to_string(),
+                license_link: "https://www.apache.org/licenses/LICENSE-2.0".to_string(),
+                ranks: 1,
+            }),
+            payloads: vec![],
+            assets: vec![],
+            deployments: vec![],
+        };
+        let protected =
+            sign_protected_core(&key, core_body, vec![(dep_body, vec![rank_body])]).unwrap();
+        let ingot_path = dir.join(format!("rank_{fill_byte}.safetensors"));
+        write_packed_ingot(
+            &ingot_path,
+            &protected,
+            vec!["tp1".to_string()],
+            &[NamedPayload {
+                payload_id: enc_prog.payload_id,
+                directory_rel_path: String::new(),
+                packed_tensor_name: "exec.program_bundle".to_string(),
+                bytes: &enc_prog.compressed_bytes,
+            }],
+        )
+        .expect("write tp2 ingot");
+        (ingot_path, trust)
+    };
+
+    let tmp = std::env::temp_dir().join(format!("superalloy-tp2-coll-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).unwrap();
+    let (p0, trust0) = build_rank_ingot(&tmp, 0x11);
+    let (p1, trust1) = build_rank_ingot(&tmp, 0x22);
+
+    let auth0 = VerifiedCore::open(&p0, &trust0)
+        .unwrap()
+        .authorize("test", false)
+        .unwrap();
+    let auth1 = VerifiedCore::open(&p1, &trust1)
+        .unwrap()
+        .authorize("test", false)
+        .unwrap();
+
+    let m0 = NativeModel::load(&auth0, ModelLoadConfig::default()).unwrap();
+    let m1 = NativeModel::load(&auth1, ModelLoadConfig::default()).unwrap();
+    assert_eq!(m0.programs()[0].collective_stages.len(), 1);
+
+    // Without CollectiveTransport attached, submit MUST fail closed cleanly.
+    let mut exec_no_transport = ProgramExecutor::new(
+        NativeModel::load(&auth0, ModelLoadConfig::default()).unwrap(),
+        PoisonState::new(),
+        Arc::new(AtomicU64::new(0)),
+    )
+    .unwrap();
+    let err = exec_no_transport
+        .submit(0, PipeliningContext::default())
+        .expect_err("collective without transport must fail closed");
+    assert!(err.to_string().contains("CollectiveTransport"));
+    let aux_err = exec_no_transport
+        .submit_auxiliary_program(0)
+        .expect_err("auxiliary submission must fail closed on collective programs");
+    assert!(aux_err.to_string().contains("Collective"));
+
+    // Wire paired tri-rail MockRdma UcCollectiveTransports onto both Metal 4 ProgramExecutors!
+    let mock = MockRdma::new();
+    let mut links0 = Vec::new();
+    let mut links1 = Vec::new();
+    for r in 0..3u32 {
+        let l0 = UcLink::open(mock.clone(), &format!("r0_{r}"), 10 + r).unwrap();
+        let l1 = UcLink::open(mock.clone(), &format!("r1_{r}"), 20 + r).unwrap();
+        l0.connect(&l1.local_destination()).unwrap();
+        l1.connect(&l0.local_destination()).unwrap();
+        links0.push(l0);
+        links1.push(l1);
+    }
+    let t0 = Arc::new(
+        UcCollectiveTransport::new(2, 0, vec![vec![], links0], 4096, Duration::from_secs(5))
+            .unwrap(),
+    );
+    let t1 = Arc::new(
+        UcCollectiveTransport::new(2, 1, vec![links1, vec![]], 4096, Duration::from_secs(5))
+            .unwrap(),
+    );
+
+    let mut exec0 = ProgramExecutor::new(m0, PoisonState::new(), Arc::new(AtomicU64::new(0)))
+        .unwrap()
+        .with_collective_transport(t0);
+    let mut exec1 = ProgramExecutor::new(m1, PoisonState::new(), Arc::new(AtomicU64::new(0)))
+        .unwrap()
+        .with_collective_transport(t1);
+
+    // Run both Metal 4 executors concurrently: GPU Seg 0 -> MTLSharedEvent -> RDMA AllReduce ->
+    // MTLSharedEvent -> GPU Seg 1 -> verify GPU output allocation 4 == 0x33 across all 4096 bytes!
+    std::thread::scope(|s| {
+        let h0 = s.spawn(|| {
+            let f = exec0.submit(0, PipeliningContext::default()).unwrap();
+            let frame = exec0.wait_next_completion(5_000).unwrap().unwrap();
+            assert_eq!(frame.fence, f);
+            exec0.model().read_allocation_bytes(4, 0, 4096).unwrap()
+        });
+        let h1 = s.spawn(|| {
+            let f = exec1.submit(0, PipeliningContext::default()).unwrap();
+            let frame = exec1.wait_next_completion(5_000).unwrap().unwrap();
+            assert_eq!(frame.fence, f);
+            exec1.model().read_allocation_bytes(4, 0, 4096).unwrap()
+        });
+        let out0 = h0.join().unwrap();
+        let out1 = h1.join().unwrap();
+        assert_eq!(out0, vec![0x33u8; 4096]);
+        assert_eq!(out1, vec![0x33u8; 4096]);
+    });
+
+    assert!(exec0.shutdown_drain(Duration::from_secs(5)));
+    assert!(exec1.shutdown_drain(Duration::from_secs(5)));
+    let _ = fs::remove_dir_all(&tmp);
+}
