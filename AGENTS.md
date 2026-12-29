@@ -6,12 +6,12 @@
 
 - **`superalloy`** (`superalloy/`, `superalloy-cli/`) — Rust app library and `superalloy` CLI.
 - **`smelt`** (`smelt/`) — Recipe-free Python preparation, checkpoint loaders, and export.
-- **`alloys`** ([`nero-/alloys`](https://github.com/nero-/alloys)) — Python model recipes, reusable operator compositions, FP64 references, and qualification drivers.
+- **`alloys`** ([`JMNI-labs/alloys`](https://github.com/JMNI-labs/alloys)) — Python model recipes, reusable operator compositions, FP64 references, and qualification drivers.
 - **`crucible`** (`crucible/`) — Rust PyO3 zero-copy prep bridge, deterministic allocator, LCM assembler, and signer.
 - **`ingot`** (`ingot/`) — Signed 16 KiB-aligned `.safetensors` runtime core + Protobuf `PreparedContract` + embedded `MTL4Archive` (`runtime_core`).
 - **`forge`** (`forge/`) — Pure Rust, zero-Python serving runtime: useful-work scheduler, `ContinuationPool`, GDSF-clock prefix cache, replay loop, streaming parser, HTTP/SSE frontend.
 - **`quench`** (`quench/`) — Thin ObjC++20 / C-ABI Metal 4 HAL (`MTLDevice`, `MTL4CommandQueue`, `MTL4CommandBuffer`, `MTLTensor`, `MTL4Archive`, `MTLResidencySet`).
-- **`grain`** ([`nero-/grain`](https://github.com/nero-/grain)) — MSL 4.1 (`MTLLanguageVersion4_1`) + `MetalPerformancePrimitives` GPU kernel library.
+- **`grain`** ([`JMNI-labs/grain`](https://github.com/JMNI-labs/grain)) — MSL 4.1 (`MTLLanguageVersion4_1`) + `MetalPerformancePrimitives` GPU kernel library.
 - **`temper`** (`temper/`, `temper-mgr/`) — Unified-memory-native tiered prefix cache + `F_NOCACHE` NVMe SSD tier.
 - **`flux`** (`flux/`) — Host OS primitives: `mmap`, `F_NOCACHE`, locks, P-core pinning (`eos`).
 - **`lattice`** (`lattice/`) — Multi-Mac signed-grant control plane and TB5 RDMA/JACCL transport.
@@ -22,7 +22,7 @@
 
 - **Single trunk (`main`), PR-only:** Never commit directly to `main`. Keep clean read-only `main` checkouts in `~/Code/superalloy-inference/{grain,superalloy,alloys}` and do all work in a linked worktree folder (e.g. `~/worktrees/<task>/{grain,superalloy,alloys}`) on a focused branch (`feat/<scope>-<slug>`, `fix/<scope>-<slug>`, `perf/<scope>-<slug>`, `docs/<scope>-<slug>`).
 - **Squash-merge & Conventional Commits:** All PRs target `main`, squash-merge linearly, and auto-delete their head branch. Use Conventional Commit titles (`feat(forge): ...`, `fix(smelt): ...`, `perf(temper): ...`, `docs(research): ...`).
-- **Cross-repo DAG order:** When a change spans multiple repos, open one focused PR per repo, link upstream dependencies (`Depends on nero-/grain#N`, `Depends on nero-/superalloy#M`), and merge strictly bottom-up: **`nero-/grain` → `nero-/superalloy` → `nero-/alloys`**.
+- **Cross-repo DAG order:** When a change spans multiple repos, open one focused PR per repo, link upstream dependencies (`Depends on JMNI-labs/grain#N`, `Depends on JMNI-labs/superalloy#M`), and merge strictly bottom-up: **`JMNI-labs/grain` → `JMNI-labs/superalloy` → `JMNI-labs/alloys`**.
 - **Labels (prepared for `alloy-bot`):** Apply type (`bug`, `enhancement`, `performance`, `documentation`, `experimental`), priority (`priority:P1|P2`), `area:*` (`area:forge`, `area:smelt`, `area:ingot`, `area:temper`, `area:quench`, `area:flux`, `area:lattice`, `area:control`, `area:api`, `area:clink`, `area:scheduling`, `area:caching`), `model:*` when applicable, and lifecycle `triage:*` (`investigate`, `design-review`, `review`, `validation`, `integration`, `verify-for-closure`).
 - **Git identity:** Commits use `Nero <7368070+nero-@users.noreply.github.com>`. Agents never self-merge unless explicitly asked by the user.
 
@@ -39,7 +39,7 @@ Every PR description must stand on its own without the diff or conversation and 
 
 - **`grain` (`65e2472`):** **241 MSL 4.1 PSOs**, **`1,299/1,299` `grain_gate` PASSED**, `7/7` pytest (`-W error`). Includes L2/SLC `GROUP_M=8` swizzling, lossless `qmv_bf12_csr_bm{1,4,8}`, `qmv8_mxfp8` / `qmv8_q8_0`, `fq4_g256` NAX W4A8 + v4 fused kernels, full **Mistral 5 NemoChonk-Nano** kernel suite (20 entry points: Multi-Householder GDP `H=3`, 3-stream wide residual + inline Cobalt DUO v5 steering, NoPE Sparse MQA `fp8_block128` + 2-stage planar-FP8 DSA `55.38 µs` @ `T=4, L=4096`, Shortcut Latent `clamped_relu2(16.0)` MXFP4 MoE `bm1` / split `bm4_phase0/1` `423.29 µs` / grouped NAX), and M5 Ultra 96/256 GB tuning profiles.
 - **`superalloy` (`2f0c03a`):** All 11 Rust crates compiling cleanly under `RUSTFLAGS="-D warnings"` with **zero `libpython`** (`85/85` `forge` release unit + Metal 4 e2e tests; `160/160` `smelt` preparation tests including `test_core_boundary.py`). Includes `DELIMITED_ARGS_JSON` (`ToolParserKind=9`), `TAGGED_CALL_BRACE` (`10`), `RecipientHeaders` + ATEM, `THINK_TAGS` `terminal_markers`, compile-time-gated segmented templates (`{% mark %}`, `fromjson`, segmented `ChatPrefixCache`, structured multimodal `content_parts`), `NativeTokenizer` `ignore_merges` + case-aware `Split` regex, `reasoning_effort` (`none..max`), repeatable `--core-parameter`, `fractional_q4` and `mistral_consolidated` (`qscale_weight` MXFP8 + Tekken v15 → HF `tokenizer.json`) loaders, and `superalloy-ctl`.
-- **`alloys`** ([`nero-/alloys`](https://github.com/nero-/alloys)): 12 registered recipes (11 implemented: `qwen3_dense`, `gpt_oss`, `qwen4_moe`, `inkling2_mini`, `mistral5`, `muse_glimmer`, `gemma4`, `qwen38_dense`, `nemotron_h`, `glm53`, `deepseek41`; 1 planned reference-only: `qwen3_5_gdn`), shared `alloys/components/{attention,embedding,linear,mlp,rmsnorm,rope,steering,stride,vocabulary,weights,window_attention}.py` (`36eb4f1`). Live-verified end-to-end on M5 Pro via zero-Python `superalloy run` + `clink` (`0 MB` swap growth):
+- **`alloys`** ([`JMNI-labs/alloys`](https://github.com/JMNI-labs/alloys)): 12 registered recipes (11 implemented: `qwen3_dense`, `gpt_oss`, `qwen4_moe`, `inkling2_mini`, `mistral5`, `muse_glimmer`, `gemma4`, `qwen38_dense`, `nemotron_h`, `glm53`, `deepseek41`; 1 planned reference-only: `qwen3_5_gdn`), shared `alloys/components/{attention,embedding,linear,mlp,rmsnorm,rope,steering,stride,vocabulary,weights,window_attention}.py` (`36eb4f1`). Live-verified end-to-end on M5 Pro via zero-Python `superalloy run` + `clink` (`0 MB` swap growth):
   - `Qwen4-35B-A3B-NVFP4` (`1M` ctx, `--ple-storage uma`): cold prefill `1,975 tok/s` (`2K`), warm prefix cache `26.43×` speedup, C1 decode `59.1–60.8 tok/s` (`none`), built-in MTP `63.2–79.4 tok/s`, DFlash2 up to `159.9 tok/s` (`2.70×`).
   - `Inkling-2-Mini` (`1M` ingot, looped-core): cold prefill `1,058 tok/s` (`2K`), C1 decode `26.4–26.9 tok/s` (`none`), DSpark `42.4 tok/s` (`1.59×`), DFlash2 `44.3–63.6 tok/s` (`2.16–2.38×`).
 - **Next active bring-up (Mac Studio M5 Ultra 96 GB):** **Mistral 5 NemoChonk-Nano-95B-A7B** (`54.14 GiB` resident text+MTP with BF12+CSR `lm_head`, `5.16–6.29 GiB` 1M KV, zero offload; local bring-up notes live outside git under `research/`).
@@ -52,8 +52,8 @@ Every PR description must stand on its own without the diff or conversation and 
 | Architecture, parity checklist, quant ladder, M0–M5 gates | [PLAN.md](PLAN.md) |
 | Serve & switch models on a single Apple silicon host | [control/README.md](control/README.md) |
 | Benchmark throughput, TTFT, ITL, and UMA telemetry | [clink/README.md](clink/README.md) |
-| Add or modify MSL 4.1 GPU kernels | [`nero-/grain/AGENTS.md`](https://github.com/nero-/grain/blob/main/AGENTS.md) |
-| Add or qualify a model recipe | [`nero-/alloys/AGENTS.md`](https://github.com/nero-/alloys/blob/main/AGENTS.md) |
+| Add or modify MSL 4.1 GPU kernels | [`JMNI-labs/grain/AGENTS.md`](https://github.com/JMNI-labs/grain/blob/main/AGENTS.md) |
+| Add or qualify a model recipe | [`JMNI-labs/alloys/AGENTS.md`](https://github.com/JMNI-labs/alloys/blob/main/AGENTS.md) |
 
 ## Non-negotiable architectural invariants
 

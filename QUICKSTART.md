@@ -17,9 +17,9 @@ Dependencies flow strictly one way: `grain` ← `superalloy` ← `alloys`.
 
 ```sh
 mkdir -p ~/Code/superalloy-inference && cd ~/Code/superalloy-inference
-git clone https://github.com/nero-/grain.git
-git clone https://github.com/nero-/superalloy.git
-git clone https://github.com/nero-/alloys.git
+git clone https://github.com/JMNI-labs/grain.git
+git clone https://github.com/JMNI-labs/superalloy.git
+git clone https://github.com/JMNI-labs/alloys.git
 ```
 
 ## 2. Build `superalloy` CLI

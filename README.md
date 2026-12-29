@@ -1,6 +1,21 @@
-<p align="center">
-  <img src="docs/images/superalloy-banner.jpg" alt="superalloy — pixel wordmark beside an isometric crystalline lattice" width="912">
+<div align="center">
+
+<img src="docs/images/superalloy-cube-horiz.jpeg" alt="Superalloy — glowing isometric crystalline cube" width="760">
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/wordmark-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="docs/images/wordmark-light.svg">
+  <img src="docs/images/wordmark-dark.svg" alt="SUPERALLOY — Native Metal 4 Inference Engine for Apple Silicon" width="680">
+</picture>
+
+<p>
+  <a href="https://superalloy.dev"><img src="https://img.shields.io/badge/web-superalloy.dev-F59E0B?style=flat-square&labelColor=0F172A" alt="superalloy.dev"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0%20%2F%20Commercial-EA580C?style=flat-square&labelColor=0F172A" alt="License: AGPL-3.0 or Commercial"></a>
+  <a href="COMMERCIAL_LICENSE.md"><img src="https://img.shields.io/badge/JMNI%20Labs%20LLC-Commercial%20Licensing-1E293B?style=flat-square&labelColor=0F172A" alt="Commercial Licensing"></a>
+  <img src="https://img.shields.io/badge/Apple%20Silicon-Metal%204%20%C2%B7%20macOS%2027.2%2B-334155?style=flat-square&labelColor=0F172A" alt="Apple Silicon Metal 4">
 </p>
+
+</div>
 
 > **Coding agents:** skip this README and read [AGENTS.md](AGENTS.md) directly.
 
@@ -20,7 +35,7 @@ superalloy run ~/.cache/superalloy/ingots/MODEL_INGOT --memory-limit -10G
 ## Design principles
 
 - **Prepare in Python with explicit Metal 4 kernels; serve from Rust.**
-  `smelt` and [alloys](https://github.com/nero-/alloys) load checkpoints, pack
+  `smelt` and [alloys](https://github.com/JMNI-labs/alloys) load checkpoints, pack
   Apple10-native weights, compile MSL 4.1 pipelines into a fat `MTL4Archive`,
   and export a signed `ingot`. `forge`, the Rust runtime, serves that core with
   no Python and no runtime shader JIT.
@@ -41,8 +56,8 @@ superalloy run ~/.cache/superalloy/ingots/MODEL_INGOT --memory-limit -10G
   Model recipes own model math and checkpoint layouts; `forge` owns scheduling,
   prefix caching, speculative verification, tokenization, and HTTP/SSE serving
   with no model-family branches. Core `smelt` stays recipe-free. Official
-  recipes live in [nero-/alloys](https://github.com/nero-/alloys), and native
-  MSL 4.1 kernels live in [nero-/grain](https://github.com/nero-/grain).
+  recipes live in [JMNI-labs/alloys](https://github.com/JMNI-labs/alloys), and native
+  MSL 4.1 kernels live in [JMNI-labs/grain](https://github.com/JMNI-labs/grain).
 
 General-purpose Apple silicon runtimes cover a much broader range of models,
 formats, and everyday workflows. Superalloy trades that breadth for a focused
@@ -55,7 +70,7 @@ coverage fit your machine.
 ## Three-repository layout
 
 Dependencies flow strictly one way:
-[grain](https://github.com/nero-/grain) ← **superalloy** ← [alloys](https://github.com/nero-/alloys).
+[grain](https://github.com/JMNI-labs/grain) ← **superalloy** ← [alloys](https://github.com/JMNI-labs/alloys).
 
 - **superalloy** (this repo) — core engine and tooling:
   - `forge/` — pure Rust serving runtime (scheduler, `ContinuationPool`, streaming parsers, OpenAI and Anthropic HTTP/SSE APIs).
@@ -65,9 +80,10 @@ Dependencies flow strictly one way:
   - `lattice/` — multi-Mac control plane and Thunderbolt 5 transport.
   - `smelt/` and `crucible/` — recipe-free Python preparation library, checkpoint loaders, and Rust PyO3 zero-copy exporter.
   - `control/` — [`superalloy-ctl`](control/README.md) single-host model controller and terminal dashboard.
-  - `clink/` — standalone Rust benchmark and hardware telemetry tool ([`clink/README.md`](clink/README.md)).
-- **[nero-/grain](https://github.com/nero-/grain)** — native MSL 4.1 GPU kernel library (241 PSOs) and hardware verification harness.
-- **[nero-/alloys](https://github.com/nero-/alloys)** — official model recipes, reusable Metal 4 components, FP64 references, and qualification drivers.
+  - `pyrometer/` — pure-Rust live Apple silicon and serving telemetry TUI (`superalloy top` / `superalloy monitor`, zero-config local Mac or multi-Mac SSH fleet).
+  - `clink/` — standalone Rust benchmark and hardware telemetry tool ([`clink/README.md`](clink/README.md), Apache-2.0).
+- **[JMNI-labs/grain](https://github.com/JMNI-labs/grain)** — native MSL 4.1 GPU kernel library (241 PSOs) and hardware verification harness.
+- **[JMNI-labs/alloys](https://github.com/JMNI-labs/alloys)** — official model recipes, reusable Metal 4 components, FP64 references, and qualification drivers.
 
 ## Documentation and playbooks
 
@@ -86,4 +102,15 @@ Local hardware bring-up logs and raw measurement receipts are kept in
 Changes land through focused, squash-merged pull requests to `main` from a
 linked worktree branch. Cross-repo changes merge bottom-up: `grain` →
 `superalloy` → `alloys`. See [AGENTS.md](AGENTS.md) for the required PR
-format, labels, and verification gates.
+format, labels, and verification gates, and [CLA.md](CLA.md) for contributor
+licensing.
+
+## License
+
+Copyright © 2026 **JMNI Labs LLC** (<https://superalloy.dev>).
+
+Dual-licensed under the **GNU Affero General Public License v3.0 or later**
+([`LICENSE`](LICENSE)) or a **Commercial License** from JMNI Labs LLC
+([`COMMERCIAL_LICENSE.md`](COMMERCIAL_LICENSE.md)) for proprietary and
+closed-source network deployments. `clink/` remains licensed under Apache-2.0
+(see [`NOTICE`](NOTICE)).

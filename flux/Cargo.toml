@@ -3,9 +3,9 @@ name = "superalloy-flux"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.85"
-license = "Apache-2.0"
-authors = ["superalloy contributors"]
-repository = "https://github.com/nero-/superalloy"
+license = "AGPL-3.0-or-later"
+authors = ["JMNI Labs LLC"]
+repository = "https://github.com/JMNI-labs/superalloy"
 description = "macOS POSIX/Darwin host OS primitives for superalloy (16 KiB mmap, F_NOCACHE direct I/O, flock, mlock, P-core QoS, sysctl probing)"
 
 [lib]

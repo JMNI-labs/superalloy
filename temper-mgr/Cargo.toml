@@ -3,9 +3,9 @@ name = "superalloy-temper-mgr"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.85"
-license = "Apache-2.0"
-authors = ["superalloy contributors"]
-repository = "https://github.com/nero-/superalloy"
+license = "AGPL-3.0-or-later"
+authors = ["JMNI Labs LLC"]
+repository = "https://github.com/JMNI-labs/superalloy"
 description = "Cross-process Unix-domain-socket record broker (`temper` binary) and client protocol for sharing committed superalloy-temper NVMe prefix cache records (zero Metal dependency)"
 
 [lib]

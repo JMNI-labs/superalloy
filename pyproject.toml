@@ -6,7 +6,7 @@ build-backend = "setuptools.build_meta"
 name = "smelt"
 version = "0.1.0"
 description = "Recipe-free model preparation orchestrator and forge-ABI contracts for superalloy"
-license = { text = "Apache-2.0" }
+license = { text = "AGPL-3.0-or-later" }
 authors = [{ name = "superalloy contributors" }]
 requires-python = ">=3.12"
 dependencies = [
@@ -14,7 +14,7 @@ dependencies = [
 ]
 
 [project.urls]
-Repository = "https://github.com/nero-/superalloy"
+Repository = "https://github.com/JMNI-labs/superalloy"
 
 [project.scripts]
 smelt = "smelt.cli.main:main"

@@ -7,7 +7,7 @@ Please **do not** open a public GitHub issue for security vulnerabilities.
 Instead, report suspected vulnerabilities privately using GitHub Security
 Advisories for this repository:
 
-- <https://github.com/nero-/superalloy/security/advisories/new>
+- <https://github.com/JMNI-labs/superalloy/security/advisories/new>
 
 Include:
 

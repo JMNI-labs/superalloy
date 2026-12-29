@@ -13,7 +13,7 @@ Thank you for contributing to `superalloy`. Dependencies flow strictly one way:
   linearly, and auto-delete their head branch. Use Conventional Commit titles
   such as `feat(forge): ...`, `fix(smelt): ...`, or `docs(quickstart): ...`.
 - **Cross-repo DAG order:** Link upstream dependencies (`Depends on
-  nero-/grain#N`) and merge strictly bottom-up: `grain` → `superalloy` →
+  JMNI-labs/grain#N`) and merge strictly bottom-up: `grain` → `superalloy` →
   `alloys`.
 - **Git identity & DCO:** Contributions are submitted under the Apache License
   2.0 (see [LICENSE](LICENSE)). Sign off or attribute commits accurately;
