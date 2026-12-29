@@ -12,7 +12,7 @@ use superalloy::SuperalloyError;
 use superalloy_lattice::{
     CollectiveDtype, CollectiveTransport, DEFAULT_MULTI_RAIL_MIN_BYTES, FabricDiagnostics,
     GrantPolicy, HostTbSnapshot, LiveRdma, MAX_RAILS, RankConsensus, RankCoordinator, RankEndpoint,
-    RankId, RendezvousConfig, RendezvousHello, TcpRailListeners, TcpRailTransport,
+    RankId, RdmaBackend, RendezvousConfig, RendezvousHello, TcpRailListeners, TcpRailTransport,
     TcpRankCoordinator, UcCollectiveTransport, UcLink, WorldTopology, parse_hardware_ports,
     parse_thunderbolt_ports, plan_cluster_tb5_links,
 };
@@ -655,7 +655,8 @@ fn run_bench(args: LatticeBenchArgs) -> Result<(), SuperalloyError> {
                 let active_devs: Vec<String> = if auto_discovered {
                     let mut active = Vec::new();
                     for dev_name in &devs {
-                        if UcLink::open(LiveRdma, dev_name, 1).is_ok() {
+                        if let Ok((dev, _)) = LiveRdma.open_device(dev_name) {
+                            LiveRdma.close_device(dev);
                             active.push(dev_name.clone());
                         }
                     }
