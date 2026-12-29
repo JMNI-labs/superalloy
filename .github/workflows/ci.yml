@@ -16,23 +16,16 @@ jobs:
     steps:
       - name: Checkout superalloy
         uses: actions/checkout@v4
-        with:
-          path: superalloy
-      - name: Checkout grain (leaf dependency)
-        uses: actions/checkout@v4
-        with:
-          repository: nero-/grain
-          path: grain
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
       - name: Install test dependencies
         run: python -m pip install --upgrade pip && python -m pip install "numpy>=2.0" "pytest>=8.0"
-      - name: Run preparation and core-boundary tests
+      - name: Run standalone preparation and core-boundary tests
         env:
-          PYTHONPATH: ${{ github.workspace }}/superalloy:${{ github.workspace }}/grain/python
-        # test_crucible.py requires the macOS 27.2+ Metal 4 PyO3 extension (`superalloy_crucible`).
-        run: pytest superalloy/tests/preparation/ --ignore=superalloy/tests/preparation/test_crucible.py -W error
+          PYTHONPATH: ${{ github.workspace }}
+        # Tests requiring private `grain` or macOS 27.2+ Metal 4 PyO3 `superalloy_crucible` run on Apple Silicon hardware.
+        run: pytest tests/preparation/test_core_boundary.py tests/preparation/test_scheduling_sim.py tests/preparation/test_loaders.py -W error
 
   rust-pure-crates:
     name: Pure-Rust crates (macOS)

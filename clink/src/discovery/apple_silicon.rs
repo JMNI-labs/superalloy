@@ -566,7 +566,8 @@ CPU_Speed_Limit = 72
             .expect("live Apple Silicon telemetry probe must succeed on macOS");
         assert_eq!(gpus.len(), 1);
         let gpu = &gpus[0];
-        assert!(gpu.memory_total_bytes >= 8 * 1024 * 1024 * 1024);
+        // GitHub-hosted macOS runners expose ~7 GiB RAM; real Apple Silicon Macs have >= 8 GiB.
+        assert!(gpu.memory_total_bytes >= 4 * 1024 * 1024 * 1024);
         assert!(!gpu.name.is_empty());
         assert!(!gpu.hardware_model.is_empty());
         assert!(gpu.gpu_core_count.unwrap_or(0) > 0);

@@ -74,7 +74,8 @@ mod tests {
     #[test]
     fn probes_host_info_and_rss() {
         let info = HostInfo::probe().expect("HostInfo::probe failed");
-        assert!(info.physical_memory_bytes >= 8 * 1024 * 1024 * 1024);
+        // GitHub-hosted macOS runners expose ~7 GiB RAM; real Apple Silicon Macs have >= 8 GiB.
+        assert!(info.physical_memory_bytes >= 4 * 1024 * 1024 * 1024);
         assert_eq!(info.page_size_bytes, PAGE_SIZE_BYTES);
         assert!(info.cpu_logical_cores >= 1);
         assert!(!info.macos_build.is_empty());
