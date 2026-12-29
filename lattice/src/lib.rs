@@ -800,16 +800,76 @@ Hardware Port: Thunderbolt 3\nDevice: en4\n";
         assert_eq!(rs0.as_slice(), &ar0.as_slice()[..bytes / 2]);
         assert_eq!(rs1.as_slice(), &ar0.as_slice()[bytes / 2..]);
 
-        // External 16 KiB-aligned UMA buffer registration + unaligned/null rejection.
+        // External 16 KiB-aligned UMA buffer registration + unaligned/null rejection + MR count check.
+        let baseline_mrs = mock.active_mr_count();
         let layout = std::alloc::Layout::from_size_align(16_384, 16_384).unwrap();
         let raw = unsafe { std::alloc::alloc_zeroed(layout) };
         {
             let ext = unsafe { t0.register_external(raw, 16_384) }.expect("register external");
             assert_eq!(ext.len(), 16_384);
+            assert_eq!(mock.active_mr_count(), baseline_mrs + 3);
             assert!(unsafe { t0.register_external(raw.add(1), 4096) }.is_err());
             assert!(unsafe { t0.register_external(std::ptr::null_mut(), 4096) }.is_err());
         }
+        assert_eq!(
+            mock.active_mr_count(),
+            baseline_mrs,
+            "every external MR must be deregistered before buffer drop completes"
+        );
         unsafe { std::alloc::dealloc(raw, layout) };
+
+        // Zero-copy timeout MUST fence & destroy QP BEFORE returning so dropping RegisteredUcBuffer
+        // can never race with live DMA WRs (R1-B1).
+        let f_mock = MockRdma::new();
+        let fl0 = UcLink::open(f_mock.clone(), "rdma_f0", 1).unwrap();
+        let fl1 = UcLink::open(f_mock.clone(), "rdma_f1", 2).unwrap();
+        let fqpn0 = fl0.local_destination().qp_num;
+        let fqpn1 = fl1.local_destination().qp_num;
+        fl0.connect(&fl1.local_destination()).unwrap();
+        fl1.connect(&fl0.local_destination()).unwrap();
+        let ft0 = UcCollectiveTransport::new(
+            2,
+            0,
+            vec![vec![], vec![fl0]],
+            4096,
+            Duration::from_millis(80),
+        )
+        .unwrap();
+        let ft1 = UcCollectiveTransport::new(
+            2,
+            1,
+            vec![vec![fl1], vec![]],
+            4096,
+            Duration::from_millis(80),
+        )
+        .unwrap();
+        let mrs_before = f_mock.active_mr_count();
+        {
+            let fs0 = ft0.alloc_registered(4096).unwrap();
+            let mut fd0 = ft0.alloc_registered(8192).unwrap();
+            let fs1 = ft1.alloc_registered(4096).unwrap();
+            let mut fd1 = ft1.alloc_registered(8192).unwrap();
+            assert_eq!(f_mock.active_mr_count(), mrs_before + 4);
+            f_mock.inject_drop(fqpn0, 1);
+            std::thread::scope(|s| {
+                let h0 = s.spawn(|| ft0.all_gather_registered(&fs0, &mut fd0));
+                let h1 = s.spawn(|| ft1.all_gather_registered(&fs1, &mut fd1));
+                let _ = h0.join().unwrap();
+                let err1 = h1.join().unwrap().expect_err("dropped packet must time out");
+                assert!(matches!(err1, LatticeError::Timeout { .. }));
+            });
+            // QP on timed-out rank 1 MUST already be destroyed BEFORE fs1/fd1 drop!
+            assert!(
+                !f_mock.is_qp_alive(fqpn1),
+                "QP must be destroyed on zero-copy timeout before caller buffer drops"
+            );
+            assert!(ft1.is_poisoned());
+        }
+        assert_eq!(
+            f_mock.active_mr_count(),
+            mrs_before,
+            "all registered MRs must be deregistered cleanly after fault"
+        );
     }
 
     #[test]

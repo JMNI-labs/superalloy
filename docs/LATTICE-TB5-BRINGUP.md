@@ -151,6 +151,6 @@ Because macOS Recovery has no SSH daemon, briefly plug in an HDMI monitor + USB 
 | **TCP over TB5** (`MTU 16384`) | 3 cables x 4 streams (12 ch, zero Recovery) | `37.6 us` | `38.6 us` | `51.8 us` | `86.6 Gb/s` / `173.2 Gb/s` | `92.2 Gb/s` / `184.4 Gb/s` |
 | **Native TB5 UC RDMA** (`IBV_MTU_1024`) | 1 cable (1 QP, HW `bfcvtn`) | `9.5 us` | `24.2 us` | `21.7 us` | `73.4 Gb/s` / `146.7 Gb/s` | `71.4 Gb/s` / `142.7 Gb/s` |
 | **Native TB5 UC RDMA** (`IBV_MTU_1024`) | 3 cables x 2 QPs (6 QPs, tiered 1/3/6, HW `bfcvtn`) | **`~7.3 us`** (`0.89 ms`/122x) | **`~6.3 us`** (`0.77 ms`/122x) | **`~14.2 us`** (`1.73 ms`/122x) | **`193.7 Gb/s` / `387.4 Gb/s`** | **`205.6 Gb/s` / `411.2 Gb/s`** |
-| **Zero-Copy Registered TB5 RDMA** (`--zero-copy`) | 3 cables (`RegisteredUcBuffer`, `512 KiB` WQE, HW `bfcvtn`) | **`4.5 us`** (AllGather) | **`6.0 us`** (AllGather) | **`10.5 us`** (AllGather) | **`209.8 Gb/s` / `419.6 Gb/s`** (3 QPs) | **`218.9 Gb/s` / `437.7 Gb/s`** (6 QPs, 91.2% wire) |
+| **Zero-Copy Registered TB5 RDMA** (`--zero-copy`) | 3 cables (`RegisteredUcBuffer`, `512 KiB` WQE, HW `bfcvtn`) | **`12.5 us`** (`4.5 us` AllGather) | **`13.5 us`** (`6.0 us` AllGather) | **`29.6 us`** (`10.5 us` AllGather) | **`209.8 Gb/s` / `419.6 Gb/s`** (3 QPs) | **`218.9 Gb/s` / `437.7 Gb/s`** (6 QPs, 91.2% wire) |
 
 *(For reference, a single 200 Gb/s ConnectX-7 link on DGX Spark caps at 200 Gb/s raw unidirectional line rate.)*

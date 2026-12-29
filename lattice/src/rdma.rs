@@ -1165,7 +1165,8 @@ pub struct UcLink<B: RdmaBackend> {
     dev: B::DevHandle,
     port: RdmaPortInfo,
     cq: B::CqHandle,
-    qp: B::QpHandle,
+    /// Active UC queue pair; set to `None` once torn down (including fail-closed DMA fencing).
+    qp: Option<B::QpHandle>,
     local_dest: RdmaDestination,
     send_slots: Vec<UcBuffer<B>>,
     recv_slots: Vec<UcBuffer<B>>,
@@ -1240,12 +1241,27 @@ impl<B: RdmaBackend> UcLink<B> {
             dev,
             port,
             cq,
-            qp,
+            qp: Some(qp),
             local_dest,
             send_slots,
             recv_slots,
             registered_mrs: HashMap::new(),
         })
+    }
+
+    #[inline]
+    fn active_qp(&self) -> Result<B::QpHandle, LatticeError> {
+        self.qp.ok_or_else(|| {
+            LatticeError::Transport("UC queue pair has been torn down after fault".to_string())
+        })
+    }
+
+    /// Immediately destroy the active QP so no in-flight WRs can reference caller-registered
+    /// memory after a fatal error or timeout. Idempotent.
+    pub fn fence_and_destroy_qp(&mut self) {
+        if let Some(qp) = self.qp.take() {
+            self.backend.destroy_qp(qp);
+        }
     }
 
     /// Register a caller-pinned memory region under `region_id` on this link's protection domain.
@@ -1278,6 +1294,7 @@ impl<B: RdmaBackend> UcLink<B> {
     }
 
     pub fn connect(&self, peer: &RdmaDestination) -> Result<(), LatticeError> {
+        let qp = self.active_qp()?;
         let negotiated_mtu = match (self.port.active_mtu, peer.path_mtu) {
             (l, p) if (IBV_MTU_256..=IBV_MTU_1024).contains(&l)
                 && (IBV_MTU_256..=IBV_MTU_1024).contains(&p) =>
@@ -1289,7 +1306,7 @@ impl<B: RdmaBackend> UcLink<B> {
             _ => IBV_MTU_1024,
         };
         self.backend.connect_uc_qp(
-            self.qp,
+            qp,
             self.port.sgid_index,
             self.local_dest.psn,
             negotiated_mtu,
@@ -1344,6 +1361,7 @@ impl<B: RdmaBackend> UcLink<B> {
         if total == 0 {
             return Ok(());
         }
+        let qp = self.active_qp()?;
 
         let chunk = uc_chunk_bytes_for_message(total);
         let mut send_off = 0usize;
@@ -1358,7 +1376,7 @@ impl<B: RdmaBackend> UcLink<B> {
             let n = chunk.min(total - recv_post_off);
             let wr_id = (WR_KIND_RECV << 16) | (slot as u64);
             self.backend.post_recv(
-                self.qp,
+                qp,
                 wr_id,
                 self.recv_slots[slot].addr(),
                 n as u32,
@@ -1377,7 +1395,7 @@ impl<B: RdmaBackend> UcLink<B> {
                 .copy_from_slice(&send_bytes[send_off..send_off + n]);
             let wr_id = (WR_KIND_SEND << 16) | (slot as u64);
             self.backend.post_send(
-                self.qp,
+                qp,
                 wr_id,
                 self.send_slots[slot].addr(),
                 n as u32,
@@ -1411,7 +1429,7 @@ impl<B: RdmaBackend> UcLink<B> {
                 if empty_polls.is_multiple_of(UC_STALL_CHECK_POLLS) {
                     if now.duration_since(last_qp_check) >= UC_STALL_QUERY_INTERVAL {
                         last_qp_check = now;
-                        let state = self.backend.query_qp_state(self.qp)?;
+                        let state = self.backend.query_qp_state(qp)?;
                         if state == IBV_QPS_ERR || state == IBV_QPS_SQE {
                             return Err(LatticeError::Transport(format!(
                                 "UC queue pair entered error state ({state})"
@@ -1440,7 +1458,7 @@ impl<B: RdmaBackend> UcLink<B> {
                             .as_mut_slice(bytes)
                             .copy_from_slice(&send_bytes[send_off..send_off + bytes]);
                         self.backend.post_send(
-                            self.qp,
+                            qp,
                             item.wr_id,
                             self.send_slots[slot].addr(),
                             bytes as u32,
@@ -1463,7 +1481,7 @@ impl<B: RdmaBackend> UcLink<B> {
                     if recv_post_off < total {
                         let next_bytes = chunk.min(total - recv_post_off);
                         self.backend.post_recv(
-                            self.qp,
+                            qp,
                             item.wr_id,
                             self.recv_slots[slot].addr(),
                             next_bytes as u32,
@@ -1506,6 +1524,7 @@ impl<B: RdmaBackend> UcLink<B> {
         if total == 0 {
             return Ok(());
         }
+        let qp = self.active_qp()?;
         let chunk = (uc_chunk_bytes_for_message(total) / elem) * elem;
         let mut send_off = 0usize;
         let mut recv_post_off = 0usize;
@@ -1519,7 +1538,7 @@ impl<B: RdmaBackend> UcLink<B> {
             let n = chunk.min(total - recv_post_off);
             let wr_id = (WR_KIND_RECV << 16) | (slot as u64);
             self.backend.post_recv(
-                self.qp,
+                qp,
                 wr_id,
                 self.recv_slots[slot].addr(),
                 n as u32,
@@ -1538,7 +1557,7 @@ impl<B: RdmaBackend> UcLink<B> {
                 .copy_from_slice(&send_bytes[send_off..send_off + n]);
             let wr_id = (WR_KIND_SEND << 16) | (slot as u64);
             self.backend.post_send(
-                self.qp,
+                qp,
                 wr_id,
                 self.send_slots[slot].addr(),
                 n as u32,
@@ -1567,7 +1586,7 @@ impl<B: RdmaBackend> UcLink<B> {
                 if empty_polls.is_multiple_of(UC_STALL_CHECK_POLLS) {
                     if now.duration_since(last_qp_check) >= UC_STALL_QUERY_INTERVAL {
                         last_qp_check = now;
-                        let state = self.backend.query_qp_state(self.qp)?;
+                        let state = self.backend.query_qp_state(qp)?;
                         if state == IBV_QPS_ERR || state == IBV_QPS_SQE {
                             return Err(LatticeError::Transport(format!(
                                 "UC queue pair entered error state ({state})"
@@ -1596,7 +1615,7 @@ impl<B: RdmaBackend> UcLink<B> {
                             .as_mut_slice(bytes)
                             .copy_from_slice(&send_bytes[send_off..send_off + bytes]);
                         self.backend.post_send(
-                            self.qp,
+                            qp,
                             item.wr_id,
                             self.send_slots[slot].addr(),
                             bytes as u32,
@@ -1625,7 +1644,7 @@ impl<B: RdmaBackend> UcLink<B> {
                     if recv_post_off < total {
                         let next_bytes = chunk.min(total - recv_post_off);
                         self.backend.post_recv(
-                            self.qp,
+                            qp,
                             item.wr_id,
                             self.recv_slots[slot].addr(),
                             next_bytes as u32,
@@ -1661,6 +1680,7 @@ impl<B: RdmaBackend> UcLink<B> {
         if len == 0 {
             return Ok(());
         }
+        let qp = self.active_qp()?;
         let s_lkey = self
             .registered_mrs
             .get(&send_region_id)
@@ -1682,127 +1702,135 @@ impl<B: RdmaBackend> UcLink<B> {
 
         // Apple Silicon TB5 RDMA caps per-WQE SGE length at 512 KiB (`uc_chunk_bytes_for_message`).
         let chunk = uc_chunk_bytes_for_message(len);
-        let mut send_off = 0usize;
-        let mut recv_post_off = 0usize;
-        let mut recv_done_off = 0usize;
-        let mut in_flight = 0usize;
-        let s_base = send_ptr as u64;
-        let r_base = recv_ptr as u64;
+        let res = (|| -> Result<(), LatticeError> {
+            let mut send_off = 0usize;
+            let mut recv_post_off = 0usize;
+            let mut recv_done_off = 0usize;
+            let mut in_flight = 0usize;
+            let s_base = send_ptr as u64;
+            let r_base = recv_ptr as u64;
 
-        for _ in 0..UC_PIPELINE_SLOTS {
-            if recv_post_off >= len {
-                break;
+            for _ in 0..UC_PIPELINE_SLOTS {
+                if recv_post_off >= len {
+                    break;
+                }
+                let n = chunk.min(len - recv_post_off);
+                self.backend.post_recv(
+                    qp,
+                    WR_KIND_RECV << 16,
+                    r_base + recv_post_off as u64,
+                    n as u32,
+                    r_lkey,
+                )?;
+                recv_post_off += n;
+                in_flight += 1;
             }
-            let n = chunk.min(len - recv_post_off);
-            self.backend.post_recv(
-                self.qp,
-                WR_KIND_RECV << 16,
-                r_base + recv_post_off as u64,
-                n as u32,
-                r_lkey,
-            )?;
-            recv_post_off += n;
-            in_flight += 1;
-        }
-        for _ in 0..UC_PIPELINE_SLOTS {
-            if send_off >= len {
-                break;
+            for _ in 0..UC_PIPELINE_SLOTS {
+                if send_off >= len {
+                    break;
+                }
+                let n = chunk.min(len - send_off);
+                self.backend.post_send(
+                    qp,
+                    WR_KIND_SEND << 16,
+                    s_base + send_off as u64,
+                    n as u32,
+                    s_lkey,
+                )?;
+                send_off += n;
+                in_flight += 1;
             }
-            let n = chunk.min(len - send_off);
-            self.backend.post_send(
-                self.qp,
-                WR_KIND_SEND << 16,
-                s_base + send_off as u64,
-                n as u32,
-                s_lkey,
-            )?;
-            send_off += n;
-            in_flight += 1;
-        }
 
-        if let Some(dst) = local_dst {
-            let src_slice = unsafe { std::slice::from_raw_parts(send_ptr, len) };
-            dst.copy_from_slice(src_slice);
-        }
-
-        let started = Instant::now();
-        let mut empty_polls = 0u64;
-        let mut last_qp_check = started;
-        let mut wc = [RdmaCompletion::default(); 16];
-
-        while in_flight > 0 {
-            let now = Instant::now();
-            if now.duration_since(started) >= deadline {
-                return Err(LatticeError::Timeout {
-                    operation: "rdma_uc_zero_copy_exchange".to_string(),
-                    elapsed_ms: now.duration_since(started).as_millis() as u64,
-                });
+            if let Some(dst) = local_dst {
+                let src_slice = unsafe { std::slice::from_raw_parts(send_ptr, len) };
+                dst.copy_from_slice(src_slice);
             }
-            let n = self.backend.poll_cq(self.cq, &mut wc)?;
-            if n == 0 {
-                empty_polls += 1;
-                if empty_polls.is_multiple_of(UC_STALL_CHECK_POLLS) {
-                    if now.duration_since(last_qp_check) >= UC_STALL_QUERY_INTERVAL {
-                        last_qp_check = now;
-                        let state = self.backend.query_qp_state(self.qp)?;
-                        if state == IBV_QPS_ERR || state == IBV_QPS_SQE {
-                            return Err(LatticeError::Transport(format!(
-                                "UC queue pair entered error state ({state})"
-                            )));
+
+            let started = Instant::now();
+            let mut empty_polls = 0u64;
+            let mut last_qp_check = started;
+            let mut wc = [RdmaCompletion::default(); 16];
+
+            while in_flight > 0 {
+                let now = Instant::now();
+                if now.duration_since(started) >= deadline {
+                    return Err(LatticeError::Timeout {
+                        operation: "rdma_uc_zero_copy_exchange".to_string(),
+                        elapsed_ms: now.duration_since(started).as_millis() as u64,
+                    });
+                }
+                let n = self.backend.poll_cq(self.cq, &mut wc)?;
+                if n == 0 {
+                    empty_polls += 1;
+                    if empty_polls.is_multiple_of(UC_STALL_CHECK_POLLS) {
+                        if now.duration_since(last_qp_check) >= UC_STALL_QUERY_INTERVAL {
+                            last_qp_check = now;
+                            let state = self.backend.query_qp_state(qp)?;
+                            if state == IBV_QPS_ERR || state == IBV_QPS_SQE {
+                                return Err(LatticeError::Transport(format!(
+                                    "UC queue pair entered error state ({state})"
+                                )));
+                            }
                         }
+                        std::thread::yield_now();
                     }
-                    std::thread::yield_now();
+                    continue;
                 }
-                continue;
-            }
-            empty_polls = 0;
-            for item in &wc[..n] {
-                if item.status != IBV_WC_SUCCESS {
-                    return Err(LatticeError::Transport(format!(
-                        "UC work completion failed (status={}, qp={}, wr_id={})",
-                        item.status, item.qp_num, item.wr_id
-                    )));
-                }
-                in_flight -= 1;
-                let kind = item.wr_id >> 16;
-                if kind == WR_KIND_SEND {
-                    if send_off < len {
-                        let bytes = chunk.min(len - send_off);
-                        self.backend.post_send(
-                            self.qp,
-                            WR_KIND_SEND << 16,
-                            s_base + send_off as u64,
-                            bytes as u32,
-                            s_lkey,
-                        )?;
-                        send_off += bytes;
-                        in_flight += 1;
-                    }
-                } else if kind == WR_KIND_RECV {
-                    let bytes = chunk.min(len - recv_done_off);
-                    if item.byte_len as usize != bytes {
+                empty_polls = 0;
+                for item in &wc[..n] {
+                    if item.status != IBV_WC_SUCCESS {
                         return Err(LatticeError::Transport(format!(
-                            "UC zero-copy recv length mismatch: expected {bytes} bytes, got {}",
-                            item.byte_len
+                            "UC work completion failed (status={}, qp={}, wr_id={})",
+                            item.status, item.qp_num, item.wr_id
                         )));
                     }
-                    recv_done_off += bytes;
-                    if recv_post_off < len {
-                        let next_bytes = chunk.min(len - recv_post_off);
-                        self.backend.post_recv(
-                            self.qp,
-                            WR_KIND_RECV << 16,
-                            r_base + recv_post_off as u64,
-                            next_bytes as u32,
-                            r_lkey,
-                        )?;
-                        recv_post_off += next_bytes;
-                        in_flight += 1;
+                    in_flight -= 1;
+                    let kind = item.wr_id >> 16;
+                    if kind == WR_KIND_SEND {
+                        if send_off < len {
+                            let bytes = chunk.min(len - send_off);
+                            self.backend.post_send(
+                                qp,
+                                WR_KIND_SEND << 16,
+                                s_base + send_off as u64,
+                                bytes as u32,
+                                s_lkey,
+                            )?;
+                            send_off += bytes;
+                            in_flight += 1;
+                        }
+                    } else if kind == WR_KIND_RECV {
+                        let bytes = chunk.min(len - recv_done_off);
+                        if item.byte_len as usize != bytes {
+                            return Err(LatticeError::Transport(format!(
+                                "UC zero-copy recv length mismatch: expected {bytes} bytes, got {}",
+                                item.byte_len
+                            )));
+                        }
+                        recv_done_off += bytes;
+                        if recv_post_off < len {
+                            let next_bytes = chunk.min(len - recv_post_off);
+                            self.backend.post_recv(
+                                qp,
+                                WR_KIND_RECV << 16,
+                                r_base + recv_post_off as u64,
+                                next_bytes as u32,
+                                r_lkey,
+                            )?;
+                            recv_post_off += next_bytes;
+                            in_flight += 1;
+                        }
                     }
                 }
             }
+            Ok(())
+        })();
+        if res.is_err() {
+            // Fence all in-flight WRs referencing caller-registered memory before returning so
+            // dropping `RegisteredUcBuffer` can never race with live HCA DMA.
+            self.fence_and_destroy_qp();
         }
-        Ok(())
+        res
     }
 
     /// Zero-copy send + pipelined in-slot L2-hot NEON reduction into `dst`.
@@ -1838,6 +1866,7 @@ impl<B: RdmaBackend> UcLink<B> {
         if total == 0 {
             return Ok(());
         }
+        let qp = self.active_qp()?;
         let s_lkey = self
             .registered_mrs
             .get(&send_region_id)
@@ -1848,131 +1877,137 @@ impl<B: RdmaBackend> UcLink<B> {
             })?
             .lkey;
         let chunk = (uc_chunk_bytes_for_message(total) / elem) * elem;
-        let s_base = send_bytes.as_ptr() as u64;
-        let mut send_off = 0usize;
-        let mut recv_post_off = 0usize;
-        let mut recv_done_off = 0usize;
-        let mut in_flight = 0usize;
+        let res = (|| -> Result<(), LatticeError> {
+            let s_base = send_bytes.as_ptr() as u64;
+            let mut send_off = 0usize;
+            let mut recv_post_off = 0usize;
+            let mut recv_done_off = 0usize;
+            let mut in_flight = 0usize;
 
-        for slot in 0..UC_PIPELINE_SLOTS {
-            if recv_post_off >= total {
-                break;
+            for slot in 0..UC_PIPELINE_SLOTS {
+                if recv_post_off >= total {
+                    break;
+                }
+                let n = chunk.min(total - recv_post_off);
+                let wr_id = (WR_KIND_RECV << 16) | (slot as u64);
+                self.backend.post_recv(
+                    qp,
+                    wr_id,
+                    self.recv_slots[slot].addr(),
+                    n as u32,
+                    self.recv_slots[slot].lkey(),
+                )?;
+                recv_post_off += n;
+                in_flight += 1;
             }
-            let n = chunk.min(total - recv_post_off);
-            let wr_id = (WR_KIND_RECV << 16) | (slot as u64);
-            self.backend.post_recv(
-                self.qp,
-                wr_id,
-                self.recv_slots[slot].addr(),
-                n as u32,
-                self.recv_slots[slot].lkey(),
-            )?;
-            recv_post_off += n;
-            in_flight += 1;
-        }
-        for _ in 0..UC_PIPELINE_SLOTS {
-            if send_off >= total {
-                break;
+            for _ in 0..UC_PIPELINE_SLOTS {
+                if send_off >= total {
+                    break;
+                }
+                let n = chunk.min(total - send_off);
+                self.backend.post_send(
+                    qp,
+                    WR_KIND_SEND << 16,
+                    s_base + send_off as u64,
+                    n as u32,
+                    s_lkey,
+                )?;
+                send_off += n;
+                in_flight += 1;
             }
-            let n = chunk.min(total - send_off);
-            self.backend.post_send(
-                self.qp,
-                WR_KIND_SEND << 16,
-                s_base + send_off as u64,
-                n as u32,
-                s_lkey,
-            )?;
-            send_off += n;
-            in_flight += 1;
-        }
 
-        let started = Instant::now();
-        let mut empty_polls = 0u64;
-        let mut last_qp_check = started;
-        let mut wc = [RdmaCompletion::default(); 16];
+            let started = Instant::now();
+            let mut empty_polls = 0u64;
+            let mut last_qp_check = started;
+            let mut wc = [RdmaCompletion::default(); 16];
 
-        while in_flight > 0 {
-            let now = Instant::now();
-            if now.duration_since(started) >= deadline {
-                return Err(LatticeError::Timeout {
-                    operation: "rdma_uc_zero_copy_exchange_reduce".to_string(),
-                    elapsed_ms: now.duration_since(started).as_millis() as u64,
-                });
-            }
-            let n = self.backend.poll_cq(self.cq, &mut wc)?;
-            if n == 0 {
-                empty_polls += 1;
-                if empty_polls.is_multiple_of(UC_STALL_CHECK_POLLS) {
-                    if now.duration_since(last_qp_check) >= UC_STALL_QUERY_INTERVAL {
-                        last_qp_check = now;
-                        let state = self.backend.query_qp_state(self.qp)?;
-                        if state == IBV_QPS_ERR || state == IBV_QPS_SQE {
-                            return Err(LatticeError::Transport(format!(
-                                "UC queue pair entered error state ({state})"
-                            )));
+            while in_flight > 0 {
+                let now = Instant::now();
+                if now.duration_since(started) >= deadline {
+                    return Err(LatticeError::Timeout {
+                        operation: "rdma_uc_zero_copy_exchange_reduce".to_string(),
+                        elapsed_ms: now.duration_since(started).as_millis() as u64,
+                    });
+                }
+                let n = self.backend.poll_cq(self.cq, &mut wc)?;
+                if n == 0 {
+                    empty_polls += 1;
+                    if empty_polls.is_multiple_of(UC_STALL_CHECK_POLLS) {
+                        if now.duration_since(last_qp_check) >= UC_STALL_QUERY_INTERVAL {
+                            last_qp_check = now;
+                            let state = self.backend.query_qp_state(qp)?;
+                            if state == IBV_QPS_ERR || state == IBV_QPS_SQE {
+                                return Err(LatticeError::Transport(format!(
+                                    "UC queue pair entered error state ({state})"
+                                )));
+                            }
                         }
+                        std::thread::yield_now();
                     }
-                    std::thread::yield_now();
+                    continue;
                 }
-                continue;
-            }
-            empty_polls = 0;
-            for item in &wc[..n] {
-                if item.status != IBV_WC_SUCCESS {
-                    return Err(LatticeError::Transport(format!(
-                        "UC work completion failed (status={}, qp={}, wr_id={})",
-                        item.status, item.qp_num, item.wr_id
-                    )));
-                }
-                in_flight -= 1;
-                let kind = item.wr_id >> 16;
-                let slot = (item.wr_id & 0xffff) as usize;
-                if kind == WR_KIND_SEND {
-                    if send_off < total {
-                        let bytes = chunk.min(total - send_off);
-                        self.backend.post_send(
-                            self.qp,
-                            WR_KIND_SEND << 16,
-                            s_base + send_off as u64,
-                            bytes as u32,
-                            s_lkey,
-                        )?;
-                        send_off += bytes;
-                        in_flight += 1;
-                    }
-                } else if kind == WR_KIND_RECV {
-                    let bytes = chunk.min(total - recv_done_off);
-                    if item.byte_len as usize != bytes {
+                empty_polls = 0;
+                for item in &wc[..n] {
+                    if item.status != IBV_WC_SUCCESS {
                         return Err(LatticeError::Transport(format!(
-                            "UC zero-copy recv length mismatch: expected {bytes} bytes, got {}",
-                            item.byte_len
+                            "UC work completion failed (status={}, qp={}, wr_id={})",
+                            item.status, item.qp_num, item.wr_id
                         )));
                     }
-                    let r_slice = self.recv_slots[slot].as_slice(bytes);
-                    let l_slice = &local_reduce[recv_done_off..recv_done_off + bytes];
-                    let d_slice = &mut dst[recv_done_off..recv_done_off + bytes];
-                    if local_first {
-                        crate::reduce::reduce_sum_pair(dtype, l_slice, r_slice, d_slice)?;
-                    } else {
-                        crate::reduce::reduce_sum_pair(dtype, r_slice, l_slice, d_slice)?;
-                    }
-                    recv_done_off += bytes;
-                    if recv_post_off < total {
-                        let next_bytes = chunk.min(total - recv_post_off);
-                        self.backend.post_recv(
-                            self.qp,
-                            item.wr_id,
-                            self.recv_slots[slot].addr(),
-                            next_bytes as u32,
-                            self.recv_slots[slot].lkey(),
-                        )?;
-                        recv_post_off += next_bytes;
-                        in_flight += 1;
+                    in_flight -= 1;
+                    let kind = item.wr_id >> 16;
+                    let slot = (item.wr_id & 0xffff) as usize;
+                    if kind == WR_KIND_SEND {
+                        if send_off < total {
+                            let bytes = chunk.min(total - send_off);
+                            self.backend.post_send(
+                                qp,
+                                WR_KIND_SEND << 16,
+                                s_base + send_off as u64,
+                                bytes as u32,
+                                s_lkey,
+                            )?;
+                            send_off += bytes;
+                            in_flight += 1;
+                        }
+                    } else if kind == WR_KIND_RECV {
+                        let bytes = chunk.min(total - recv_done_off);
+                        if item.byte_len as usize != bytes {
+                            return Err(LatticeError::Transport(format!(
+                                "UC zero-copy recv length mismatch: expected {bytes} bytes, got {}",
+                                item.byte_len
+                            )));
+                        }
+                        let r_slice = self.recv_slots[slot].as_slice(bytes);
+                        let l_slice = &local_reduce[recv_done_off..recv_done_off + bytes];
+                        let d_slice = &mut dst[recv_done_off..recv_done_off + bytes];
+                        if local_first {
+                            crate::reduce::reduce_sum_pair(dtype, l_slice, r_slice, d_slice)?;
+                        } else {
+                            crate::reduce::reduce_sum_pair(dtype, r_slice, l_slice, d_slice)?;
+                        }
+                        recv_done_off += bytes;
+                        if recv_post_off < total {
+                            let next_bytes = chunk.min(total - recv_post_off);
+                            self.backend.post_recv(
+                                qp,
+                                item.wr_id,
+                                self.recv_slots[slot].addr(),
+                                next_bytes as u32,
+                                self.recv_slots[slot].lkey(),
+                            )?;
+                            recv_post_off += next_bytes;
+                            in_flight += 1;
+                        }
                     }
                 }
             }
+            Ok(())
+        })();
+        if res.is_err() {
+            self.fence_and_destroy_qp();
         }
-        Ok(())
+        res
     }
 
     /// Directional send-only pipelined transfer (used by multi-node Ring collectives).
@@ -1985,6 +2020,7 @@ impl<B: RdmaBackend> UcLink<B> {
         if total == 0 {
             return Ok(());
         }
+        let qp = self.active_qp()?;
         let chunk = uc_chunk_bytes_for_message(total);
         let mut send_off = 0usize;
         let mut in_flight = 0usize;
@@ -1998,7 +2034,7 @@ impl<B: RdmaBackend> UcLink<B> {
                 .copy_from_slice(&send_bytes[send_off..send_off + n]);
             let wr_id = (WR_KIND_SEND << 16) | (slot as u64);
             self.backend.post_send(
-                self.qp,
+                qp,
                 wr_id,
                 self.send_slots[slot].addr(),
                 n as u32,
@@ -2025,7 +2061,7 @@ impl<B: RdmaBackend> UcLink<B> {
                 if empty_polls.is_multiple_of(UC_STALL_CHECK_POLLS) {
                     if now.duration_since(last_qp_check) >= UC_STALL_QUERY_INTERVAL {
                         last_qp_check = now;
-                        let state = self.backend.query_qp_state(self.qp)?;
+                        let state = self.backend.query_qp_state(qp)?;
                         if state == IBV_QPS_ERR || state == IBV_QPS_SQE {
                             return Err(LatticeError::Transport(format!(
                                 "UC queue pair entered error state ({state})"
@@ -2052,7 +2088,7 @@ impl<B: RdmaBackend> UcLink<B> {
                         .as_mut_slice(bytes)
                         .copy_from_slice(&send_bytes[send_off..send_off + bytes]);
                     self.backend.post_send(
-                        self.qp,
+                        qp,
                         item.wr_id,
                         self.send_slots[slot].addr(),
                         bytes as u32,
@@ -2076,6 +2112,7 @@ impl<B: RdmaBackend> UcLink<B> {
         if total == 0 {
             return Ok(());
         }
+        let qp = self.active_qp()?;
         let chunk = uc_chunk_bytes_for_message(total);
         let mut recv_post_off = 0usize;
         let mut recv_done_off = 0usize;
@@ -2087,7 +2124,7 @@ impl<B: RdmaBackend> UcLink<B> {
             let n = chunk.min(total - recv_post_off);
             let wr_id = (WR_KIND_RECV << 16) | (slot as u64);
             self.backend.post_recv(
-                self.qp,
+                qp,
                 wr_id,
                 self.recv_slots[slot].addr(),
                 n as u32,
@@ -2114,7 +2151,7 @@ impl<B: RdmaBackend> UcLink<B> {
                 if empty_polls.is_multiple_of(UC_STALL_CHECK_POLLS) {
                     if now.duration_since(last_qp_check) >= UC_STALL_QUERY_INTERVAL {
                         last_qp_check = now;
-                        let state = self.backend.query_qp_state(self.qp)?;
+                        let state = self.backend.query_qp_state(qp)?;
                         if state == IBV_QPS_ERR || state == IBV_QPS_SQE {
                             return Err(LatticeError::Transport(format!(
                                 "UC queue pair entered error state ({state})"
@@ -2148,7 +2185,7 @@ impl<B: RdmaBackend> UcLink<B> {
                 if recv_post_off < total {
                     let next_bytes = chunk.min(total - recv_post_off);
                     self.backend.post_recv(
-                        self.qp,
+                        qp,
                         item.wr_id,
                         self.recv_slots[slot].addr(),
                         next_bytes as u32,
@@ -2189,7 +2226,7 @@ impl<B: RdmaBackend> Drop for UcLink<B> {
         // Strict reverse RDMA teardown order: QP -> MRs -> CQ -> PD/device.
         // Destroying QP first fences in-flight DMA; clearing buffers deregisters every MR while
         // the protection domain and device context are still alive.
-        self.backend.destroy_qp(self.qp);
+        self.fence_and_destroy_qp();
         for (_, mr) in self.registered_mrs.drain() {
             self.backend.dereg_mr(self.dev, mr.handle);
         }
@@ -2418,7 +2455,8 @@ impl<B: RdmaBackend> UcCollectiveTransport<B> {
             bytes_transferred: AtomicU64::new(0),
             next_region_id: AtomicU64::new(1),
             peer_links,
-            rail_pool: RailThreadPool::new(rails_per_peer.saturating_sub(1)),
+            // Ring steps run send(right_links) and recv(left_links) concurrently across 2*rails lanes.
+            rail_pool: RailThreadPool::new(total_qps.saturating_sub(1)),
         })
     }
 
@@ -2430,9 +2468,8 @@ impl<B: RdmaBackend> UcCollectiveTransport<B> {
     fn deregister_region_all(&self, region_id: u64) {
         for links in &self.peer_links {
             for lm in links {
-                if let Ok(mut guard) = lm.lock() {
-                    guard.deregister_region(region_id);
-                }
+                let mut guard = lm.lock().unwrap_or_else(|e| e.into_inner());
+                guard.deregister_region(region_id);
             }
         }
     }
@@ -3129,42 +3166,46 @@ impl<B: RdmaBackend> UcCollectiveTransport<B> {
         let active_rails = self.active_rails_for(total);
         let timeout = self.op_timeout;
 
-        let res = std::thread::scope(|scope| {
-            let base = total / active_rails;
-            let rem = total % active_rails;
-            let recv_base = recv_buf.as_mut_ptr() as usize;
-            let mut handles = Vec::with_capacity(active_rails * 2);
-            for r in 0..active_rails {
-                let off = r * base + r.min(rem);
-                let len = base + usize::from(r < rem);
-                if len == 0 {
-                    continue;
-                }
-                let s_slice = &send_buf[off..off + len];
+        let base = total / active_rails;
+        let rem = total % active_rails;
+        let recv_base = recv_buf.as_mut_ptr() as usize;
+        let first_err: Mutex<Option<LatticeError>> = Mutex::new(None);
+        // Dispatch all `2 * active_rails` directional lanes (0..active_rails send right,
+        // active_rails..2*active_rails recv left) on the persistent `RailThreadPool` (zero OS spawns).
+        self.rail_pool.run(active_rails * 2, |lane| {
+            let is_recv = lane >= active_rails;
+            let r = if is_recv { lane - active_rails } else { lane };
+            let off = r * base + r.min(rem);
+            let len = base + usize::from(r < rem);
+            if len == 0 {
+                return;
+            }
+            let step = if is_recv {
                 let r_slice = unsafe {
                     std::slice::from_raw_parts_mut((recv_base as *mut u8).add(off), len)
                 };
-                let r_link = &right_links[r];
-                let l_link = &left_links[r];
-                handles.push(scope.spawn(move || {
-                    let mut g = r_link
-                        .lock()
-                        .map_err(|_| LatticeError::Transport("UC link mutex poisoned".into()))?;
-                    g.send_bytes_only(s_slice, timeout)
-                }));
-                handles.push(scope.spawn(move || {
-                    let mut g = l_link
-                        .lock()
-                        .map_err(|_| LatticeError::Transport("UC link mutex poisoned".into()))?;
-                    g.recv_bytes_only(r_slice, timeout)
-                }));
+                left_links[r]
+                    .lock()
+                    .map_err(|_| LatticeError::Transport("UC link mutex poisoned".into()))
+                    .and_then(|mut g| g.recv_bytes_only(r_slice, timeout))
+            } else {
+                let s_slice = &send_buf[off..off + len];
+                right_links[r]
+                    .lock()
+                    .map_err(|_| LatticeError::Transport("UC link mutex poisoned".into()))
+                    .and_then(|mut g| g.send_bytes_only(s_slice, timeout))
+            };
+            if let Err(e) = step {
+                let mut g = first_err.lock().unwrap();
+                if g.is_none() {
+                    *g = Some(e);
+                }
             }
-            for h in handles {
-                h.join()
-                    .map_err(|_| LatticeError::Transport("UC ring worker panicked".into()))??;
-            }
-            Ok::<_, LatticeError>(())
         });
+        let res = match first_err.into_inner().unwrap() {
+            Some(e) => Err(e),
+            None => Ok(()),
+        };
         if res.is_err() {
             self.poisoned.store(true, Ordering::Release);
         } else {
@@ -3297,6 +3338,7 @@ struct MockFabricInner {
     next_qpn: u32,
     cqs: HashMap<u64, VecDeque<RdmaCompletion>>,
     qps: HashMap<u32, MockQpState>,
+    active_mrs: std::collections::HashSet<u64>,
 }
 
 /// Deterministic in-memory UC verbs fabric supporting paired QPs and packet-drop/error injection.
@@ -3313,8 +3355,19 @@ impl MockRdma {
                 next_qpn: 100,
                 cqs: HashMap::new(),
                 qps: HashMap::new(),
+                active_mrs: std::collections::HashSet::new(),
             })),
         }
+    }
+
+    /// Return whether `qp_num` is still live (not yet destroyed via `destroy_qp`).
+    pub fn is_qp_alive(&self, qp_num: u32) -> bool {
+        self.inner.lock().unwrap().qps.contains_key(&qp_num)
+    }
+
+    /// Return the current count of live (registered and not yet deregistered) mock MRs.
+    pub fn active_mr_count(&self) -> usize {
+        self.inner.lock().unwrap().active_mrs.len()
     }
 
     /// Inject a simulated UC packet drop on the next `count` sends from `qp_num`.
@@ -3374,13 +3427,17 @@ impl RdmaBackend for MockRdma {
         let mut g = self.inner.lock().unwrap();
         let id = g.next_id;
         g.next_id += 1;
+        g.active_mrs.insert(id);
         Ok(RegisteredMr {
             handle: id,
             lkey: id as u32,
         })
     }
 
-    fn dereg_mr(&self, _dev: Self::DevHandle, _mr: Self::MrHandle) {}
+    fn dereg_mr(&self, _dev: Self::DevHandle, mr: Self::MrHandle) {
+        let mut g = self.inner.lock().unwrap();
+        g.active_mrs.remove(&mr);
+    }
 
     fn create_cq(&self, _dev: Self::DevHandle, _entries: i32) -> Result<Self::CqHandle, LatticeError> {
         let mut g = self.inner.lock().unwrap();
