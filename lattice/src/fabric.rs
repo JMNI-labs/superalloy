@@ -1,5 +1,6 @@
 //! Thunderbolt 5 fabric discovery, multi-rail QP budgeting, and L2 bridge-loop preflight checks.
 
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::Ipv4Addr;
 use std::process::Command;
 
@@ -292,4 +293,287 @@ pub fn parse_ifconfig_snapshot(text: &str) -> (BridgeStatus, Vec<LocalInterface>
     }
     bridge0.loop_hazard = bridge0.present && bridge0.up && active_bridge_members >= 2;
     (bridge0, interfaces)
+}
+
+// ============================================================================
+// Multi-Mac Thunderbolt 5 Cable Auto-Discovery & Point-to-Point /30 Planner
+// ============================================================================
+
+/// One physical Thunderbolt 5 port discovered from `system_profiler SPThunderboltDataType -json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThunderboltPort {
+    pub receptacle: String,
+    pub iface: String,
+    pub speed: String,
+    pub local_uuid: String,
+    pub peer_uuid: Option<String>,
+    pub peer_device: Option<String>,
+}
+
+/// Raw discovery snapshot collected from one Mac in a cluster.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostTbSnapshot {
+    pub host: String,
+    pub rdma_ctl_status: String,
+    pub rdma_devices: Vec<String>,
+    pub bridge0_members: Vec<String>,
+    pub ports: Vec<ThunderboltPort>,
+}
+
+/// One matched physical Thunderbolt 5 cable between two cluster ranks.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CableLink {
+    pub link_index: usize,
+    pub rank_a: usize,
+    pub host_a: String,
+    pub iface_a: String,
+    pub ip_a: Ipv4Addr,
+    pub rank_b: usize,
+    pub host_b: String,
+    pub iface_b: String,
+    pub ip_b: Ipv4Addr,
+    pub speed: String,
+}
+
+/// Per-interface IP assignment on one host.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostLinkAssignment {
+    pub iface: String,
+    pub rdma_device: String,
+    pub local_ip: Ipv4Addr,
+    pub peer_rank: usize,
+    pub peer_host: String,
+    pub peer_iface: String,
+    pub peer_ip: Ipv4Addr,
+    pub speed: String,
+}
+
+/// Deterministic setup plan generated for one host in the cluster.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostSetupPlan {
+    pub rank: usize,
+    pub host: String,
+    pub rdma_ctl_status: String,
+    pub rdma_devices: Vec<String>,
+    pub bridge0_members: Vec<String>,
+    pub links: Vec<HostLinkAssignment>,
+    pub commands: Vec<String>,
+}
+
+/// Full multi-Mac Thunderbolt 5 cable map and per-host setup plan.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClusterSetupPlan {
+    pub subnet_prefix: String,
+    pub links: Vec<CableLink>,
+    pub hosts: Vec<HostSetupPlan>,
+}
+
+/// Parse `networksetup -listallhardwareports` into `Hardware Port -> Device` (e.g. `"Thunderbolt 1" -> "en1"`).
+pub fn parse_hardware_ports(text: &str) -> BTreeMap<String, String> {
+    let mut map = BTreeMap::new();
+    let mut current_port: Option<String> = None;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("Hardware Port:") {
+            current_port = Some(rest.trim().to_string());
+        } else if let Some(rest) = trimmed.strip_prefix("Device:")
+            && let Some(port) = current_port.take()
+        {
+            map.insert(port, rest.trim().to_string());
+        }
+    }
+    map
+}
+
+/// Parse `system_profiler SPThunderboltDataType -json` paired with `parse_hardware_ports`.
+pub fn parse_thunderbolt_ports(
+    sp_json: &str,
+    hw_ports: &BTreeMap<String, String>,
+) -> Result<Vec<ThunderboltPort>, LatticeError> {
+    let root: serde_json::Value = serde_json::from_str(sp_json)?;
+    let Some(buses) = root
+        .get("SPThunderboltDataType")
+        .and_then(|v| v.as_array())
+    else {
+        return Ok(Vec::new());
+    };
+    let mut ports = Vec::new();
+    for bus in buses {
+        let Some(local_uuid) = bus.get("domain_uuid_key").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let Some(tag) = bus.get("receptacle_1_tag") else {
+            continue;
+        };
+        let Some(receptacle) = tag.get("receptacle_id_key").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let speed = tag
+            .get("current_speed_key")
+            .and_then(|v| v.as_str())
+            .unwrap_or("unknown")
+            .to_string();
+        let hw_key = format!("Thunderbolt {receptacle}");
+        let Some(iface) = hw_ports.get(&hw_key) else {
+            continue;
+        };
+        let mut peer_uuid = None;
+        let mut peer_device = None;
+        if let Some(items) = bus.get("_items").and_then(|v| v.as_array()) {
+            for item in items {
+                if let Some(pu) = item.get("domain_uuid_key").and_then(|v| v.as_str()) {
+                    peer_uuid = Some(pu.to_string());
+                    peer_device = item
+                        .get("device_name_key")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.to_string());
+                    break;
+                }
+            }
+        }
+        ports.push(ThunderboltPort {
+            receptacle: receptacle.to_string(),
+            iface: iface.clone(),
+            speed,
+            local_uuid: local_uuid.to_string(),
+            peer_uuid,
+            peer_device,
+        });
+    }
+    ports.sort_by(|a, b| a.receptacle.cmp(&b.receptacle).then(a.iface.cmp(&b.iface)));
+    Ok(ports)
+}
+
+/// Match Thunderbolt 5 cables across `snapshots` by `domain_uuid_key` and plan disjoint `/30`
+/// subnets (`<a.b>.<cable>.1/30 <-> <a.b>.<cable>.2/30`) plus `bridge0` teardown commands.
+pub fn plan_cluster_tb5_links(
+    snapshots: &[HostTbSnapshot],
+    subnet_prefix: &str,
+) -> Result<ClusterSetupPlan, LatticeError> {
+    if snapshots.len() < 2 {
+        return Err(LatticeError::InvalidTopology(
+            "cluster TB5 setup requires at least 2 hosts".to_string(),
+        ));
+    }
+    let parts: Vec<&str> = subnet_prefix.split('.').collect();
+    if parts.len() != 2 {
+        return Err(LatticeError::InvalidTopology(format!(
+            "subnet_prefix '{subnet_prefix}' must be two IPv4 octets (e.g. '10.200')"
+        )));
+    }
+    let oct0: u8 = parts[0].parse().map_err(|_| {
+        LatticeError::InvalidTopology(format!("invalid first octet in '{subnet_prefix}'"))
+    })?;
+    let oct1: u8 = parts[1].parse().map_err(|_| {
+        LatticeError::InvalidTopology(format!("invalid second octet in '{subnet_prefix}'"))
+    })?;
+
+    // Reverse index: port domain_uuid_key -> (rank_idx, port_idx).
+    let mut uuid_index: HashMap<&str, (usize, usize)> = HashMap::new();
+    for (rank, snap) in snapshots.iter().enumerate() {
+        for (p_idx, port) in snap.ports.iter().enumerate() {
+            uuid_index.insert(port.local_uuid.as_str(), (rank, p_idx));
+        }
+    }
+
+    let mut matched_ports: HashSet<(usize, usize)> = HashSet::new();
+    let mut links = Vec::new();
+    let mut per_host_links: Vec<Vec<HostLinkAssignment>> = vec![Vec::new(); snapshots.len()];
+
+    for (rank_a, snap_a) in snapshots.iter().enumerate() {
+        for (p_a, port_a) in snap_a.ports.iter().enumerate() {
+            if matched_ports.contains(&(rank_a, p_a)) {
+                continue;
+            }
+            let Some(peer_uuid) = port_a.peer_uuid.as_deref() else {
+                continue;
+            };
+            let Some(&(rank_b, p_b)) = uuid_index.get(peer_uuid) else {
+                continue;
+            };
+            if rank_a == rank_b || matched_ports.contains(&(rank_b, p_b)) {
+                continue;
+            }
+            let port_b = &snapshots[rank_b].ports[p_b];
+            let link_idx = links.len() + 1;
+            if link_idx > 250 {
+                return Err(LatticeError::InvalidTopology(
+                    "exceeded maximum /30 subnet count (250 cables)".to_string(),
+                ));
+            }
+            let ip_a = Ipv4Addr::new(oct0, oct1, link_idx as u8, 1);
+            let ip_b = Ipv4Addr::new(oct0, oct1, link_idx as u8, 2);
+            let speed = port_a.speed.clone();
+
+            matched_ports.insert((rank_a, p_a));
+            matched_ports.insert((rank_b, p_b));
+
+            links.push(CableLink {
+                link_index: link_idx,
+                rank_a,
+                host_a: snap_a.host.clone(),
+                iface_a: port_a.iface.clone(),
+                ip_a,
+                rank_b,
+                host_b: snapshots[rank_b].host.clone(),
+                iface_b: port_b.iface.clone(),
+                ip_b,
+                speed: speed.clone(),
+            });
+
+            per_host_links[rank_a].push(HostLinkAssignment {
+                iface: port_a.iface.clone(),
+                rdma_device: format!("rdma_{}", port_a.iface),
+                local_ip: ip_a,
+                peer_rank: rank_b,
+                peer_host: snapshots[rank_b].host.clone(),
+                peer_iface: port_b.iface.clone(),
+                peer_ip: ip_b,
+                speed: speed.clone(),
+            });
+            per_host_links[rank_b].push(HostLinkAssignment {
+                iface: port_b.iface.clone(),
+                rdma_device: format!("rdma_{}", port_b.iface),
+                local_ip: ip_b,
+                peer_rank: rank_a,
+                peer_host: snap_a.host.clone(),
+                peer_iface: port_a.iface.clone(),
+                peer_ip: ip_a,
+                speed,
+            });
+        }
+    }
+
+    let mut hosts = Vec::with_capacity(snapshots.len());
+    for (rank, snap) in snapshots.iter().enumerate() {
+        let mut cmds = Vec::new();
+        cmds.push(
+            "for m in $(ifconfig bridge0 2>/dev/null | awk '/member:/{print $2}'); do \
+             sudo ifconfig bridge0 deletem \"$m\"; done; \
+             sudo ifconfig bridge0 down 2>/dev/null || true; \
+             sudo ifconfig bridge0 destroy 2>/dev/null || true"
+                .to_string(),
+        );
+        for assign in &per_host_links[rank] {
+            cmds.push(format!(
+                "sudo ifconfig {} inet {} netmask 255.255.255.252 up",
+                assign.iface, assign.local_ip
+            ));
+        }
+        hosts.push(HostSetupPlan {
+            rank,
+            host: snap.host.clone(),
+            rdma_ctl_status: snap.rdma_ctl_status.clone(),
+            rdma_devices: snap.rdma_devices.clone(),
+            bridge0_members: snap.bridge0_members.clone(),
+            links: per_host_links[rank].clone(),
+            commands: cmds,
+        });
+    }
+
+    Ok(ClusterSetupPlan {
+        subnet_prefix: subnet_prefix.to_string(),
+        links,
+        hosts,
+    })
 }

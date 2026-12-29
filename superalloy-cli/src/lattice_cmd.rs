@@ -1,6 +1,7 @@
 //! `superalloy lattice` CLI subcommands (`probe` and `bench`) for multi-Mac TB5 bring-up.
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::process::Command;
 use std::time::{Duration, Instant};
 
 use clap::{Args, Subcommand, ValueEnum};
@@ -10,9 +11,10 @@ use sha2::{Digest, Sha256};
 use superalloy::SuperalloyError;
 use superalloy_lattice::{
     CollectiveDtype, CollectiveTransport, DEFAULT_MULTI_RAIL_MIN_BYTES, FabricDiagnostics,
-    GrantPolicy, LiveRdma, MAX_RAILS, RankConsensus, RankCoordinator, RankEndpoint, RankId,
-    RendezvousConfig, RendezvousHello, TcpRailListeners, TcpRailTransport, TcpRankCoordinator,
-    UcCollectiveTransport, UcLink, WorldTopology,
+    GrantPolicy, HostTbSnapshot, LiveRdma, MAX_RAILS, RankConsensus, RankCoordinator, RankEndpoint,
+    RankId, RendezvousConfig, RendezvousHello, TcpRailListeners, TcpRailTransport,
+    TcpRankCoordinator, UcCollectiveTransport, UcLink, WorldTopology, parse_hardware_ports,
+    parse_thunderbolt_ports, plan_cluster_tb5_links,
 };
 
 #[derive(Debug, Args)]
@@ -25,8 +27,29 @@ pub struct LatticeArgs {
 pub enum LatticeCommand {
     /// Inspect local Thunderbolt 5 interfaces, bridge0 loop hazards, and RDMA verbs readiness.
     Probe(LatticeProbeArgs),
+    /// Auto-discover Thunderbolt 5 cable wiring across hosts and plan (or apply) /30 point-to-point rails.
+    Setup(LatticeSetupArgs),
     /// Run a multi-rank collective latency & bandwidth benchmark across 1..=6 parallel TB5 rails.
     Bench(LatticeBenchArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct LatticeSetupArgs {
+    /// Ordered comma-separated list of cluster hosts (`localhost` for this Mac, SSH aliases for peers).
+    #[arg(long, value_delimiter = ',', required = true, value_name = "HOST,...")]
+    pub hosts: Vec<String>,
+
+    /// Two-octet private IPv4 prefix for /30 point-to-point TB5 subnets (default: `10.200`).
+    #[arg(long, default_value = "10.200", value_name = "A.B")]
+    pub subnet_prefix: String,
+
+    /// Execute the generated `bridge0` teardown and `/30` `ifconfig` commands over SSH / locally (requires passwordless sudo).
+    #[arg(long, default_value_t = false)]
+    pub apply: bool,
+
+    /// Emit machine-readable JSON topology and IP plan.
+    #[arg(long, default_value_t = false)]
+    pub json: bool,
 }
 
 #[derive(Debug, Args)]
@@ -42,6 +65,8 @@ pub struct LatticeProbeArgs {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum CliTransportKind {
+    /// Automatically choose native TB5 RDMA when `rdma_ctl` is enabled and devices exist, else multi-rail TCP.
+    Auto,
     Tcp,
     Rdma,
 }
@@ -93,8 +118,8 @@ pub struct LatticeBenchArgs {
     #[arg(long, value_delimiter = ',', value_name = "RAIL,...")]
     pub rails: Vec<String>,
 
-    /// Data-plane transport (`tcp` works immediately; `rdma` uses macOS `librdma.dylib` UC verbs).
-    #[arg(long, value_enum, default_value_t = CliTransportKind::Tcp)]
+    /// Data-plane transport (`auto` picks RDMA when enabled else TCP; `tcp` works with zero Recovery; `rdma` forces `librdma.dylib` UC verbs).
+    #[arg(long, value_enum, default_value_t = CliTransportKind::Auto)]
     pub transport: CliTransportKind,
 
     /// Element dtype for reductions.
@@ -164,8 +189,209 @@ struct BenchReport {
 pub fn run_lattice(args: LatticeArgs) -> Result<(), SuperalloyError> {
     match args.command {
         LatticeCommand::Probe(p) => run_probe(p),
+        LatticeCommand::Setup(s) => run_setup(s),
         LatticeCommand::Bench(b) => run_bench(b),
     }
+}
+
+fn is_local_host(host: &str) -> bool {
+    matches!(host, "localhost" | "127.0.0.1" | "::1" | ".")
+}
+
+fn run_host_command(host: &str, cmd: &str, args: &[&str]) -> Result<String, SuperalloyError> {
+    let out = if is_local_host(host) {
+        Command::new(cmd).args(args).output()
+    } else {
+        let mut ssh = Command::new("ssh");
+        ssh.args(["-o", "BatchMode=yes", "-o", "ConnectTimeout=5", host, cmd]);
+        ssh.args(args);
+        ssh.output()
+    }
+    .map_err(|e| SuperalloyError::Config(format!("failed running `{cmd}` on {host}: {e}")))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        return Err(SuperalloyError::Config(format!(
+            "`{cmd}` on {host} exited with {}: {}",
+            out.status,
+            stderr.trim()
+        )));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+fn collect_host_tb_snapshot(host: &str) -> Result<HostTbSnapshot, SuperalloyError> {
+    let sp_json = run_host_command(host, "system_profiler", &["SPThunderboltDataType", "-json"])?;
+    let hw_text = run_host_command(host, "networksetup", &["-listallhardwareports"])?;
+    let hw_ports = parse_hardware_ports(&hw_text);
+    let ports = parse_thunderbolt_ports(&sp_json, &hw_ports)
+        .map_err(|e| SuperalloyError::Config(format!("parse TB5 ports on {host}: {e}")))?;
+
+    let rdma_ctl_status = run_host_command(host, "rdma_ctl", &["status"])
+        .map(|s| s.trim().to_string())
+        .unwrap_or_else(|_| "unavailable".to_string());
+    let rdma_devices = run_host_command(host, "ibv_devices", &[])
+        .map(|s| {
+            s.lines()
+                .filter_map(|line| {
+                    let tok = line.split_whitespace().next()?;
+                    if tok.starts_with("rdma_") {
+                        Some(tok.to_string())
+                    } else {
+                        None
+                    }
+                })
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    let bridge0_members = run_host_command(host, "ifconfig", &["bridge0"])
+        .map(|s| {
+            s.lines()
+                .filter_map(|line| {
+                    let t = line.trim();
+                    let rest = t.strip_prefix("member:")?;
+                    rest.split_whitespace().next().map(|m| m.to_string())
+                })
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+
+    Ok(HostTbSnapshot {
+        host: host.to_string(),
+        rdma_ctl_status,
+        rdma_devices,
+        bridge0_members,
+        ports,
+    })
+}
+
+fn run_setup(args: LatticeSetupArgs) -> Result<(), SuperalloyError> {
+    if args.hosts.len() < 2 {
+        return Err(SuperalloyError::Config(
+            "--hosts requires at least 2 hosts (e.g. --hosts localhost,superalloy0)".to_string(),
+        ));
+    }
+    let mut snapshots = Vec::with_capacity(args.hosts.len());
+    for host in &args.hosts {
+        snapshots.push(collect_host_tb_snapshot(host)?);
+    }
+    let plan = plan_cluster_tb5_links(&snapshots, &args.subnet_prefix)
+        .map_err(|e| SuperalloyError::Config(e.to_string()))?;
+
+    if args.apply {
+        for host_plan in &plan.hosts {
+            let joined = host_plan.commands.join(" && ");
+            let status = if is_local_host(&host_plan.host) {
+                Command::new("sh").args(["-c", &joined]).status()
+            } else {
+                Command::new("ssh")
+                    .args(["-o", "BatchMode=yes", &host_plan.host, &joined])
+                    .status()
+            }
+            .map_err(|e| {
+                SuperalloyError::Config(format!("apply setup on {} failed: {e}", host_plan.host))
+            })?;
+            if !status.success() {
+                return Err(SuperalloyError::Config(format!(
+                    "apply setup on {} exited with {status} (passwordless sudo required for --apply; omit --apply to print commands)",
+                    host_plan.host
+                )));
+            }
+        }
+    }
+
+    if args.json {
+        let out = serde_json::to_string_pretty(&plan)
+            .map_err(|e| SuperalloyError::Config(format!("serialize setup plan: {e}")))?;
+        println!("{out}");
+        return Ok(());
+    }
+
+    println!(
+        "=== superalloy lattice setup ({} hosts, {} matched TB5 cables, prefix {}.x.y/30) ===",
+        plan.hosts.len(),
+        plan.links.len(),
+        plan.subnet_prefix
+    );
+    if plan.links.is_empty() {
+        println!("No inter-host Thunderbolt 5 cables matched between the supplied hosts.");
+    } else {
+        println!("Discovered 80 Gb/s AppleThunderboltIP cable wiring:");
+        for link in &plan.links {
+            println!(
+                "  cable #{}: rank {} ({}:{} {}) <==[{}]==> rank {} ({}:{} {})",
+                link.link_index,
+                link.rank_a,
+                link.host_a,
+                link.iface_a,
+                link.ip_a,
+                link.speed,
+                link.rank_b,
+                link.host_b,
+                link.iface_b,
+                link.ip_b
+            );
+        }
+    }
+
+    let mut needs_rdma = Vec::new();
+    println!("\nHost readiness & {} commands:", if args.apply { "applied" } else { "recommended" });
+    for h in &plan.hosts {
+        let rdma_summary = if h.rdma_ctl_status == "enabled" {
+            format!("enabled ({})", h.rdma_devices.join(", "))
+        } else {
+            needs_rdma.push(h.host.clone());
+            format!("{} (TCP works now; Recovery `rdma_ctl enable` unlocks <50us RDMA)", h.rdma_ctl_status)
+        };
+        println!("  [rank {}] {} | rdma_ctl: {}", h.rank, h.host, rdma_summary);
+        for cmd in &h.commands {
+            println!("    {cmd}");
+        }
+    }
+
+    if plan.hosts.len() == 2 && !plan.hosts[0].links.is_empty() {
+        let r0_rails: Vec<String> = plan.hosts[0]
+            .links
+            .iter()
+            .map(|l| format!("{}:0", l.local_ip))
+            .collect();
+        let r1_rails: Vec<String> = plan.hosts[1]
+            .links
+            .iter()
+            .map(|l| format!("{}:0", l.local_ip))
+            .collect();
+        let r0_rdma: Vec<String> = plan.hosts[0]
+            .links
+            .iter()
+            .map(|l| l.rdma_device.clone())
+            .collect();
+        let r1_rdma: Vec<String> = plan.hosts[1]
+            .links
+            .iter()
+            .map(|l| l.rdma_device.clone())
+            .collect();
+        println!("\nNext: run 3x/Nx 80 Gb/s multi-rail benchmark:");
+        println!(
+            "  # TCP (works immediately, zero Recovery needed):\n  \
+             rank 0: superalloy lattice bench --rank 0 --world 2 --rendezvous <RANK0_LAN_IP>:29800 --transport tcp --rails {} --op all\n  \
+             rank 1: superalloy lattice bench --rank 1 --world 2 --rendezvous <RANK0_LAN_IP>:29800 --transport tcp --rails {} --op all",
+            r0_rails.join(","),
+            r1_rails.join(",")
+        );
+        println!(
+            "  # RDMA (once `rdma_ctl enable` is active on both Macs):\n  \
+             rank 0: superalloy lattice bench --rank 0 --world 2 --rendezvous <RANK0_LAN_IP>:29800 --transport rdma --rails {} --op all\n  \
+             rank 1: superalloy lattice bench --rank 1 --world 2 --rendezvous <RANK0_LAN_IP>:29800 --transport rdma --rails {} --op all",
+            r0_rdma.join(","),
+            r1_rdma.join(",")
+        );
+    }
+    if !needs_rdma.is_empty() {
+        println!(
+            "\nOptional RDMA turbo mode: {} still have rdma_ctl disabled. Reboot each into macOS Recovery -> Utilities -> Terminal -> `rdma_ctl enable && reboot` (one-time per Mac).",
+            needs_rdma.join(", ")
+        );
+    }
+    Ok(())
 }
 
 fn run_probe(args: LatticeProbeArgs) -> Result<(), SuperalloyError> {
@@ -303,9 +529,27 @@ fn run_bench(args: LatticeBenchArgs) -> Result<(), SuperalloyError> {
         grant_policy: GrantPolicy::Disabled,
     };
 
+    let resolved_transport = match args.transport {
+        CliTransportKind::Auto => {
+            let live_rdma = superalloy_lattice::list_live_rdma_devices().unwrap_or_default();
+            if args.world == 2 && !live_rdma.is_empty() && args.rails.iter().all(|r| r.starts_with("rdma_")) {
+                CliTransportKind::Rdma
+            } else {
+                if args.rank == 0 && !args.json {
+                    eprintln!(
+                        "[lattice] --transport auto selected TCP (RDMA devices: {}; enable via Recovery `rdma_ctl enable` for <50us UC RDMA)",
+                        if live_rdma.is_empty() { "none".to_string() } else { live_rdma.join(",") }
+                    );
+                }
+                CliTransportKind::Tcp
+            }
+        }
+        other => other,
+    };
+
     let (coordinator, transport): (TcpRankCoordinator, Box<dyn CollectiveTransport>) =
-        match args.transport {
-            CliTransportKind::Tcp => {
+        match resolved_transport {
+            CliTransportKind::Tcp | CliTransportKind::Auto => {
                 let bind_addrs = parse_rail_bind_addrs(&args)?;
                 let listeners = TcpRailListeners::bind(&bind_addrs)
                     .map_err(|e| SuperalloyError::Config(format!("bind TCP rails: {e}")))?;
@@ -528,7 +772,7 @@ fn run_bench(args: LatticeBenchArgs) -> Result<(), SuperalloyError> {
         let report = BenchReport {
             rank: args.rank,
             world: args.world,
-            transport: format!("{:?}", args.transport).to_lowercase(),
+            transport: format!("{resolved_transport:?}").to_lowercase(),
             dtype: format!("{:?}", args.dtype).to_lowercase(),
             rails_per_peer: transport.rail_count(),
             multi_rail_min_bytes: args.multi_rail_min_bytes,

@@ -13,8 +13,9 @@ pub mod topology;
 pub use coordinator::{CollectiveKind, RankConsensus, RankCoordinator, SingleRankCoordinator};
 pub use error::LatticeError;
 pub use fabric::{
-    BridgeStatus, FabricDiagnostics, FabricShape, LocalInterface, RailPlan, MAX_RAILS,
-    MAX_UC_QPS_PER_HOST,
+    parse_hardware_ports, parse_thunderbolt_ports, plan_cluster_tb5_links, BridgeStatus, CableLink,
+    ClusterSetupPlan, FabricDiagnostics, FabricShape, HostLinkAssignment, HostSetupPlan,
+    HostTbSnapshot, LocalInterface, RailPlan, ThunderboltPort, MAX_RAILS, MAX_UC_QPS_PER_HOST,
 };
 pub use grant::{
     verifying_key_fingerprint, ControllerSet, GrantClaims, GrantScope, SignedControllerSet,
@@ -504,5 +505,92 @@ anri0: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 1500
         });
         assert!(c0.is_poisoned());
         assert!(c1.is_poisoned());
+    }
+
+    #[test]
+    fn tb5_cable_auto_discovery_matches_three_cables_and_plans_slash30_subnets() {
+        let hw0 = "\
+Hardware Port: Thunderbolt 1\nDevice: en1\n
+Hardware Port: Thunderbolt 2\nDevice: en6\n
+Hardware Port: Thunderbolt 3\nDevice: en2\n";
+        let hw1 = "\
+Hardware Port: Thunderbolt 1\nDevice: en2\n
+Hardware Port: Thunderbolt 2\nDevice: en3\n
+Hardware Port: Thunderbolt 3\nDevice: en4\n";
+
+        let sp0 = r#"{
+          "SPThunderboltDataType": [
+            {
+              "domain_uuid_key": "AAA-1",
+              "receptacle_1_tag": { "receptacle_id_key": "1", "current_speed_key": "80 Gb/s" },
+              "_items": [{ "domain_uuid_key": "BBB-1", "device_name_key": "Mac17,15" }]
+            },
+            {
+              "domain_uuid_key": "AAA-2",
+              "receptacle_1_tag": { "receptacle_id_key": "2", "current_speed_key": "80 Gb/s" },
+              "_items": [{ "domain_uuid_key": "BBB-2", "device_name_key": "Mac17,15" }]
+            },
+            {
+              "domain_uuid_key": "AAA-3",
+              "receptacle_1_tag": { "receptacle_id_key": "3", "current_speed_key": "80 Gb/s" },
+              "_items": [{ "domain_uuid_key": "BBB-3", "device_name_key": "Mac17,15" }]
+            }
+          ]
+        }"#;
+        let sp1 = r#"{
+          "SPThunderboltDataType": [
+            {
+              "domain_uuid_key": "BBB-1",
+              "receptacle_1_tag": { "receptacle_id_key": "1", "current_speed_key": "80 Gb/s" },
+              "_items": [{ "domain_uuid_key": "AAA-1", "device_name_key": "MacBook Pro" }]
+            },
+            {
+              "domain_uuid_key": "BBB-2",
+              "receptacle_1_tag": { "receptacle_id_key": "2", "current_speed_key": "80 Gb/s" },
+              "_items": [{ "domain_uuid_key": "AAA-2", "device_name_key": "MacBook Pro" }]
+            },
+            {
+              "domain_uuid_key": "BBB-3",
+              "receptacle_1_tag": { "receptacle_id_key": "3", "current_speed_key": "80 Gb/s" },
+              "_items": [{ "domain_uuid_key": "AAA-3", "device_name_key": "MacBook Pro" }]
+            }
+          ]
+        }"#;
+
+        let p0 = parse_thunderbolt_ports(sp0, &parse_hardware_ports(hw0)).unwrap();
+        let p1 = parse_thunderbolt_ports(sp1, &parse_hardware_ports(hw1)).unwrap();
+        assert_eq!(p0.len(), 3);
+        assert_eq!(p1.len(), 3);
+
+        let plan = plan_cluster_tb5_links(
+            &[
+                HostTbSnapshot {
+                    host: "localhost".into(),
+                    rdma_ctl_status: "disabled".into(),
+                    rdma_devices: vec![],
+                    bridge0_members: vec![],
+                    ports: p0,
+                },
+                HostTbSnapshot {
+                    host: "studio0".into(),
+                    rdma_ctl_status: "disabled".into(),
+                    rdma_devices: vec![],
+                    bridge0_members: vec![],
+                    ports: p1,
+                },
+            ],
+            "10.200",
+        )
+        .unwrap();
+
+        assert_eq!(plan.links.len(), 3);
+        assert_eq!(plan.links[0].iface_a, "en1");
+        assert_eq!(plan.links[0].iface_b, "en2");
+        assert_eq!(plan.links[0].ip_a, Ipv4Addr::new(10, 200, 1, 1));
+        assert_eq!(plan.links[0].ip_b, Ipv4Addr::new(10, 200, 1, 2));
+        assert_eq!(plan.links[2].ip_a, Ipv4Addr::new(10, 200, 3, 1));
+        assert_eq!(plan.links[2].ip_b, Ipv4Addr::new(10, 200, 3, 2));
+        assert_eq!(plan.hosts[0].links[0].rdma_device, "rdma_en1");
+        assert_eq!(plan.hosts[1].links[0].rdma_device, "rdma_en2");
     }
 }
