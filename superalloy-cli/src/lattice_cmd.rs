@@ -146,9 +146,10 @@ pub struct LatticeBenchArgs {
     #[arg(long, default_value_t = 50)]
     pub iters: usize,
 
-    /// Parallel TCP sockets opened per physical rail (`1..=4`, default `1`).
-    #[arg(long, default_value_t = 1)]
-    pub streams_per_rail: usize,
+    /// Parallel sockets (TCP) or UC QPs (RDMA) per physical cable (`1..=4`; defaults to `2` for
+    /// RDMA when `cables * 2 <= 10`, else `1`).
+    #[arg(long)]
+    pub streams_per_rail: Option<usize>,
 
     /// Minimum payload bytes to stripe across all parallel rails.
     #[arg(long, default_value_t = DEFAULT_MULTI_RAIL_MIN_BYTES)]
@@ -477,10 +478,10 @@ fn detect_routable_local_ip(target: SocketAddr) -> Result<IpAddr, SuperalloyErro
 }
 
 fn parse_rail_bind_addrs(args: &LatticeBenchArgs) -> Result<Vec<SocketAddr>, SuperalloyError> {
-    if !(1..=4).contains(&args.streams_per_rail) {
+    let streams_per_rail = args.streams_per_rail.unwrap_or(1);
+    if !(1..=4).contains(&streams_per_rail) {
         return Err(SuperalloyError::Config(format!(
-            "--streams-per-rail must be in 1..=4, got {}",
-            args.streams_per_rail
+            "--streams-per-rail must be in 1..=4, got {streams_per_rail}"
         )));
     }
     let base_addrs = if args.rails.is_empty() {
@@ -517,8 +518,8 @@ fn parse_rail_bind_addrs(args: &LatticeBenchArgs) -> Result<Vec<SocketAddr>, Sup
         }
         parsed
     };
-    let mut expanded = Vec::with_capacity(base_addrs.len() * args.streams_per_rail);
-    for s in 0..args.streams_per_rail {
+    let mut expanded = Vec::with_capacity(base_addrs.len() * streams_per_rail);
+    for s in 0..streams_per_rail {
         for &addr in &base_addrs {
             if s > 0 && addr.port() != 0 {
                 return Err(SuperalloyError::Config(
@@ -635,7 +636,8 @@ fn run_bench(args: LatticeBenchArgs) -> Result<(), SuperalloyError> {
                             .to_string(),
                     ));
                 }
-                let devs = if args.rails.is_empty() {
+                let auto_discovered = args.rails.is_empty();
+                let devs = if auto_discovered {
                     superalloy_lattice::list_live_rdma_devices().map_err(|e| {
                         SuperalloyError::Config(format!("failed to list RDMA devices: {e}"))
                     })?
@@ -648,19 +650,77 @@ fn run_bench(args: LatticeBenchArgs) -> Result<(), SuperalloyError> {
                             .to_string(),
                     ));
                 }
-                if devs.len() > MAX_RAILS {
+                // In auto-discovery mode, probe devices and keep only active ports that have an
+                // IPv4-mapped GID (unconnected TB5 ports on a 6-port Mac Studio have no GID).
+                let active_devs: Vec<String> = if auto_discovered {
+                    let mut active = Vec::new();
+                    for dev_name in &devs {
+                        if UcLink::open(LiveRdma, dev_name, 1).is_ok() {
+                            active.push(dev_name.clone());
+                        }
+                    }
+                    active
+                } else {
+                    devs
+                };
+                if active_devs.is_empty() {
+                    return Err(SuperalloyError::Config(
+                        "no active RDMA devices with IPv4-mapped GIDs found; run \
+                         `superalloy lattice setup` to assign /30 TB5 subnets"
+                            .to_string(),
+                    ));
+                }
+                if active_devs.len() > MAX_RAILS {
                     return Err(SuperalloyError::Config(format!(
                         "too many RDMA devices ({} > {MAX_RAILS})",
-                        devs.len()
+                        active_devs.len()
                     )));
                 }
-                let mut links = Vec::with_capacity(devs.len());
-                let mut dests = Vec::with_capacity(devs.len());
-                for (rail_idx, dev_name) in devs.iter().enumerate() {
-                    let psn = 1000 + args.rank * 64 + rail_idx as u32;
-                    let link = UcLink::open(LiveRdma, dev_name, psn).map_err(|e| {
-                        SuperalloyError::Config(format!("open RDMA device '{dev_name}': {e}"))
-                    })?;
+                let streams_per_rail = args.streams_per_rail.unwrap_or_else(|| {
+                    if active_devs.len() * 2 <= superalloy_lattice::MAX_UC_QPS_PER_HOST {
+                        2
+                    } else {
+                        1
+                    }
+                });
+                if !(1..=4).contains(&streams_per_rail) {
+                    return Err(SuperalloyError::Config(format!(
+                        "--streams-per-rail must be in 1..=4, got {streams_per_rail}"
+                    )));
+                }
+                let total_qps = active_devs.len() * streams_per_rail;
+                if total_qps > superalloy_lattice::MAX_UC_QPS_PER_HOST {
+                    return Err(SuperalloyError::Config(format!(
+                        "requested {} RDMA devices × {} streams/rail = {} UC QPs, exceeding \
+                         hardware limit {}",
+                        active_devs.len(),
+                        streams_per_rail,
+                        total_qps,
+                        superalloy_lattice::MAX_UC_QPS_PER_HOST
+                    )));
+                }
+                // Open links and sort canonically by (stream_idx, /30 subnet) when all ports carry
+                // IPv4 /30 subnets so both ranks assign identical physical cables to stripe `r`.
+                let mut opened: Vec<(Option<[u8; 4]>, usize, UcLink<LiveRdma>)> =
+                    Vec::with_capacity(total_qps);
+                for stream_idx in 0..streams_per_rail {
+                    for (rail_idx, dev_name) in active_devs.iter().enumerate() {
+                        let chan_idx = stream_idx * active_devs.len() + rail_idx;
+                        let psn = 1000 + args.rank * 64 + chan_idx as u32;
+                        let link = UcLink::open(LiveRdma, dev_name, psn).map_err(|e| {
+                            SuperalloyError::Config(format!("open RDMA device '{dev_name}': {e}"))
+                        })?;
+                        let sub = link.local_destination().ipv4_slash30_subnet();
+                        opened.push((sub, stream_idx, link));
+                    }
+                }
+                if opened.iter().all(|(sub, _, _)| sub.is_some()) {
+                    // Canonical stripe order: stream_idx outer, /30 subnet inner (round-robin across cables).
+                    opened.sort_by_key(|(sub, stream_idx, _)| (*stream_idx, *sub));
+                }
+                let mut links: Vec<UcLink<LiveRdma>> = Vec::with_capacity(opened.len());
+                let mut dests = Vec::with_capacity(opened.len());
+                for (_, _, link) in opened {
                     dests.push(link.local_destination());
                     links.push(link);
                 }
@@ -685,7 +745,6 @@ fn run_bench(args: LatticeBenchArgs) -> Result<(), SuperalloyError> {
                     )));
                 }
                 let mut used_peer = vec![false; peer_dests.len()];
-                let auto_discovered = args.rails.is_empty();
                 for (rail_idx, link) in links.iter().enumerate() {
                     let local_dst = link.local_destination();
                     let local_subnet = local_dst.ipv4_slash30_subnet();
@@ -732,7 +791,8 @@ fn run_bench(args: LatticeBenchArgs) -> Result<(), SuperalloyError> {
                     args.multi_rail_min_bytes,
                     timeout,
                 )
-                .map_err(|e| SuperalloyError::Config(format!("UC transport init: {e}")))?;
+                .map_err(|e| SuperalloyError::Config(format!("UC transport init: {e}")))?
+                .with_streams_per_rail(streams_per_rail);
                 (coord, Box::new(uc))
             }
         };
@@ -765,8 +825,26 @@ fn run_bench(args: LatticeBenchArgs) -> Result<(), SuperalloyError> {
             let bytes = raw_size.max(align).div_ceil(align) * align;
 
             let mut src = vec![0u8; bytes];
-            for (i, b) in src.iter_mut().enumerate() {
-                *b = ((i as u32 + args.rank * 17) & 0x3f) as u8;
+            match dtype {
+                CollectiveDtype::Bf16 => {
+                    // Realistic normal BF16 activations in ~[0.25, 2.0) (avoiding synthetic
+                    // denormal bit patterns that never appear in real transformer hidden states).
+                    for (idx, chunk) in src.chunks_exact_mut(2).enumerate() {
+                        let bits: u16 = 0x3e80 + (((idx as u32 + args.rank * 17) & 0x7f) as u16);
+                        chunk.copy_from_slice(&bits.to_le_bytes());
+                    }
+                }
+                CollectiveDtype::F32 => {
+                    for (idx, chunk) in src.chunks_exact_mut(4).enumerate() {
+                        let val = 0.25 + (((idx as u32 + args.rank * 17) & 0x7f) as f32) * 0.01;
+                        chunk.copy_from_slice(&val.to_le_bytes());
+                    }
+                }
+                CollectiveDtype::F16 | CollectiveDtype::U8 => {
+                    for (i, b) in src.iter_mut().enumerate() {
+                        *b = ((i as u32 + args.rank * 17) & 0x3f) as u8;
+                    }
+                }
             }
             let mut dst = match op_kind {
                 CliBenchOp::Allreduce => vec![0u8; bytes],
@@ -797,6 +875,11 @@ fn run_bench(args: LatticeBenchArgs) -> Result<(), SuperalloyError> {
             coordinator
                 .barrier(seq)
                 .map_err(|e| SuperalloyError::Config(format!("pre-bench barrier: {e}")))?;
+            seq += 1;
+            // Tight data-plane barrier eliminates LAN/Wi-Fi TCP barrier skew (~4 ms) on iter 0!
+            transport
+                .barrier(seq)
+                .map_err(|e| SuperalloyError::Config(format!("pre-bench fabric barrier: {e}")))?;
             seq += 1;
 
             let mut samples_us = Vec::with_capacity(args.iters);

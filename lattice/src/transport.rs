@@ -995,8 +995,7 @@ impl<B: RdmaBackend> CollectiveTransport for UcCollectiveTransport<B> {
             } else {
                 (second, first)
             };
-            local_out.copy_from_slice(src);
-            self.exchange_with_peer(peer, src, peer_out)?;
+            self.tp2_all_gather(peer, src, local_out, peer_out)?;
             self.bump_ops();
             return Ok(());
         }

@@ -31,6 +31,7 @@ superalloy lattice probe --strict
 *(If `mDNSResponder` stays high after `bridge0` is gone, run `sudo killall mDNSResponder`.)*
 
 ### Permanent Fix (Survives Reboots & Hot-Plugs)
+Note: `sudo ifconfig bridge0 destroy` is ephemeral—macOS `configd` automatically recreates `bridge0` on every reboot (including after enabling `rdma_ctl` in Recovery) from the `Thunderbolt Bridge` service in System Configuration unless removed or automated at boot:
 - **Interactive Mac (GUI):** **System Settings -> Network -> `...` -> Manage Virtual Interfaces... -> select `Thunderbolt Bridge` -> `-` (Remove)**.
 - **Headless Mac Studio (SSH):** Install a one-time boot `LaunchDaemon` so `configd` never leaves `bridge0` active after a reboot or cable replug:
 ```bash
@@ -95,8 +96,8 @@ Because macOS Recovery has no SSH daemon, briefly plug in an HDMI monitor + USB 
 |---|---|---|
 | **Link rate** | `80 Gb/s` TX + `80 Gb/s` RX symmetric (`160 Gb/s` full-duplex); `120 Gb/s` boost is DisplayPort video only | Stripe across **3 cables** (`240 Gb/s` each way, M5 Pro <-> M5U) or **4–6 cables** (`320–480 Gb/s`, 2x M5U); `MAX_RAILS = 6` |
 | **Enablement** | `rdma_ctl enable` in **macOS Recovery** on every Mac | TCP multi-rail transport works before rebooting; verify `ibv_devices` after Recovery toggle |
-| **Verbs / QP type** | `IBV_QPT_UC` (Unreliable Connected) only; two-sided `IBV_WR_SEND` / `post_recv` only (`max_inline_data = 0`, `IBV_MTU_1024`) | No one-sided `RDMA_WRITE`; pre-post recvs, check `ibv_query_qp` on stalls, and enforce hard per-op deadlines with fail-closed poison |
-| **Queue-pair ceiling** | **Max 10 UC QPs per host** | 2-node 3-cable uses 3 QPs; 4-node 1-cable full mesh uses 3 QPs; 4-node 2-cable ring uses 4 QPs |
+| **Verbs / QP type** | `IBV_QPT_UC` (Unreliable Connected) only; two-sided `IBV_WR_SEND` / `post_recv` only (`max_inline_data = 0`, `IBV_MTU_1024`; note `ibv_query_port` reports `active_mtu = 4096` but hardware UC requires `1024`) | No one-sided `RDMA_WRITE`; cap `path_mtu` at `IBV_MTU_1024`, pre-post recvs, check `ibv_query_qp` on stalls, and enforce hard per-op deadlines with fail-closed poison |
+| **Queue-pair ceiling** | **Max 10 UC QPs per host** | 2-node 3-cable auto-uses **6 UC QPs** (2 per cable: 1 QP `< 8 KiB`, 3 QPs `8 KiB..<2 MiB`, 6 QPs `>= 2 MiB`); 4-node 1-cable full mesh uses 3 QPs; 4-node 2-cable ring uses 4 QPs |
 | **GID addressing** | IPv4-mapped GID (`::ffff:a.b.c.d`) published only after the TB5 interface has an IPv4 address | Assign disjoint point-to-point `/30` subnets per cable (never bridge them) |
 | **Mac Studio ports** | Use the **rear 4 TB5 ports** first (independent controllers, expose `anri*` RDMA interfaces cleanly) | Prefer rear ports over front ports for multi-cable meshes |
 
@@ -123,13 +124,28 @@ Because macOS Recovery has no SSH daemon, briefly plug in an HDMI monitor + USB 
    superalloy lattice bench --rank 1 --world 2 --rendezvous 192.168.50.29:29800 \
      --rails 10.200.1.2:0,10.200.2.2:0,10.200.3.2:0 --op all
    ```
-3. **Native TB5 RDMA benchmark (after Recovery `rdma_ctl enable` on both Macs):**
+3. **Zero-config native TB5 RDMA benchmark (after Recovery `rdma_ctl enable` on both Macs):**
    ```bash
-   # Verify raw verbs first:
+   # Verify raw verbs first (pick the IPv4-mapped GID index shown by `ibv_devinfo -v`, e.g. -g 3):
    ibv_devices
-   ibv_uc_pingpong -d rdma_en1 -g 1
+   ibv_uc_pingpong -d rdma_en1 -g 3
 
-   # Run multi-rail UC RDMA collectives:
-   superalloy lattice bench --rank 0 --world 2 --rendezvous 192.168.50.29:29800 \
-     --transport rdma --rails rdma_en1,rdma_en2,rdma_en6 --op all
+   # Zero-config auto-discovery (automatically selects RDMA, skips unconnected Mac Studio ports,
+   # pairs cables canonically by /30 subnet, and tiers 1 -> 3 -> 6 UC QPs by message size):
+   # Rank 0 (M5 Pro):
+   superalloy lattice bench --rank 0 --world 2 --rendezvous 192.168.50.29:29800 --op all
+   # Rank 1 (M5 Ultra):
+   superalloy lattice bench --rank 1 --world 2 --rendezvous 192.168.50.29:29800 --op all
    ```
+
+---
+
+## 5. Measured Live Hardware Baselines (M5 Pro <-> M5 Ultra, 3x 80 Gb/s TB5 Cables)
+
+| Transport | Config | `4 KiB` BF16 AllReduce | `16 KiB` BF16 AllReduce | `64 KiB` BF16 AllReduce | `16 MiB` BF16 AllReduce (unidir / full-duplex) | `16 MiB` AllGather (unidir / full-duplex) |
+|---|---|---|---|---|---|---|
+| **TCP over TB5** (`MTU 16384`) | 3 cables x 4 streams (12 ch, zero Recovery) | `37.6 us` | `38.6 us` | `51.8 us` | `86.6 Gb/s` / `173.2 Gb/s` | `92.2 Gb/s` / `184.4 Gb/s` |
+| **Native TB5 UC RDMA** (`IBV_MTU_1024`) | 1 cable (1 QP, HW `bfcvtn`) | `9.5 us` | `24.2 us` | `21.7 us` | `73.4 Gb/s` / `146.7 Gb/s` | `71.4 Gb/s` / `142.7 Gb/s` |
+| **Native TB5 UC RDMA** (`IBV_MTU_1024`) | 3 cables x 2 QPs (6 QPs, tiered 1/3/6, HW `bfcvtn`) | **`~7.3 us`** (`0.89 ms`/122x) | **`~6.3 us`** (`0.77 ms`/122x) | **`~14.2 us`** (`1.73 ms`/122x) | **`193.7 Gb/s` / `387.4 Gb/s`** | **`205.6 Gb/s` / `411.2 Gb/s`** |
+
+*(For reference, a single 200 Gb/s ConnectX-7 link on DGX Spark caps at 200 Gb/s raw unidirectional line rate.)*

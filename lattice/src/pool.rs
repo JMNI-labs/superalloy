@@ -149,7 +149,20 @@ impl RailThreadPool {
     }
 }
 
+#[cfg(target_os = "macos")]
+fn set_interactive_qos() {
+    // Pin rail worker threads to Apple Silicon P-cores (`QOS_CLASS_USER_INTERACTIVE = 0x21`).
+    unsafe extern "C" {
+        fn pthread_set_qos_class_self_np(qos_class: libc::c_uint, relative_priority: libc::c_int) -> libc::c_int;
+    }
+    unsafe {
+        let _ = pthread_set_qos_class_self_np(0x21, 0);
+    }
+}
+
 fn worker_loop(shared: Arc<SharedState>, worker_id: usize) {
+    #[cfg(target_os = "macos")]
+    set_interactive_qos();
     let mut local_epoch = 0u64;
     loop {
         let mut spins = 0u32;

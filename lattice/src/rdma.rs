@@ -17,10 +17,14 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::error::LatticeError;
-use crate::fabric::MAX_RAILS;
+use crate::fabric::MAX_UC_QPS_PER_HOST;
 use crate::pool::RailThreadPool;
 
+pub const IBV_MTU_256: u32 = 1;
+pub const IBV_MTU_512: u32 = 2;
 pub const IBV_MTU_1024: u32 = 3;
+pub const IBV_MTU_2048: u32 = 4;
+pub const IBV_MTU_4096: u32 = 5;
 pub const IBV_QPT_UC: u32 = 3;
 
 pub const IBV_QPS_INIT: u32 = 1;
@@ -48,7 +52,7 @@ pub const IBV_QP_DEST_QPN: c_int = 1 << 20;
 /// Adaptive UC frame pool: `4 KiB << k` for `k in 0..8` (`4 KiB ..= 512 KiB`).
 pub const UC_FRAME_BASE_BYTES: usize = 4096;
 pub const UC_BUFFER_SIZES: usize = 8;
-pub const UC_PIPELINE_SLOTS: usize = 2;
+pub const UC_PIPELINE_SLOTS: usize = 4;
 pub const UC_MAX_SEND_WR: u32 = 32;
 pub const UC_MAX_RECV_WR: u32 = 32;
 pub const UC_STALL_CHECK_POLLS: u64 = 1024;
@@ -484,6 +488,9 @@ pub struct RdmaDestination {
     /// Local RDMA device name (`rdma_en*`) for diagnostic reporting and pairing validation.
     #[serde(default)]
     pub device_name: String,
+    /// Port active MTU enum (`IBV_MTU_256..=IBV_MTU_4096`, `0` = legacy `IBV_MTU_1024`).
+    #[serde(default)]
+    pub path_mtu: u32,
 }
 
 impl RdmaDestination {
@@ -531,6 +538,7 @@ pub struct RdmaPortInfo {
     pub lid: u16,
     pub sgid_index: u8,
     pub gid: [u8; 16],
+    pub active_mtu: u32,
 }
 
 /// Monomorphized RDMA verbs surface (`LiveRdma` in production, `MockRdma` in deterministic tests).
@@ -571,6 +579,7 @@ pub trait RdmaBackend: Send + Sync + Clone + 'static {
         qp: Self::QpHandle,
         sgid_index: u8,
         local_psn: u32,
+        path_mtu: u32,
         dst: &RdmaDestination,
     ) -> Result<(), LatticeError>;
 
@@ -715,6 +724,7 @@ impl RdmaBackend for LiveRdma {
                 lid: port.lid,
                 sgid_index,
                 gid,
+                active_mtu: port.active_mtu,
             },
         ))
     }
@@ -838,12 +848,18 @@ impl RdmaBackend for LiveRdma {
         qp: Self::QpHandle,
         sgid_index: u8,
         local_psn: u32,
+        path_mtu: u32,
         dst: &RdmaDestination,
     ) -> Result<(), LatticeError> {
         let api = ensure_librdma()?;
+        let effective_mtu = if (IBV_MTU_256..=IBV_MTU_4096).contains(&path_mtu) {
+            path_mtu
+        } else {
+            IBV_MTU_1024
+        };
         let mut rtr = IbvQpAttr {
             qp_state: IBV_QPS_RTR,
-            path_mtu: IBV_MTU_1024,
+            path_mtu: effective_mtu,
             rq_psn: dst.psn & 0x00ff_ffff,
             dest_qp_num: dst.qp_num,
             ah_attr: IbvAhAttr {
@@ -867,7 +883,7 @@ impl RdmaBackend for LiveRdma {
         let rc = unsafe { (api.modify_qp)(qp.0.as_ptr(), &mut rtr, rtr_mask) };
         if rc != 0 {
             return Err(LatticeError::Transport(format!(
-                "ibv_modify_qp(RTR) failed with errno {rc}"
+                "ibv_modify_qp(RTR, mtu={effective_mtu}) failed with errno {rc}"
             )));
         }
 
@@ -1151,8 +1167,8 @@ pub struct UcLink<B: RdmaBackend> {
     cq: B::CqHandle,
     qp: B::QpHandle,
     local_dest: RdmaDestination,
-    send_slots: [UcBuffer<B>; UC_PIPELINE_SLOTS],
-    recv_slots: [UcBuffer<B>; UC_PIPELINE_SLOTS],
+    send_slots: Vec<UcBuffer<B>>,
+    recv_slots: Vec<UcBuffer<B>>,
 }
 
 /// RAII cleanup guard ensuring `UcLink::open` never leaks QP/CQ/device on partial failure.
@@ -1201,10 +1217,12 @@ impl<B: RdmaBackend> UcLink<B> {
         guard.qp = Some(created.handle);
 
         let max_slot_bytes = UC_FRAME_BASE_BYTES << (UC_BUFFER_SIZES - 1); // 512 KiB
-        let send0 = UcBuffer::alloc_aligned(backend.clone(), dev, max_slot_bytes)?;
-        let send1 = UcBuffer::alloc_aligned(backend.clone(), dev, max_slot_bytes)?;
-        let recv0 = UcBuffer::alloc_aligned(backend.clone(), dev, max_slot_bytes)?;
-        let recv1 = UcBuffer::alloc_aligned(backend.clone(), dev, max_slot_bytes)?;
+        let mut send_slots = Vec::with_capacity(UC_PIPELINE_SLOTS);
+        let mut recv_slots = Vec::with_capacity(UC_PIPELINE_SLOTS);
+        for _ in 0..UC_PIPELINE_SLOTS {
+            send_slots.push(UcBuffer::alloc_aligned(backend.clone(), dev, max_slot_bytes)?);
+            recv_slots.push(UcBuffer::alloc_aligned(backend.clone(), dev, max_slot_bytes)?);
+        }
 
         let (dev, cq, qp) = guard.disarm();
         let local_dest = RdmaDestination {
@@ -1213,6 +1231,7 @@ impl<B: RdmaBackend> UcLink<B> {
             psn: local_psn & 0x00ff_ffff,
             gid: port.gid,
             device_name: device_name.to_string(),
+            path_mtu: port.active_mtu,
         };
         Ok(Self {
             backend,
@@ -1221,8 +1240,8 @@ impl<B: RdmaBackend> UcLink<B> {
             cq,
             qp,
             local_dest,
-            send_slots: [send0, send1],
-            recv_slots: [recv0, recv1],
+            send_slots,
+            recv_slots,
         })
     }
 
@@ -1231,16 +1250,59 @@ impl<B: RdmaBackend> UcLink<B> {
     }
 
     pub fn connect(&self, peer: &RdmaDestination) -> Result<(), LatticeError> {
-        self.backend
-            .connect_uc_qp(self.qp, self.port.sgid_index, self.local_dest.psn, peer)
+        let negotiated_mtu = match (self.port.active_mtu, peer.path_mtu) {
+            (l, p) if (IBV_MTU_256..=IBV_MTU_1024).contains(&l)
+                && (IBV_MTU_256..=IBV_MTU_1024).contains(&p) =>
+            {
+                l.min(p)
+            }
+            // Apple Silicon TB5 RDMA (TN3205) reports active_mtu=4096 in ibv_query_port,
+            // but hardware UC performance & stability require IBV_MTU_1024.
+            _ => IBV_MTU_1024,
+        };
+        self.backend.connect_uc_qp(
+            self.qp,
+            self.port.sgid_index,
+            self.local_dest.psn,
+            negotiated_mtu,
+            peer,
+        )
     }
 
-    /// Exchange `send_bytes` and receive `recv_bytes.len()` simultaneously over this UC link
-    /// with 2-slot pipelining, QP stall polling, and a hard deadline.
+    /// Exchange `send_bytes` and receive `recv_bytes.len()` simultaneously over this UC link.
     pub fn exchange_bytes(
         &mut self,
         send_bytes: &[u8],
         recv_bytes: &mut [u8],
+        deadline: Duration,
+    ) -> Result<(), LatticeError> {
+        self.exchange_bytes_inner(send_bytes, recv_bytes, None, deadline)
+    }
+
+    /// Exchange `send_bytes` into `recv_bytes` while overlapping `local_dst.copy_from_slice(send_bytes)`
+    /// behind the initial posted TB5 RDMA work requests.
+    pub fn exchange_bytes_with_local_copy(
+        &mut self,
+        send_bytes: &[u8],
+        recv_bytes: &mut [u8],
+        local_dst: &mut [u8],
+        deadline: Duration,
+    ) -> Result<(), LatticeError> {
+        if local_dst.len() != send_bytes.len() {
+            return Err(LatticeError::Protocol(format!(
+                "UC exchange local_dst length mismatch: send={} local_dst={}",
+                send_bytes.len(),
+                local_dst.len()
+            )));
+        }
+        self.exchange_bytes_inner(send_bytes, recv_bytes, Some(local_dst), deadline)
+    }
+
+    fn exchange_bytes_inner(
+        &mut self,
+        send_bytes: &[u8],
+        recv_bytes: &mut [u8],
+        local_dst: Option<&mut [u8]>,
         deadline: Duration,
     ) -> Result<(), LatticeError> {
         if send_bytes.len() != recv_bytes.len() {
@@ -1254,13 +1316,13 @@ impl<B: RdmaBackend> UcLink<B> {
         if total == 0 {
             return Ok(());
         }
+
         let chunk = uc_chunk_bytes_for_message(total);
         let mut send_off = 0usize;
         let mut recv_post_off = 0usize;
         let mut recv_done_off = 0usize;
         let mut in_flight = 0usize;
 
-        // Pre-post receives before sends so UC never drops packets due to missing RQ entries.
         for slot in 0..UC_PIPELINE_SLOTS {
             if recv_post_off >= total {
                 break;
@@ -1295,6 +1357,11 @@ impl<B: RdmaBackend> UcLink<B> {
             )?;
             send_off += n;
             in_flight += 1;
+        }
+
+        // Overlap the local AllGather slice copy while initial WRs are already in flight on TB5!
+        if let Some(dst) = local_dst {
+            dst.copy_from_slice(send_bytes);
         }
 
         let started = Instant::now();
@@ -1356,8 +1423,176 @@ impl<B: RdmaBackend> UcLink<B> {
                     }
                 } else if kind == WR_KIND_RECV {
                     let bytes = chunk.min(total - recv_done_off);
+                    if item.byte_len as usize != bytes {
+                        return Err(LatticeError::Transport(format!(
+                            "UC recv length mismatch: expected {bytes} bytes, got {}",
+                            item.byte_len
+                        )));
+                    }
                     recv_bytes[recv_done_off..recv_done_off + bytes]
                         .copy_from_slice(self.recv_slots[slot].as_slice(bytes));
+                    recv_done_off += bytes;
+                    if recv_post_off < total {
+                        let next_bytes = chunk.min(total - recv_post_off);
+                        self.backend.post_recv(
+                            self.qp,
+                            item.wr_id,
+                            self.recv_slots[slot].addr(),
+                            next_bytes as u32,
+                            self.recv_slots[slot].lkey(),
+                        )?;
+                        recv_post_off += next_bytes;
+                        in_flight += 1;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Pipelined fused exchange + L2-hot ARM64 NEON reduction:
+    /// reduces each completed `recv_slots[slot]` chunk directly with `local_reduce` into `dst`
+    /// while the next chunks are in flight over TB5 RDMA (eliminating the `recv_scratch` copy).
+    #[allow(clippy::too_many_arguments)]
+    pub fn exchange_reduce_bytes(
+        &mut self,
+        dtype: crate::transport::CollectiveDtype,
+        local_first: bool,
+        send_bytes: &[u8],
+        local_reduce: &[u8],
+        dst: &mut [u8],
+        deadline: Duration,
+    ) -> Result<(), LatticeError> {
+        let total = dst.len();
+        let elem = dtype.element_bytes();
+        if send_bytes.len() != total
+            || local_reduce.len() != total
+            || !total.is_multiple_of(elem)
+        {
+            return Err(LatticeError::Protocol(format!(
+                "UC exchange_reduce_bytes invalid lengths: send={} local={} dst={total}",
+                send_bytes.len(),
+                local_reduce.len()
+            )));
+        }
+        if total == 0 {
+            return Ok(());
+        }
+        let chunk = (uc_chunk_bytes_for_message(total) / elem) * elem;
+        let mut send_off = 0usize;
+        let mut recv_post_off = 0usize;
+        let mut recv_done_off = 0usize;
+        let mut in_flight = 0usize;
+
+        for slot in 0..UC_PIPELINE_SLOTS {
+            if recv_post_off >= total {
+                break;
+            }
+            let n = chunk.min(total - recv_post_off);
+            let wr_id = (WR_KIND_RECV << 16) | (slot as u64);
+            self.backend.post_recv(
+                self.qp,
+                wr_id,
+                self.recv_slots[slot].addr(),
+                n as u32,
+                self.recv_slots[slot].lkey(),
+            )?;
+            recv_post_off += n;
+            in_flight += 1;
+        }
+        for slot in 0..UC_PIPELINE_SLOTS {
+            if send_off >= total {
+                break;
+            }
+            let n = chunk.min(total - send_off);
+            self.send_slots[slot]
+                .as_mut_slice(n)
+                .copy_from_slice(&send_bytes[send_off..send_off + n]);
+            let wr_id = (WR_KIND_SEND << 16) | (slot as u64);
+            self.backend.post_send(
+                self.qp,
+                wr_id,
+                self.send_slots[slot].addr(),
+                n as u32,
+                self.send_slots[slot].lkey(),
+            )?;
+            send_off += n;
+            in_flight += 1;
+        }
+
+        let started = Instant::now();
+        let mut empty_polls = 0u64;
+        let mut last_qp_check = started;
+        let mut wc = [RdmaCompletion::default(); 16];
+
+        while in_flight > 0 {
+            let now = Instant::now();
+            if now.duration_since(started) >= deadline {
+                return Err(LatticeError::Timeout {
+                    operation: "rdma_uc_exchange_reduce".to_string(),
+                    elapsed_ms: now.duration_since(started).as_millis() as u64,
+                });
+            }
+            let n = self.backend.poll_cq(self.cq, &mut wc)?;
+            if n == 0 {
+                empty_polls += 1;
+                if empty_polls.is_multiple_of(UC_STALL_CHECK_POLLS) {
+                    if now.duration_since(last_qp_check) >= UC_STALL_QUERY_INTERVAL {
+                        last_qp_check = now;
+                        let state = self.backend.query_qp_state(self.qp)?;
+                        if state == IBV_QPS_ERR || state == IBV_QPS_SQE {
+                            return Err(LatticeError::Transport(format!(
+                                "UC queue pair entered error state ({state})"
+                            )));
+                        }
+                    }
+                    std::thread::yield_now();
+                }
+                continue;
+            }
+            empty_polls = 0;
+            for item in &wc[..n] {
+                if item.status != IBV_WC_SUCCESS {
+                    return Err(LatticeError::Transport(format!(
+                        "UC work completion failed (status={}, qp={}, wr_id={})",
+                        item.status, item.qp_num, item.wr_id
+                    )));
+                }
+                in_flight -= 1;
+                let kind = item.wr_id >> 16;
+                let slot = (item.wr_id & 0xffff) as usize;
+                if kind == WR_KIND_SEND {
+                    if send_off < total {
+                        let bytes = chunk.min(total - send_off);
+                        self.send_slots[slot]
+                            .as_mut_slice(bytes)
+                            .copy_from_slice(&send_bytes[send_off..send_off + bytes]);
+                        self.backend.post_send(
+                            self.qp,
+                            item.wr_id,
+                            self.send_slots[slot].addr(),
+                            bytes as u32,
+                            self.send_slots[slot].lkey(),
+                        )?;
+                        send_off += bytes;
+                        in_flight += 1;
+                    }
+                } else if kind == WR_KIND_RECV {
+                    let bytes = chunk.min(total - recv_done_off);
+                    if item.byte_len as usize != bytes {
+                        return Err(LatticeError::Transport(format!(
+                            "UC recv length mismatch: expected {bytes} bytes, got {}",
+                            item.byte_len
+                        )));
+                    }
+                    let r_slice = self.recv_slots[slot].as_slice(bytes);
+                    let l_slice = &local_reduce[recv_done_off..recv_done_off + bytes];
+                    let d_slice = &mut dst[recv_done_off..recv_done_off + bytes];
+                    if local_first {
+                        crate::reduce::reduce_sum_pair(dtype, l_slice, r_slice, d_slice)?;
+                    } else {
+                        crate::reduce::reduce_sum_pair(dtype, r_slice, l_slice, d_slice)?;
+                    }
                     recv_done_off += bytes;
                     if recv_post_off < total {
                         let next_bytes = chunk.min(total - recv_post_off);
@@ -1401,7 +1636,12 @@ impl<B: RdmaBackend> UcLink<B> {
 
 impl<B: RdmaBackend> Drop for UcLink<B> {
     fn drop(&mut self) {
+        // Strict reverse RDMA teardown order: QP -> MRs -> CQ -> PD/device.
+        // Destroying QP first fences in-flight DMA; clearing buffers deregisters every MR while
+        // the protection domain and device context are still alive.
         self.backend.destroy_qp(self.qp);
+        self.send_slots.clear();
+        self.recv_slots.clear();
         self.backend.destroy_cq(self.dev, self.cq);
         self.backend.close_device(self.dev);
     }
@@ -1422,11 +1662,12 @@ pub fn fill_fabric_probe_payload(sender_rank: u32, receiver_rank: u32, out: &mut
     }
 }
 
-/// Multi-rail UC RDMA collective engine supporting `1..=6` parallel rails per peer.
+/// Multi-rail UC RDMA collective engine supporting `1..=10` total UC QPs per host.
 pub struct UcCollectiveTransport<B: RdmaBackend> {
     world_size: u32,
     local_rank: u32,
     rails_per_peer: usize,
+    physical_rails: usize,
     multi_rail_min_bytes: usize,
     op_timeout: Duration,
     poisoned: AtomicBool,
@@ -1435,7 +1676,6 @@ pub struct UcCollectiveTransport<B: RdmaBackend> {
     /// `peer_links[peer_rank]` holds `rails_per_peer` links (empty for `peer_rank == local_rank`).
     peer_links: Vec<Vec<Mutex<UcLink<B>>>>,
     rail_pool: RailThreadPool,
-    recv_scratch: Mutex<Vec<Vec<u8>>>,
 }
 
 impl<B: RdmaBackend> UcCollectiveTransport<B> {
@@ -1454,6 +1694,7 @@ impl<B: RdmaBackend> UcCollectiveTransport<B> {
             )));
         }
         let mut rails_per_peer = 0usize;
+        let mut total_qps = 0usize;
         for (p, links) in peer_links.iter().enumerate() {
             if p as u32 == local_rank {
                 if !links.is_empty() {
@@ -1462,9 +1703,9 @@ impl<B: RdmaBackend> UcCollectiveTransport<B> {
                     ));
                 }
             } else {
-                if links.is_empty() || links.len() > MAX_RAILS {
+                if links.is_empty() || links.len() > MAX_UC_QPS_PER_HOST {
                     return Err(LatticeError::InvalidTopology(format!(
-                        "peer rank {p} has {} rails (must be 1..={MAX_RAILS})",
+                        "peer rank {p} has {} UC channels (must be 1..={MAX_UC_QPS_PER_HOST})",
                         links.len()
                     )));
                 }
@@ -1475,17 +1716,23 @@ impl<B: RdmaBackend> UcCollectiveTransport<B> {
                         "all peers must have identical rail count".to_string(),
                     ));
                 }
+                total_qps += links.len();
             }
+        }
+        if total_qps > MAX_UC_QPS_PER_HOST {
+            return Err(LatticeError::InvalidTopology(format!(
+                "total host UC QPs {total_qps} exceeds hardware ceiling {MAX_UC_QPS_PER_HOST}"
+            )));
         }
         let wrapped = peer_links
             .into_iter()
             .map(|links| links.into_iter().map(Mutex::new).collect())
             .collect();
-        let scratch = (0..world_size as usize).map(|_| Vec::new()).collect();
         Ok(Self {
             world_size,
             local_rank,
             rails_per_peer,
+            physical_rails: rails_per_peer,
             multi_rail_min_bytes: multi_rail_min_bytes.max(16),
             op_timeout,
             poisoned: AtomicBool::new(false),
@@ -1493,8 +1740,32 @@ impl<B: RdmaBackend> UcCollectiveTransport<B> {
             bytes_transferred: AtomicU64::new(0),
             peer_links: wrapped,
             rail_pool: RailThreadPool::new(rails_per_peer.saturating_sub(1)),
-            recv_scratch: Mutex::new(scratch),
         })
+    }
+
+    /// Configure how many parallel UC QPs share each physical TB5 cable (`1..=4`).
+    ///
+    /// Expects `peer_links` ordered with stream index outer and physical cable inner so that
+    /// `links[0..physical_rails]` covers every physical cable once for medium messages (`< 2 MiB`)
+    /// while `>= 2 MiB` engages all `rails_per_peer` QPs to saturate full line rate.
+    pub fn with_streams_per_rail(mut self, streams_per_rail: usize) -> Self {
+        if streams_per_rail > 1 && self.rails_per_peer.is_multiple_of(streams_per_rail) {
+            self.physical_rails = (self.rails_per_peer / streams_per_rail).max(1);
+        } else {
+            self.physical_rails = self.rails_per_peer;
+        }
+        self
+    }
+
+    #[inline]
+    fn active_rails_for(&self, total: usize) -> usize {
+        if total < self.multi_rail_min_bytes {
+            1
+        } else if total < 2 * 1024 * 1024 {
+            self.physical_rails
+        } else {
+            self.rails_per_peer
+        }
     }
 
     pub fn is_poisoned(&self) -> bool {
@@ -1539,12 +1810,8 @@ impl<B: RdmaBackend> UcCollectiveTransport<B> {
             )));
         }
         let links = &self.peer_links[peer];
-        let active_rails = if send_buf.len() >= self.multi_rail_min_bytes {
-            self.rails_per_peer
-        } else {
-            1
-        };
         let total = send_buf.len();
+        let active_rails = self.active_rails_for(total);
         let res = if active_rails == 1 {
             let mut guard = links[0]
                 .lock()
@@ -1591,7 +1858,87 @@ impl<B: RdmaBackend> UcCollectiveTransport<B> {
         res
     }
 
-    /// Zero-alloc fused TP2 per-rail UC exchange + L2-hot NEON reduction.
+    /// Stripe TP2 AllGather across `1..=rails_per_peer` UC links, overlapping the local slice copy
+    /// behind the initial posted TB5 RDMA work requests on every active rail worker.
+    pub fn tp2_all_gather(
+        &self,
+        peer: usize,
+        send_buf: &[u8],
+        local_out: &mut [u8],
+        peer_out: &mut [u8],
+    ) -> Result<(), LatticeError> {
+        self.ensure_healthy()?;
+        if send_buf.len() != local_out.len() || send_buf.len() != peer_out.len() {
+            return Err(LatticeError::Protocol(format!(
+                "UC tp2_all_gather length mismatch: send={} local={} peer={}",
+                send_buf.len(),
+                local_out.len(),
+                peer_out.len()
+            )));
+        }
+        if peer >= self.peer_links.len() || self.peer_links[peer].is_empty() {
+            return Err(LatticeError::InvalidTopology(format!(
+                "UC tp2_all_gather invalid peer rank {peer}"
+            )));
+        }
+        let links = &self.peer_links[peer];
+        let total = send_buf.len();
+        let active_rails = self.active_rails_for(total);
+        let timeout = self.op_timeout;
+        let res = if active_rails == 1 {
+            links[0]
+                .lock()
+                .map_err(|_| LatticeError::Transport("UC link mutex poisoned".into()))
+                .and_then(|mut g| {
+                    g.exchange_bytes_with_local_copy(send_buf, peer_out, local_out, timeout)
+                })
+        } else {
+            let base = total / active_rails;
+            let rem = total % active_rails;
+            let first_err: Mutex<Option<LatticeError>> = Mutex::new(None);
+            let peer_base = peer_out.as_mut_ptr() as usize;
+            let local_base = local_out.as_mut_ptr() as usize;
+            self.rail_pool.run(active_rails, |r| {
+                let off = r * base + r.min(rem);
+                let len = base + usize::from(r < rem);
+                if len == 0 {
+                    return;
+                }
+                let s_slice = &send_buf[off..off + len];
+                let p_slice = unsafe {
+                    std::slice::from_raw_parts_mut((peer_base as *mut u8).add(off), len)
+                };
+                let l_slice = unsafe {
+                    std::slice::from_raw_parts_mut((local_base as *mut u8).add(off), len)
+                };
+                let step = links[r]
+                    .lock()
+                    .map_err(|_| LatticeError::Transport("UC link mutex poisoned".into()))
+                    .and_then(|mut g| {
+                        g.exchange_bytes_with_local_copy(s_slice, p_slice, l_slice, timeout)
+                    });
+                if let Err(e) = step {
+                    let mut g = first_err.lock().unwrap();
+                    if g.is_none() {
+                        *g = Some(e);
+                    }
+                }
+            });
+            match first_err.into_inner().unwrap() {
+                Some(e) => Err(e),
+                None => Ok(()),
+            }
+        };
+        if res.is_err() {
+            self.poisoned.store(true, Ordering::Release);
+        } else {
+            self.bytes_transferred
+                .fetch_add((total * 2) as u64, Ordering::Relaxed);
+        }
+        res
+    }
+
+    /// Zero-alloc fused TP2 per-rail UC exchange + pipelined in-slot L2-hot NEON reduction.
     pub fn tp2_fused_exchange_reduce(
         &self,
         peer: usize,
@@ -1618,21 +1965,8 @@ impl<B: RdmaBackend> UcCollectiveTransport<B> {
                 "UC tp2_fused_exchange_reduce invalid peer rank {peer}"
             )));
         }
-        let mut scratch_guard = self
-            .recv_scratch
-            .lock()
-            .map_err(|_| LatticeError::Transport("UC scratch mutex poisoned".into()))?;
-        let scratch = &mut scratch_guard[peer];
-        if scratch.len() < total {
-            scratch.resize(total, 0);
-        }
-        let recv_buf = &mut scratch[..total];
         let links = &self.peer_links[peer];
-        let active_rails = if total >= self.multi_rail_min_bytes {
-            self.rails_per_peer
-        } else {
-            1
-        };
+        let active_rails = self.active_rails_for(total);
         let local_first = self.local_rank == 0;
         let timeout = self.op_timeout;
 
@@ -1640,20 +1974,21 @@ impl<B: RdmaBackend> UcCollectiveTransport<B> {
             links[0]
                 .lock()
                 .map_err(|_| LatticeError::Transport("UC link mutex poisoned".into()))
-                .and_then(|mut guard| guard.exchange_bytes(send_slice, recv_buf, timeout))
-                .and_then(|()| {
-                    if local_first {
-                        crate::reduce::reduce_sum_pair(dtype, local_reduce_slice, recv_buf, dst)
-                    } else {
-                        crate::reduce::reduce_sum_pair(dtype, recv_buf, local_reduce_slice, dst)
-                    }
+                .and_then(|mut guard| {
+                    guard.exchange_reduce_bytes(
+                        dtype,
+                        local_first,
+                        send_slice,
+                        local_reduce_slice,
+                        dst,
+                        timeout,
+                    )
                 })
         } else {
-            let elems = total / elem;
-            let base = elems / active_rails;
-            let rem = elems % active_rails;
+            let units = total / elem;
+            let base = units / active_rails;
+            let rem = units % active_rails;
             let first_err: Mutex<Option<LatticeError>> = Mutex::new(None);
-            let recv_base = recv_buf.as_mut_ptr() as usize;
             let dst_base = dst.as_mut_ptr() as usize;
             self.rail_pool.run(active_rails, |r| {
                 let off = (r * base + r.min(rem)) * elem;
@@ -1663,22 +1998,21 @@ impl<B: RdmaBackend> UcCollectiveTransport<B> {
                 }
                 let s_stripe = &send_slice[off..off + len];
                 let l_stripe = &local_reduce_slice[off..off + len];
-                let r_stripe = unsafe {
-                    std::slice::from_raw_parts_mut((recv_base as *mut u8).add(off), len)
-                };
                 let d_stripe = unsafe {
                     std::slice::from_raw_parts_mut((dst_base as *mut u8).add(off), len)
                 };
                 let step = links[r]
                     .lock()
                     .map_err(|_| LatticeError::Transport("UC link mutex poisoned".into()))
-                    .and_then(|mut g| g.exchange_bytes(s_stripe, r_stripe, timeout))
-                    .and_then(|()| {
-                        if local_first {
-                            crate::reduce::reduce_sum_pair(dtype, l_stripe, r_stripe, d_stripe)
-                        } else {
-                            crate::reduce::reduce_sum_pair(dtype, r_stripe, l_stripe, d_stripe)
-                        }
+                    .and_then(|mut g| {
+                        g.exchange_reduce_bytes(
+                            dtype,
+                            local_first,
+                            s_stripe,
+                            l_stripe,
+                            d_stripe,
+                            timeout,
+                        )
                     });
                 if let Err(e) = step {
                     let mut g = first_err.lock().unwrap();
@@ -1822,6 +2156,7 @@ impl RdmaBackend for MockRdma {
                 lid: id as u16,
                 sgid_index: 1,
                 gid,
+                active_mtu: IBV_MTU_4096,
             },
         ))
     }
@@ -1890,6 +2225,7 @@ impl RdmaBackend for MockRdma {
         qp: Self::QpHandle,
         _sgid_index: u8,
         _local_psn: u32,
+        _path_mtu: u32,
         dst: &RdmaDestination,
     ) -> Result<(), LatticeError> {
         if dst.qp_num == 0 || !is_ipv4_mapped_gid(&dst.gid) {
