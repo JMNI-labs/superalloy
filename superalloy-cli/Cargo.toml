@@ -6,7 +6,7 @@ rust-version = "1.85"
 license = "AGPL-3.0-or-later"
 authors = ["JMNI Labs LLC"]
 repository = "https://github.com/JMNI-labs/superalloy"
-description = "Zero-Python Metal 4 inference CLI (`superalloy` binary: run, plan, inspect, sign, doctor, models search, temper, trust, top)"
+description = "Zero-Python Metal 4 inference CLI (`superalloy` binary: run, plan, inspect, sign, doctor, models search, temper, trust, pyro)"
 
 [[bin]]
 name = "superalloy"

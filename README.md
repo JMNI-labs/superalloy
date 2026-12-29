@@ -80,7 +80,7 @@ Dependencies flow strictly one way:
   - `lattice/` — multi-Mac control plane and Thunderbolt 5 transport.
   - `smelt/` and `crucible/` — recipe-free Python preparation library, checkpoint loaders, and Rust PyO3 zero-copy exporter.
   - `control/` — [`superalloy-ctl`](control/README.md) single-host model controller and terminal dashboard.
-  - `pyrometer/` — pure-Rust live Apple silicon and serving telemetry TUI (`superalloy top` / `superalloy monitor`, zero-config local Mac or multi-Mac SSH fleet).
+  - `pyrometer/` — pure-Rust live Apple silicon and serving telemetry TUI (`superalloy pyro`, aliases `top` and `monitor`, zero-config local Mac or multi-Mac SSH fleet).
   - `clink/` — standalone Rust benchmark and hardware telemetry tool ([`clink/README.md`](clink/README.md), Apache-2.0).
 - **`grain`** *(private for now)* — native MSL 4.1 GPU kernel library (467 kernels / 241+ PSOs) and hardware verification harness; pre-compiled kernels ship inside signed `ingot` `MTL4Archive` bundles.
 - **`alloys`** *(private for now)* — official model recipes, reusable Metal 4 components, FP64 references, and qualification drivers.

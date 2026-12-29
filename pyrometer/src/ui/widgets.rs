@@ -1,4 +1,4 @@
-//! Shared Ratatui widgets for the `superalloy top` TUI.
+//! Shared Ratatui widgets for the `superalloy pyro` TUI.
 //!
 //! Provides the top header bar, node status strip, hero meters, compact
 //! segmented meter bars, footer key bindings, framed panel blocks, and
@@ -138,7 +138,7 @@ fn centered_rect(area: Rect, max_w: u16, max_h: u16) -> Rect {
 // ---------------------------------------------------------------------------
 
 /// Leading brand span rendered at the start of the header.
-pub const HEADER_BRAND_PREFIX: &str = " superalloy top";
+pub const HEADER_BRAND_PREFIX: &str = " superalloy pyro";
 
 /// X offset from the header's left edge where the first page tab begins.
 pub fn header_tab_x_offset() -> u16 {
@@ -863,7 +863,7 @@ mod tests {
             render_header(buf, top, &state, &theme);
         });
         let text = text_of(&buf);
-        assert!(text.contains("superalloy top"));
+        assert!(text.contains("superalloy pyro"));
         assert!(text.contains("1 cluster"));
         assert!(text.contains("2 node"));
         assert!(text.contains("3 serve"));
