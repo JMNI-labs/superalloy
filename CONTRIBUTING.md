@@ -15,9 +15,19 @@ Thank you for contributing to `superalloy`. Dependencies flow strictly one way:
 - **Cross-repo DAG order:** Link upstream dependencies (`Depends on
   JMNI-labs/grain#N`) and merge strictly bottom-up: `grain` → `superalloy` →
   `alloys`.
-- **Git identity & DCO:** Contributions are submitted under the Apache License
-  2.0 (see [LICENSE](LICENSE)). Sign off or attribute commits accurately;
-  maintainers commit as `Nero <7368070+nero-@users.noreply.github.com>`.
+- **License & CLA Sign-off:** This repository is dual-licensed under
+  `AGPL-3.0-or-later` and a Commercial License from JMNI Labs LLC (see
+  [LICENSE](LICENSE), [COMMERCIAL_LICENSE.md](COMMERCIAL_LICENSE.md), and
+  [CLA.md](CLA.md); `clink/` remains Apache-2.0). External contributors must
+  include the following in their PR description (or first PR comment) before
+  merge:
+
+  ```text
+  Signed-off-by: Your Name <you@example.com> (agreeing to CLA.md)
+  Discord: your_discord_handle
+  ```
+
+  Maintainers commit as `Nero <7368070+nero-@users.noreply.github.com>`.
 
 ## Pull Request Description
 
