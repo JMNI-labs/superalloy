@@ -175,6 +175,61 @@ fn validate_program_bundle_json(raw_json: &str) -> Result<Vec<u8>, CrucibleError
                         }
                     }
                 }
+                "collective" => {
+                    let op_obj = op.as_object().unwrap();
+                    let kind = op_obj.get("kind").and_then(Value::as_str).ok_or_else(|| {
+                        CrucibleError::Contract(format!(
+                            "program_bundle.programs[{idx}].ops[{op_idx}] collective missing string `kind`"
+                        ))
+                    })?;
+                    if !matches!(
+                        kind,
+                        "all_reduce_sum" | "reduce_scatter_sum" | "all_gather" | "all_to_all"
+                    ) {
+                        return Err(CrucibleError::Contract(format!(
+                            "program_bundle.programs[{idx}].ops[{op_idx}] unknown collective kind `{kind}`"
+                        )));
+                    }
+                    let dtype = op_obj.get("dtype").and_then(Value::as_str).ok_or_else(|| {
+                        CrucibleError::Contract(format!(
+                            "program_bundle.programs[{idx}].ops[{op_idx}] collective missing string `dtype`"
+                        ))
+                    })?;
+                    let elem_bytes: u64 = match dtype {
+                        "bf16" | "f16" => 2,
+                        "f32" => 4,
+                        "u8" => 1,
+                        other => {
+                            return Err(CrucibleError::Contract(format!(
+                                "program_bundle.programs[{idx}].ops[{op_idx}] unknown collective dtype `{other}`"
+                            )));
+                        }
+                    };
+                    if op_obj.get("src_allocation_id").and_then(Value::as_u64).is_none()
+                        || op_obj.get("dst_allocation_id").and_then(Value::as_u64).is_none()
+                    {
+                        return Err(CrucibleError::Contract(format!(
+                            "program_bundle.programs[{idx}].ops[{op_idx}] collective missing `src_allocation_id` or `dst_allocation_id`"
+                        )));
+                    }
+                    let byte_len = op_obj.get("byte_len").and_then(Value::as_u64).ok_or_else(|| {
+                        CrucibleError::Contract(format!(
+                            "program_bundle.programs[{idx}].ops[{op_idx}] collective missing uint `byte_len`"
+                        ))
+                    })?;
+                    if byte_len == 0 || (byte_len % elem_bytes) != 0 {
+                        return Err(CrucibleError::Contract(format!(
+                            "program_bundle.programs[{idx}].ops[{op_idx}] collective byte_len {byte_len} must be positive and a multiple of {elem_bytes}"
+                        )));
+                    }
+                    if let Some(dst_len) = op_obj.get("dst_byte_len").and_then(Value::as_u64) {
+                        if dst_len > 0 && (dst_len % elem_bytes) != 0 {
+                            return Err(CrucibleError::Contract(format!(
+                                "program_bundle.programs[{idx}].ops[{op_idx}] collective dst_byte_len {dst_len} must be a multiple of {elem_bytes}"
+                            )));
+                        }
+                    }
+                }
                 other => {
                     return Err(CrucibleError::Contract(format!(
                         "program_bundle.programs[{idx}].ops[{op_idx}] unknown op `{other}`"
@@ -251,6 +306,15 @@ pub fn export_ingot_native_with_speculative(
     )
 }
 
+/// Per-rank payload, archive, and program specification for multi-rank TP ingot export.
+pub struct RankExportInput<'a> {
+    pub rank: u32,
+    pub contract_json: Option<&'a str>,
+    pub payloads: BTreeMap<String, &'a [u8]>,
+    pub archive_path: Option<&'a Path>,
+    pub program_bundle_json: Option<&'a str>,
+}
+
 /// Zero-copy slice-based ingot exporter: hashes and streams weight payloads directly from
 /// caller-pinned slices (e.g. Python `PyBuffer<u8>`) without cloning multi-10 GiB buffers.
 #[allow(clippy::too_many_arguments)]
@@ -266,6 +330,64 @@ pub fn export_ingot_native_slices<'a>(
     frontend_assets: Option<&BTreeMap<String, &'a [u8]>>,
     speculative_json: Option<&str>,
 ) -> Result<ExportIngotReport, CrucibleError> {
+    let root: Value = serde_json::from_str(contract_json)?;
+    let rank = root
+        .as_object()
+        .and_then(|o| o.get("rank"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0) as u32;
+    let single = [RankExportInput {
+        rank,
+        contract_json: None,
+        payloads: payloads.clone(),
+        archive_path,
+        program_bundle_json,
+    }];
+    export_multi_rank_ingot_native_slices(
+        contract_json,
+        &single,
+        output_path,
+        output_format,
+        signing_key_hex,
+        publisher_id,
+        frontend_assets,
+        speculative_json,
+    )
+}
+
+/// Zero-copy multi-rank TP ingot exporter: packs `N` ranks (`0..N-1`) under one deployment with
+/// `tensor_parallel = N`, automatically deduplicating replicated payloads across ranks by SHA-256
+/// while storing rank-specific sharded payloads under `weights/rank-{r}/...`.
+#[allow(clippy::too_many_arguments)]
+pub fn export_multi_rank_ingot_native_slices<'a>(
+    contract_json: &str,
+    ranks: &[RankExportInput<'a>],
+    output_path: &Path,
+    output_format: &str,
+    signing_key_hex: Option<&str>,
+    publisher_id: Option<&str>,
+    frontend_assets: Option<&BTreeMap<String, &'a [u8]>>,
+    speculative_json: Option<&str>,
+) -> Result<ExportIngotReport, CrucibleError> {
+    if ranks.is_empty() {
+        return Err(CrucibleError::InvalidArg(
+            "ranks must contain at least one rank".to_string(),
+        ));
+    }
+    let is_multi_rank = ranks.len() > 1;
+    if is_multi_rank {
+        let mut seen_ranks: HashSet<u32> = HashSet::with_capacity(ranks.len());
+        for (idx, r) in ranks.iter().enumerate() {
+            if r.rank as usize != idx || !seen_ranks.insert(r.rank) {
+                return Err(CrucibleError::InvalidArg(format!(
+                    "multi-rank export expects contiguous ranks 0..{} in order (got rank {} at index {idx})",
+                    ranks.len(),
+                    r.rank
+                )));
+            }
+        }
+    }
+
     let form = match output_format.trim().to_ascii_lowercase().as_str() {
         "directory" | "dir" => ContainerForm::Directory,
         "packed" | "file" => ContainerForm::Packed,
@@ -277,135 +399,264 @@ pub fn export_ingot_native_slices<'a>(
     };
 
     let root: Value = serde_json::from_str(contract_json)?;
-    let obj = root.as_object().ok_or_else(|| {
+    let root_obj = root.as_object().ok_or_else(|| {
         CrucibleError::Contract("contract_json root must be a JSON object".to_string())
     })?;
 
-    // Compute content-addressed payload IDs (SHA-256) and deduplicate identical byte blobs
-    // WITHOUT cloning the underlying weight slices.
-    let mut name_to_pid: BTreeMap<String, [u8; 32]> = BTreeMap::new();
+    // Pass 1: hash all weight payloads across all ranks so replicated weights (identical SHA-256
+    // across ranks) deduplicate to one shared `weights/{safe}.safetensors` file while sharded
+    // weights with distinct digests per rank land cleanly in `weights/rank-{r}/{safe}.safetensors`.
+    let mut per_rank_pids: Vec<BTreeMap<String, [u8; 32]>> = Vec::with_capacity(ranks.len());
+    let mut name_distinct_pids: HashMap<String, HashSet<[u8; 32]>> = HashMap::new();
+    for r in ranks {
+        let mut m = BTreeMap::new();
+        for (name, &raw) in &r.payloads {
+            let pid = sha256_bytes(raw);
+            name_distinct_pids.entry(name.clone()).or_default().insert(pid);
+            m.insert(name.clone(), pid);
+        }
+        per_rank_pids.push(m);
+    }
+
     let mut unique_payloads: Vec<([u8; 32], String, String, Cow<'a, [u8]>)> = Vec::new();
-    let mut seen_pids: HashSet<[u8; 32]> = HashSet::new();
+    let mut global_seen_pids: HashSet<[u8; 32]> = HashSet::new();
     let mut payload_ids_hex: BTreeMap<String, String> = BTreeMap::new();
 
-    for (name, &raw) in payloads {
-        let pid = sha256_bytes(raw);
-        name_to_pid.insert(name.clone(), pid);
-        payload_ids_hex.insert(name.clone(), hex::encode(pid));
-        if seen_pids.insert(pid) {
-            let safe = sanitize_payload_name(name);
-            let dir_rel = format!("weights/{safe}.safetensors");
-            let packed_name = format!("weights.{safe}");
-            unique_payloads.push((pid, dir_rel, packed_name, Cow::Borrowed(raw)));
-        }
-    }
-
-    let (mut serving, allocations, initializers, meta) =
-        parse_contract_and_rank(obj, payloads, &name_to_pid)?;
-
-    if let Some(spec_str) = speculative_json.map(str::trim).filter(|s| !s.is_empty()) {
-        let parsed = if spec_str.starts_with('{') {
-            let val: Value = serde_json::from_str(spec_str)?;
-            let sobj = val.as_object().ok_or_else(|| {
-                CrucibleError::Contract("speculative JSON must be an object".to_string())
-            })?;
-            parse_speculative(sobj)?
+    // Optional explicit SpeculativeContract override shared across the deployment.
+    let parsed_spec_override: Option<SpeculativeContract> =
+        if let Some(spec_str) = speculative_json.map(str::trim).filter(|s| !s.is_empty()) {
+            let parsed = if spec_str.starts_with('{') {
+                let val: Value = serde_json::from_str(spec_str)?;
+                let sobj = val.as_object().ok_or_else(|| {
+                    CrucibleError::Contract("speculative JSON must be an object".to_string())
+                })?;
+                parse_speculative(sobj)?
+            } else {
+                SpeculativeContract {
+                    method: spec_str.to_string(),
+                    draft_tokens: 0,
+                    ring_entries: 0,
+                    target_layer_ids: Vec::new(),
+                    ple_storage: "none".to_string(),
+                    valid_vocabulary: 0,
+                }
+            };
+            Some(parsed)
         } else {
-            SpeculativeContract {
-                method: spec_str.to_string(),
-                draft_tokens: 0,
-                ring_entries: 0,
-                target_layer_ids: Vec::new(),
-                ple_storage: "none".to_string(),
-                valid_vocabulary: 0,
-            }
+            None
         };
-        serving.speculative = Some(parsed);
-    }
 
-    // Strictly validate via `superalloy-ingot`'s PreparedContract::validate().
-    let prepared = PreparedContract::new(serving.clone(), allocations.clone(), initializers.clone());
-    prepared.validate()?;
+    let mut serving_opt: Option<ServingContract> = None;
+    let mut meta_opt: Option<ExportMeta> = None;
+    let mut rank_bodies: Vec<RankBody> = Vec::with_capacity(ranks.len());
 
-    let contract_pb = serving.encode_to_vec();
-    let contract_sha256 = hex::encode(sha256_bytes(&contract_pb));
-
-    // Optional fat MTL4Archive -> 4 MiB zstd chunks via `superalloy-ingot`.
-    let mut rank_payload_descs: Vec<PayloadDescriptor> = unique_payloads
-        .iter()
-        .map(|(pid, _, _, bytes)| PayloadDescriptor {
-            id: pid.to_vec(),
-            nbytes: bytes.len() as u64,
-        })
-        .collect();
-
-    let mut rank_resources = Vec::new();
     let mut has_mtl4_archive = false;
     let mut archive_raw_nbytes = 0u64;
     let mut archive_compressed_nbytes = 0u64;
     let mut archive_chunk_count = 0usize;
-
-    if let Some(arch_path) = archive_path {
-        let raw_archive = fs::read(arch_path)
-            .map_err(|e| CrucibleError::io("read mtl4archive for export", e))?;
-        if raw_archive.is_empty() {
-            return Err(CrucibleError::InvalidArg(format!(
-                "archive file `{}` is empty",
-                arch_path.display()
-            )));
-        }
-        let encoded = encode_executable(1, ExecutableKind::Mtl4Archive, &raw_archive)?;
-        has_mtl4_archive = true;
-        archive_raw_nbytes = raw_archive.len() as u64;
-        archive_compressed_nbytes = encoded.compressed_bytes.len() as u64;
-        archive_chunk_count = encoded.resource.chunk_sha256.len();
-
-        let arch_pid = encoded.payload_id;
-        payload_ids_hex.insert("mtl4_archive".to_string(), hex::encode(arch_pid));
-        if seen_pids.insert(arch_pid) {
-            let safe_dep = sanitize_payload_name(&meta.deployment_id);
-            let dir_rel = format!("deployments/{safe_dep}/rank-{}/archive.safetensors", meta.rank);
-            let packed_name = format!("deployments.{safe_dep}.rank-{}.archive", meta.rank);
-            rank_payload_descs.push(PayloadDescriptor {
-                id: arch_pid.to_vec(),
-                nbytes: encoded.compressed_bytes.len() as u64,
-            });
-            unique_payloads.push((arch_pid, dir_rel, packed_name, Cow::Owned(encoded.compressed_bytes)));
-        }
-        rank_resources.push(encoded.resource);
-    }
-
-    // Optional SerializedProgramBundle JSON -> 4 MiB zstd chunks as ExecutableKind::Program.
     let mut has_program_bundle = false;
     let mut program_bundle_raw_nbytes = 0u64;
     let mut program_bundle_compressed_nbytes = 0u64;
     let mut program_bundle_chunk_count = 0usize;
 
-    if let Some(bundle_str) = program_bundle_json.map(str::trim).filter(|s| !s.is_empty()) {
-        let canonical_bundle = validate_program_bundle_json(bundle_str)?;
-        let encoded = encode_executable(2, ExecutableKind::Program, &canonical_bundle)?;
-        has_program_bundle = true;
-        program_bundle_raw_nbytes = canonical_bundle.len() as u64;
-        program_bundle_compressed_nbytes = encoded.compressed_bytes.len() as u64;
-        program_bundle_chunk_count = encoded.resource.chunk_sha256.len();
+    // Cache encoded MTL4Archive bytes by path so identical shared archives are only compressed once.
+    let mut encoded_archives: HashMap<PathBuf, superalloy_ingot::EncodedExecutable> = HashMap::new();
 
-        let prog_pid = encoded.payload_id;
-        payload_ids_hex.insert("program_bundle".to_string(), hex::encode(prog_pid));
-        if seen_pids.insert(prog_pid) {
-            let safe_dep = sanitize_payload_name(&meta.deployment_id);
-            let dir_rel = format!(
-                "deployments/{safe_dep}/rank-{}/programs.safetensors",
-                meta.rank
-            );
-            let packed_name = format!("deployments.{safe_dep}.rank-{}.programs", meta.rank);
-            rank_payload_descs.push(PayloadDescriptor {
-                id: prog_pid.to_vec(),
-                nbytes: encoded.compressed_bytes.len() as u64,
-            });
-            unique_payloads.push((prog_pid, dir_rel, packed_name, Cow::Owned(encoded.compressed_bytes)));
+    for (idx, r) in ranks.iter().enumerate() {
+        let name_to_pid = &per_rank_pids[idx];
+        let rank_root_val: Option<Value> = match r.contract_json {
+            Some(s) => Some(serde_json::from_str(s)?),
+            None => None,
+        };
+        let rank_obj = match &rank_root_val {
+            Some(v) => v.as_object().ok_or_else(|| {
+                CrucibleError::Contract(format!(
+                    "rank {} contract_json root must be a JSON object",
+                    r.rank
+                ))
+            })?,
+            None => root_obj,
+        };
+
+        let (mut serving, allocations, initializers, mut meta) =
+            parse_contract_and_rank(rank_obj, &r.payloads, name_to_pid)?;
+        if is_multi_rank {
+            let expected_tp = ranks.len() as u32;
+            if meta.tensor_parallel <= 1 {
+                meta.tensor_parallel = expected_tp;
+                if meta.deployment_id.ends_with("-tp1") {
+                    meta.deployment_id = format!("{}-tp{expected_tp}", meta.hardware_identity);
+                }
+            } else if meta.tensor_parallel != expected_tp {
+                return Err(CrucibleError::Contract(format!(
+                    "rank {} contract tensor_parallel={} does not match rank count {expected_tp}",
+                    r.rank, meta.tensor_parallel
+                )));
+            }
+            meta.rank = r.rank;
         }
-        rank_resources.push(encoded.resource);
+        if let Some(ref spec_ov) = parsed_spec_override {
+            serving.speculative = Some(spec_ov.clone());
+        }
+
+        // Strictly validate every rank's contract + allocations + initializers via `superalloy-ingot`.
+        let prepared =
+            PreparedContract::new(serving.clone(), allocations.clone(), initializers.clone());
+        prepared.validate()?;
+
+        let dep_id = if let Some(ref m0) = meta_opt {
+            m0.deployment_id.clone()
+        } else {
+            let id = meta.deployment_id.clone();
+            serving_opt = Some(serving);
+            meta_opt = Some(meta);
+            id
+        };
+
+        let mut rank_seen_pids: HashSet<[u8; 32]> = HashSet::new();
+        let mut rank_payload_descs: Vec<PayloadDescriptor> = Vec::new();
+        for (name, &raw) in &r.payloads {
+            let pid = name_to_pid[name];
+            let sharded = is_multi_rank
+                && name_distinct_pids
+                    .get(name)
+                    .is_some_and(|s| s.len() > 1);
+            let pid_key = if sharded {
+                format!("rank-{}:{name}", r.rank)
+            } else {
+                name.clone()
+            };
+            payload_ids_hex.insert(pid_key, hex::encode(pid));
+
+            if rank_seen_pids.insert(pid) {
+                rank_payload_descs.push(PayloadDescriptor {
+                    id: pid.to_vec(),
+                    nbytes: raw.len() as u64,
+                });
+            }
+            if global_seen_pids.insert(pid) {
+                let safe = sanitize_payload_name(name);
+                let (dir_rel, packed_name) = if sharded {
+                    (
+                        format!("weights/rank-{}/{safe}.safetensors", r.rank),
+                        format!("weights.rank-{}.{safe}", r.rank),
+                    )
+                } else {
+                    (
+                        format!("weights/{safe}.safetensors"),
+                        format!("weights.{safe}"),
+                    )
+                };
+                unique_payloads.push((pid, dir_rel, packed_name, Cow::Borrowed(raw)));
+            }
+        }
+
+        let mut rank_resources = Vec::new();
+        if let Some(arch_path) = r.archive_path {
+            let arch_key = arch_path.to_path_buf();
+            let encoded = if let Some(cached) = encoded_archives.get(&arch_key) {
+                cached.clone()
+            } else {
+                let raw_archive = fs::read(arch_path)
+                    .map_err(|e| CrucibleError::io("read mtl4archive for export", e))?;
+                if raw_archive.is_empty() {
+                    return Err(CrucibleError::InvalidArg(format!(
+                        "archive file `{}` is empty",
+                        arch_path.display()
+                    )));
+                }
+                if !has_mtl4_archive {
+                    archive_raw_nbytes = raw_archive.len() as u64;
+                }
+                let enc = encode_executable(1, ExecutableKind::Mtl4Archive, &raw_archive)?;
+                encoded_archives.insert(arch_key, enc.clone());
+                enc
+            };
+            if !has_mtl4_archive {
+                has_mtl4_archive = true;
+                archive_compressed_nbytes = encoded.compressed_bytes.len() as u64;
+                archive_chunk_count = encoded.resource.chunk_sha256.len();
+            }
+            let arch_pid = encoded.payload_id;
+            let arch_id_key = if is_multi_rank {
+                format!("rank-{}:mtl4_archive", r.rank)
+            } else {
+                "mtl4_archive".to_string()
+            };
+            payload_ids_hex.insert(arch_id_key, hex::encode(arch_pid));
+            if rank_seen_pids.insert(arch_pid) {
+                rank_payload_descs.push(PayloadDescriptor {
+                    id: arch_pid.to_vec(),
+                    nbytes: encoded.compressed_bytes.len() as u64,
+                });
+            }
+            if global_seen_pids.insert(arch_pid) {
+                let safe_dep = sanitize_payload_name(&dep_id);
+                let dir_rel = format!("deployments/{safe_dep}/rank-{}/archive.safetensors", r.rank);
+                let packed_name = format!("deployments.{safe_dep}.rank-{}.archive", r.rank);
+                unique_payloads.push((
+                    arch_pid,
+                    dir_rel,
+                    packed_name,
+                    Cow::Owned(encoded.compressed_bytes),
+                ));
+            }
+            rank_resources.push(encoded.resource);
+        }
+
+        if let Some(bundle_str) = r.program_bundle_json.map(str::trim).filter(|s| !s.is_empty()) {
+            let canonical_bundle = validate_program_bundle_json(bundle_str)?;
+            let encoded = encode_executable(2, ExecutableKind::Program, &canonical_bundle)?;
+            if !has_program_bundle {
+                has_program_bundle = true;
+                program_bundle_raw_nbytes = canonical_bundle.len() as u64;
+                program_bundle_compressed_nbytes = encoded.compressed_bytes.len() as u64;
+                program_bundle_chunk_count = encoded.resource.chunk_sha256.len();
+            }
+            let prog_pid = encoded.payload_id;
+            let prog_id_key = if is_multi_rank {
+                format!("rank-{}:program_bundle", r.rank)
+            } else {
+                "program_bundle".to_string()
+            };
+            payload_ids_hex.insert(prog_id_key, hex::encode(prog_pid));
+            if rank_seen_pids.insert(prog_pid) {
+                rank_payload_descs.push(PayloadDescriptor {
+                    id: prog_pid.to_vec(),
+                    nbytes: encoded.compressed_bytes.len() as u64,
+                });
+            }
+            if global_seen_pids.insert(prog_pid) {
+                let safe_dep = sanitize_payload_name(&dep_id);
+                let dir_rel = format!(
+                    "deployments/{safe_dep}/rank-{}/programs.safetensors",
+                    r.rank
+                );
+                let packed_name = format!("deployments.{safe_dep}.rank-{}.programs", r.rank);
+                unique_payloads.push((
+                    prog_pid,
+                    dir_rel,
+                    packed_name,
+                    Cow::Owned(encoded.compressed_bytes),
+                ));
+            }
+            rank_resources.push(encoded.resource);
+        }
+
+        rank_bodies.push(RankBody {
+            rank: r.rank,
+            deployment_id: dep_id,
+            allocations,
+            initializers,
+            payloads: rank_payload_descs,
+            resources: rank_resources,
+        });
     }
+
+    let serving = serving_opt.expect("ranks is non-empty");
+    let meta = meta_opt.expect("ranks is non-empty");
+    let contract_pb = serving.encode_to_vec();
+    let contract_sha256 = hex::encode(sha256_bytes(&contract_pb));
 
     // Optional SHA-256 authenticated FrontendAssets (`tokenizer.json`, `chat_template.jinja`, etc.).
     let mut core_payload_descs: Vec<PayloadDescriptor> = Vec::new();
@@ -419,7 +670,7 @@ pub fn export_ingot_native_slices<'a>(
             }
             let pid = sha256_bytes(asset_bytes);
             payload_ids_hex.insert(format!("asset:{asset_name}"), hex::encode(pid));
-            if seen_pids.insert(pid) {
+            if global_seen_pids.insert(pid) {
                 let safe = sanitize_payload_name(asset_name);
                 let dir_rel = format!("assets/{safe}.safetensors");
                 let packed_name = format!("assets.{safe}");
@@ -495,15 +746,6 @@ pub fn export_ingot_native_slices<'a>(
     }
     let core_id: [u8; 32] = id_hasher.finalize().into();
 
-    let rank_body = RankBody {
-        rank: meta.rank,
-        deployment_id: meta.deployment_id.clone(),
-        allocations,
-        initializers,
-        payloads: rank_payload_descs,
-        resources: rank_resources,
-    };
-
     let dep_body = DeploymentBody {
         deployment_id: meta.deployment_id.clone(),
         tensor_parallel: meta.tensor_parallel,
@@ -531,7 +773,7 @@ pub fn export_ingot_native_slices<'a>(
     };
 
     let protected =
-        sign_protected_core(&signing_key, core_body, vec![(dep_body, vec![rank_body])])?;
+        sign_protected_core(&signing_key, core_body, vec![(dep_body, rank_bodies)])?;
 
     let named: Vec<NamedPayload<'_>> = unique_payloads
         .iter()

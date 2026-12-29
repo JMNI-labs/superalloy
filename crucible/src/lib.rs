@@ -29,7 +29,8 @@ use crate::arena::{
 };
 use crate::error::CrucibleError;
 use crate::export::{
-    export_ingot_native_slices, generate_ed25519_keypair_native, verify_ingot_native,
+    export_ingot_native_slices, export_multi_rank_ingot_native_slices,
+    generate_ed25519_keypair_native, verify_ingot_native, RankExportInput,
 };
 use crate::rebuild::inspect_authenticated_weights;
 #[cfg(test)]
@@ -544,6 +545,137 @@ fn export_ingot(
     serialize_to_py(py, &report)
 }
 
+/// Export a multi-rank TP (`tensor_parallel = N`) signed `ingot` container with per-rank
+/// sharded payloads, shared/deduplicated replicated payloads, per-rank archives, and
+/// `SerializedProgramBundle`s containing `SymbolicOp::Collective` boundaries.
+#[pyfunction]
+#[pyo3(signature = (contract_json, ranks, output_path, output_format, signing_key_hex=None, publisher_id=None, frontend_assets=None, speculative=None))]
+#[allow(clippy::too_many_arguments)]
+fn export_multi_rank_ingot(
+    py: Python<'_>,
+    contract_json: String,
+    ranks: &Bound<'_, PyList>,
+    output_path: String,
+    output_format: String,
+    signing_key_hex: Option<String>,
+    publisher_id: Option<String>,
+    frontend_assets: Option<&Bound<'_, PyDict>>,
+    speculative: Option<&Bound<'_, PyAny>>,
+) -> PyResult<Py<PyAny>> {
+    struct OwnedRankSpec {
+        rank: u32,
+        contract_json: Option<String>,
+        payloads: BTreeMap<String, PinnedBytes>,
+        archive_path: Option<PathBuf>,
+        program_bundle_json: Option<String>,
+    }
+
+    let mut pinned_bufs: Vec<PyBuffer<u8>> = Vec::new();
+    let mut owned_ranks: Vec<OwnedRankSpec> = Vec::with_capacity(ranks.len());
+
+    for (idx, item) in ranks.iter().enumerate() {
+        let rdict = item.cast::<PyDict>().map_err(|_| {
+            CrucibleError::InvalidArg(format!("ranks[{idx}] must be a dict"))
+        })?;
+        let rank: u32 = match rdict.get_item("rank")? {
+            Some(v) => v.extract()?,
+            None => idx as u32,
+        };
+        let rank_contract_json: Option<String> = match rdict.get_item("contract_json")? {
+            Some(v) if !v.is_none() => Some(v.extract()?),
+            _ => None,
+        };
+        let payload_obj = rdict.get_item("payloads")?.ok_or_else(|| {
+            CrucibleError::InvalidArg(format!("ranks[{idx}] missing `payloads` dict"))
+        })?;
+        let payload_dict = payload_obj.cast::<PyDict>().map_err(|_| {
+            CrucibleError::InvalidArg(format!("ranks[{idx}].payloads must be a dict"))
+        })?;
+        let payloads = pin_py_bytes_dict(py, payload_dict, &mut pinned_bufs)?;
+        let archive_path: Option<PathBuf> = match rdict.get_item("archive_path")? {
+            Some(v) if !v.is_none() => Some(PathBuf::from(v.extract::<String>()?)),
+            _ => None,
+        };
+        let program_bundle_json: Option<String> = match rdict.get_item("program_bundle_json")? {
+            Some(v) if !v.is_none() => Some(v.extract()?),
+            _ => None,
+        };
+        owned_ranks.push(OwnedRankSpec {
+            rank,
+            contract_json: rank_contract_json,
+            payloads,
+            archive_path,
+            program_bundle_json,
+        });
+    }
+
+    let asset_entries: Option<BTreeMap<String, PinnedBytes>> = match frontend_assets {
+        Some(adict) => {
+            let m = pin_py_bytes_dict(py, adict, &mut pinned_bufs)?;
+            if m.is_empty() { None } else { Some(m) }
+        }
+        None => None,
+    };
+    let speculative_json: Option<String> = match speculative {
+        None => None,
+        Some(obj) if obj.is_none() => None,
+        Some(obj) => {
+            if let Ok(s) = obj.extract::<String>() {
+                Some(s)
+            } else {
+                let val = py_to_json(obj)?;
+                Some(serde_json::to_string(&val).map_err(CrucibleError::from)?)
+            }
+        }
+    };
+
+    let out_path = PathBuf::from(output_path);
+    let report = py.detach(|| {
+        let rank_cows: Vec<BTreeMap<String, Cow<'_, [u8]>>> = owned_ranks
+            .iter()
+            .map(|r| {
+                r.payloads
+                    .iter()
+                    .map(|(k, pb)| (k.clone(), unsafe { pb.as_cow() }))
+                    .collect()
+            })
+            .collect();
+        let rank_inputs: Vec<RankExportInput<'_>> = owned_ranks
+            .iter()
+            .zip(rank_cows.iter())
+            .map(|(r, cows)| RankExportInput {
+                rank: r.rank,
+                contract_json: r.contract_json.as_deref(),
+                payloads: cows.iter().map(|(k, c)| (k.clone(), c.as_ref())).collect(),
+                archive_path: r.archive_path.as_deref(),
+                program_bundle_json: r.program_bundle_json.as_deref(),
+            })
+            .collect();
+        let asset_cows: Option<BTreeMap<String, Cow<'_, [u8]>>> = asset_entries.as_ref().map(|m| {
+            m.iter()
+                .map(|(k, pb)| (k.clone(), unsafe { pb.as_cow() }))
+                .collect()
+        });
+        let asset_slices: Option<BTreeMap<String, &[u8]>> = asset_cows.as_ref().map(|m| {
+            m.iter()
+                .map(|(k, c)| (k.clone(), c.as_ref()))
+                .collect()
+        });
+        export_multi_rank_ingot_native_slices(
+            &contract_json,
+            &rank_inputs,
+            &out_path,
+            &output_format,
+            signing_key_hex.as_deref(),
+            publisher_id.as_deref(),
+            asset_slices.as_ref(),
+            speculative_json.as_deref(),
+        )
+    })?;
+    drop(pinned_bufs);
+    serialize_to_py(py, &report)
+}
+
 /// Open and strictly validate an exported `ingot` via `superalloy-ingot` (16 KiB alignment,
 /// `PreparedContract::validate()`, payload SHA-256 digests, executable chunk authentication,
 /// optional Ed25519 signature verification, and `inspect_json` report).
@@ -1013,6 +1145,7 @@ fn superalloy_crucible(m: &Bound<'_, PyModule>) -> PyResult<()> {
 
     m.add_function(wrap_pyfunction!(compile_mtl4_archive, m)?)?;
     m.add_function(wrap_pyfunction!(export_ingot, m)?)?;
+    m.add_function(wrap_pyfunction!(export_multi_rank_ingot, m)?)?;
     m.add_function(wrap_pyfunction!(verify_ingot, m)?)?;
     m.add_function(wrap_pyfunction!(inspect_ingot_weights, m)?)?;
     m.add_function(wrap_pyfunction!(generate_ed25519_keypair, m)?)?;
@@ -1979,5 +2112,112 @@ mod tests {
         assert!(vgraph.inputs.iter().any(|i| {
             i.source == superalloy_ingot::proto::ValueSource::VisionGridThw as i32
         }));
+    }
+
+    #[test]
+    fn export_multi_rank_tp2_with_collectives_and_payload_dedup() {
+        let dir = temp_dir("multi_rank_tp2");
+        let _cleanup = Cleanup(dir.clone());
+
+        let mut val: serde_json::Value = serde_json::from_str(&sample_contract_json()).unwrap();
+        val["tensor_parallel"] = serde_json::json!(2);
+        val["deployment_id"] = serde_json::json!("apple10-metal4-tp2");
+        if let Some(arr) = val["allocations"].as_array_mut() {
+            arr.push(serde_json::json!({
+                "id": 99,
+                "name": "w.sharded",
+                "storage_class": "persistent_weights",
+                "nbytes": 16384,
+                "alignment": 16384
+            }));
+        }
+
+        let shared_bytes = vec![0x33u8; 16_384];
+        let shard0_bytes = vec![0xA0u8; 16_384];
+        let shard1_bytes = vec![0xB1u8; 16_384];
+
+        let bundle_json = serde_json::json!({
+            "version": 1,
+            "pipelines": [{"fn_name": "noop", "archive_label": "noop", "req_threads_x": 32}],
+            "programs": [{
+                "name": "prefill_1",
+                "ops": [
+                    {
+                        "op": "compute_dispatch",
+                        "pipeline_idx": 0,
+                        "grid": [1, 1, 1],
+                        "tg": [32, 1, 1],
+                        "barrier_before": 0,
+                        "bindings": []
+                    },
+                    {
+                        "op": "collective",
+                        "kind": "all_reduce_sum",
+                        "dtype": "bf16",
+                        "src_allocation_id": 2,
+                        "src_offset": 0,
+                        "dst_allocation_id": 2,
+                        "dst_offset": 4096,
+                        "byte_len": 4096,
+                        "dst_byte_len": 4096,
+                        "barrier_before": 0
+                    }
+                ]
+            }]
+        })
+        .to_string();
+
+        let (sk_hex, pk_hex) = generate_ed25519_keypair_native().unwrap();
+        let mut p0 = BTreeMap::new();
+        p0.insert("w.scale".to_string(), shared_bytes.as_slice());
+        p0.insert("w.sharded".to_string(), shard0_bytes.as_slice());
+        let mut p1 = BTreeMap::new();
+        p1.insert("w.scale".to_string(), shared_bytes.as_slice());
+        p1.insert("w.sharded".to_string(), shard1_bytes.as_slice());
+
+        let rank_inputs = [
+            RankExportInput {
+                rank: 0,
+                contract_json: None,
+                payloads: p0,
+                archive_path: None,
+                program_bundle_json: Some(&bundle_json),
+            },
+            RankExportInput {
+                rank: 1,
+                contract_json: None,
+                payloads: p1,
+                archive_path: None,
+                program_bundle_json: Some(&bundle_json),
+            },
+        ];
+
+        let out_dir = dir.join("tp2_ingot");
+        let report = export_multi_rank_ingot_native_slices(
+            &val.to_string(),
+            &rank_inputs,
+            &out_dir,
+            "directory",
+            Some(&sk_hex),
+            Some("superalloy-test"),
+            None,
+            None,
+        )
+        .expect("export TP=2 ingot");
+
+        assert_eq!(report.deployment_id, "apple10-metal4-tp2");
+        // Replicated `w.scale` deduplicates to 1 file; sharded `w.sharded` lands in rank-0 & rank-1;
+        // identical program_bundle deduplicates to 1 file -> 4 total unique payloads.
+        assert_eq!(report.payload_count, 4);
+        assert!(out_dir.join("weights/w.scale.safetensors").is_file());
+        assert!(out_dir.join("weights/rank-0/w.sharded.safetensors").is_file());
+        assert!(out_dir.join("weights/rank-1/w.sharded.safetensors").is_file());
+
+        let vrep = verify_ingot_native(&out_dir, Some(&pk_hex)).expect("verify TP=2 ingot");
+        let dep = &vrep["deployments"][0];
+        assert_eq!(dep["tensor_parallel"].as_u64(), Some(2));
+        assert_eq!(dep["ranks"].as_array().unwrap().len(), 2);
+        assert_eq!(dep["ranks"][0]["rank"].as_u64(), Some(0));
+        assert_eq!(dep["ranks"][1]["rank"].as_u64(), Some(1));
     }
 }
