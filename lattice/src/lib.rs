@@ -1172,5 +1172,18 @@ Hardware Port: Thunderbolt 3\nDevice: en4\n";
                 assert_eq!(large_bufs[r], large_expected, "large broadcast mismatch on rank {r}");
             }
         }
+
+        // 3. FullMesh-only fanout helpers MUST fail closed with InvalidTopology on Ring (never panic).
+        let mut dummy_dst = vec![0u8; 4096 * world];
+        assert!(matches!(
+            ring_t[0].exchange_all_peers_direct(|_| &[0u8; 4096], &mut dummy_dst, 4096),
+            Err(LatticeError::InvalidTopology(_))
+        ));
+        assert!(matches!(
+            ring_t[0].send_all_peers(|_| &[0u8; 4096], 4096),
+            Err(LatticeError::InvalidTopology(_))
+        ));
+        // Each FullMesh rank ran exactly 3 collectives above (all_to_all + small & large broadcast).
+        assert_eq!(mesh_t[0].stats().ops_completed, 3);
     }
 }

@@ -521,8 +521,6 @@ pub struct RdmaWrDesc {
     pub addr: u64,
     pub len: u32,
     pub lkey: u32,
-    /// Request a Send Queue CQE (`IBV_SEND_SIGNALED`). Ignored for receive WRs.
-    pub signaled: bool,
 }
 
 /// Completion entry returned by [`RdmaBackend::poll_cq`].
@@ -956,16 +954,7 @@ impl RdmaBackend for LiveRdma {
         len: u32,
         lkey: u32,
     ) -> Result<(), LatticeError> {
-        self.post_send_batch(
-            qp,
-            &[RdmaWrDesc {
-                wr_id,
-                addr,
-                len,
-                lkey,
-                signaled: true,
-            }],
-        )
+        self.post_send_batch(qp, &[RdmaWrDesc { wr_id, addr, len, lkey }])
     }
 
     fn post_recv(
@@ -976,16 +965,7 @@ impl RdmaBackend for LiveRdma {
         len: u32,
         lkey: u32,
     ) -> Result<(), LatticeError> {
-        self.post_recv_batch(
-            qp,
-            &[RdmaWrDesc {
-                wr_id,
-                addr,
-                len,
-                lkey,
-                signaled: false,
-            }],
-        )
+        self.post_recv_batch(qp, &[RdmaWrDesc { wr_id, addr, len, lkey }])
     }
 
     fn post_send_batch(
@@ -1023,7 +1003,6 @@ impl RdmaBackend for LiveRdma {
                     lkey: desc.lkey,
                 };
                 raw[i].wr_id = desc.wr_id;
-                raw[i].send_flags = if desc.signaled { IBV_SEND_SIGNALED } else { 0 };
             }
             let sges_ptr = sges.as_mut_ptr();
             let raw_ptr = raw.as_mut_ptr();
@@ -1490,6 +1469,70 @@ impl<B: RdmaBackend> UcLink<B> {
         self.exchange_bytes_inner(send_bytes, recv_bytes, Some((local_src, local_dst)), deadline)
     }
 
+    /// Shared CQ poll step used by all staged & zero-copy transfer loops:
+    /// - Enforces `deadline` on BOTH empty-poll AND continuously-completing paths (every
+    ///   `UC_DEADLINE_CHECK_POLLS` loop iterations) so a slow trickling transfer never overruns
+    ///   `op_timeout`.
+    /// - Queries QP state every `UC_STALL_QUERY_INTERVAL` during stalls to detect `IBV_QPS_ERR`.
+    /// - Validates `item.status == IBV_WC_SUCCESS` for every returned completion.
+    #[allow(clippy::too_many_arguments)]
+    fn poll_cq_checked(
+        &self,
+        qp: B::QpHandle,
+        wc: &mut [RdmaCompletion],
+        started: Instant,
+        deadline: Duration,
+        op_name: &'static str,
+        poll_iters: &mut u64,
+        empty_polls: &mut u64,
+        last_qp_check: &mut Instant,
+    ) -> Result<usize, LatticeError> {
+        *poll_iters += 1;
+        if (*poll_iters).is_multiple_of(UC_DEADLINE_CHECK_POLLS) {
+            let now = Instant::now();
+            if now.duration_since(started) >= deadline {
+                return Err(LatticeError::Timeout {
+                    operation: op_name.to_string(),
+                    elapsed_ms: now.duration_since(started).as_millis() as u64,
+                });
+            }
+        }
+        let n = self.backend.poll_cq(self.cq, wc)?;
+        if n == 0 {
+            *empty_polls += 1;
+            if (*empty_polls).is_multiple_of(UC_STALL_CHECK_POLLS) {
+                let now = Instant::now();
+                if now.duration_since(started) >= deadline {
+                    return Err(LatticeError::Timeout {
+                        operation: op_name.to_string(),
+                        elapsed_ms: now.duration_since(started).as_millis() as u64,
+                    });
+                }
+                if now.duration_since(*last_qp_check) >= UC_STALL_QUERY_INTERVAL {
+                    *last_qp_check = now;
+                    let state = self.backend.query_qp_state(qp)?;
+                    if state == IBV_QPS_ERR || state == IBV_QPS_SQE {
+                        return Err(LatticeError::Transport(format!(
+                            "UC queue pair entered error state ({state})"
+                        )));
+                    }
+                }
+                std::thread::yield_now();
+            }
+            return Ok(0);
+        }
+        *empty_polls = 0;
+        for item in &wc[..n] {
+            if item.status != IBV_WC_SUCCESS {
+                return Err(LatticeError::Transport(format!(
+                    "UC work completion failed (status={}, qp={}, wr_id={})",
+                    item.status, item.qp_num, item.wr_id
+                )));
+            }
+        }
+        Ok(n)
+    }
+
     fn exchange_bytes_inner(
         &mut self,
         send_bytes: &[u8],
@@ -1531,7 +1574,6 @@ impl<B: RdmaBackend> UcLink<B> {
                 addr: self.recv_slots[slot].addr(),
                 len: n as u32,
                 lkey: self.recv_slots[slot].lkey(),
-                signaled: false,
             };
             recv_batch_len += 1;
             recv_post_off += n;
@@ -1557,7 +1599,6 @@ impl<B: RdmaBackend> UcLink<B> {
                 addr: self.send_slots[slot].addr(),
                 len: n as u32,
                 lkey: self.send_slots[slot].lkey(),
-                signaled: true,
             };
             send_batch_len += 1;
             send_off += n;
@@ -1574,6 +1615,7 @@ impl<B: RdmaBackend> UcLink<B> {
         }
 
         let started = Instant::now();
+        let mut poll_iters = 0u64;
         let mut empty_polls = 0u64;
         let mut last_qp_check = started;
         let mut wc = [RdmaCompletion::default(); MAX_WR_BATCH];
@@ -1581,42 +1623,22 @@ impl<B: RdmaBackend> UcLink<B> {
         let mut repl_send = [RdmaWrDesc::default(); MAX_WR_BATCH];
 
         while in_flight > 0 {
-            let n = self.backend.poll_cq(self.cq, &mut wc)?;
+            let n = self.poll_cq_checked(
+                qp,
+                &mut wc,
+                started,
+                deadline,
+                "rdma_uc_exchange",
+                &mut poll_iters,
+                &mut empty_polls,
+                &mut last_qp_check,
+            )?;
             if n == 0 {
-                empty_polls += 1;
-                if empty_polls.is_multiple_of(UC_DEADLINE_CHECK_POLLS) {
-                    let now = Instant::now();
-                    if now.duration_since(started) >= deadline {
-                        return Err(LatticeError::Timeout {
-                            operation: "rdma_uc_exchange".to_string(),
-                            elapsed_ms: now.duration_since(started).as_millis() as u64,
-                        });
-                    }
-                    if empty_polls.is_multiple_of(UC_STALL_CHECK_POLLS) {
-                        if now.duration_since(last_qp_check) >= UC_STALL_QUERY_INTERVAL {
-                            last_qp_check = now;
-                            let state = self.backend.query_qp_state(qp)?;
-                            if state == IBV_QPS_ERR || state == IBV_QPS_SQE {
-                                return Err(LatticeError::Transport(format!(
-                                    "UC queue pair entered error state ({state})"
-                                )));
-                            }
-                        }
-                        std::thread::yield_now();
-                    }
-                }
                 continue;
             }
-            empty_polls = 0;
             let mut r_cnt = 0usize;
             let mut s_cnt = 0usize;
             for item in &wc[..n] {
-                if item.status != IBV_WC_SUCCESS {
-                    return Err(LatticeError::Transport(format!(
-                        "UC work completion failed (status={}, qp={}, wr_id={})",
-                        item.status, item.qp_num, item.wr_id
-                    )));
-                }
                 in_flight -= 1;
                 let kind = item.wr_id >> 16;
                 let slot = (item.wr_id & 0xffff) as usize;
@@ -1631,7 +1653,6 @@ impl<B: RdmaBackend> UcLink<B> {
                             addr: self.send_slots[slot].addr(),
                             len: bytes as u32,
                             lkey: self.send_slots[slot].lkey(),
-                            signaled: true,
                         };
                         s_cnt += 1;
                         send_off += bytes;
@@ -1655,7 +1676,6 @@ impl<B: RdmaBackend> UcLink<B> {
                             addr: self.recv_slots[slot].addr(),
                             len: next_bytes as u32,
                             lkey: self.recv_slots[slot].lkey(),
-                            signaled: false,
                         };
                         r_cnt += 1;
                         recv_post_off += next_bytes;
@@ -1720,7 +1740,6 @@ impl<B: RdmaBackend> UcLink<B> {
                 addr: self.recv_slots[slot].addr(),
                 len: n as u32,
                 lkey: self.recv_slots[slot].lkey(),
-                signaled: false,
             };
             recv_batch_len += 1;
             recv_post_off += n;
@@ -1746,7 +1765,6 @@ impl<B: RdmaBackend> UcLink<B> {
                 addr: self.send_slots[slot].addr(),
                 len: n as u32,
                 lkey: self.send_slots[slot].lkey(),
-                signaled: true,
             };
             send_batch_len += 1;
             send_off += n;
@@ -1758,6 +1776,7 @@ impl<B: RdmaBackend> UcLink<B> {
         }
 
         let started = Instant::now();
+        let mut poll_iters = 0u64;
         let mut empty_polls = 0u64;
         let mut last_qp_check = started;
         let mut wc = [RdmaCompletion::default(); MAX_WR_BATCH];
@@ -1765,42 +1784,22 @@ impl<B: RdmaBackend> UcLink<B> {
         let mut repl_send = [RdmaWrDesc::default(); MAX_WR_BATCH];
 
         while in_flight > 0 {
-            let n = self.backend.poll_cq(self.cq, &mut wc)?;
+            let n = self.poll_cq_checked(
+                qp,
+                &mut wc,
+                started,
+                deadline,
+                "rdma_uc_exchange_reduce",
+                &mut poll_iters,
+                &mut empty_polls,
+                &mut last_qp_check,
+            )?;
             if n == 0 {
-                empty_polls += 1;
-                if empty_polls.is_multiple_of(UC_DEADLINE_CHECK_POLLS) {
-                    let now = Instant::now();
-                    if now.duration_since(started) >= deadline {
-                        return Err(LatticeError::Timeout {
-                            operation: "rdma_uc_exchange_reduce".to_string(),
-                            elapsed_ms: now.duration_since(started).as_millis() as u64,
-                        });
-                    }
-                    if empty_polls.is_multiple_of(UC_STALL_CHECK_POLLS) {
-                        if now.duration_since(last_qp_check) >= UC_STALL_QUERY_INTERVAL {
-                            last_qp_check = now;
-                            let state = self.backend.query_qp_state(qp)?;
-                            if state == IBV_QPS_ERR || state == IBV_QPS_SQE {
-                                return Err(LatticeError::Transport(format!(
-                                    "UC queue pair entered error state ({state})"
-                                )));
-                            }
-                        }
-                        std::thread::yield_now();
-                    }
-                }
                 continue;
             }
-            empty_polls = 0;
             let mut r_cnt = 0usize;
             let mut s_cnt = 0usize;
             for item in &wc[..n] {
-                if item.status != IBV_WC_SUCCESS {
-                    return Err(LatticeError::Transport(format!(
-                        "UC work completion failed (status={}, qp={}, wr_id={})",
-                        item.status, item.qp_num, item.wr_id
-                    )));
-                }
                 in_flight -= 1;
                 let kind = item.wr_id >> 16;
                 let slot = (item.wr_id & 0xffff) as usize;
@@ -1815,7 +1814,6 @@ impl<B: RdmaBackend> UcLink<B> {
                             addr: self.send_slots[slot].addr(),
                             len: bytes as u32,
                             lkey: self.send_slots[slot].lkey(),
-                            signaled: true,
                         };
                         s_cnt += 1;
                         send_off += bytes;
@@ -1845,7 +1843,6 @@ impl<B: RdmaBackend> UcLink<B> {
                             addr: self.recv_slots[slot].addr(),
                             len: next_bytes as u32,
                             lkey: self.recv_slots[slot].lkey(),
-                            signaled: false,
                         };
                         r_cnt += 1;
                         recv_post_off += next_bytes;
@@ -1956,7 +1953,6 @@ impl<B: RdmaBackend> UcLink<B> {
                         addr: r_base + recv_post_off as u64,
                         len: n as u32,
                         lkey: r_lkey,
-                        signaled: false,
                     };
                     cnt += 1;
                     recv_post_off += n;
@@ -1976,7 +1972,6 @@ impl<B: RdmaBackend> UcLink<B> {
                         addr: s_base + send_off as u64,
                         len: n as u32,
                         lkey: s_lkey,
-                        signaled: true,
                     };
                     cnt += 1;
                     send_off += n;
@@ -1992,6 +1987,7 @@ impl<B: RdmaBackend> UcLink<B> {
             }
 
             let started = Instant::now();
+            let mut poll_iters = 0u64;
             let mut empty_polls = 0u64;
             let mut last_qp_check = started;
             let mut wc = [RdmaCompletion::default(); MAX_WR_BATCH];
@@ -1999,42 +1995,22 @@ impl<B: RdmaBackend> UcLink<B> {
             let mut repl_send = [RdmaWrDesc::default(); MAX_WR_BATCH];
 
             while in_flight > 0 {
-                let n = self.backend.poll_cq(self.cq, &mut wc)?;
+                let n = self.poll_cq_checked(
+                    qp,
+                    &mut wc,
+                    started,
+                    deadline,
+                    "rdma_uc_zero_copy_exchange",
+                    &mut poll_iters,
+                    &mut empty_polls,
+                    &mut last_qp_check,
+                )?;
                 if n == 0 {
-                    empty_polls += 1;
-                    if empty_polls.is_multiple_of(UC_DEADLINE_CHECK_POLLS) {
-                        let now = Instant::now();
-                        if now.duration_since(started) >= deadline {
-                            return Err(LatticeError::Timeout {
-                                operation: "rdma_uc_zero_copy_exchange".to_string(),
-                                elapsed_ms: now.duration_since(started).as_millis() as u64,
-                            });
-                        }
-                        if empty_polls.is_multiple_of(UC_STALL_CHECK_POLLS) {
-                            if now.duration_since(last_qp_check) >= UC_STALL_QUERY_INTERVAL {
-                                last_qp_check = now;
-                                let state = self.backend.query_qp_state(qp)?;
-                                if state == IBV_QPS_ERR || state == IBV_QPS_SQE {
-                                    return Err(LatticeError::Transport(format!(
-                                        "UC queue pair entered error state ({state})"
-                                    )));
-                                }
-                            }
-                            std::thread::yield_now();
-                        }
-                    }
                     continue;
                 }
-                empty_polls = 0;
                 let mut r_cnt = 0usize;
                 let mut s_cnt = 0usize;
                 for item in &wc[..n] {
-                    if item.status != IBV_WC_SUCCESS {
-                        return Err(LatticeError::Transport(format!(
-                            "UC work completion failed (status={}, qp={}, wr_id={})",
-                            item.status, item.qp_num, item.wr_id
-                        )));
-                    }
                     in_flight -= 1;
                     let kind = item.wr_id >> 16;
                     if kind == WR_KIND_SEND {
@@ -2046,7 +2022,6 @@ impl<B: RdmaBackend> UcLink<B> {
                                     addr: s_base + send_off as u64,
                                     len: bytes as u32,
                                     lkey: s_lkey,
-                                    signaled: true,
                                 };
                                 s_cnt += 1;
                                 send_off += bytes;
@@ -2070,7 +2045,6 @@ impl<B: RdmaBackend> UcLink<B> {
                                     addr: r_base + recv_post_off as u64,
                                     len: next_bytes as u32,
                                     lkey: r_lkey,
-                                    signaled: false,
                                 };
                                 r_cnt += 1;
                                 recv_post_off += next_bytes;
@@ -2159,7 +2133,6 @@ impl<B: RdmaBackend> UcLink<B> {
                     addr: self.recv_slots[slot].addr(),
                     len: n as u32,
                     lkey: self.recv_slots[slot].lkey(),
-                    signaled: false,
                 };
                 recv_cnt += 1;
                 recv_post_off += n;
@@ -2180,7 +2153,6 @@ impl<B: RdmaBackend> UcLink<B> {
                     addr: s_base + send_off as u64,
                     len: n as u32,
                     lkey: s_lkey,
-                    signaled: true,
                 };
                 send_cnt += 1;
                 send_off += n;
@@ -2191,6 +2163,7 @@ impl<B: RdmaBackend> UcLink<B> {
             }
 
             let started = Instant::now();
+            let mut poll_iters = 0u64;
             let mut empty_polls = 0u64;
             let mut last_qp_check = started;
             let mut wc = [RdmaCompletion::default(); MAX_WR_BATCH];
@@ -2198,42 +2171,22 @@ impl<B: RdmaBackend> UcLink<B> {
             let mut repl_send = [RdmaWrDesc::default(); MAX_WR_BATCH];
 
             while in_flight > 0 {
-                let n = self.backend.poll_cq(self.cq, &mut wc)?;
+                let n = self.poll_cq_checked(
+                    qp,
+                    &mut wc,
+                    started,
+                    deadline,
+                    "rdma_uc_zero_copy_exchange_reduce",
+                    &mut poll_iters,
+                    &mut empty_polls,
+                    &mut last_qp_check,
+                )?;
                 if n == 0 {
-                    empty_polls += 1;
-                    if empty_polls.is_multiple_of(UC_DEADLINE_CHECK_POLLS) {
-                        let now = Instant::now();
-                        if now.duration_since(started) >= deadline {
-                            return Err(LatticeError::Timeout {
-                                operation: "rdma_uc_zero_copy_exchange_reduce".to_string(),
-                                elapsed_ms: now.duration_since(started).as_millis() as u64,
-                            });
-                        }
-                        if empty_polls.is_multiple_of(UC_STALL_CHECK_POLLS) {
-                            if now.duration_since(last_qp_check) >= UC_STALL_QUERY_INTERVAL {
-                                last_qp_check = now;
-                                let state = self.backend.query_qp_state(qp)?;
-                                if state == IBV_QPS_ERR || state == IBV_QPS_SQE {
-                                    return Err(LatticeError::Transport(format!(
-                                        "UC queue pair entered error state ({state})"
-                                    )));
-                                }
-                            }
-                            std::thread::yield_now();
-                        }
-                    }
                     continue;
                 }
-                empty_polls = 0;
                 let mut r_cnt = 0usize;
                 let mut s_cnt = 0usize;
                 for item in &wc[..n] {
-                    if item.status != IBV_WC_SUCCESS {
-                        return Err(LatticeError::Transport(format!(
-                            "UC work completion failed (status={}, qp={}, wr_id={})",
-                            item.status, item.qp_num, item.wr_id
-                        )));
-                    }
                     in_flight -= 1;
                     let kind = item.wr_id >> 16;
                     let slot = (item.wr_id & 0xffff) as usize;
@@ -2245,7 +2198,6 @@ impl<B: RdmaBackend> UcLink<B> {
                                 addr: s_base + send_off as u64,
                                 len: bytes as u32,
                                 lkey: s_lkey,
-                                signaled: true,
                             };
                             s_cnt += 1;
                             send_off += bytes;
@@ -2275,7 +2227,6 @@ impl<B: RdmaBackend> UcLink<B> {
                                 addr: self.recv_slots[slot].addr(),
                                 len: next_bytes as u32,
                                 lkey: self.recv_slots[slot].lkey(),
-                                signaled: false,
                             };
                             r_cnt += 1;
                             recv_post_off += next_bytes;
@@ -2352,6 +2303,39 @@ impl<B: RdmaBackend> Drop for UcLink<B> {
         self.backend.destroy_cq(self.dev, self.cq);
         self.backend.close_device(self.dev);
     }
+}
+
+/// Safely borrow one read slice and one mutable write slice at distinct indices from a slice of
+/// mutable byte slices (zero `unsafe`, zero stacked-borrows aliasing).
+#[inline]
+fn split_pair_mut<'a, 'b>(
+    slots: &'a mut [&'b mut [u8]],
+    read_idx: usize,
+    write_idx: usize,
+) -> (&'a [u8], &'a mut [u8]) {
+    debug_assert_ne!(read_idx, write_idx);
+    if read_idx < write_idx {
+        let (lo, hi) = slots.split_at_mut(write_idx);
+        (&*lo[read_idx], &mut *hi[0])
+    } else {
+        let (lo, hi) = slots.split_at_mut(read_idx);
+        (&*hi[0], &mut *lo[write_idx])
+    }
+}
+
+/// Split `buf` into `k` balanced mutable sub-slices with zero `unsafe`.
+fn split_k_chunks_mut(mut buf: &mut [u8], k: usize) -> Vec<&mut [u8]> {
+    let total = buf.len();
+    let base = total / k;
+    let rem = total % k;
+    let mut out = Vec::with_capacity(k);
+    for i in 0..k {
+        let len = base + usize::from(i < rem);
+        let (head, tail) = buf.split_at_mut(len);
+        out.push(head);
+        buf = tail;
+    }
+    out
 }
 
 /// Deterministic 4 KiB `FABRIC_CHECK` payload derived via SHA-256 over `(sender, receiver)`.
@@ -2884,12 +2868,25 @@ impl<B: RdmaBackend> UcCollectiveTransport<B> {
                 chunk_bytes
             )));
         }
+        if self.shape == FabricShape::Ring {
+            return Err(LatticeError::InvalidTopology(
+                "exchange_all_peers_direct requires PointToPoint or FullMesh topology (not Ring)"
+                    .to_string(),
+            ));
+        }
         if chunk_bytes == 0 {
             return Ok(());
         }
         let peers: Vec<usize> = (0..world).filter(|&p| p != local).collect();
-        let dst_base = dst.as_mut_ptr() as usize;
         let active_rails = self.active_rails_for(chunk_bytes);
+        for &peer in &peers {
+            if self.peer_links[peer].len() < active_rails {
+                return Err(LatticeError::InvalidTopology(format!(
+                    "exchange_all_peers_direct missing UC links for peer rank {peer}"
+                )));
+            }
+        }
+        let dst_base = dst.as_mut_ptr() as usize;
         let base = chunk_bytes / active_rails;
         let rem = chunk_bytes % active_rails;
         let timeout = self.op_timeout;
@@ -3049,12 +3046,87 @@ impl<B: RdmaBackend> UcCollectiveTransport<B> {
         res
     }
 
+    /// Lightweight 8-byte UC readiness handshake between `root` and follower(s) on rail 0 so
+    /// one-way multi-rail `Broadcast` / `Scatter` fanouts never blast `IBV_QPT_UC` sends before
+    /// peers have entered the collective window.
+    ///
+    /// Note: Because `IBV_QPT_UC` has no hardware RNR retry, callers MUST enter collectives
+    /// synchronously across ranks (or call `RankCoordinator::barrier` after asymmetric work).
+    pub fn broadcast_ready_sync(&self, root: u32) -> Result<(), LatticeError> {
+        self.ensure_healthy()?;
+        let world = self.world_size as usize;
+        let local = self.local_rank as usize;
+        let root_u = root as usize;
+        if root_u >= world {
+            return Err(LatticeError::InvalidTopology(format!(
+                "broadcast_ready_sync root {root} >= world_size {world}"
+            )));
+        }
+        if self.shape == FabricShape::Ring {
+            return Err(LatticeError::InvalidTopology(
+                "broadcast_ready_sync requires PointToPoint or FullMesh topology".to_string(),
+            ));
+        }
+        let ready = *b"SALBCAST";
+        let timeout = self.op_timeout;
+        if local == root_u {
+            let peers: Vec<usize> = (0..world).filter(|&p| p != local).collect();
+            for &peer in &peers {
+                if self.peer_links[peer].is_empty() {
+                    return Err(LatticeError::InvalidTopology(format!(
+                        "broadcast_ready_sync missing link for peer rank {peer}"
+                    )));
+                }
+            }
+            let first_err: Mutex<Option<LatticeError>> = Mutex::new(None);
+            self.rail_pool.run(peers.len(), |lane| {
+                let peer = peers[lane];
+                let mut ack = [0u8; 8];
+                let step = self.peer_links[peer][0]
+                    .lock()
+                    .map_err(|_| LatticeError::Transport("UC link mutex poisoned".into()))
+                    .and_then(|mut g| g.exchange_bytes(&ready, &mut ack, timeout));
+                if let Err(e) = step {
+                    let mut g = first_err.lock().unwrap();
+                    if g.is_none() {
+                        *g = Some(e);
+                    }
+                }
+            });
+            if let Some(e) = first_err.into_inner().unwrap() {
+                self.poisoned.store(true, Ordering::Release);
+                return Err(e);
+            }
+        } else {
+            if self.peer_links[root_u].is_empty() {
+                return Err(LatticeError::InvalidTopology(format!(
+                    "broadcast_ready_sync missing link for root rank {root_u}"
+                )));
+            }
+            let mut ack = [0u8; 8];
+            let res = self.peer_links[root_u][0]
+                .lock()
+                .map_err(|_| LatticeError::Transport("UC link mutex poisoned".into()))
+                .and_then(|mut g| g.exchange_bytes(&ready, &mut ack, timeout));
+            if let Err(e) = res {
+                self.poisoned.store(true, Ordering::Release);
+                return Err(e);
+            }
+        }
+        Ok(())
+    }
+
     /// Simultaneous 1-hop fanout send from `root` to every peer in a FullMesh in one pool epoch.
     pub fn send_all_peers<'a, F>(&self, send_for_peer: F, chunk_bytes: usize) -> Result<(), LatticeError>
     where
         F: Fn(usize) -> &'a [u8] + Sync,
     {
         self.ensure_healthy()?;
+        if self.shape == FabricShape::Ring {
+            return Err(LatticeError::InvalidTopology(
+                "send_all_peers requires PointToPoint or FullMesh topology (not Ring)".to_string(),
+            ));
+        }
         if chunk_bytes == 0 {
             return Ok(());
         }
@@ -3062,6 +3134,13 @@ impl<B: RdmaBackend> UcCollectiveTransport<B> {
         let local = self.local_rank as usize;
         let peers: Vec<usize> = (0..world).filter(|&p| p != local).collect();
         let active_rails = self.active_rails_for(chunk_bytes);
+        for &peer in &peers {
+            if self.peer_links[peer].len() < active_rails {
+                return Err(LatticeError::InvalidTopology(format!(
+                    "send_all_peers missing UC links for peer rank {peer}"
+                )));
+            }
+        }
         let base = chunk_bytes / active_rails;
         let rem = chunk_bytes % active_rails;
         let timeout = self.op_timeout;
@@ -3745,6 +3824,10 @@ impl<B: RdmaBackend> UcCollectiveTransport<B> {
         let is_root = self.local_rank == root;
         let links = &self.peer_links[peer];
         let active_rails = self.active_rails_for(total);
+        // Align multi-rail UC broadcast entry before blasting parallel QPs.
+        if active_rails > 1 {
+            self.broadcast_ready_sync(root)?;
+        }
         let timeout = self.op_timeout;
         let region_id = buf.region_id;
         let buf_ptr = buf.as_mut_slice().as_mut_ptr() as usize;
@@ -3979,30 +4062,17 @@ impl<B: RdmaBackend> UcCollectiveTransport<B> {
             return Ok(());
         }
 
-        let ccw_len = chunk - mid;
-        let dst_ptr = dst.as_mut_ptr();
+        let (mut cw_slots, mut ccw_slots): (Vec<&mut [u8]>, Vec<&mut [u8]>) = dst
+            .chunks_mut(chunk)
+            .map(|slot| slot.split_at_mut(mid))
+            .unzip();
         for step in 0..(world - 1) {
             let cw_send_idx = (local + world - step) % world;
             let cw_recv_idx = (local + world - step - 1) % world;
             let ccw_send_idx = (local + step) % world;
             let ccw_recv_idx = (local + step + 1) % world;
-            // Disjointness invariant:
-            // - CW accesses [idx * chunk .. idx * chunk + mid) with cw_send_idx != cw_recv_idx.
-            // - CCW accesses [idx * chunk + mid .. (idx + 1) * chunk) with ccw_send_idx != ccw_recv_idx.
-            // Therefore all four sub-slices inside `dst` are strictly non-overlapping!
-            debug_assert_ne!(cw_send_idx, cw_recv_idx);
-            debug_assert_ne!(ccw_send_idx, ccw_recv_idx);
-            let (cw_send, cw_recv, ccw_send, ccw_recv) = unsafe {
-                (
-                    std::slice::from_raw_parts(dst_ptr.add(cw_send_idx * chunk), mid),
-                    std::slice::from_raw_parts_mut(dst_ptr.add(cw_recv_idx * chunk), mid),
-                    std::slice::from_raw_parts(dst_ptr.add(ccw_send_idx * chunk + mid), ccw_len),
-                    std::slice::from_raw_parts_mut(
-                        dst_ptr.add(ccw_recv_idx * chunk + mid),
-                        ccw_len,
-                    ),
-                )
-            };
+            let (cw_send, cw_recv) = split_pair_mut(&mut cw_slots, cw_send_idx, cw_recv_idx);
+            let (ccw_send, ccw_recv) = split_pair_mut(&mut ccw_slots, ccw_send_idx, ccw_recv_idx);
             self.ring_exchange_bidir(cw_send, cw_recv, ccw_send, ccw_recv)?;
         }
         Ok(())
@@ -4157,85 +4227,66 @@ impl<B: RdmaBackend> UcCollectiveTransport<B> {
         let d_ccw = (root_u + world - local) % world;
         let half = world / 2;
 
-        // Small-message path: `world / 2`-hop unsplit dual-ring flood.
+        // Small-message path: `world / 2`-hop unsplit dual-ring flood (100% safe aliasing:
+        // at every step `s < half`, each rank is strictly pure-sender, pure-receiver, or idle).
         if total < 64 * 1024 {
-            let ptr = buf.as_mut_ptr();
             for s in 0..half {
                 let send_cw = d_cw == s;
                 let recv_cw = d_cw == s + 1;
                 let send_ccw = s + 1 < half && d_ccw == s;
                 let recv_ccw = s + 1 < half && d_ccw == s + 1;
-                // Note: for any rank, `d_cw == s` and `d_cw == s+1` cannot both hold, and
-                // `recv_cw` and `recv_ccw` are mutually exclusive because `s + 1 < half` excludes
-                // the antipodal rank `d_cw == d_ccw == half` from receiving CCW!
                 debug_assert!(!(recv_cw && recv_ccw));
-                let cw_s: &[u8] = if send_cw {
-                    unsafe { std::slice::from_raw_parts(ptr, total) }
+                debug_assert!(!((send_cw || send_ccw) && (recv_cw || recv_ccw)));
+                if recv_cw {
+                    self.ring_exchange_bidir(&[], buf, &[], &mut [])?;
+                } else if recv_ccw {
+                    self.ring_exchange_bidir(&[], &mut [], &[], buf)?;
                 } else {
-                    &[]
-                };
-                let cw_r: &mut [u8] = if recv_cw {
-                    unsafe { std::slice::from_raw_parts_mut(ptr, total) }
-                } else {
-                    &mut []
-                };
-                let ccw_s: &[u8] = if send_ccw {
-                    unsafe { std::slice::from_raw_parts(ptr, total) }
-                } else {
-                    &[]
-                };
-                let ccw_r: &mut [u8] = if recv_ccw {
-                    unsafe { std::slice::from_raw_parts_mut(ptr, total) }
-                } else {
-                    &mut []
-                };
-                self.ring_exchange_bidir(cw_s, cw_r, ccw_s, ccw_r)?;
+                    let cw_s: &[u8] = if send_cw { buf } else { &[] };
+                    let ccw_s: &[u8] = if send_ccw { buf } else { &[] };
+                    self.ring_exchange_bidir(cw_s, &mut [], ccw_s, &mut [])?;
+                }
             }
             return Ok(());
         }
 
-        // Large-message path: split `buf` into CW (`0..mid`) and CCW (`mid..total`), and pipeline
-        // `K` micro-chunks simultaneously along CW and CCW in `K + world - 2` steps (in-place!).
+        // Large-message path: split `buf` into disjoint CW (`0..mid`) and CCW (`mid..total`)
+        // halves and pipeline `K` micro-chunks simultaneously along CW and CCW in `K + world - 2`
+        // steps (100% safe Rust `split_at_mut`, zero raw-pointer aliasing).
         const K: usize = 8;
         let mid = total / 2;
-        let ccw_total = total - mid;
-        let slice_range = |base_off: usize, half_len: usize, chunk_idx: usize| -> (usize, usize) {
-            let base = half_len / K;
-            let rem = half_len % K;
-            let off = chunk_idx * base + chunk_idx.min(rem);
-            let len = base + usize::from(chunk_idx < rem);
-            (base_off + off, len)
-        };
-        let ptr = buf.as_mut_ptr();
+        let (cw_half, ccw_half) = buf.split_at_mut(mid);
+        let mut cw_chunks = split_k_chunks_mut(cw_half, K);
+        let mut ccw_chunks = split_k_chunks_mut(ccw_half, K);
         let total_steps = K + world - 2;
         for step in 0..total_steps {
-            let cw_s: &[u8] = if d_cw < world - 1 && step >= d_cw && step < d_cw + K {
-                let (off, len) = slice_range(0, mid, step - d_cw);
-                unsafe { std::slice::from_raw_parts(ptr.add(off), len) }
-            } else {
-                &[]
+            let cw_s_idx = (d_cw < world - 1 && step >= d_cw && step < d_cw + K)
+                .then(|| step - d_cw);
+            let cw_r_idx = (d_cw > 0 && step >= d_cw - 1 && step < d_cw - 1 + K)
+                .then(|| step - (d_cw - 1));
+            let ccw_s_idx = (d_ccw < world - 1 && step >= d_ccw && step < d_ccw + K)
+                .then(|| step - d_ccw);
+            let ccw_r_idx = (d_ccw > 0 && step >= d_ccw - 1 && step < d_ccw - 1 + K)
+                .then(|| step - (d_ccw - 1));
+
+            let (cw_s, cw_r): (&[u8], &mut [u8]) = match (cw_s_idx, cw_r_idx) {
+                (Some(si), Some(ri)) => {
+                    let (s, r) = split_pair_mut(&mut cw_chunks, si, ri);
+                    (s, r)
+                }
+                (Some(si), None) => (&*cw_chunks[si], &mut []),
+                (None, Some(ri)) => (&[], &mut *cw_chunks[ri]),
+                (None, None) => (&[], &mut []),
             };
-            let cw_r: &mut [u8] = if d_cw > 0 && step >= d_cw - 1 && step < d_cw - 1 + K {
-                let (off, len) = slice_range(0, mid, step - (d_cw - 1));
-                unsafe { std::slice::from_raw_parts_mut(ptr.add(off), len) }
-            } else {
-                &mut []
+            let (ccw_s, ccw_r): (&[u8], &mut [u8]) = match (ccw_s_idx, ccw_r_idx) {
+                (Some(si), Some(ri)) => {
+                    let (s, r) = split_pair_mut(&mut ccw_chunks, si, ri);
+                    (s, r)
+                }
+                (Some(si), None) => (&*ccw_chunks[si], &mut []),
+                (None, Some(ri)) => (&[], &mut *ccw_chunks[ri]),
+                (None, None) => (&[], &mut []),
             };
-            let ccw_s: &[u8] = if d_ccw < world - 1 && step >= d_ccw && step < d_ccw + K {
-                let (off, len) = slice_range(mid, ccw_total, step - d_ccw);
-                unsafe { std::slice::from_raw_parts(ptr.add(off), len) }
-            } else {
-                &[]
-            };
-            let ccw_r: &mut [u8] = if d_ccw > 0 && step >= d_ccw - 1 && step < d_ccw - 1 + K {
-                let (off, len) = slice_range(mid, ccw_total, step - (d_ccw - 1));
-                unsafe { std::slice::from_raw_parts_mut(ptr.add(off), len) }
-            } else {
-                &mut []
-            };
-            // Disjointness invariant: CW accesses [0..mid), CCW accesses [mid..total); within CW
-            // (and within CCW), `cw_s` sends chunk `step - d_cw` while `cw_r` receives chunk
-            // `step - d_cw + 1` (strictly distinct chunk indices!).
             self.ring_exchange_bidir(cw_s, cw_r, ccw_s, ccw_r)?;
         }
         Ok(())
@@ -4273,6 +4324,11 @@ impl<B: RdmaBackend> UcCollectiveTransport<B> {
     #[inline]
     pub fn rails_per_peer(&self) -> usize {
         self.rails_per_peer
+    }
+
+    #[inline]
+    pub fn multi_rail_min_bytes(&self) -> usize {
+        self.multi_rail_min_bytes
     }
 
     #[inline]
@@ -4500,16 +4556,7 @@ impl RdmaBackend for MockRdma {
         len: u32,
         lkey: u32,
     ) -> Result<(), LatticeError> {
-        self.post_send_batch(
-            qp,
-            &[RdmaWrDesc {
-                wr_id,
-                addr,
-                len,
-                lkey,
-                signaled: true,
-            }],
-        )
+        self.post_send_batch(qp, &[RdmaWrDesc { wr_id, addr, len, lkey }])
     }
 
     fn post_recv(
@@ -4520,16 +4567,7 @@ impl RdmaBackend for MockRdma {
         len: u32,
         lkey: u32,
     ) -> Result<(), LatticeError> {
-        self.post_recv_batch(
-            qp,
-            &[RdmaWrDesc {
-                wr_id,
-                addr,
-                len,
-                lkey,
-                signaled: false,
-            }],
-        )
+        self.post_recv_batch(qp, &[RdmaWrDesc { wr_id, addr, len, lkey }])
     }
 
     fn post_send_batch(
@@ -4567,15 +4605,13 @@ impl RdmaBackend for MockRdma {
                 };
                 (src.cq_id, src.peer_qp_num, drop_this)
             };
-            if wr.signaled {
-                if let Some(cq) = g.cqs.get_mut(&src_cq) {
-                    cq.push_back(RdmaCompletion {
-                        wr_id: wr.wr_id,
-                        status: IBV_WC_SUCCESS,
-                        byte_len: wr.len,
-                        qp_num: qp,
-                    });
-                }
+            if let Some(cq) = g.cqs.get_mut(&src_cq) {
+                cq.push_back(RdmaCompletion {
+                    wr_id: wr.wr_id,
+                    status: IBV_WC_SUCCESS,
+                    byte_len: wr.len,
+                    qp_num: qp,
+                });
             }
             if dropped {
                 continue;

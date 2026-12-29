@@ -1019,6 +1019,7 @@ impl CollectiveTransport for TcpRailTransport {
                     .fetch_add(shard as u64, Ordering::Relaxed);
                 rx
             };
+            // `all_gather` increments `ops_completed` by 1, matching the single logical broadcast op.
             return self.all_gather(&my_shard, buf);
         }
 
@@ -1320,6 +1321,10 @@ impl<B: RdmaBackend> CollectiveTransport for UcCollectiveTransport<B> {
         }
         if world == 2 {
             let peer = 1 - local;
+            // Align multi-rail UC broadcast entry before blasting parallel QPs.
+            if total >= self.multi_rail_min_bytes() {
+                self.broadcast_ready_sync(root)?;
+            }
             if local == root_u {
                 self.send_to_peer(peer, buf)?;
             } else {
@@ -1333,6 +1338,8 @@ impl<B: RdmaBackend> CollectiveTransport for UcCollectiveTransport<B> {
             self.bump_ops();
             return Ok(());
         }
+        // Align FullMesh ranks before root initiates one-way UC fanout / scatter.
+        self.broadcast_ready_sync(root)?;
         // FullMesh: bandwidth-optimal Scatter + AllGather for large messages, 1-hop fanout for small.
         if total >= DEFAULT_RSAG_MIN_BYTES && total.is_multiple_of(world) {
             let shard = total / world;
@@ -1344,6 +1351,7 @@ impl<B: RdmaBackend> CollectiveTransport for UcCollectiveTransport<B> {
                 self.recv_from_peer(root_u, &mut rx)?;
                 rx
             };
+            // `all_gather` increments `ops_completed` by 1, matching the single logical broadcast op.
             return self.all_gather(&my_shard, buf);
         }
         if local == root_u {
