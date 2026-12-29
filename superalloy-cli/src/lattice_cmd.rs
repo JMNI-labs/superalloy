@@ -101,6 +101,8 @@ pub enum CliBenchOp {
     Allreduce,
     Allgather,
     Reducescatter,
+    Alltoall,
+    Broadcast,
     All,
 }
 
@@ -883,10 +885,14 @@ fn run_bench(args: LatticeBenchArgs) -> Result<(), SuperalloyError> {
         CliBenchOp::Allreduce => vec![("allreduce", CliBenchOp::Allreduce)],
         CliBenchOp::Allgather => vec![("allgather", CliBenchOp::Allgather)],
         CliBenchOp::Reducescatter => vec![("reducescatter", CliBenchOp::Reducescatter)],
+        CliBenchOp::Alltoall => vec![("alltoall", CliBenchOp::Alltoall)],
+        CliBenchOp::Broadcast => vec![("broadcast", CliBenchOp::Broadcast)],
         CliBenchOp::All => vec![
             ("allreduce", CliBenchOp::Allreduce),
             ("allgather", CliBenchOp::Allgather),
             ("reducescatter", CliBenchOp::Reducescatter),
+            ("alltoall", CliBenchOp::Alltoall),
+            ("broadcast", CliBenchOp::Broadcast),
         ],
     };
 
@@ -902,7 +908,7 @@ fn run_bench(args: LatticeBenchArgs) -> Result<(), SuperalloyError> {
             let bytes = raw_size.max(align).div_ceil(align) * align;
 
             let dst_bytes = match op_kind {
-                CliBenchOp::Allreduce => bytes,
+                CliBenchOp::Allreduce | CliBenchOp::Alltoall | CliBenchOp::Broadcast => bytes,
                 CliBenchOp::Allgather => bytes * world_usize,
                 CliBenchOp::Reducescatter => bytes / world_usize,
                 CliBenchOp::All => unreachable!(),
@@ -920,6 +926,9 @@ fn run_bench(args: LatticeBenchArgs) -> Result<(), SuperalloyError> {
                 let mut dst = uc
                     .alloc_registered(dst_bytes)
                     .map_err(|e| SuperalloyError::Config(format!("alloc registered dst: {e}")))?;
+                if op_kind == CliBenchOp::Broadcast && args.rank == 0 {
+                    fill_bench_input(dtype, 0, dst.as_mut_slice());
+                }
 
                 let run_zc = |s: &superalloy_lattice::RegisteredUcBuffer<'_, LiveRdma>,
                               d: &mut superalloy_lattice::RegisteredUcBuffer<'_, LiveRdma>|
@@ -928,6 +937,8 @@ fn run_bench(args: LatticeBenchArgs) -> Result<(), SuperalloyError> {
                         CliBenchOp::Allreduce => uc.all_reduce_sum_registered(dtype, s, d),
                         CliBenchOp::Allgather => uc.all_gather_registered(s, d),
                         CliBenchOp::Reducescatter => uc.reduce_scatter_sum_registered(dtype, s, d),
+                        CliBenchOp::Alltoall => uc.all_to_all_registered(s, d),
+                        CliBenchOp::Broadcast => uc.broadcast_registered(0, d),
                         CliBenchOp::All => unreachable!(),
                     }
                     .map_err(|e| {
@@ -956,17 +967,41 @@ fn run_bench(args: LatticeBenchArgs) -> Result<(), SuperalloyError> {
                     samples_us.push(t0.elapsed().as_secs_f64() * 1e6);
                 }
                 let out_slice = dst.as_slice();
-                final_hasher.update(&out_slice[..out_slice.len().min(4096)]);
+                if op_kind == CliBenchOp::Alltoall {
+                    let shard = bytes / world_usize;
+                    let check_len = shard.min(4096);
+                    let mut exp = vec![0u8; bytes];
+                    for src_r in 0..world_usize {
+                        fill_bench_input(dtype, src_r as u32, &mut exp);
+                        let off = (args.rank as usize) * shard;
+                        if out_slice[src_r * shard..src_r * shard + check_len]
+                            != exp[off..off + check_len]
+                        {
+                            return Err(SuperalloyError::Config(format!(
+                                "alltoall zero-copy data mismatch from rank {src_r} ({bytes} B)"
+                            )));
+                        }
+                    }
+                    final_hasher.update(b"alltoall-verified");
+                    final_hasher.update((bytes as u64).to_le_bytes());
+                } else {
+                    final_hasher.update(&out_slice[..out_slice.len().min(4096)]);
+                }
             } else {
                 let mut src = vec![0u8; bytes];
                 fill_bench_input(dtype, args.rank, &mut src);
                 let mut dst = vec![0u8; dst_bytes];
+                if op_kind == CliBenchOp::Broadcast && args.rank == 0 {
+                    fill_bench_input(dtype, 0, &mut dst);
+                }
 
                 let run_once = |s: &[u8], d: &mut [u8]| -> Result<(), SuperalloyError> {
                     match op_kind {
                         CliBenchOp::Allreduce => transport.all_reduce_sum(dtype, s, d),
                         CliBenchOp::Allgather => transport.all_gather(s, d),
                         CliBenchOp::Reducescatter => transport.reduce_scatter_sum(dtype, s, d),
+                        CliBenchOp::Alltoall => transport.all_to_all(s, d),
+                        CliBenchOp::Broadcast => transport.broadcast(0, d),
                         CliBenchOp::All => unreachable!(),
                     }
                     .map_err(|e| {
@@ -995,7 +1030,26 @@ fn run_bench(args: LatticeBenchArgs) -> Result<(), SuperalloyError> {
                     run_once(&src, &mut dst)?;
                     samples_us.push(t0.elapsed().as_secs_f64() * 1e6);
                 }
-                final_hasher.update(&dst[..dst.len().min(4096)]);
+                if op_kind == CliBenchOp::Alltoall {
+                    let shard = bytes / world_usize;
+                    let check_len = shard.min(4096);
+                    let mut exp = vec![0u8; bytes];
+                    for src_r in 0..world_usize {
+                        fill_bench_input(dtype, src_r as u32, &mut exp);
+                        let off = (args.rank as usize) * shard;
+                        if dst[src_r * shard..src_r * shard + check_len]
+                            != exp[off..off + check_len]
+                        {
+                            return Err(SuperalloyError::Config(format!(
+                                "alltoall data mismatch from rank {src_r} ({bytes} B)"
+                            )));
+                        }
+                    }
+                    final_hasher.update(b"alltoall-verified");
+                    final_hasher.update((bytes as u64).to_le_bytes());
+                } else {
+                    final_hasher.update(&dst[..dst.len().min(4096)]);
+                }
             }
 
             samples_us.sort_by(|a, b| a.total_cmp(b));
@@ -1007,7 +1061,8 @@ fn run_bench(args: LatticeBenchArgs) -> Result<(), SuperalloyError> {
             let (alg_bytes, bus_factor) = match op_kind {
                 CliBenchOp::Allreduce => (bytes as f64, 2.0 * (wf - 1.0) / wf),
                 CliBenchOp::Allgather => ((bytes * world_usize) as f64, (wf - 1.0) / wf),
-                CliBenchOp::Reducescatter => (bytes as f64, (wf - 1.0) / wf),
+                CliBenchOp::Reducescatter | CliBenchOp::Alltoall => (bytes as f64, (wf - 1.0) / wf),
+                CliBenchOp::Broadcast => (bytes as f64, 1.0),
                 CliBenchOp::All => unreachable!(),
             };
             let algbw_gbps = (alg_bytes / sec) / 1e9;

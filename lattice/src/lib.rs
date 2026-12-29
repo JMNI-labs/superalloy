@@ -25,7 +25,8 @@ pub use grant::{
 };
 pub use rdma::{
     ensure_librdma, list_live_rdma_devices, LiveRdma, MockRdma, RdmaBackend, RdmaCompletion,
-    RdmaDestination, RegisteredUcBuffer, UcBuffer, UcCollectiveTransport, UcLink,
+    RdmaDestination, RdmaWrDesc, RegisteredUcBuffer, UcBuffer, UcCollectiveTransport, UcLink,
+    MAX_WR_BATCH, UC_ZC_PIPELINE_DEPTH,
 };
 pub use rendezvous::{
     detect_routable_local_ip, GrantPolicy, RendezvousConfig, RendezvousHello, RendezvousWelcome,
@@ -989,5 +990,200 @@ Hardware Port: Thunderbolt 3\nDevice: en4\n";
         for r in 0..world {
             assert_eq!(mesh_ar[r], ring_ar[0]);
         }
+    }
+
+    #[test]
+    fn batched_wr_doorbells_and_native_alltoall_broadcast_ring_mesh_tp2() {
+        let mock = MockRdma::new();
+
+        // 1. TP2 zero-copy registered AllToAll & Broadcast + batched doorbell amortization check.
+        let mut r0_links = Vec::new();
+        let mut r1_links = Vec::new();
+        for c in 0..3u32 {
+            let l0 = UcLink::open(mock.clone(), &format!("tp2_a_{c}"), 10 + c).unwrap();
+            let l1 = UcLink::open(mock.clone(), &format!("tp2_b_{c}"), 20 + c).unwrap();
+            l0.connect(&l1.local_destination()).unwrap();
+            l1.connect(&l0.local_destination()).unwrap();
+            r0_links.push(l0);
+            r1_links.push(l1);
+        }
+        let t0 = UcCollectiveTransport::new(2, 0, vec![vec![], r0_links], 4096, Duration::from_secs(5))
+            .unwrap();
+        let t1 = UcCollectiveTransport::new(2, 1, vec![r1_links, vec![]], 4096, Duration::from_secs(5))
+            .unwrap();
+
+        let bytes = 3 * 1024 * 1024; // 3 MiB -> multiple chunks per QP -> proves WR batching!
+        let (sb0, rb0, sw0, rw0) = mock.doorbell_stats();
+        std::thread::scope(|s| {
+            let h0 = s.spawn(|| {
+                let mut src = t0.alloc_registered(bytes).unwrap();
+                let mut dst = t0.alloc_registered(bytes).unwrap();
+                src.as_mut_slice()[..bytes / 2].fill(0xA0);
+                src.as_mut_slice()[bytes / 2..].fill(0xA1);
+                t0.all_to_all_registered(&src, &mut dst).unwrap();
+                assert!(dst.as_slice()[..bytes / 2].iter().all(|&b| b == 0xA0));
+                assert!(dst.as_slice()[bytes / 2..].iter().all(|&b| b == 0xB0));
+
+                // Broadcast root=0 -> root=1 zero-copy.
+                let mut bbuf = t0.alloc_registered(bytes).unwrap();
+                bbuf.as_mut_slice().fill(0x5C);
+                t0.broadcast_registered(0, &mut bbuf).unwrap();
+                assert!(bbuf.as_slice().iter().all(|&b| b == 0x5C));
+
+                // Broadcast root=1 -> root=0 zero-copy.
+                t0.broadcast_registered(1, &mut bbuf).unwrap();
+                assert!(bbuf.as_slice().iter().all(|&b| b == 0x9E));
+            });
+            let h1 = s.spawn(|| {
+                let mut src = t1.alloc_registered(bytes).unwrap();
+                let mut dst = t1.alloc_registered(bytes).unwrap();
+                src.as_mut_slice()[..bytes / 2].fill(0xB0);
+                src.as_mut_slice()[bytes / 2..].fill(0xB1);
+                t1.all_to_all_registered(&src, &mut dst).unwrap();
+                assert!(dst.as_slice()[..bytes / 2].iter().all(|&b| b == 0xA1));
+                assert!(dst.as_slice()[bytes / 2..].iter().all(|&b| b == 0xB1));
+
+                let mut bbuf = t1.alloc_registered(bytes).unwrap();
+                t1.broadcast_registered(0, &mut bbuf).unwrap();
+                assert!(bbuf.as_slice().iter().all(|&b| b == 0x5C));
+
+                bbuf.as_mut_slice().fill(0x9E);
+                t1.broadcast_registered(1, &mut bbuf).unwrap();
+                assert!(bbuf.as_slice().iter().all(|&b| b == 0x9E));
+            });
+            h0.join().unwrap();
+            h1.join().unwrap();
+        });
+        let (sb1, rb1, sw1, rw1) = mock.doorbell_stats();
+        let send_db = sb1 - sb0;
+        let recv_db = rb1 - rb0;
+        let send_wr = sw1 - sw0;
+        let recv_wr = rw1 - rw0;
+        assert!(
+            send_wr >= send_db * 2 && recv_wr >= recv_db * 2,
+            "expected batched linked-list WR posting (send: {send_wr} WRs / {send_db} doorbells; recv: {recv_wr} WRs / {recv_db} doorbells)"
+        );
+
+        // 2. 4-node Bidirectional Ring + 4-node FullMesh AllToAll & Broadcast (small + large!).
+        let world = 4usize;
+        let mut right_links: Vec<Vec<UcLink<MockRdma>>> = (0..world).map(|_| Vec::new()).collect();
+        let mut left_links: Vec<Vec<UcLink<MockRdma>>> = (0..world).map(|_| Vec::new()).collect();
+        for r in 0..world {
+            let next = (r + 1) % world;
+            for c in 0..2usize {
+                let lr = UcLink::open(mock.clone(), &format!("br_{r}_{next}_{c}"), (r * 8 + c) as u32).unwrap();
+                let ll = UcLink::open(mock.clone(), &format!("bl_{next}_{r}_{c}"), (next * 8 + 4 + c) as u32).unwrap();
+                lr.connect(&ll.local_destination()).unwrap();
+                ll.connect(&lr.local_destination()).unwrap();
+                right_links[r].push(lr);
+                left_links[next].push(ll);
+            }
+        }
+        let ring_t: Vec<UcCollectiveTransport<MockRdma>> = (0..world)
+            .map(|r| {
+                let ll = std::mem::take(&mut left_links[r]);
+                let rl = std::mem::take(&mut right_links[r]);
+                UcCollectiveTransport::new_ring(world as u32, r as u32, ll, rl, 4096, Duration::from_secs(5))
+                    .unwrap()
+            })
+            .collect();
+
+        let mut mesh_links: Vec<Vec<Vec<UcLink<MockRdma>>>> = (0..world)
+            .map(|_| (0..world).map(|_| Vec::new()).collect())
+            .collect();
+        for a in 0..world {
+            for b in (a + 1)..world {
+                for c in 0..2usize {
+                    let la = UcLink::open(mock.clone(), &format!("bm_{a}_{b}_{c}"), (a * 16 + b * 4 + c) as u32).unwrap();
+                    let lb = UcLink::open(mock.clone(), &format!("bm_{b}_{a}_{c}"), (b * 16 + a * 4 + c) as u32).unwrap();
+                    la.connect(&lb.local_destination()).unwrap();
+                    lb.connect(&la.local_destination()).unwrap();
+                    mesh_links[a][b].push(la);
+                    mesh_links[b][a].push(lb);
+                }
+            }
+        }
+        let mesh_t: Vec<UcCollectiveTransport<MockRdma>> = mesh_links
+            .into_iter()
+            .enumerate()
+            .map(|(r, peers)| {
+                UcCollectiveTransport::new(world as u32, r as u32, peers, 4096, Duration::from_secs(5))
+                    .unwrap()
+            })
+            .collect();
+
+        for transports in [&ring_t, &mesh_t] {
+            // AllToAll: rank r fills shard d with `(r * 16 + d) as u8`.
+            let chunk = 16_384usize;
+            let a2a_in: Vec<Vec<u8>> = (0..world)
+                .map(|r| {
+                    let mut v = vec![0u8; chunk * world];
+                    for d in 0..world {
+                        v[d * chunk..(d + 1) * chunk].fill((r * 16 + d) as u8);
+                    }
+                    v
+                })
+                .collect();
+            let mut a2a_out = vec![vec![0u8; chunk * world]; world];
+
+            // Broadcast small (4 KiB, root=0) + large (128 KiB, root=2 -> exercises pipelined bidir ring & mesh scatter+AG!).
+            let small_len = 4096usize;
+            let large_len = 128 * 1024usize;
+            let small_expected: Vec<u8> = (0..small_len).map(|i| (i * 7 + 3) as u8).collect();
+            let large_expected: Vec<u8> = (0..large_len).map(|i| (i * 13 + 5) as u8).collect();
+            let mut small_bufs: Vec<Vec<u8>> = (0..world)
+                .map(|r| if r == 0 { small_expected.clone() } else { vec![0u8; small_len] })
+                .collect();
+            let mut large_bufs: Vec<Vec<u8>> = (0..world)
+                .map(|r| if r == 2 { large_expected.clone() } else { vec![0u8; large_len] })
+                .collect();
+
+            std::thread::scope(|s| {
+                let mut handles = Vec::new();
+                for ((((t, inp), out), sb), lb) in transports
+                    .iter()
+                    .zip(a2a_in.iter())
+                    .zip(a2a_out.iter_mut())
+                    .zip(small_bufs.iter_mut())
+                    .zip(large_bufs.iter_mut())
+                {
+                    handles.push(s.spawn(move || {
+                        t.all_to_all(inp, out).unwrap();
+                        t.broadcast(0, sb).unwrap();
+                        t.broadcast(2, lb).unwrap();
+                    }));
+                }
+                for h in handles {
+                    h.join().unwrap();
+                }
+            });
+
+            for r in 0..world {
+                for src_r in 0..world {
+                    let expected_byte = (src_r * 16 + r) as u8;
+                    assert!(
+                        a2a_out[r][src_r * chunk..(src_r + 1) * chunk]
+                            .iter()
+                            .all(|&b| b == expected_byte),
+                        "AllToAll mismatch on rank {r} from src {src_r}"
+                    );
+                }
+                assert_eq!(small_bufs[r], small_expected, "small broadcast mismatch on rank {r}");
+                assert_eq!(large_bufs[r], large_expected, "large broadcast mismatch on rank {r}");
+            }
+        }
+
+        // 3. FullMesh-only fanout helpers MUST fail closed with InvalidTopology on Ring (never panic).
+        let mut dummy_dst = vec![0u8; 4096 * world];
+        assert!(matches!(
+            ring_t[0].exchange_all_peers_direct(|_| &[0u8; 4096], &mut dummy_dst, 4096),
+            Err(LatticeError::InvalidTopology(_))
+        ));
+        assert!(matches!(
+            ring_t[0].send_all_peers(|_| &[0u8; 4096], 4096),
+            Err(LatticeError::InvalidTopology(_))
+        ));
+        // Each FullMesh rank ran exactly 3 collectives above (all_to_all + small & large broadcast).
+        assert_eq!(mesh_t[0].stats().ops_completed, 3);
     }
 }
