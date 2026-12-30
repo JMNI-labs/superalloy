@@ -53,8 +53,8 @@ use superalloy_ingot::proto::{
     FrontendContract, ImageLayoutKind, ImagePreprocessorKind, ReasoningParserKind, ToolParserKind,
 };
 
-/// Maximum HTTP request body size (64 MiB, M4).
-const MAX_HTTP_BODY_BYTES: usize = 64 * 1024 * 1024;
+/// Maximum HTTP request body size (256 MiB — accommodates up to 64 high-res base64 images).
+const MAX_HTTP_BODY_BYTES: usize = 256 * 1024 * 1024;
 
 /// Build the complete Axum [`Router`] backed by [`EngineHandle`].
 pub fn build_router(engine: EngineHandle) -> Router {

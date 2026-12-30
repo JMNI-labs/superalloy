@@ -1122,22 +1122,6 @@ fn compute_patch_grid_dims_for_budget(
     Ok((gh, gw))
 }
 
-/// Select the target `(grid_h, grid_w)` patch dimensions respecting `VisionCapacity.patch_capacities`
-/// and `ImagePreprocessorKind` / `ImageLayoutKind`.
-fn compute_patch_grid_dims(
-    width: u32,
-    height: u32,
-    capacity: &VisionCapacity,
-    preprocessor: ImagePreprocessorKind,
-    layout: ImageLayoutKind,
-    patch_size: u32,
-) -> Result<(u32, u32), ForgeError> {
-    let max_patches = *capacity.patch_capacities.last().ok_or_else(|| {
-        ForgeError::InvalidRequest("vision contract has empty patch_capacities".to_string())
-    })?;
-    compute_patch_grid_dims_for_budget(width, height, max_patches, preprocessor, layout, patch_size)
-}
-
 /// Decode, EXIF-orient, resize, and CPU-pack multimodal image URIs for `VALUE_SOURCE_IMAGE_TENSOR = 20`.
 pub fn pack_image_data_uris(
     image_urls: &[String],
@@ -1378,7 +1362,7 @@ pub fn pack_raw_images(
     let mut packed_bytes = Vec::new();
     let merge_2x2 = matches!(preprocessor, ImagePreprocessorKind::PatchMerge)
         || matches!(layout, ImageLayoutKind::MergedSpatial2x2);
-    let max_total_patches = *capacity.patch_capacities.last().ok_or_else(|| {
+    let max_per_image_cap = *capacity.patch_capacities.last().ok_or_else(|| {
         ForgeError::InvalidRequest("vision contract has empty patch_capacities".to_string())
     })?;
     let ppf = capacity.patches_per_feature;
@@ -1387,14 +1371,24 @@ pub fn pack_raw_images(
             "vision contract patches_per_feature must be > 0".to_string(),
         ));
     }
+    // Option B multi-image micro-batching separates per-image resolution capacity
+    // (`patch_capacities.last()`, e.g. 4096) from total per-request patch capacity
+    // (`features_per_request * patches_per_feature`, e.g. 16384 * 4 = 65536).
+    // Legacy contracts with `features_per_request == 0` fall back to `max_per_image_cap`.
+    let max_total_patches = if capacity.features_per_request > 0 {
+        capacity.features_per_request.saturating_mul(ppf)
+    } else {
+        max_per_image_cap
+    };
+    let max_single_image_patches = max_per_image_cap.min(max_total_patches);
 
     if raw_images.len() == 1 {
         // Single-image fast path: single-pass decode -> resize -> pack.
         let img = decode_image_bytes(&raw_images[0])?;
-        let (gh, gw) = compute_patch_grid_dims(
+        let (gh, gw) = compute_patch_grid_dims_for_budget(
             img.width,
             img.height,
-            capacity,
+            max_single_image_patches,
             preprocessor,
             layout,
             patch_size,
@@ -1430,8 +1424,14 @@ pub fn pack_raw_images(
     let mut total_planned: u64 = 0;
     for raw in raw_images {
         let dims = probe_image_dimensions(raw)?;
-        let (gh, gw) =
-            compute_patch_grid_dims(dims.0, dims.1, capacity, preprocessor, layout, patch_size)?;
+        let (gh, gw) = compute_patch_grid_dims_for_budget(
+            dims.0,
+            dims.1,
+            max_single_image_patches,
+            preprocessor,
+            layout,
+            patch_size,
+        )?;
         total_planned = total_planned
             .checked_add(u64::from(gh) * u64::from(gw))
             .ok_or_else(|| ForgeError::InvalidRequest("total patch count overflow".to_string()))?;
@@ -1441,10 +1441,8 @@ pub fn pack_raw_images(
 
     // When multiple images collectively exceed `max_total_patches`, water-fill the combined
     // request patch budget across all images: smaller images keep their natural patch grid
-    // while larger images share the remaining budget so `sum(gh_i * gw_i) <= max_total_patches`.
-    // The vision encoder runs a single combined pass over all concatenated patches padded up
-    // to a declared `capacity.patch_capacities` bucket (`>= total_patches`), so individual
-    // images only need to satisfy `merge_mult` and `patches_per_feature` alignment.
+    // while larger images share the remaining budget so `sum(gh_i * gw_i) <= max_total_patches`
+    // and every individual image stays within `max_single_image_patches`.
     if total_planned > max_total_patches {
         let merge_mult: u64 = if merge_2x2 { 2 } else { 1 };
         let min_per_image = (merge_mult * merge_mult).max(ppf);
@@ -1941,8 +1939,8 @@ mod tests {
         let uri = format!("data:image/png;base64,{}", encode_base64(&png));
 
         let cap_with_nl = VisionCapacity {
-            feature_slots: 64,
-            features_per_request: 64,
+            feature_slots: 16,
+            features_per_request: 16,
             max_images: 2,
             patches_per_feature: 4,
             patch_capacities: vec![16, 64],
@@ -2150,6 +2148,8 @@ mod tests {
 
         // 4e. Multi-image fail-closed when `n * min_per_image > max_total_patches`.
         let mut cap_too_small = cap_with_end.clone();
+        cap_too_small.feature_slots = 1;
+        cap_too_small.features_per_request = 1;
         cap_too_small.patch_capacities = vec![4];
         let err = pack_image_data_uris(
             &[big_uri.clone(), big_uri],
@@ -2162,6 +2162,56 @@ mod tests {
             matches!(err, ForgeError::InvalidRequest(_)),
             "expected ForgeError::InvalidRequest, got {err:?}"
         );
+
+        // 4f. Option B micro-batched contract: per-image cap (`patch_capacities.last() = 64`)
+        //     stays separate from total-request budget (`features_per_request * ppf = 256`).
+        let mut cap_microbatch = cap_with_end.clone();
+        cap_microbatch.max_images = 64;
+        cap_microbatch.feature_slots = 64;
+        cap_microbatch.features_per_request = 64; // 64 * 4 = 256 total patches
+        cap_microbatch.patch_capacities = vec![64]; // 64 max patches per individual image
+        // 1 oversized 256x256 image (natural 16x16 = 256 patches) must still cap at 64/image!
+        let huge_img = RgbImage::new(256, 256, vec![96u8; 256 * 256 * 3]).unwrap();
+        let huge_uri = format!(
+            "data:image/bmp;base64,{}",
+            encode_base64(&encode_test_bmp(&huge_img))
+        );
+        let packed_one_huge = pack_image_data_uris(
+            &[huge_uri.clone()],
+            &cap_microbatch,
+            ImagePreprocessorKind::PatchMerge,
+            ImageLayoutKind::BracketedTokens,
+        )
+        .expect("single oversized image respects per-image cap");
+        assert_eq!(packed_one_huge.patch_counts, vec![64]);
+
+        // 4 oversized images each keep full 64 patches (sum = 256 <= features_per_request * 4).
+        let packed_four_huge = pack_image_data_uris(
+            &[
+                huge_uri.clone(),
+                huge_uri.clone(),
+                huge_uri.clone(),
+                huge_uri.clone(),
+            ],
+            &cap_microbatch,
+            ImagePreprocessorKind::PatchMerge,
+            ImageLayoutKind::BracketedTokens,
+        )
+        .expect("4 images pack up to features_per_request * ppf = 256 total patches");
+        assert_eq!(packed_four_huge.patch_counts, vec![64, 64, 64, 64]);
+
+        // 8 oversized images water-fill cleanly into <= 256 total patches (each <= 64 & aligned).
+        let eight_huge: Vec<String> = (0..8).map(|_| huge_uri.clone()).collect();
+        let packed_eight_huge = pack_image_data_uris(
+            &eight_huge,
+            &cap_microbatch,
+            ImagePreprocessorKind::PatchMerge,
+            ImageLayoutKind::BracketedTokens,
+        )
+        .expect("8 images water-fill into 256 total patches");
+        assert_eq!(packed_eight_huge.image_count, 8);
+        assert!(packed_eight_huge.patch_counts.iter().all(|&p| p <= 64 && p % 4 == 0));
+        assert!(packed_eight_huge.patch_counts.iter().sum::<usize>() <= 256);
 
         // 5. Odd gh or odd gw with nl_tok > 0 and ppf == 4 must fail closed with ForgeError::Contract.
         for bad_grid in [[1, 3, 4], [1, 4, 5], [1, 3, 5]] {

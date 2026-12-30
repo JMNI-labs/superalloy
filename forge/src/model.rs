@@ -838,6 +838,96 @@ impl NativeModel {
         select_vision_program_index(&self.vision_programs, total_patches)
     }
 
+    /// Resolve `(alloc_id, feature_slots, feature_row_bytes)` for `state.vision_features` when
+    /// the core declares vision feature staging with a positive, evenly divisible slot count.
+    pub fn vision_features_layout(&self) -> Option<(u32, usize, usize)> {
+        let vis = self.contract.serving.vision.as_ref()?;
+        let slots = usize::try_from(vis.feature_slots).ok()?;
+        if slots == 0 {
+            return None;
+        }
+        let alloc = self.allocation_by_name("state.vision_features")?;
+        let logical = usize::try_from(alloc.logical_bytes).ok()?;
+        if logical == 0 || logical > alloc.buffer.len() || logical % slots != 0 {
+            return None;
+        }
+        Some((alloc.id, slots, logical / slots))
+    }
+
+    /// Append the first `num_features` rows from `state.vision_features` (UMA shared memory) into
+    /// `dst` after an auxiliary `ProgramKind::Vision` micro-batch completes.
+    pub fn read_vision_features_prefix(
+        &self,
+        num_features: usize,
+        dst: &mut Vec<u8>,
+    ) -> Result<(), ForgeError> {
+        if num_features == 0 {
+            return Ok(());
+        }
+        let (alloc_id, slots, row_bytes) = self.vision_features_layout().ok_or_else(|| {
+            ForgeError::Contract(
+                "state.vision_features layout unavailable for micro-batched Vision stitching"
+                    .to_string(),
+            )
+        })?;
+        if num_features > slots {
+            return Err(ForgeError::Capacity(format!(
+                "vision micro-batch feature count {num_features} exceeds feature_slots {slots}"
+            )));
+        }
+        let nbytes = num_features.checked_mul(row_bytes).ok_or_else(|| {
+            ForgeError::Capacity("vision feature byte size overflow".to_string())
+        })?;
+        let alloc = self.allocations.get(&alloc_id).ok_or_else(|| {
+            ForgeError::Contract(format!("state.vision_features allocation {alloc_id} missing"))
+        })?;
+        let src = alloc.buffer.as_bytes();
+        if nbytes > src.len() {
+            return Err(ForgeError::Capacity(format!(
+                "vision feature read ({nbytes} B) exceeds buffer size ({} B)",
+                src.len()
+            )));
+        }
+        dst.extend_from_slice(&src[..nbytes]);
+        Ok(())
+    }
+
+    /// Write concatenated micro-batched vision features back into `state.vision_features[0..]`
+    /// on Apple Silicon UMA before text prefill chunks scatter them.
+    pub fn write_vision_features_prefix(&mut self, bytes: &[u8]) -> Result<(), ForgeError> {
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        let (alloc_id, slots, row_bytes) = self.vision_features_layout().ok_or_else(|| {
+            ForgeError::Contract(
+                "state.vision_features layout unavailable for micro-batched Vision commit"
+                    .to_string(),
+            )
+        })?;
+        let max_bytes = slots.checked_mul(row_bytes).ok_or_else(|| {
+            ForgeError::Capacity("vision feature capacity overflow".to_string())
+        })?;
+        if bytes.len() > max_bytes {
+            return Err(ForgeError::Capacity(format!(
+                "assembled vision features ({} B) exceed state.vision_features capacity ({max_bytes} B)",
+                bytes.len()
+            )));
+        }
+        let alloc = self.allocations.get_mut(&alloc_id).ok_or_else(|| {
+            ForgeError::Contract(format!("state.vision_features allocation {alloc_id} missing"))
+        })?;
+        let dst = alloc.buffer.as_bytes_mut();
+        if bytes.len() > dst.len() {
+            return Err(ForgeError::Capacity(format!(
+                "assembled vision features ({} B) exceed buffer size ({} B)",
+                bytes.len(),
+                dst.len()
+            )));
+        }
+        dst[..bytes.len()].copy_from_slice(bytes);
+        Ok(())
+    }
+
     /// Borrow `&EmbeddingTableStore` together with pairwise-disjoint writable UMA byte slices
     /// into live `MTLBuffer` allocations (zero intermediate staging buffer growth or double-copy).
     ///
