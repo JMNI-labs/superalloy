@@ -3,6 +3,7 @@
 //! hardware `doctor` diagnostics, and zero-Python `forge` serving sessions.
 
 pub mod cache;
+pub mod cluster;
 pub mod config;
 pub mod doctor;
 pub mod error;
@@ -11,6 +12,17 @@ pub mod session;
 pub mod trust;
 
 pub use cache::{CacheVerificationResult, CachedModelSummary, GcReport, ModelCacheManager};
+pub use cluster::{
+    build_remote_follower_args, build_remote_follower_shell_command, build_session_grants,
+    compute_remote_path, detect_local_binary, discover_local_tb5_links, issue_session_grant,
+    load_grant_from_path_or_stdin, match_tb5_peer_link, parse_hosts, parse_tb5_slash30_links,
+    prepare_turnkey_cluster_launch, resolve_peer_staging_address, resolve_remote_binary,
+    resolve_rendezvous_addr, select_remote_binary_from_probe, shell_quote, stage_ingot_to_peers,
+    validate_safe_path, write_private_grant_file, FollowerForwardOptions, FollowerProcessGuard,
+    HostSpec, PeerStagingReport, PeerStagingStatus, ResolvedPeerAddress, StagingReport,
+    Tb5Slash30Link, TurnkeyLaunchContext, DEFAULT_GRANT_TTL_SECS, DEFAULT_REMOTE_BIN_REL,
+    DEFAULT_RENDEZVOUS_PORT, SSH_CONNECT_TIMEOUT_SECS,
+};
 pub use config::{default_config_path, SuperalloyConfig};
 pub use doctor::{run_doctor, DoctorReport};
 pub use error::SuperalloyError;
@@ -21,8 +33,8 @@ pub use hub::{
 };
 pub use session::{
     build_ingot_inspect_report, inspect_ingot_json, inspect_ingot_json_with_options,
-    inspect_unverified_claim, sign_ingot_file, sign_ingot_file_with_passphrase, ServingSession,
-    SessionConfig,
+    inspect_unverified_claim, sign_ingot_file, sign_ingot_file_with_passphrase,
+    stage_cluster_ingot, ServingSession, SessionConfig,
 };
 pub use superalloy_flux::raise_nofile_limit;
 pub use trust::{
@@ -558,7 +570,7 @@ mod tests {
 
         // Valid non-default embedding table storage is wired into the Metal 4 runtime and must
         // pass config validation (failing only later when opening the missing ingot file).
-        let mut cfg_emb = SessionConfig::new(dir.join("missing.safetensors"), trust, dir);
+        let mut cfg_emb = SessionConfig::new(dir.join("missing.safetensors"), trust.clone(), dir.clone());
         cfg_emb.embedding_table_storage = Some(superalloy_forge::EmbeddingTableStorage::Ram);
         let err = ServingSession::start(cfg_emb)
             .err()
@@ -567,6 +579,203 @@ mod tests {
             !err.to_string().contains("not yet wired"),
             "non-default embedding_table_storage is now wired; unexpected error: {err}"
         );
+
+        // `--stage-only` without `--hosts` must fail closed before opening any ingot or GPU.
+        let mut cfg_stage_no_hosts = SessionConfig::new(dir.join("missing.safetensors"), trust, dir);
+        cfg_stage_no_hosts.stage_only = true;
+        let err = stage_cluster_ingot(&cfg_stage_no_hosts)
+            .expect_err("--stage-only without --hosts must fail closed");
+        assert!(err.to_string().contains("--hosts"), "got: {err}");
+    }
+
+    #[test]
+    fn stage_cluster_ingot_verifies_multi_rank_directory_without_gpu_init() {
+        use superalloy_ingot::proto::*;
+        use superalloy_ingot::{
+            sha256_bytes, sign_protected_core, write_directory_ingot, NamedPayload,
+            PublisherTrustStore, SUPPORTED_PAYLOAD_FORMAT_VERSION,
+        };
+
+        let dir = temp_dir("stage_tp2");
+        let _c = Cleanup(dir.clone());
+
+        let key = SigningKey::from_bytes(&[0x61; 32]);
+        let w0 = vec![0x11u8; 65_536];
+        let w1 = vec![0x22u8; 65_536];
+        let id0 = sha256_bytes(&w0);
+        let id1 = sha256_bytes(&w1);
+
+        let make_rank = |rank: u32, pid: [u8; 32]| RankBody {
+            rank,
+            deployment_id: "tp2".to_string(),
+            allocations: vec![
+                Allocation {
+                    id: 1,
+                    name: "weights.layer0".to_string(),
+                    storage_class: StorageClass::PersistentWeights as i32,
+                    nbytes: 65_536,
+                    alignment: 16_384,
+                    sizing: None,
+                    relocations: vec![],
+                },
+                Allocation {
+                    id: 2,
+                    name: "retained.inputs".to_string(),
+                    storage_class: StorageClass::RetainedStorage as i32,
+                    nbytes: 4096,
+                    alignment: 256,
+                    sizing: None,
+                    relocations: vec![],
+                },
+                Allocation {
+                    id: 3,
+                    name: "scratch.arena".to_string(),
+                    storage_class: StorageClass::ScratchArena as i32,
+                    nbytes: 65_536,
+                    alignment: 256,
+                    sizing: None,
+                    relocations: vec![],
+                },
+            ],
+            initializers: vec![],
+            payloads: vec![PayloadDescriptor {
+                id: pid.to_vec(),
+                nbytes: 65_536,
+            }],
+            resources: vec![],
+        };
+
+        let serving = ServingContract {
+            model_id: "org/test-tp2".to_string(),
+            identity: "test-tp2-v1".to_string(),
+            execution_abi: 6,
+            model_contract_version: 3,
+            payload_format_version: SUPPORTED_PAYLOAD_FORMAT_VERSION,
+            vocab: Some(VocabContract {
+                vocabulary: 32_768,
+                input_vocabulary: 32_768,
+                eos_token_ids: vec![2],
+                rejected_tokens: vec![],
+            }),
+            sampling_defaults: Some(DefaultSamplingParameters {
+                seed: None,
+                temperature: 0.7,
+                top_k: 40,
+                top_p: 0.95,
+                min_p: 0.05,
+                repetition_penalty: 1.0,
+                presence_penalty: 0.0,
+                frequency_penalty: 0.0,
+                ranges: None,
+            }),
+            vision: Some(VisionCapacity::text_only()),
+            frontend: None,
+            cache_geometry: Some(CacheGeometry {
+                page_tokens: 64,
+                planes: vec![PagePlane {
+                    name: "kv.0.k".to_string(),
+                    unit_bytes: 4096,
+                }],
+                row_plane_name: "rows".to_string(),
+                row_bytes: 256,
+            }),
+            continuation: Some(ContinuationLayout {
+                row_bytes: 256,
+                regions: vec![StateRegion {
+                    name: "r0".to_string(),
+                    offset_bytes: 0,
+                    size_bytes: 256,
+                }],
+                state_rows_per_request: 1,
+            }),
+            max_active: 1,
+            max_sequence_tokens: 1024,
+            prefill_chunk_size: 128,
+            page_tokens: 64,
+            completion_token_capacity: 8,
+            reserve_bytes: None,
+            embedding_tables: vec![],
+            graphs: vec![],
+            startup_tuning: vec![],
+            tensors: vec![],
+            core_parameters: vec![],
+            speculative: None,
+        };
+        let dep_body = DeploymentBody {
+            deployment_id: "tp2".to_string(),
+            tensor_parallel: 2,
+            contract: Some(serving),
+            payloads: vec![],
+            ranks: vec![],
+        };
+        let core_body = CoreBody {
+            format_version: SUPPORTED_PAYLOAD_FORMAT_VERSION,
+            core_id: vec![0x77; 32],
+            model_identity: "test-tp2-v1".to_string(),
+            hardware_identity: "apple10".to_string(),
+            publisher: Some(PublisherMetadata {
+                namespace: "org-test".to_string(),
+                official_source: "https://example.invalid/tp2".to_string(),
+                development: true,
+                license_name: "Apache-2.0".to_string(),
+                license_link: "https://www.apache.org/licenses/LICENSE-2.0".to_string(),
+                ranks: 2,
+            }),
+            payloads: vec![],
+            assets: vec![],
+            deployments: vec![],
+        };
+        let protected = sign_protected_core(
+            &key,
+            core_body,
+            vec![(dep_body, vec![make_rank(0, id0), make_rank(1, id1)])],
+        )
+        .expect("sign tp2 core");
+
+        let ingot_dir = dir.join("tp2-ingot");
+        let named = [
+            NamedPayload {
+                payload_id: id0,
+                directory_rel_path: "weights/rank-0/layer-000.safetensors".to_string(),
+                packed_tensor_name: "weights.rank-0.layer-000".to_string(),
+                bytes: &w0,
+            },
+            NamedPayload {
+                payload_id: id1,
+                directory_rel_path: "weights/rank-1/layer-000.safetensors".to_string(),
+                packed_tensor_name: "weights.rank-1.layer-000".to_string(),
+                bytes: &w1,
+            },
+        ];
+        write_directory_ingot(&ingot_dir, &protected, vec!["tp2".to_string()], &named).unwrap();
+
+        let mut trust = PublisherTrustStore::new();
+        trust
+            .add_profile(PublisherProfile {
+                name: "Test TP2".to_string(),
+                namespace: "org-test".to_string(),
+                public_key: key.verifying_key().to_bytes(),
+                development: true,
+            })
+            .unwrap();
+
+        let mut cfg = SessionConfig::new(ingot_dir.clone(), trust.clone(), dir.join("cache"));
+        cfg.stage_only = true;
+        cfg.hosts = vec!["localhost".to_string(), "127.0.0.1".to_string()];
+
+        let report = stage_cluster_ingot(&cfg).expect("stage_cluster_ingot must succeed locally");
+        assert_eq!(report.world_size, 2);
+        assert_eq!(report.peers.len(), 1);
+        assert_eq!(report.peers[0].rank, 1);
+        assert_eq!(report.peers[0].status, PeerStagingStatus::LocalSkipped);
+
+        // Wrong host count must fail closed.
+        let mut cfg_bad_count = SessionConfig::new(ingot_dir, trust, dir.join("cache"));
+        cfg_bad_count.stage_only = true;
+        cfg_bad_count.hosts = vec!["localhost".to_string()];
+        let err = stage_cluster_ingot(&cfg_bad_count)
+            .expect_err("host count mismatch must fail closed");
+        assert!(err.to_string().contains("world_size (2)"), "got: {err}");
     }
 
     // Deterministic throwaway test-only Ed25519 key fixtures (seed = [0x42; 32],

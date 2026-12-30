@@ -20,10 +20,10 @@ use superalloy::{
     generate_signing_key, inspect_ingot_json_with_options, inspect_unverified_claim,
     is_encrypted_signing_key_file, load_signing_key_with_passphrase, parse_public_key,
     publisher_json_entry, read_passphrase_from_file, read_passphrase_interactive, run_doctor,
-    save_encrypted_signing_key_file, sign_ingot_file_with_passphrase, validate_passphrase,
-    DoctorReport, HubClient, HubConfig, ModelCacheManager, ModelSearchQuery, PublishedCoreEntry,
-    SessionConfig, ServingSession, SuperalloyConfig, SuperalloyError, TrustManager,
-    DEFAULT_SEARCH_LIMIT,
+    save_encrypted_signing_key_file, sign_ingot_file_with_passphrase, stage_cluster_ingot,
+    validate_passphrase, DoctorReport, HubClient, HubConfig, ModelCacheManager, ModelSearchQuery,
+    PeerStagingStatus, PublishedCoreEntry, SessionConfig, ServingSession, SuperalloyConfig,
+    SuperalloyError, TrustManager, DEFAULT_SEARCH_LIMIT,
 };
 use superalloy_flux::{align_up, HostInfo, PAGE_SIZE_BYTES};
 use superalloy_forge::limits::DeviceMemoryTopology;
@@ -535,6 +535,10 @@ struct RunArgs {
     /// Distribute and verify multi-host rank cores, then exit before GPU initialization.
     #[arg(long, default_value_t = false, help_heading = "Multi-host options")]
     stage_only: bool,
+
+    /// Path to a `0600` JSON `SignedGrant` file (or `-` to read from stdin) authenticating this rank at rendezvous.
+    #[arg(long, value_name = "PATH|-", help_heading = "Multi-host options")]
+    grant_file: Option<PathBuf>,
 }
 
 #[derive(Debug, Args)]
@@ -942,6 +946,13 @@ fn resolve_run_config(
     cfg.agents_file = args.agents_file.clone();
     cfg.controller_key = args.controller_key.clone();
     cfg.stage_only = args.stage_only;
+    cfg.trust_file = Some(
+        args.trust_file
+            .clone()
+            .or_else(|| file_cfg.trust_file.clone())
+            .unwrap_or_else(default_trust_path),
+    );
+    cfg.grant_file = args.grant_file.clone();
 
     cfg.api_key = resolve_api_key(args.api_key.as_ref(), args.api_key_file.as_ref(), file_cfg)?;
     cfg.allowed_origins = args.allowed_origins.clone();
@@ -1568,6 +1579,27 @@ async fn dispatch(cli: Cli) -> Result<(), SuperalloyError> {
                 .unwrap_or_else(default_trust_path);
             let trust_store = TrustManager::new(trust_path).load_store()?;
             let (cfg, addr) = resolve_run_config(&args, &file_cfg, trust_store)?;
+
+            if cfg.stage_only {
+                let report = stage_cluster_ingot(&cfg)?;
+                for peer in &report.peers {
+                    let status_label = match peer.status {
+                        PeerStagingStatus::LocalSkipped => "local",
+                        PeerStagingStatus::AlreadyUpToDate => "up-to-date",
+                        PeerStagingStatus::Synced => "synced",
+                    };
+                    eprintln!(
+                        "superalloy stage rank {}/{}: {} via {} -> {} [{}]",
+                        peer.rank,
+                        report.world_size,
+                        peer.host,
+                        peer.staging_addr,
+                        peer.remote_ingot_path,
+                        status_label
+                    );
+                }
+                return Ok(());
+            }
 
             let session = ServingSession::start(cfg)?;
             if session.engine().is_follower() {
@@ -2475,6 +2507,38 @@ mod tests {
                 ("steering_scale".to_string(), 1.0),
                 ("alpha".to_string(), -0.5),
             ]
+        );
+
+        // Turnkey `--hosts` launch omits `--rank` and `--rendezvous`, and `--grant-file -` parses cleanly.
+        let cli_turnkey = Cli::try_parse_from([
+            "superalloy",
+            "run",
+            "/tmp/tp2-core",
+            "--hosts",
+            "localhost,ops@studio-1.local",
+            "--grant-file",
+            "-",
+            "--trust-file",
+            "/tmp/publisher.json",
+        ])
+        .expect("parse turnkey run flags");
+        let Command::Run(run_turnkey) = cli_turnkey.command else {
+            panic!("expected Run");
+        };
+        assert_eq!(run_turnkey.hosts, vec!["localhost", "ops@studio-1.local"]);
+        assert_eq!(run_turnkey.rank, None);
+        assert_eq!(run_turnkey.rendezvous, None);
+        assert_eq!(run_turnkey.grant_file, Some(PathBuf::from("-")));
+        let (cfg_turnkey, _) = resolve_run_config(
+            &run_turnkey,
+            &SuperalloyConfig::default(),
+            PublisherTrustStore::new(),
+        )
+        .expect("resolve turnkey config");
+        assert_eq!(cfg_turnkey.grant_file, Some(PathBuf::from("-")));
+        assert_eq!(
+            cfg_turnkey.trust_file,
+            Some(PathBuf::from("/tmp/publisher.json"))
         );
 
         // Inspect Tier 2 flags + plain/json conflict.

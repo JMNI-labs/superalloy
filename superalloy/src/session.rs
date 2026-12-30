@@ -41,6 +41,12 @@ use superalloy_temper::{
     PagePlaneSpec, StateMode, StoreConfig,
 };
 
+use crate::cluster::{
+    build_session_grants, discover_local_tb5_links, load_grant_from_path_or_stdin, parse_hosts,
+    prepare_turnkey_cluster_launch, resolve_peer_staging_address, stage_ingot_to_peers,
+    FollowerForwardOptions, FollowerProcessGuard, ResolvedPeerAddress, StagingReport,
+    DEFAULT_GRANT_TTL_SECS,
+};
 use crate::error::SuperalloyError;
 use crate::trust::load_signing_key_with_passphrase;
 
@@ -86,6 +92,8 @@ pub struct SessionConfig {
     pub agents_file: Option<PathBuf>,
     pub controller_key: Option<PathBuf>,
     pub stage_only: bool,
+    pub trust_file: Option<PathBuf>,
+    pub grant_file: Option<PathBuf>,
     pub api_key: Option<String>,
     pub allowed_origins: Vec<String>,
     pub core_parameters: BTreeMap<String, f32>,
@@ -133,6 +141,8 @@ impl SessionConfig {
             agents_file: None,
             controller_key: None,
             stage_only: false,
+            trust_file: None,
+            grant_file: None,
             api_key: None,
             allowed_origins: Vec::new(),
             core_parameters: BTreeMap::new(),
@@ -165,6 +175,69 @@ impl SessionConfig {
 pub struct ServingSession {
     engine: EngineHandle,
     allowed_origins: Vec<String>,
+    _followers: Option<FollowerProcessGuard>,
+}
+
+/// Validate a multi-rank ingot locally and stage/verify it (plus `publisher.json`) on every
+/// remote peer in `cfg.hosts` (`1..world_size`) before GPU initialization or rendezvous.
+pub fn stage_cluster_ingot(cfg: &SessionConfig) -> Result<StagingReport, SuperalloyError> {
+    if cfg.hosts.is_empty() {
+        return Err(SuperalloyError::Config(
+            "--stage-only requires --hosts <host0,host1,...>".to_string(),
+        ));
+    }
+    let parsed_hosts = parse_hosts(&cfg.hosts)?;
+    let verified = VerifiedCore::open(&cfg.ingot_path, &cfg.trust_store)?;
+    let multi_dep = verified
+        .deployments
+        .iter()
+        .find(|d| d.deployment.tensor_parallel > 1 || d.ranks.len() > 1)
+        .ok_or_else(|| {
+            SuperalloyError::Config(
+                "multi-host lattice options (--hosts/--rank/--rendezvous/--stage-only) require a multi-rank deployment in the ingot (this ingot contains only single-rank deployments)".to_string(),
+            )
+        })?;
+    let world_size = multi_dep
+        .deployment
+        .tensor_parallel
+        .max(multi_dep.ranks.len() as u32);
+    if parsed_hosts.len() != world_size as usize {
+        return Err(SuperalloyError::Config(format!(
+            "--hosts count ({}) must match deployment world_size ({world_size})",
+            parsed_hosts.len()
+        )));
+    }
+    let claimed_ns = verified
+        .core_body
+        .publisher
+        .as_ref()
+        .map(|p| p.namespace.clone())
+        .unwrap_or_default();
+    let _authorized = verified.authorize(&claimed_ns, false)?;
+
+    let local_tb5 = discover_local_tb5_links();
+    let resolved_peers: Vec<ResolvedPeerAddress> = parsed_hosts
+        .iter()
+        .enumerate()
+        .map(|(idx, spec)| {
+            if idx == 0 {
+                ResolvedPeerAddress {
+                    spec: spec.clone(),
+                    staging_ip_override: None,
+                    local_tb5_ip: None,
+                }
+            } else {
+                resolve_peer_staging_address(spec, &local_tb5)
+            }
+        })
+        .collect();
+
+    stage_ingot_to_peers(
+        &cfg.ingot_path,
+        cfg.trust_file.as_deref(),
+        &resolved_peers,
+        world_size,
+    )
 }
 
 impl ServingSession {
@@ -222,7 +295,7 @@ impl ServingSession {
             || cfg.rank.is_some()
             || cfg.rendezvous.is_some()
             || cfg.stage_only;
-        let multi_rank_launch: Option<(u32, u32, &str)> = if requested_multi_rank {
+        let multi_rank_launch: Option<(u32, u32, MultiRankLaunchMode<'_>)> = if requested_multi_rank {
             let multi_dep = verified
                 .deployments
                 .iter()
@@ -243,16 +316,27 @@ impl ServingSession {
                     )));
                 }
             }
-            let rdv_raw = validate_multi_rank_launch_args(
-                cfg.stage_only,
-                cfg.rendezvous.as_deref(),
-            )?;
             let world_size = multi_dep
                 .deployment
                 .tensor_parallel
                 .max(multi_dep.ranks.len() as u32);
+            if !cfg.hosts.is_empty() {
+                let parsed_hosts = parse_hosts(&cfg.hosts)?;
+                if parsed_hosts.len() != world_size as usize {
+                    return Err(SuperalloyError::Config(format!(
+                        "--hosts count ({}) must match deployment world_size ({world_size})",
+                        parsed_hosts.len()
+                    )));
+                }
+            }
+            let launch_mode = validate_multi_rank_launch_args(
+                cfg.stage_only,
+                cfg.rank,
+                !cfg.hosts.is_empty(),
+                cfg.rendezvous.as_deref(),
+            )?;
             let local_rank = cfg.rank.unwrap_or(0) as u32;
-            Some((world_size, local_rank, rdv_raw))
+            Some((world_size, local_rank, launch_mode))
         } else {
             None
         };
@@ -263,6 +347,7 @@ impl ServingSession {
             .as_ref()
             .map(|p| p.namespace.clone())
             .unwrap_or_default();
+        let core_id_hex = hex::encode(&verified.core_body.core_id);
         // Authorize the core BEFORE rendezvous bootstrap so an authorization error fails locally
         // without stalling peer ranks waiting on the control channel.
         // Full streaming payload SHA-256 verification runs inside `NativeModel::load` when
@@ -274,18 +359,99 @@ impl ServingSession {
             Arc<dyn CollectiveTransport>,
             u64,
         )> = None;
-        if let Some((world_size, local_rank, rdv_raw)) = multi_rank_launch {
+        let mut follower_guard: Option<FollowerProcessGuard> = None;
+        if let Some((world_size, local_rank, launch_mode)) = multi_rank_launch {
             let proposed_cap =
                 resolve_proposed_capacity_bytes(cfg.device_ordinal, cfg.memory_limit)?;
-            let (coord, transport, agreed_cap) = bootstrap_distributed_session(
-                world_size,
-                local_rank,
-                rdv_raw,
-                &cfg.hosts,
-                cfg.device_ordinal,
-                proposed_cap,
-            )?;
-            distributed_runtime = Some((coord, transport, agreed_cap));
+            match launch_mode {
+                MultiRankLaunchMode::Turnkey {
+                    explicit_rendezvous,
+                } => {
+                    let diag = FabricDiagnostics::probe();
+                    if diag.bridge0.loop_hazard {
+                        return Err(SuperalloyError::Config(format!(
+                            "refusing to start multi-Mac serving session while bridge0 L2 loop hazard is active \
+                             (members: {}). Run `superalloy lattice setup --hosts ... --apply --persist` first.",
+                            diag.bridge0.members.join(", ")
+                        )));
+                    }
+                    let forward_opts = FollowerForwardOptions {
+                        memory_limit: cfg.memory_limit,
+                        kv_cache_limit: cfg.kv_cache_limit,
+                        max_concurrency: cfg.max_concurrency,
+                        trust_file: None,
+                        dedicated_host: cfg.dedicated_host,
+                        verify_weights: cfg.verify_weights,
+                        max_context_override: cfg.max_context_override,
+                        ops_per_cb_split: cfg.ops_per_cb_split,
+                        poison_scratch: cfg.poison_scratch,
+                        device_ordinal: cfg.device_ordinal,
+                    };
+                    let launch_ctx = prepare_turnkey_cluster_launch(
+                        &cfg.ingot_path,
+                        cfg.trust_file.as_deref(),
+                        &cfg.hosts,
+                        explicit_rendezvous,
+                        cfg.controller_key.as_deref(),
+                        &claimed_ns,
+                        &core_id_hex,
+                        world_size,
+                        &forward_opts,
+                    )?;
+                    eprintln!(
+                        "superalloy turnkey cluster: world_size={world_size}, rendezvous={}, staged {} peer(s)",
+                        launch_ctx.rendezvous_addr,
+                        launch_ctx.staging_report.peers.len()
+                    );
+                    follower_guard = Some(launch_ctx.followers);
+                    let rdv_str = launch_ctx.rendezvous_addr.to_string();
+                    let (coord, transport, agreed_cap) = bootstrap_distributed_session(
+                        world_size,
+                        0,
+                        &rdv_str,
+                        &cfg.hosts,
+                        cfg.device_ordinal,
+                        proposed_cap,
+                        launch_ctx.grant_policy,
+                        Some(launch_ctx.rank0_grant),
+                    )?;
+                    distributed_runtime = Some((coord, transport, agreed_cap));
+                }
+                MultiRankLaunchMode::Manual { rendezvous } => {
+                    let (grant_policy, local_grant) = if local_rank == 0
+                        && cfg.controller_key.is_some()
+                    {
+                        let (policy, mut grants) = build_session_grants(
+                            cfg.controller_key.as_deref(),
+                            &claimed_ns,
+                            &core_id_hex,
+                            world_size,
+                            DEFAULT_GRANT_TTL_SECS,
+                        )?;
+                        let grant = match cfg.grant_file.as_deref() {
+                            Some(gf) => load_grant_from_path_or_stdin(gf)?,
+                            None => grants.swap_remove(0),
+                        };
+                        (policy, Some(grant))
+                    } else if let Some(ref gf) = cfg.grant_file {
+                        let grant = load_grant_from_path_or_stdin(gf)?;
+                        (GrantPolicy::Disabled, Some(grant))
+                    } else {
+                        (GrantPolicy::Disabled, None)
+                    };
+                    let (coord, transport, agreed_cap) = bootstrap_distributed_session(
+                        world_size,
+                        local_rank,
+                        rendezvous,
+                        &cfg.hosts,
+                        cfg.device_ordinal,
+                        proposed_cap,
+                        grant_policy,
+                        local_grant,
+                    )?;
+                    distributed_runtime = Some((coord, transport, agreed_cap));
+                }
+            }
         }
 
         let embedding_shard_dir = if cfg.ingot_path.is_dir() {
@@ -452,6 +618,7 @@ impl ServingSession {
         Ok(Self {
             engine,
             allowed_origins: cfg.allowed_origins,
+            _followers: follower_guard,
         })
     }
 
@@ -506,7 +673,7 @@ impl ServingSession {
             }
             return Ok(());
         }
-        serve_with_config(
+        let res = serve_with_config(
             self.engine,
             addr,
             ServerTransportConfig {
@@ -514,12 +681,15 @@ impl ServingSession {
                 ..Default::default()
             },
         )
-        .await?;
+        .await;
+        drop(self._followers);
+        res?;
         Ok(())
     }
 
     pub fn shutdown(self) {
         self.engine.shutdown_drain();
+        drop(self._followers);
     }
 }
 
@@ -1199,22 +1369,38 @@ fn stream_write_directory_atomic(
     Ok(())
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum MultiRankLaunchMode<'a> {
+    /// Manual per-rank launch (`--rank N` or explicit `--rendezvous` without `--hosts`).
+    Manual { rendezvous: &'a str },
+    /// 1-command turnkey multi-Mac launch (`--hosts ...` without `--rank`).
+    Turnkey { explicit_rendezvous: Option<&'a str> },
+}
+
 fn validate_multi_rank_launch_args<'a>(
     stage_only: bool,
+    rank: Option<usize>,
+    has_hosts: bool,
     rendezvous: Option<&'a str>,
-) -> Result<&'a str, SuperalloyError> {
+) -> Result<MultiRankLaunchMode<'a>, SuperalloyError> {
     if stage_only {
         return Err(SuperalloyError::Config(
-            "--stage-only multi-Mac core distribution requires TB5 RDMA lattice agents (M4/M5)"
+            "--stage-only stages ingots without starting a serving session; invoke stage_cluster_ingot before GPU initialization"
                 .to_string(),
         ));
     }
-    rendezvous.ok_or_else(|| {
+    if rank.is_none() && has_hosts {
+        return Ok(MultiRankLaunchMode::Turnkey {
+            explicit_rendezvous: rendezvous,
+        });
+    }
+    let rdv = rendezvous.ok_or_else(|| {
         SuperalloyError::Config(
             "multi-rank serving (--hosts / --rank) requires --rendezvous <IP:PORT>; refusing to fall back to single-rank execution"
                 .to_string(),
         )
-    })
+    })?;
+    Ok(MultiRankLaunchMode::Manual { rendezvous: rdv })
 }
 
 /// Compute the gross byte ceiling this rank proposes to rendezvous downward convergence.
@@ -1254,6 +1440,7 @@ fn resolve_proposed_capacity_bytes(
     Ok(compute_proposed_capacity_bytes(rec, memory_limit))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn bootstrap_distributed_session(
     world_size: u32,
     local_rank: u32,
@@ -1261,6 +1448,8 @@ fn bootstrap_distributed_session(
     hosts: &[String],
     device_ordinal: u32,
     proposed_capacity_bytes: u64,
+    grant_policy: GrantPolicy,
+    local_grant: Option<superalloy_lattice::SignedGrant>,
 ) -> Result<(Box<dyn RankCoordinator>, Arc<dyn CollectiveTransport>, u64), SuperalloyError> {
     let rdv_addr: SocketAddr = rendezvous_raw.parse().map_err(|e| {
         SuperalloyError::Config(format!(
@@ -1302,7 +1491,7 @@ fn bootstrap_distributed_session(
     let rdv_cfg = RendezvousConfig {
         bind_or_connect: rdv_addr,
         timeout: DEFAULT_CONTROL_TIMEOUT,
-        grant_policy: GrantPolicy::Disabled,
+        grant_policy,
     };
 
     // Prefer native TB5 UC RDMA on 2-rank non-loopback deployments when active IPv4-mapped RDMA ports exist.
@@ -1358,7 +1547,7 @@ fn bootstrap_distributed_session(
                 world_size,
                 topology_fingerprint: fp,
                 proposed_capacity_bytes,
-                grant: None,
+                grant: local_grant,
                 rail_addrs: vec![],
                 rdma_destinations: dests,
             };
@@ -1435,7 +1624,7 @@ fn bootstrap_distributed_session(
                 world_size,
                 topology_fingerprint: fp,
                 proposed_capacity_bytes,
-                grant: None,
+                grant: local_grant,
                 rail_addrs: listeners.advertised_addrs().to_vec(),
                 rdma_destinations: vec![],
             };
@@ -1467,14 +1656,35 @@ mod tests {
 
     #[test]
     fn multi_rank_without_rendezvous_fails_closed() {
-        let err = validate_multi_rank_launch_args(false, None)
-            .expect_err("multi-rank flags without --rendezvous must fail closed");
+        // Manual per-rank launch (`--rank` explicitly provided) without `--rendezvous` must fail closed.
+        let err = validate_multi_rank_launch_args(false, Some(0), true, None)
+            .expect_err("manual multi-rank flags without --rendezvous must fail closed");
         assert!(err.to_string().contains("--rendezvous"), "got: {err}");
 
         assert_eq!(
-            validate_multi_rank_launch_args(false, Some("127.0.0.1:29500")).unwrap(),
-            "127.0.0.1:29500"
+            validate_multi_rank_launch_args(false, Some(0), true, Some("127.0.0.1:29500"))
+                .unwrap(),
+            MultiRankLaunchMode::Manual {
+                rendezvous: "127.0.0.1:29500"
+            }
         );
+
+        // Turnkey `--hosts` without `--rank` allows omitted `--rendezvous` (auto-selected on rank 0).
+        assert_eq!(
+            validate_multi_rank_launch_args(false, None, true, None).unwrap(),
+            MultiRankLaunchMode::Turnkey {
+                explicit_rendezvous: None
+            }
+        );
+        assert_eq!(
+            validate_multi_rank_launch_args(false, None, true, Some("10.200.1.1:29500")).unwrap(),
+            MultiRankLaunchMode::Turnkey {
+                explicit_rendezvous: Some("10.200.1.1:29500")
+            }
+        );
+
+        // `--stage-only` must not enter ServingSession GPU startup.
+        assert!(validate_multi_rank_launch_args(true, None, true, None).is_err());
     }
 
     #[test]
