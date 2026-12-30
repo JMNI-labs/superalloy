@@ -26,9 +26,11 @@ pub use grant::{
     SignedGrant, CONTROLLER_SET_DOMAIN, GRANT_SIGNATURE_DOMAIN,
 };
 pub use rdma::{
-    ensure_librdma, list_live_rdma_devices, LiveRdma, MockRdma, RdmaBackend, RdmaCompletion,
-    RdmaDestination, RdmaWrDesc, RegisteredUcBuffer, UcBuffer, UcCollectiveTransport, UcLink,
-    MAX_WR_BATCH, UC_ZC_PIPELINE_DEPTH,
+    connect_multinode_uc_transport, ensure_librdma, list_live_rdma_devices,
+    plan_multinode_rdma_fabric, preopen_streams_per_device, preopen_uc_links, LiveRdma, MockRdma,
+    MultiNodeRdmaPlan, PairedUcLink, RdmaBackend, RdmaCompletion, RdmaDestination, RdmaWrDesc,
+    RegisteredUcBuffer, UcBuffer, UcCollectiveTransport, UcLink, MAX_WR_BATCH,
+    UC_ZC_PIPELINE_DEPTH,
 };
 pub use rendezvous::{
     detect_routable_local_ip, GrantPolicy, RendezvousConfig, RendezvousHello, RendezvousWelcome,
@@ -1611,5 +1613,501 @@ Hardware Port: Thunderbolt 3\nDevice: en4\n";
         let def = CollectiveTelemetrySnapshot::default();
         assert_eq!(def.backend_name, "loopback");
         assert_eq!(def.world_size, 1);
+    }
+
+    fn make_ipv4_dest(device_name: &str, qp_num: u32, ip: Ipv4Addr) -> RdmaDestination {
+        let mut gid = [0u8; 16];
+        gid[10] = 0xff;
+        gid[11] = 0xff;
+        gid[12..16].copy_from_slice(&ip.octets());
+        RdmaDestination {
+            local_id: 1,
+            qp_num,
+            psn: 1000 + qp_num,
+            gid,
+            device_name: device_name.to_string(),
+            path_mtu: rdma::IBV_MTU_1024,
+        }
+    }
+
+    /// Verify cross-rank plan symmetry, shared `/30` subnets, unique local indices, and QP ceiling;
+    /// returns `(cables_per_peer, rails_per_peer, qps_per_rank)` derived directly from `plan`.
+    fn assert_plan_symmetry(
+        plan: &MultiNodeRdmaPlan,
+        all_dests: &[Vec<RdmaDestination>],
+    ) -> (usize, usize, usize) {
+        let world = plan.world_size as usize;
+        assert_eq!(plan.per_rank_peers.len(), world);
+        assert_eq!(all_dests.len(), world);
+        let mut expected_qps_per_rank: Option<usize> = None;
+        let mut expected_rails_per_peer: Option<usize> = None;
+        for rank in 0..world {
+            assert_eq!(plan.per_rank_peers[rank].len(), world);
+            assert!(plan.per_rank_peers[rank][rank].is_empty());
+            let mut used_local = std::collections::HashSet::new();
+            let mut rank_qps = 0usize;
+            for peer in 0..world {
+                let fwd = &plan.per_rank_peers[rank][peer];
+                let rev = &plan.per_rank_peers[peer][rank];
+                assert_eq!(fwd.len(), rev.len());
+                if !fwd.is_empty() {
+                    if let Some(rpp) = expected_rails_per_peer {
+                        assert_eq!(fwd.len(), rpp);
+                    } else {
+                        expected_rails_per_peer = Some(fwd.len());
+                    }
+                }
+                rank_qps += fwd.len();
+                for (a, b) in fwd.iter().zip(rev.iter()) {
+                    assert_eq!(a.peer_rank, peer);
+                    assert_eq!(b.peer_rank, rank);
+                    assert_eq!(a.local_dest_idx, b.peer_dest_idx);
+                    assert_eq!(a.peer_dest_idx, b.local_dest_idx);
+                    assert_eq!(
+                        all_dests[rank][a.local_dest_idx].ipv4_slash30_subnet(),
+                        all_dests[peer][b.local_dest_idx].ipv4_slash30_subnet()
+                    );
+                    assert!(
+                        used_local.insert(a.local_dest_idx),
+                        "duplicate local_dest_idx {} on rank {rank}",
+                        a.local_dest_idx
+                    );
+                }
+            }
+            assert!(rank_qps <= MAX_UC_QPS_PER_HOST);
+            if let Some(qpr) = expected_qps_per_rank {
+                assert_eq!(rank_qps, qpr);
+            } else {
+                expected_qps_per_rank = Some(rank_qps);
+            }
+        }
+        let rails_per_peer = expected_rails_per_peer.expect("at least one peer");
+        assert!(rails_per_peer.is_multiple_of(plan.streams_per_cable));
+        let cables_per_peer = rails_per_peer / plan.streams_per_cable;
+        (cables_per_peer, rails_per_peer, expected_qps_per_rank.unwrap())
+    }
+
+    #[test]
+    fn multinode_rdma_planner_matches_p2p_full_mesh_ring_and_fallback() {
+        assert_eq!(preopen_streams_per_device(0), 0);
+        assert_eq!(preopen_streams_per_device(3), 2);
+        assert_eq!(preopen_streams_per_device(5), 2);
+        assert_eq!(preopen_streams_per_device(6), 1);
+
+        // 1. 2-node 3-cable (backwards-compatible with 6 QPs, scrambled rank-1 device order).
+        let mut p2p_r0 = Vec::new();
+        let mut p2p_r1 = Vec::new();
+        for stream in 0..2u32 {
+            for cable in 1..=3u8 {
+                p2p_r0.push(make_ipv4_dest(
+                    &format!("rdma_en{cable}"),
+                    100 + stream * 10 + cable as u32,
+                    Ipv4Addr::new(10, 200, cable, 1),
+                ));
+            }
+            // Rank 1 advertises cables in reverse order (3, 1, 2).
+            for &cable in &[3u8, 1u8, 2u8] {
+                p2p_r1.push(make_ipv4_dest(
+                    &format!("rdma_en{}", cable + 3),
+                    200 + stream * 10 + cable as u32,
+                    Ipv4Addr::new(10, 200, cable, 2),
+                ));
+            }
+        }
+        let p2p_dests = vec![p2p_r0, p2p_r1];
+        let p2p_plan = plan_multinode_rdma_fabric(2, &p2p_dests).expect("2-node 3-cable");
+        assert_eq!(p2p_plan.shape, FabricShape::PointToPoint);
+        assert_eq!(p2p_plan.streams_per_cable, 2);
+        assert_eq!(assert_plan_symmetry(&p2p_plan, &p2p_dests), (3, 6, 6));
+        // Canonical order: stream 0 cables [1, 2, 3], then stream 1 cables [1, 2, 3].
+        let subnets: Vec<[u8; 4]> = p2p_plan.per_rank_peers[0][1]
+            .iter()
+            .map(|p| p2p_dests[0][p.local_dest_idx].ipv4_slash30_subnet().unwrap())
+            .collect();
+        assert_eq!(
+            subnets,
+            vec![
+                [10, 200, 1, 0],
+                [10, 200, 2, 0],
+                [10, 200, 3, 0],
+                [10, 200, 1, 0],
+                [10, 200, 2, 0],
+                [10, 200, 3, 0],
+            ]
+        );
+
+        // 2. 4-node 6-cable Full-Mesh (1 cable/pair, 2 QPs/cable -> 6 QPs/host <= 10).
+        let mut mesh6: Vec<Vec<RdmaDestination>> = vec![Vec::new(); 4];
+        let mut sub_id = 1u8;
+        let mut qpn = 300u32;
+        for a in 0..4usize {
+            for b in (a + 1)..4usize {
+                for _stream in 0..2 {
+                    mesh6[a].push(make_ipv4_dest(
+                        &format!("rdma_m6_{a}_{b}"),
+                        qpn,
+                        Ipv4Addr::new(10, 200, sub_id, 1),
+                    ));
+                    qpn += 1;
+                    mesh6[b].push(make_ipv4_dest(
+                        &format!("rdma_m6_{b}_{a}"),
+                        qpn,
+                        Ipv4Addr::new(10, 200, sub_id, 2),
+                    ));
+                    qpn += 1;
+                }
+                sub_id += 1;
+            }
+        }
+        let mesh6_plan = plan_multinode_rdma_fabric(4, &mesh6).expect("4-node 6-cable mesh");
+        assert_eq!(mesh6_plan.shape, FabricShape::FullMesh);
+        assert_eq!(mesh6_plan.streams_per_cable, 2);
+        assert_eq!(assert_plan_symmetry(&mesh6_plan, &mesh6), (1, 2, 6));
+
+        // 3. 4-node 12-cable Full-Mesh (2 cables/pair, 1 QP/cable -> 6 QPs/host <= 10).
+        let mut mesh12: Vec<Vec<RdmaDestination>> = vec![Vec::new(); 4];
+        let mut sub_id = 10u8;
+        for a in 0..4usize {
+            for b in (a + 1)..4usize {
+                for c in 0..2usize {
+                    mesh12[a].push(make_ipv4_dest(
+                        &format!("rdma_m12_{a}_{b}_{c}"),
+                        qpn,
+                        Ipv4Addr::new(10, 200, sub_id, 1),
+                    ));
+                    qpn += 1;
+                    mesh12[b].push(make_ipv4_dest(
+                        &format!("rdma_m12_{b}_{a}_{c}"),
+                        qpn,
+                        Ipv4Addr::new(10, 200, sub_id, 2),
+                    ));
+                    qpn += 1;
+                    sub_id += 1;
+                }
+            }
+        }
+        let mesh12_plan = plan_multinode_rdma_fabric(4, &mesh12).expect("4-node 12-cable mesh");
+        assert_eq!(mesh12_plan.shape, FabricShape::FullMesh);
+        assert_eq!(mesh12_plan.streams_per_cable, 1);
+        assert_eq!(assert_plan_symmetry(&mesh12_plan, &mesh12), (2, 2, 6));
+
+        // 4. 4-node Ring (2 cables/edge, 2 QPs/cable -> 8 QPs/host <= 10; diagonals absent).
+        let mut ring8: Vec<Vec<RdmaDestination>> = vec![Vec::new(); 4];
+        let mut sub_id = 40u8;
+        for r in 0..4usize {
+            let next = (r + 1) % 4;
+            for c in 0..2usize {
+                for _stream in 0..2 {
+                    ring8[r].push(make_ipv4_dest(
+                        &format!("rdma_ring_{r}_{next}_{c}"),
+                        qpn,
+                        Ipv4Addr::new(10, 200, sub_id, 1),
+                    ));
+                    qpn += 1;
+                    ring8[next].push(make_ipv4_dest(
+                        &format!("rdma_ring_{next}_{r}_{c}"),
+                        qpn,
+                        Ipv4Addr::new(10, 200, sub_id, 2),
+                    ));
+                    qpn += 1;
+                }
+                sub_id += 1;
+            }
+        }
+        let ring8_plan = plan_multinode_rdma_fabric(4, &ring8).expect("4-node 8-cable ring");
+        assert_eq!(ring8_plan.shape, FabricShape::Ring);
+        assert_eq!(ring8_plan.streams_per_cable, 2);
+        assert!(ring8_plan.per_rank_peers[0][2].is_empty());
+        assert!(ring8_plan.per_rank_peers[1][3].is_empty());
+        assert_eq!(assert_plan_symmetry(&ring8_plan, &ring8), (2, 4, 8));
+
+        // 5. 16-node Ring (3 cables/edge -> 6 QPs/host <= 10; FullMesh skipped since 15 > 10).
+        let mut ring16: Vec<Vec<RdmaDestination>> = vec![Vec::new(); 16];
+        let mut sub_id = 1u8;
+        for r in 0..16usize {
+            let next = (r + 1) % 16;
+            for c in 0..3usize {
+                ring16[r].push(make_ipv4_dest(
+                    &format!("rdma_r16_{r}_{c}"),
+                    qpn,
+                    Ipv4Addr::new(10, 201, sub_id, 1),
+                ));
+                qpn += 1;
+                ring16[next].push(make_ipv4_dest(
+                    &format!("rdma_l16_{next}_{c}"),
+                    qpn,
+                    Ipv4Addr::new(10, 201, sub_id, 2),
+                ));
+                qpn += 1;
+                sub_id += 1;
+            }
+        }
+        let ring16_plan = plan_multinode_rdma_fabric(16, &ring16).expect("16-node ring");
+        assert_eq!(ring16_plan.shape, FabricShape::Ring);
+        assert_eq!(ring16_plan.streams_per_cable, 1);
+        assert_eq!(assert_plan_symmetry(&ring16_plan, &ring16), (3, 3, 6));
+
+        // 6. Missing ring edge (3 -> 0 removed) -> cleanly falls back to TCP (`None`).
+        let mut broken_ring: Vec<Vec<RdmaDestination>> = vec![Vec::new(); 4];
+        for r in 0..3usize {
+            let next = r + 1;
+            broken_ring[r].push(make_ipv4_dest(
+                &format!("rdma_b_{r}"),
+                qpn,
+                Ipv4Addr::new(10, 202, (r + 1) as u8, 1),
+            ));
+            qpn += 1;
+            broken_ring[next].push(make_ipv4_dest(
+                &format!("rdma_b_{next}"),
+                qpn,
+                Ipv4Addr::new(10, 202, (r + 1) as u8, 2),
+            ));
+            qpn += 1;
+        }
+        assert!(plan_multinode_rdma_fabric(4, &broken_ring).is_none());
+
+        // 7. Identical IPv4 on both ends (`ip_a == ip_b`) rejected -> fallback (`None`).
+        let dup_ip = vec![
+            vec![make_ipv4_dest("rdma_en1", 900, Ipv4Addr::new(10, 200, 1, 1))],
+            vec![make_ipv4_dest("rdma_en1", 901, Ipv4Addr::new(10, 200, 1, 1))],
+        ];
+        assert!(plan_multinode_rdma_fabric(2, &dup_ip).is_none());
+    }
+
+    #[test]
+    fn multinode_rdma_end_to_end_four_rank_full_mesh_and_ring_bootstrap_collectives() {
+        let world = 4usize;
+        let bytes = 8192usize;
+        let inputs: Vec<Vec<u8>> = (0..world)
+            .map(|r| {
+                let mut v = vec![0u8; bytes];
+                for (i, ch) in v.chunks_exact_mut(4).enumerate() {
+                    let val = (r as f32 + 1.0) + (i as f32) * 0.5;
+                    ch.copy_from_slice(&val.to_le_bytes());
+                }
+                v
+            })
+            .collect();
+
+        // Scenario A: 4-node 12-cable Full-Mesh (2 cables/pair = 6 active ports/host -> 6 QPs/host).
+        {
+            let mock = MockRdma::new();
+            let mut rank_devs: Vec<Vec<String>> = vec![Vec::new(); world];
+            let mut sub_id = 1u8;
+            for a in 0..world {
+                for b in (a + 1)..world {
+                    for c in 0..2usize {
+                        let dev_a = format!("fm_r{a}_to_r{b}_c{c}");
+                        let dev_b = format!("fm_r{b}_to_r{a}_c{c}");
+                        mock.set_device_ipv4(&dev_a, Ipv4Addr::new(10, 200, sub_id, 1));
+                        mock.set_device_ipv4(&dev_b, Ipv4Addr::new(10, 200, sub_id, 2));
+                        rank_devs[a].push(dev_a);
+                        rank_devs[b].push(dev_b);
+                        sub_id += 1;
+                    }
+                }
+            }
+            // Scramble rank 3's device order to verify canonical /30 subnet pairing.
+            rank_devs[3].reverse();
+
+            let mut preopened_links = Vec::with_capacity(world);
+            let mut all_dests = Vec::with_capacity(world);
+            for (r, devs) in rank_devs.iter().enumerate() {
+                let (links, dests) = preopen_uc_links(mock.clone(), r as u32, devs, None).unwrap();
+                assert_eq!(links.len(), 6);
+                preopened_links.push(links);
+                all_dests.push(dests);
+            }
+            let plan = plan_multinode_rdma_fabric(world as u32, &all_dests)
+                .expect("4-node 12-cable FullMesh plan");
+            assert_eq!(plan.shape, FabricShape::FullMesh);
+            assert_eq!(plan.streams_per_cable, 1);
+            assert_eq!(assert_plan_symmetry(&plan, &all_dests), (2, 2, 6));
+
+            let barrier = std::sync::Barrier::new(world);
+            let transports: Vec<UcCollectiveTransport<MockRdma>> = std::thread::scope(|s| {
+                let mut handles = Vec::with_capacity(world);
+                for (r, links) in preopened_links.into_iter().enumerate() {
+                    let plan_ref = &plan;
+                    let dests_ref = &all_dests;
+                    let barrier_ref = &barrier;
+                    handles.push(s.spawn(move || {
+                        connect_multinode_uc_transport(
+                            plan_ref,
+                            r as u32,
+                            links,
+                            dests_ref,
+                            4096,
+                            Duration::from_secs(5),
+                            || {
+                                barrier_ref.wait();
+                                Ok(())
+                            },
+                        )
+                        .expect("connect full-mesh transport")
+                    }));
+                }
+                handles.into_iter().map(|h| h.join().unwrap()).collect()
+            });
+
+            let mut ar_out = vec![vec![0u8; bytes]; world];
+            let mut ag_out = vec![vec![0u8; bytes * world]; world];
+            let mut bcast = (0..world)
+                .map(|r| if r == 2 { vec![0x7Au8; 4096] } else { vec![0u8; 4096] })
+                .collect::<Vec<_>>();
+            std::thread::scope(|s| {
+                let mut handles = Vec::new();
+                for (((t, inp), (ar, ag)), bc) in transports
+                    .iter()
+                    .zip(inputs.iter())
+                    .zip(ar_out.iter_mut().zip(ag_out.iter_mut()))
+                    .zip(bcast.iter_mut())
+                {
+                    handles.push(s.spawn(move || {
+                        assert_eq!(t.shape(), FabricShape::FullMesh);
+                        assert_eq!(t.active_qps(), 6);
+                        assert_eq!(t.physical_rails(), 2);
+                        t.fabric_check().unwrap();
+                        t.all_reduce_sum(CollectiveDtype::F32, inp, ar).unwrap();
+                        t.all_gather(inp, ag).unwrap();
+                        t.broadcast(2, bc).unwrap();
+                    }));
+                }
+                for h in handles {
+                    h.join().unwrap();
+                }
+            });
+            for r in 0..world {
+                assert_eq!(ar_out[r], ar_out[0]);
+                assert_eq!(ag_out[r], ag_out[0]);
+                assert!(bcast[r].iter().all(|&b| b == 0x7A));
+            }
+            for (i, ch) in ar_out[0].chunks_exact(4).enumerate() {
+                let got = f32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]);
+                let expected = 10.0 + (i as f32) * 2.0;
+                assert!((got - expected).abs() < 1e-4, "mesh elem {i}: {got} != {expected}");
+            }
+        }
+
+        // Scenario B: 4-node 8-cable Ring + 1 extra unused diagonal `(0, 2)` cable.
+        // Verifies automatic Ring selection, clean teardown of unused diagonal QPs before the
+        // post-RTS barrier, and full 2x Bidirectional Ring collectives.
+        {
+            let mock = MockRdma::new();
+            let mut rank_devs: Vec<Vec<String>> = vec![Vec::new(); world];
+            let mut sub_id = 50u8;
+            for r in 0..world {
+                let next = (r + 1) % world;
+                for c in 0..2usize {
+                    let dev_r = format!("rg_r{r}_to_r{next}_c{c}");
+                    let dev_n = format!("rg_r{next}_to_r{r}_c{c}");
+                    mock.set_device_ipv4(&dev_r, Ipv4Addr::new(10, 200, sub_id, 1));
+                    mock.set_device_ipv4(&dev_n, Ipv4Addr::new(10, 200, sub_id, 2));
+                    rank_devs[r].push(dev_r);
+                    rank_devs[next].push(dev_n);
+                    sub_id += 1;
+                }
+            }
+            // Add one stray diagonal `(0, 2)` cable (still not a FullMesh since `(1, 3)` is missing).
+            mock.set_device_ipv4("rg_diag_0_2", Ipv4Addr::new(10, 200, 99, 1));
+            mock.set_device_ipv4("rg_diag_2_0", Ipv4Addr::new(10, 200, 99, 2));
+            rank_devs[0].push("rg_diag_0_2".to_string());
+            rank_devs[2].push("rg_diag_2_0".to_string());
+
+            let mut preopened_links = Vec::with_capacity(world);
+            let mut all_dests = Vec::with_capacity(world);
+            for (r, devs) in rank_devs.iter().enumerate() {
+                let (links, dests) = preopen_uc_links(mock.clone(), r as u32, devs, None).unwrap();
+                preopened_links.push(links);
+                all_dests.push(dests);
+            }
+            let unused_diag_qpns: Vec<u32> = all_dests[0]
+                .iter()
+                .filter(|d| d.device_name == "rg_diag_0_2")
+                .map(|d| d.qp_num)
+                .collect();
+            assert_eq!(unused_diag_qpns.len(), 2);
+            assert!(unused_diag_qpns.iter().all(|&q| mock.is_qp_alive(q)));
+
+            let plan = plan_multinode_rdma_fabric(world as u32, &all_dests)
+                .expect("4-node 8-cable Ring plan");
+            assert_eq!(plan.shape, FabricShape::Ring);
+            assert_eq!(plan.streams_per_cable, 2);
+            assert_eq!(assert_plan_symmetry(&plan, &all_dests), (2, 4, 8));
+
+            let barrier = std::sync::Barrier::new(world);
+            let transports: Vec<UcCollectiveTransport<MockRdma>> = std::thread::scope(|s| {
+                let mut handles = Vec::with_capacity(world);
+                for (r, links) in preopened_links.into_iter().enumerate() {
+                    let plan_ref = &plan;
+                    let dests_ref = &all_dests;
+                    let barrier_ref = &barrier;
+                    handles.push(s.spawn(move || {
+                        connect_multinode_uc_transport(
+                            plan_ref,
+                            r as u32,
+                            links,
+                            dests_ref,
+                            4096,
+                            Duration::from_secs(5),
+                            || {
+                                barrier_ref.wait();
+                                Ok(())
+                            },
+                        )
+                        .expect("connect ring transport")
+                    }));
+                }
+                handles.into_iter().map(|h| h.join().unwrap()).collect()
+            });
+
+            // Unused diagonal QPs MUST have been torn down cleanly before transport creation.
+            assert!(
+                unused_diag_qpns.iter().all(|&q| !mock.is_qp_alive(q)),
+                "unused diagonal QPs must be destroyed cleanly"
+            );
+
+            let mut ar_out = vec![vec![0u8; bytes]; world];
+            let mut rs_out = vec![vec![0u8; bytes / world]; world];
+            let mut a2a_out = vec![vec![0u8; bytes]; world];
+            std::thread::scope(|s| {
+                let mut handles = Vec::new();
+                for (((t, inp), ar), (rs, a2a)) in transports
+                    .iter()
+                    .zip(inputs.iter())
+                    .zip(ar_out.iter_mut())
+                    .zip(rs_out.iter_mut().zip(a2a_out.iter_mut()))
+                {
+                    handles.push(s.spawn(move || {
+                        assert_eq!(t.shape(), FabricShape::Ring);
+                        assert_eq!(t.active_qps(), 8);
+                        assert_eq!(t.physical_rails(), 2);
+                        t.fabric_check().unwrap();
+                        t.all_reduce_sum(CollectiveDtype::F32, inp, ar).unwrap();
+                        t.reduce_scatter_sum(CollectiveDtype::F32, inp, rs).unwrap();
+                        t.all_to_all(inp, a2a).unwrap();
+                    }));
+                }
+                for h in handles {
+                    h.join().unwrap();
+                }
+            });
+            let shard = bytes / world;
+            for r in 0..world {
+                assert_eq!(ar_out[r], ar_out[0]);
+                assert_eq!(rs_out[r], ar_out[0][r * shard..(r + 1) * shard]);
+                for src_r in 0..world {
+                    assert_eq!(
+                        &a2a_out[r][src_r * shard..(src_r + 1) * shard],
+                        &inputs[src_r][r * shard..(r + 1) * shard]
+                    );
+                }
+            }
+            for (i, ch) in ar_out[0].chunks_exact(4).enumerate() {
+                let got = f32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]);
+                let expected = 10.0 + (i as f32) * 2.0;
+                assert!((got - expected).abs() < 1e-4, "ring elem {i}: {got} != {expected}");
+            }
+        }
     }
 }

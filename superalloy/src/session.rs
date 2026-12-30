@@ -30,11 +30,11 @@ use superalloy_ingot::{
     SUPPORTED_PAYLOAD_FORMAT_VERSION,
 };
 use superalloy_lattice::{
-    detect_routable_local_ip, CollectiveTransport, DEFAULT_CONTROL_TIMEOUT,
-    DEFAULT_MULTI_RAIL_MIN_BYTES, FabricDiagnostics, GrantPolicy, LiveRdma, MAX_RAILS,
-    MAX_UC_QPS_PER_HOST, RankCoordinator, RankEndpoint, RankId, RdmaBackend, RendezvousConfig,
-    RendezvousHello, TcpRailListeners, TcpRailTransport, TcpRankCoordinator,
-    UcCollectiveTransport, UcLink, WorldTopology,
+    connect_multinode_uc_transport, detect_routable_local_ip, plan_multinode_rdma_fabric,
+    preopen_uc_links, CollectiveTransport, DEFAULT_CONTROL_TIMEOUT, DEFAULT_MULTI_RAIL_MIN_BYTES,
+    FabricDiagnostics, GrantPolicy, LiveRdma, MAX_UC_QPS_PER_HOST, RankCoordinator, RankEndpoint,
+    RankId, RdmaBackend, RendezvousConfig, RendezvousHello, TcpRailListeners, TcpRailTransport,
+    TcpRankCoordinator, WorldTopology,
 };
 use superalloy_temper::{
     CacheGeometry as TemperCacheGeometry, DiskStoreConfig, HostStoreBuilder, OffloadIdentity,
@@ -1507,8 +1507,9 @@ fn bootstrap_distributed_session(
         grant_policy,
     };
 
-    // Prefer native TB5 UC RDMA on 2-rank non-loopback deployments when active IPv4-mapped RDMA ports exist.
-    let active_rdma_devs: Vec<String> = if world_size == 2 && !rdv_addr.ip().is_loopback() {
+    // Prefer native TB5 UC RDMA on non-loopback deployments (2..=16 ranks: PointToPoint,
+    // FullMesh, or 2x Bidirectional Ring) whenever active IPv4-mapped RDMA ports exist.
+    let mut active_rdma_devs: Vec<String> = if world_size >= 2 && !rdv_addr.ip().is_loopback() {
         superalloy_lattice::list_live_rdma_devices()
             .unwrap_or_default()
             .into_iter()
@@ -1520,140 +1521,134 @@ fn bootstrap_distributed_session(
                     false
                 }
             })
-            .take(MAX_RAILS)
             .collect()
     } else {
         Vec::new()
     };
+    active_rdma_devs.sort();
+    active_rdma_devs.truncate(MAX_UC_QPS_PER_HOST);
 
-    let (coord, transport): (TcpRankCoordinator, Arc<dyn CollectiveTransport>) =
-        if world_size == 2 && !active_rdma_devs.is_empty() {
-            let streams_per_rail = if active_rdma_devs.len() * 2 <= MAX_UC_QPS_PER_HOST {
-                2
-            } else {
-                1
-            };
-            let mut opened: Vec<(Option<[u8; 4]>, usize, UcLink<LiveRdma>)> =
-                Vec::with_capacity(active_rdma_devs.len() * streams_per_rail);
-            for stream_idx in 0..streams_per_rail {
-                for (rail_idx, dev_name) in active_rdma_devs.iter().enumerate() {
-                    let chan_idx = stream_idx * active_rdma_devs.len() + rail_idx;
-                    let psn = 1000 + local_rank * 64 + chan_idx as u32;
-                    let link = UcLink::open(LiveRdma, dev_name, psn).map_err(|e| {
-                        SuperalloyError::Config(format!("open RDMA device '{dev_name}': {e}"))
-                    })?;
-                    let sub = link.local_destination().ipv4_slash30_subnet();
-                    opened.push((sub, stream_idx, link));
-                }
+    let mut rdma_preopen_error: Option<String> = None;
+    let (preopened_links, rdma_destinations) = if !active_rdma_devs.is_empty() {
+        match preopen_uc_links(LiveRdma, local_rank, &active_rdma_devs, None) {
+            Ok(pair) => pair,
+            Err(e) => {
+                eprintln!(
+                    "superalloy: warning: rank {local_rank}/{world_size} failed to pre-open TB5 UC RDMA links on [{}]: {e}; falling back to tcp-rails",
+                    active_rdma_devs.join(", ")
+                );
+                rdma_preopen_error = Some(e.to_string());
+                (Vec::new(), Vec::new())
             }
-            if opened.iter().all(|(sub, _, _)| sub.is_some()) {
-                opened.sort_by_key(|(sub, stream_idx, _)| (*stream_idx, *sub));
-            }
-            let mut links = Vec::with_capacity(opened.len());
-            let mut dests = Vec::with_capacity(opened.len());
-            for (_, _, link) in opened {
-                dests.push(link.local_destination());
-                links.push(link);
-            }
-            let hello = RendezvousHello {
-                rank: local_rank,
-                world_size,
-                topology_fingerprint: fp,
-                proposed_capacity_bytes,
-                grant: local_grant,
-                rail_addrs: vec![],
-                rdma_destinations: dests,
-            };
-            let coord = TcpRankCoordinator::bootstrap(topology, &rdv_cfg, hello)
-                .map_err(|e| SuperalloyError::Config(format!("lattice rendezvous failed: {e}")))?;
-            let peer = (1 - local_rank) as usize;
-            let peer_dests = &coord.welcome().all_rdma_destinations[peer];
-            if peer_dests.len() != links.len() {
-                return Err(SuperalloyError::Config(format!(
-                    "RDMA rail count mismatch: local={} peer={}",
-                    links.len(),
-                    peer_dests.len()
-                )));
-            }
-            let mut used_peer = vec![false; peer_dests.len()];
-            for link in &links {
-                let local_dst = link.local_destination();
-                let Some(sub) = local_dst.ipv4_slash30_subnet() else {
-                    return Err(SuperalloyError::Config(format!(
-                        "RDMA device '{}' lacks IPv4 /30 subnet",
-                        local_dst.device_name
-                    )));
-                };
-                let peer_idx = peer_dests
-                    .iter()
-                    .enumerate()
-                    .find_map(|(i, pd)| {
-                        (!used_peer[i] && pd.ipv4_slash30_subnet() == Some(sub)).then_some(i)
-                    })
-                    .ok_or_else(|| {
-                        SuperalloyError::Config(format!(
-                            "cannot pair RDMA device '{}' to a peer on the same /30 subnet",
-                            local_dst.device_name
-                        ))
-                    })?;
-                used_peer[peer_idx] = true;
-                link.connect(&peer_dests[peer_idx]).map_err(|e| {
-                    SuperalloyError::Config(format!(
-                        "UC QP connect ({} <-> {}) failed: {e}",
-                        local_dst.device_name, peer_dests[peer_idx].device_name
-                    ))
-                })?;
-            }
-            coord
-                .barrier(1)
-                .map_err(|e| SuperalloyError::Config(format!("post-RTS barrier failed: {e}")))?;
-            let peer_links = if local_rank == 0 {
-                vec![vec![], links]
-            } else {
-                vec![links, vec![]]
-            };
-            let uc = UcCollectiveTransport::new(
-                world_size,
-                local_rank,
-                peer_links,
-                DEFAULT_MULTI_RAIL_MIN_BYTES,
-                DEFAULT_CONTROL_TIMEOUT,
-            )
-            .map_err(|e| SuperalloyError::Config(format!("UC transport init: {e}")))?
-            .with_streams_per_rail(streams_per_rail);
-            (coord, Arc::new(uc))
+        }
+    } else {
+        (Vec::new(), Vec::new())
+    };
+
+    // Always bind a fallback TCP rail listener before rendezvous so all ranks can cleanly fall
+    // back to `TcpRailTransport::connect_mesh` if the advertised RDMA ports do not form a valid
+    // PointToPoint, FullMesh, or Ring fabric.
+    let tcp_listener_res: Result<TcpRailListeners, SuperalloyError> = (|| {
+        let local_ip = if local_rank == 0 && !rdv_addr.ip().is_unspecified() {
+            rdv_addr.ip()
         } else {
-            let local_ip = if local_rank == 0 && !rdv_addr.ip().is_unspecified() {
-                rdv_addr.ip()
-            } else {
-                detect_routable_local_ip(rdv_addr).map_err(|e| {
-                    SuperalloyError::Config(format!("detect routable local IP failed: {e}"))
-                })?
-            };
-            let listeners = TcpRailListeners::bind(&[SocketAddr::new(local_ip, 0)])
-                .map_err(|e| SuperalloyError::Config(format!("bind TCP rail listener: {e}")))?;
-            let hello = RendezvousHello {
-                rank: local_rank,
-                world_size,
-                topology_fingerprint: fp,
-                proposed_capacity_bytes,
-                grant: local_grant,
-                rail_addrs: listeners.advertised_addrs().to_vec(),
-                rdma_destinations: vec![],
-            };
-            let coord = TcpRankCoordinator::bootstrap(topology, &rdv_cfg, hello)
-                .map_err(|e| SuperalloyError::Config(format!("lattice rendezvous failed: {e}")))?;
-            let tcp = TcpRailTransport::connect_mesh(
-                world_size,
-                local_rank,
-                listeners,
-                &coord.welcome().all_rail_addrs,
-                DEFAULT_MULTI_RAIL_MIN_BYTES,
-                DEFAULT_CONTROL_TIMEOUT,
-            )
-            .map_err(|e| SuperalloyError::Config(format!("TCP rail connect failed: {e}")))?;
-            (coord, Arc::new(tcp))
+            detect_routable_local_ip(rdv_addr).map_err(|e| {
+                SuperalloyError::Config(format!("detect routable local IP failed: {e}"))
+            })?
         };
+        TcpRailListeners::bind(&[SocketAddr::new(local_ip, 0)])
+            .map_err(|e| SuperalloyError::Config(format!("bind TCP rail listener: {e}")))
+    })();
+    let (tcp_listeners, rail_addrs, tcp_fallback_err) = match tcp_listener_res {
+        Ok(listeners) => {
+            let addrs = listeners.advertised_addrs().to_vec();
+            (Some(listeners), addrs, None)
+        }
+        Err(e) if !rdma_destinations.is_empty() => (None, Vec::new(), Some(e)),
+        Err(e) => return Err(e),
+    };
+
+    let hello = RendezvousHello {
+        rank: local_rank,
+        world_size,
+        topology_fingerprint: fp,
+        proposed_capacity_bytes,
+        grant: local_grant,
+        rail_addrs,
+        rdma_destinations,
+    };
+    let coord = TcpRankCoordinator::bootstrap(topology, &rdv_cfg, hello)
+        .map_err(|e| SuperalloyError::Config(format!("lattice rendezvous failed: {e}")))?;
+
+    let transport: Arc<dyn CollectiveTransport> = if let Some(plan) =
+        plan_multinode_rdma_fabric(world_size, &coord.welcome().all_rdma_destinations)
+    {
+        drop(tcp_listeners);
+        let uc = connect_multinode_uc_transport(
+            &plan,
+            local_rank,
+            preopened_links,
+            &coord.welcome().all_rdma_destinations,
+            DEFAULT_MULTI_RAIL_MIN_BYTES,
+            DEFAULT_CONTROL_TIMEOUT,
+            || coord.barrier(1),
+        )
+        .map_err(|e| SuperalloyError::Config(format!("UC transport bootstrap failed: {e}")))?;
+        Arc::new(uc)
+    } else {
+        if !rdv_addr.ip().is_loopback() {
+            let per_rank_counts: Vec<String> = coord
+                .welcome()
+                .all_rdma_destinations
+                .iter()
+                .enumerate()
+                .map(|(r, d)| format!("rank{r}={}", d.len()))
+                .collect();
+            if !preopened_links.is_empty() {
+                eprintln!(
+                    "superalloy: warning: rank {local_rank}/{world_size} RDMA fabric plan returned None \
+                     (advertised destinations: [{}]; dropping {} pre-opened UC link(s) on [{}]); \
+                     falling back to tcp-rails",
+                    per_rank_counts.join(", "),
+                    preopened_links.len(),
+                    active_rdma_devs.join(", "),
+                );
+            } else if let Some(ref err) = rdma_preopen_error {
+                eprintln!(
+                    "superalloy: warning: rank {local_rank}/{world_size} falling back to tcp-rails \
+                     after RDMA pre-open error ({err}; advertised destinations: [{}])",
+                    per_rank_counts.join(", "),
+                );
+            } else {
+                eprintln!(
+                    "superalloy: warning: rank {local_rank}/{world_size} RDMA fabric plan returned None \
+                     (advertised destinations: [{}]); falling back to tcp-rails",
+                    per_rank_counts.join(", "),
+                );
+            }
+        }
+        drop(preopened_links);
+        let listeners = match tcp_listeners {
+            Some(l) => l,
+            None => {
+                return Err(tcp_fallback_err.unwrap_or_else(|| {
+                    SuperalloyError::Config(
+                        "TCP fallback listener unavailable after RDMA topology mismatch".to_string(),
+                    )
+                }));
+            }
+        };
+        let tcp = TcpRailTransport::connect_mesh(
+            world_size,
+            local_rank,
+            listeners,
+            &coord.welcome().all_rail_addrs,
+            DEFAULT_MULTI_RAIL_MIN_BYTES,
+            DEFAULT_CONTROL_TIMEOUT,
+        )
+        .map_err(|e| SuperalloyError::Config(format!("TCP rail connect failed: {e}")))?;
+        Arc::new(tcp)
+    };
 
     transport
         .fabric_check()
@@ -1789,5 +1784,54 @@ mod tests {
 
         t0.join().unwrap();
         t1.join().unwrap();
+    }
+
+    #[test]
+    fn four_rank_loopback_bootstrap_falls_back_cleanly_to_tcp_mesh() {
+        let probe = TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)).unwrap();
+        let rdv_addr = probe.local_addr().unwrap().to_string();
+        drop(probe);
+
+        let world = 4u32;
+        let hosts: Vec<String> = (0..world).map(|_| "127.0.0.1".to_string()).collect();
+        let caps = [
+            48 * 1024 * 1024 * 1024u64,
+            32 * 1024 * 1024 * 1024u64,
+            64 * 1024 * 1024 * 1024u64,
+            40 * 1024 * 1024 * 1024u64,
+        ];
+
+        std::thread::scope(|s| {
+            let mut handles = Vec::new();
+            for rank in 0..world {
+                let rdv = rdv_addr.clone();
+                let h = hosts.clone();
+                let cap = caps[rank as usize];
+                handles.push(s.spawn(move || {
+                    let (_coord, transport, agreed_cap) = bootstrap_distributed_session(
+                        world,
+                        rank,
+                        &rdv,
+                        &h,
+                        0,
+                        cap,
+                        GrantPolicy::Disabled,
+                        None,
+                    )
+                    .expect("4-rank loopback TCP fallback bootstrap");
+                    assert_eq!(agreed_cap, 32 * 1024 * 1024 * 1024);
+                    assert_eq!(transport.telemetry().backend_name, "tcp-rails");
+                    let src = vec![(rank + 1) as u8; 1024];
+                    let mut dst = vec![0u8; 1024];
+                    transport
+                        .all_reduce_sum(superalloy_lattice::CollectiveDtype::U8, &src, &mut dst)
+                        .expect("4-rank TCP all_reduce_sum");
+                    assert!(dst.iter().all(|&b| b == 10));
+                }));
+            }
+            for handle in handles {
+                handle.join().unwrap();
+            }
+        });
     }
 }
