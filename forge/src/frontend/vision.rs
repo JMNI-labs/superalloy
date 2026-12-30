@@ -574,10 +574,10 @@ fn is_isobmff_heif_or_avif(bytes: &[u8]) -> bool {
     false
 }
 
-fn decode_with_image_format(
+fn open_image_decoder(
     bytes: &[u8],
     format: image::ImageFormat,
-) -> Result<RgbImage, ForgeError> {
+) -> Result<(impl image::ImageDecoder + '_, u32, u32, u16), ForgeError> {
     use image::ImageDecoder;
     use std::io::Cursor;
 
@@ -588,7 +588,6 @@ fn decode_with_image_format(
         .map_err(|e| ForgeError::InvalidRequest(format!("image decode header failed: {e}")))?;
     let (w, h) = decoder.dimensions();
     validate_dimensions(w, h)?;
-
     let orientation = if format == image::ImageFormat::Jpeg {
         parse_jpeg_exif_orientation(bytes)?
     } else {
@@ -597,7 +596,14 @@ fn decode_with_image_format(
             .map(image_orientation_to_exif)
             .unwrap_or(1)
     };
+    Ok((decoder, w, h, orientation))
+}
 
+fn decode_with_image_format(
+    bytes: &[u8],
+    format: image::ImageFormat,
+) -> Result<RgbImage, ForgeError> {
+    let (decoder, _w, _h, orientation) = open_image_decoder(bytes, format)?;
     let dyn_img = image::DynamicImage::from_decoder(decoder)
         .map_err(|e| ForgeError::InvalidRequest(format!("image decode failed: {e}")))?;
     let rgb = dynamic_image_to_rgb_over_white(&dyn_img)?;
@@ -606,9 +612,6 @@ fn decode_with_image_format(
 
 /// Probe post-EXIF `(width, height)` directly from image headers without allocating pixel buffers.
 fn probe_image_dimensions(bytes: &[u8]) -> Result<(u32, u32), ForgeError> {
-    use image::ImageDecoder;
-    use std::io::Cursor;
-
     if bytes.is_empty() || bytes.len() > MAX_RAW_IMAGE_BYTES {
         return Err(ForgeError::InvalidRequest(format!(
             "image byte length {} outside (0, {MAX_RAW_IMAGE_BYTES}]",
@@ -629,21 +632,7 @@ fn probe_image_dimensions(bytes: &[u8]) -> Result<(u32, u32), ForgeError> {
             "unrecognized or unsupported image format (expected JPEG, PNG, WebP, GIF, BMP, TIFF, ICO, QOI, PNM, HEIC/HEIF, or AVIF)".to_string(),
         )
     })?;
-    let mut reader = image::ImageReader::with_format(Cursor::new(bytes), format);
-    reader.limits(build_image_limits());
-    let mut decoder = reader
-        .into_decoder()
-        .map_err(|e| ForgeError::InvalidRequest(format!("image header probe failed: {e}")))?;
-    let (w, h) = decoder.dimensions();
-    validate_dimensions(w, h)?;
-    let orientation = if format == image::ImageFormat::Jpeg {
-        parse_jpeg_exif_orientation(bytes)?
-    } else {
-        decoder
-            .orientation()
-            .map(image_orientation_to_exif)
-            .unwrap_or(1)
-    };
+    let (_decoder, w, h, orientation) = open_image_decoder(bytes, format)?;
     Ok(if matches!(orientation, 5..=8) {
         (h, w)
     } else {
@@ -693,14 +682,6 @@ pub fn decode_jpeg(bytes: &[u8]) -> Result<RgbImage, ForgeError> {
         return Err(ForgeError::InvalidRequest("invalid JPEG SOI marker".to_string()));
     }
     decode_with_image_format(bytes, image::ImageFormat::Jpeg)
-}
-
-/// Decode WebP (VP8 lossy, VP8L lossless, or extended/alpha) image bytes into an [`RgbImage`].
-pub fn decode_webp(bytes: &[u8]) -> Result<RgbImage, ForgeError> {
-    if bytes.len() < 12 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WEBP" {
-        return Err(ForgeError::InvalidRequest("invalid WebP header".to_string()));
-    }
-    decode_with_image_format(bytes, image::ImageFormat::WebP)
 }
 
 #[cfg(target_os = "macos")]
@@ -778,6 +759,8 @@ mod macos_imageio {
     unsafe extern "C" {
         fn CGColorSpaceCreateDeviceRGB() -> CGColorSpaceRef;
         fn CGColorSpaceRelease(space: CGColorSpaceRef);
+        fn CGImageGetWidth(image: CGImageRef) -> usize;
+        fn CGImageGetHeight(image: CGImageRef) -> usize;
         fn CGBitmapContextCreate(
             data: *mut c_void,
             width: usize,
@@ -898,10 +881,9 @@ mod macos_imageio {
     }
 
     pub(super) fn decode(bytes: &[u8]) -> Result<RgbImage, ForgeError> {
-        let (src_guard, _props, w, h, orientation) = open_source_and_props(bytes)?;
+        let (src_guard, _props, prop_w, prop_h, orientation) = open_source_and_props(bytes)?;
 
-        // Dimensions already validated against MAX_IMAGE_DIMENSION & MAX_IMAGE_PIXELS
-        // BEFORE decoding pixels or allocating the RGBA render target.
+        // Container header dimensions were already validated BEFORE decoding pixels.
         let cg_img = unsafe { CGImageSourceCreateImageAtIndex(src_guard.0, 0, ptr::null()) };
         if cg_img.is_null() {
             return Err(ForgeError::InvalidRequest(
@@ -909,6 +891,31 @@ mod macos_imageio {
             ));
         }
         let img_guard = CgImageGuard(cg_img);
+
+        // Size the RGBA render target from the actual decoded CGImage dimensions (re-validated
+        // against DoS bounds) rather than trusting container metadata alone.
+        let width = unsafe { CGImageGetWidth(img_guard.0) };
+        let height = unsafe { CGImageGetHeight(img_guard.0) };
+        let w = u32::try_from(width).map_err(|_| {
+            ForgeError::InvalidRequest(format!(
+                "decoded HEIF/HEIC/AVIF width {width} exceeds u32::MAX"
+            ))
+        })?;
+        let h = u32::try_from(height).map_err(|_| {
+            ForgeError::InvalidRequest(format!(
+                "decoded HEIF/HEIC/AVIF height {height} exceeds u32::MAX"
+            ))
+        })?;
+        validate_dimensions(w, h)?;
+        let effective_orientation = if matches!(orientation, 5..=8)
+            && prop_w != prop_h
+            && w == prop_h
+            && h == prop_w
+        {
+            1
+        } else {
+            orientation
+        };
 
         let color_space = unsafe { CGColorSpaceCreateDeviceRGB() };
         if color_space.is_null() {
@@ -918,8 +925,6 @@ mod macos_imageio {
         }
         let cs_guard = CgColorSpaceGuard(color_space);
 
-        let width = w as usize;
-        let height = h as usize;
         let bytes_per_row = width
             .checked_mul(4)
             .ok_or_else(|| ForgeError::InvalidRequest("image row stride overflow".to_string()))?;
@@ -964,7 +969,7 @@ mod macos_imageio {
             rgb.push(px[2]);
         }
         let raw_img = RgbImage::new(w, h, rgb)?;
-        apply_exif_orientation(raw_img, orientation)
+        apply_exif_orientation(raw_img, effective_orientation)
     }
 }
 
@@ -2255,9 +2260,6 @@ mod tests {
             if exact_pixels {
                 assert_eq!(decoded, expected, "pixel mismatch for {mime}");
             }
-            if fmt == image::ImageFormat::WebP {
-                assert_eq!(decode_webp(&raw).unwrap(), expected);
-            }
 
             let packed = pack_image_data_uris(
                 &[uri],
@@ -2294,7 +2296,7 @@ mod tests {
 
         // 3. Fail-closed on unsupported/unsafe MIME types (e.g. SVG) and corrupt WebP/HEIC payloads.
         assert!(parse_image_data_uri("data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=").is_err());
-        assert!(decode_webp(b"RIFF\x00\x00\x00\x00WEBPtruncated").is_err());
+        assert!(decode_image_bytes(b"RIFF\x00\x00\x00\x00WEBPtruncated").is_err());
         assert!(is_isobmff_heif_or_avif(b"\x00\x00\x00\x18ftypheic\x00\x00\x00\x00mif1heic"));
         assert!(is_isobmff_heif_or_avif(b"\x00\x00\x00\x1cftypavif\x00\x00\x00\x00avifmif1"));
         assert!(!is_isobmff_heif_or_avif(b"\x00\x00\x00\x14ftypmp42\x00\x00\x00\x00mp42"));

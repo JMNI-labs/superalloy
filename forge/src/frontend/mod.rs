@@ -22,7 +22,7 @@ pub use template::{
 pub use tokenizer::{read_verified_asset, NativeTokenizer};
 pub use vision::{
     apply_exif_orientation, decode_base64_bounded, decode_bmp, decode_image_bytes, decode_jpeg,
-    decode_png, decode_webp, expand_vision_placeholder_tokens,
+    decode_png, expand_vision_placeholder_tokens,
     expand_vision_placeholder_tokens_with_cuts, pack_image_data_uris, pack_raw_images,
     parse_image_data_uri, parse_jpeg_exif_orientation, resize_rgb_bilinear, PackedVisionInput,
     RgbImage, DEFAULT_PATCH_SIZE, MAX_IMAGE_DIMENSION, MAX_IMAGE_PIXELS, MAX_RAW_IMAGE_BYTES,
