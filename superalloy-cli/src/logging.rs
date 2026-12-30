@@ -7,10 +7,6 @@
 //!
 //! The formatting logic in [`format_log_line`] is a pure function, so it is
 //! deterministic and unit-testable without touching global subscriber state.
-//!
-//! Wiring note: `tracing` is present in `superalloy-cli/Cargo.lock` transitively,
-//! but must be listed in `superalloy-cli/Cargo.toml` `[dependencies]` before this
-//! module is compiled into the binary.
 
 use std::fmt;
 use std::io::Write as _;
@@ -84,7 +80,7 @@ pub fn init_logging(level: LogLevel, format: LogFormat) {
     if tracing::dispatcher::has_been_set() {
         return;
     }
-    let logger = StderrLogger { level, format };
+    let logger = SuperalloySubscriber::stderr(level, format);
     let _ = tracing::subscriber::set_global_default(logger);
 }
 
@@ -157,13 +153,43 @@ impl Visit for FieldCollector {
     }
 }
 
-/// Minimal `tracing::Subscriber` that writes formatted log lines to stderr.
-struct StderrLogger {
-    level: LogLevel,
-    format: LogFormat,
+/// Destination for complete formatted log lines.
+trait LogSink: Send + Sync {
+    fn emit(&self, line: &str);
 }
 
-impl Subscriber for StderrLogger {
+/// Writes each formatted line to process stderr.
+struct StderrSink;
+
+impl LogSink for StderrSink {
+    fn emit(&self, line: &str) {
+        write_stderr_line(line);
+    }
+}
+
+/// Minimal `tracing::Subscriber` that writes formatted log lines to its sink
+/// (stderr in production, an in-memory buffer in tests).
+struct SuperalloySubscriber {
+    level: LogLevel,
+    format: LogFormat,
+    sink: Box<dyn LogSink>,
+}
+
+impl SuperalloySubscriber {
+    fn stderr(level: LogLevel, format: LogFormat) -> Self {
+        Self::with_sink(level, format, Box::new(StderrSink))
+    }
+
+    fn with_sink(level: LogLevel, format: LogFormat, sink: Box<dyn LogSink>) -> Self {
+        Self {
+            level,
+            format,
+            sink,
+        }
+    }
+}
+
+impl Subscriber for SuperalloySubscriber {
     fn enabled(&self, metadata: &Metadata<'_>) -> bool {
         metadata.is_event() && level_allows(self.level, metadata.level())
     }
@@ -208,7 +234,7 @@ impl Subscriber for StderrLogger {
             &message,
             &collector.fields,
         );
-        write_stderr_line(&line);
+        self.sink.emit(&line);
     }
 
     fn enter(&self, _span: &Id) {}
@@ -376,6 +402,81 @@ mod tests {
     use super::*;
     use clap::ValueEnum;
     use serde_json::json;
+    use std::sync::{Arc, Mutex};
+
+    /// In-memory sink used to assert on lines emitted by `SuperalloySubscriber`.
+    struct BufferSink(Arc<Mutex<Vec<String>>>);
+
+    impl LogSink for BufferSink {
+        fn emit(&self, line: &str) {
+            self.0.lock().expect("sink lock").push(line.to_string());
+        }
+    }
+
+    fn capture_http_event(level: LogLevel, format: LogFormat) -> Vec<String> {
+        let lines = Arc::new(Mutex::new(Vec::new()));
+        let subscriber = SuperalloySubscriber::with_sink(
+            level,
+            format,
+            Box::new(BufferSink(Arc::clone(&lines))),
+        );
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::info!(
+                target: "superalloy::http",
+                request_id = "req-1",
+                method = "POST",
+                path = "/v1/chat/completions",
+                status = 200u16,
+                latency_ms = 42u64,
+                "http_request"
+            );
+        });
+        let captured = lines.lock().expect("sink lock").clone();
+        captured
+    }
+
+    #[test]
+    fn subscriber_formats_superalloy_http_fields_and_filters_by_level() {
+        for format in [LogFormat::Text, LogFormat::Json] {
+            let info_lines = capture_http_event(LogLevel::Info, format);
+            assert_eq!(
+                info_lines.len(),
+                1,
+                "{format:?}: expected the info event to be captured once"
+            );
+            let line = &info_lines[0];
+            assert!(!line.contains('\n'), "{format:?}: log line must be single-line");
+            match format {
+                LogFormat::Text => {
+                    assert!(
+                        line.ends_with(
+                            " INFO superalloy::http http_request request_id=req-1 method=POST \
+                             path=/v1/chat/completions status=200 latency_ms=42"
+                        ),
+                        "unexpected text line: {line}"
+                    );
+                }
+                LogFormat::Json => {
+                    let parsed: Value =
+                        serde_json::from_str(line).expect("valid JSON log line");
+                    assert_eq!(parsed["level"], json!("INFO"));
+                    assert_eq!(parsed["target"], json!("superalloy::http"));
+                    assert_eq!(parsed["msg"], json!("http_request"));
+                    assert_eq!(parsed["request_id"], json!("req-1"));
+                    assert_eq!(parsed["method"], json!("POST"));
+                    assert_eq!(parsed["path"], json!("/v1/chat/completions"));
+                    assert_eq!(parsed["status"], json!(200));
+                    assert_eq!(parsed["latency_ms"], json!(42));
+                }
+            }
+
+            let error_lines = capture_http_event(LogLevel::Error, format);
+            assert!(
+                error_lines.is_empty(),
+                "{format:?}: info event must be filtered out at Error level, got: {error_lines:?}"
+            );
+        }
+    }
 
     fn sample_fields() -> Vec<(String, Value)> {
         vec![

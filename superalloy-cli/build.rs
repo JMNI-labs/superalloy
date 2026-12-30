@@ -29,47 +29,79 @@ fn main() {
 
 /// Ask Cargo to re-run this script whenever `HEAD` or the branch it points at moves.
 ///
-/// Paths are relative to `CARGO_MANIFEST_DIR` (`superalloy-cli/`), hence `../.git/...`.
+/// Paths are resolved through `git rev-parse --git-path`, which handles both
+/// ordinary repositories (`.git/` directory) and linked worktrees (where `.git`
+/// is a pointer file and `HEAD` lives in the common git dir under `worktrees/`).
+/// If git is unavailable or the directory is not a git checkout, no rerun hints
+/// are emitted beyond `build.rs` itself.
 fn emit_git_rerun_hints(manifest_dir: &Path) {
     // Always rebuild the script if the script itself changes.
     println!("cargo:rerun-if-changed=build.rs");
 
-    let git_dir = manifest_dir.join("..").join(".git");
-    let head_path = git_dir.join("HEAD");
+    // In a linked worktree `.git` is a file pointing at the real git dir; watch
+    // it too so repairs or pointer changes invalidate the build.
+    let dot_git = manifest_dir.join("..").join(".git");
+    if dot_git.is_file() {
+        let dot_git = fs::canonicalize(&dot_git).unwrap_or(dot_git);
+        println!("cargo:rerun-if-changed={}", dot_git.display());
+    }
+
+    let Some(head_path) = git_path(manifest_dir, "HEAD") else {
+        return;
+    };
     if head_path.is_file() {
-        println!("cargo:rerun-if-changed=../.git/HEAD");
-        if let Ok(head) = fs::read_to_string(&head_path) {
-            let head = head.trim();
-            if let Some(ref_name) = head.strip_prefix("ref: ") {
-                let ref_name = ref_name.trim();
-                let ref_path = git_dir.join(ref_name);
+        println!("cargo:rerun-if-changed={}", head_path.display());
+    } else {
+        return;
+    }
+
+    if let Some(ref_name) = git_output(
+        manifest_dir,
+        &["rev-parse", "--symbolic-full-name", "HEAD"],
+    ) {
+        if ref_name.starts_with("refs/") {
+            if let Some(ref_path) = git_path(manifest_dir, &ref_name) {
                 if ref_path.is_file() {
-                    // `../../..` normalization is unnecessary: Cargo accepts `..` segments.
-                    println!("cargo:rerun-if-changed=../.git/{ref_name}");
-                } else {
-                    // Ref may be packed in `packed-refs` instead of a loose file.
-                    let packed = git_dir.join("packed-refs");
-                    if packed.is_file() {
-                        println!("cargo:rerun-if-changed=../.git/packed-refs");
-                    }
+                    println!("cargo:rerun-if-changed={}", ref_path.display());
                 }
             }
         }
     }
 
-    // A worktree/submodule checkouts may use a `.git` file rather than directory.
-    let git_file = manifest_dir.join("..").join(".git");
-    if git_file.is_file() {
-        println!("cargo:rerun-if-changed=../.git");
+    // A branch ref may be packed in `packed-refs` instead of a loose file, so
+    // watch the packed-refs file whenever it exists.
+    if let Some(packed_refs) = git_path(manifest_dir, "packed-refs") {
+        if packed_refs.is_file() {
+            println!("cargo:rerun-if-changed={}", packed_refs.display());
+        }
     }
 }
 
-/// Run `git rev-parse --short=7 HEAD` from the crate manifest directory.
+/// Resolve a path inside the git dir (e.g. `HEAD`, `packed-refs`, or a ref)
+/// using `git rev-parse --git-path <path>` run from the crate manifest dir.
 ///
-/// Returns `None` if git is missing, `.git` is absent, or output is not a valid SHA.
-fn git_short_sha(manifest_dir: &Path) -> Option<String> {
+/// Relative results are resolved against the manifest directory and normalized
+/// when possible. Returns `None` if git is unavailable, the command fails, or
+/// the output is empty.
+fn git_path(manifest_dir: &Path, path: &str) -> Option<PathBuf> {
+    let output = git_output(manifest_dir, &["rev-parse", "--git-path", path])?;
+    if output.is_empty() {
+        return None;
+    }
+    let resolved = PathBuf::from(output);
+    let resolved = if resolved.is_absolute() {
+        resolved
+    } else {
+        manifest_dir.join(resolved)
+    };
+    Some(fs::canonicalize(&resolved).unwrap_or(resolved))
+}
+
+/// Run a git command from the crate manifest directory and return trimmed,
+/// non-empty stdout on success.
+fn git_output(manifest_dir: &Path, args: &[&str]) -> Option<String> {
     let output = Command::new("git")
-        .args(["rev-parse", "--short=7", "HEAD"])
+        .args(args)
         .current_dir(manifest_dir)
         .output()
         .ok()?;
@@ -78,10 +110,21 @@ fn git_short_sha(manifest_dir: &Path) -> Option<String> {
         return None;
     }
 
-    let sha = String::from_utf8(output.stdout).ok()?;
-    let sha = sha.trim();
+    let stdout = String::from_utf8(output.stdout).ok()?;
+    let trimmed = stdout.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
+/// Run `git rev-parse --short=7 HEAD` from the crate manifest directory.
+///
+/// Returns `None` if git is missing, `.git` is absent, or output is not a valid SHA.
+fn git_short_sha(manifest_dir: &Path) -> Option<String> {
+    let sha = git_output(manifest_dir, &["rev-parse", "--short=7", "HEAD"])?;
     if sha.len() < 7 || sha.len() > 40 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
-    Some(sha.to_string())
+    Some(sha)
 }

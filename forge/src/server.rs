@@ -117,84 +117,16 @@ fn build_router_with_state(engine: EngineHandle, state: Arc<ServerState>) -> Rou
 const REQUEST_ID_HEADER: &str = "x-request-id";
 const MAX_REQUEST_ID_LEN: usize = 128;
 
-/// Minimal structured-event shim with `tracing`-compatible macro call syntax.
-///
-/// `forge` intentionally carries no direct `tracing` dependency (zero new Cargo
-/// dependencies), so HTTP access events are rendered as one JSON object per line on
-/// `stderr`, matching the `target: "superalloy::http"` schema used by host logging.
-mod tracing {
-    macro_rules! info {
-        (
-            target: $target:expr,
-            request_id = %$request_id:expr,
-            method = %$method:expr,
-            path = %$path:expr,
-            status = $status:expr,
-            latency_ms = $latency_ms:expr,
-            $msg:literal
-        ) => {
-            $crate::server::emit_http_access_log(
-                "info",
-                $target,
-                &$request_id,
-                &$method,
-                &$path,
-                $status,
-                $latency_ms,
-                $msg,
-            )
-        };
-    }
+/// Sanitized `x-request-id` stored in request extensions so streaming handlers can
+/// correlate terminal `http_stream_end` events with the outer access log.
+#[derive(Debug, Clone)]
+struct RequestId(String);
 
-    macro_rules! warn_event {
-        (
-            target: $target:expr,
-            request_id = %$request_id:expr,
-            method = %$method:expr,
-            path = %$path:expr,
-            status = $status:expr,
-            latency_ms = $latency_ms:expr,
-            $msg:literal
-        ) => {
-            $crate::server::emit_http_access_log(
-                "warn",
-                $target,
-                &$request_id,
-                &$method,
-                &$path,
-                $status,
-                $latency_ms,
-                $msg,
-            )
-        };
-    }
-
-    pub(crate) use info;
-    pub(crate) use warn_event as warn;
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn emit_http_access_log(
-    level: &str,
-    target: &str,
-    request_id: &str,
-    method: &str,
-    path: &str,
-    status: u16,
-    latency_ms: u128,
-    message: &str,
-) {
-    let event = json!({
-        "level": level,
-        "target": target,
-        "request_id": request_id,
-        "method": method,
-        "path": path,
-        "status": status,
-        "latency_ms": latency_ms,
-        "message": message,
-    });
-    eprintln!("{event}");
+/// Read the sanitized request ID from handler extractors, defaulting to `"-"` when the
+/// middleware was not installed for this route.
+fn request_id_from_extension(ext: Option<Extension<RequestId>>) -> String {
+    ext.map(|Extension(id)| id.0)
+        .unwrap_or_else(|| "-".to_string())
 }
 
 /// True when a caller-supplied `x-request-id` is a bounded ASCII token safe to echo/log.
@@ -217,8 +149,11 @@ fn resolve_request_id(headers: &HeaderMap) -> String {
 }
 
 /// Attach `x-request-id` to every response and emit a structured HTTP access log event.
-async fn request_id_and_access_log_middleware(request: Request, next: Next) -> Response {
+async fn request_id_and_access_log_middleware(mut request: Request, next: Next) -> Response {
     let request_id = resolve_request_id(request.headers());
+    request
+        .extensions_mut()
+        .insert(RequestId(request_id.clone()));
     let method = request.method().as_str().to_string();
     let path = request.uri().path().to_string();
     let started = Instant::now();
@@ -231,7 +166,17 @@ async fn request_id_and_access_log_middleware(request: Request, next: Next) -> R
     let status = response.status();
     let status_code = status.as_u16();
     let latency_ms = started.elapsed().as_millis();
-    if status_code >= 400 {
+    if status_code >= 500 {
+        tracing::error!(
+            target: "superalloy::http",
+            request_id = %request_id,
+            method = %method,
+            path = %path,
+            status = status_code,
+            latency_ms = latency_ms,
+            "http_request"
+        );
+    } else if status_code >= 400 {
         tracing::warn!(
             target: "superalloy::http",
             request_id = %request_id,
@@ -239,7 +184,7 @@ async fn request_id_and_access_log_middleware(request: Request, next: Next) -> R
             path = %path,
             status = status_code,
             latency_ms = latency_ms,
-            "http request"
+            "http_request"
         );
     } else {
         tracing::info!(
@@ -249,7 +194,7 @@ async fn request_id_and_access_log_middleware(request: Request, next: Next) -> R
             path = %path,
             status = status_code,
             latency_ms = latency_ms,
-            "http request"
+            "http_request"
         );
     }
     response
@@ -506,6 +451,65 @@ impl Drop for CancelGuard {
     }
 }
 
+/// RAII completion guard held inside every SSE stream. The outer middleware logs when
+/// response headers are produced (time-to-headers); this guard logs the terminal stream
+/// outcome and full duration when the stream finishes or the client disconnects.
+struct StreamLogGuard {
+    request_id: String,
+    method: &'static str,
+    path: &'static str,
+    started: Instant,
+    outcome: &'static str,
+}
+
+impl StreamLogGuard {
+    fn new(
+        request_id: String,
+        method: &'static str,
+        path: &'static str,
+        started: Instant,
+    ) -> Self {
+        Self {
+            request_id,
+            method,
+            path,
+            started,
+            outcome: "client_disconnect",
+        }
+    }
+
+    fn set_outcome(&mut self, outcome: &'static str) {
+        self.outcome = outcome;
+    }
+}
+
+impl Drop for StreamLogGuard {
+    fn drop(&mut self) {
+        let latency_ms = self.started.elapsed().as_millis();
+        if self.outcome == "completed" {
+            tracing::info!(
+                target: "superalloy::http",
+                request_id = %self.request_id,
+                method = self.method,
+                path = self.path,
+                outcome = self.outcome,
+                latency_ms = latency_ms,
+                "http_stream_end"
+            );
+        } else {
+            tracing::warn!(
+                target: "superalloy::http",
+                request_id = %self.request_id,
+                method = self.method,
+                path = self.path,
+                outcome = self.outcome,
+                latency_ms = latency_ms,
+                "http_stream_end"
+            );
+        }
+    }
+}
+
 // ============================================================================
 // Queue / request timeouts (`queue_timeout`, `request_timeout`)
 // ============================================================================
@@ -577,6 +581,11 @@ impl RequestDeadlines {
             request_deadline: config.request_timeout.map(|d| started + d),
             first_token_seen: false,
         }
+    }
+
+    /// True when either `queue_timeout` or `request_timeout` is configured.
+    fn has_any_timeout(&self) -> bool {
+        self.queue_deadline.is_some() || self.request_deadline.is_some()
     }
 
     /// The first token delta ends the queue-wait phase.
@@ -1768,6 +1777,7 @@ async fn tokenize_handler(
 async fn chat_completions_handler(
     State(engine): State<EngineHandle>,
     Extension(state): Extension<Arc<ServerState>>,
+    request_id_ext: Option<Extension<RequestId>>,
     headers: HeaderMap,
     Json(req): Json<ChatCompletionsRequest>,
 ) -> Response {
@@ -1969,10 +1979,24 @@ async fn chat_completions_handler(
 
     if req.stream {
         let guard = CancelGuard::new(req_id, engine.clone());
-        let first_event = match await_first_stream_event(&mut rx, &mut deadlines).await {
-            Ok(event) => event,
-            Err(kind) => return timeout_error_response(kind),
+        // Only prefetch the first event when a deadline is configured (so an expired
+        // queue/request timeout can still return `504`). Without timeouts, construct the
+        // SSE response immediately so headers flush and the 15 s keepalive stays active
+        // during long prefills.
+        let first_event = if deadlines.has_any_timeout() {
+            match await_first_stream_event(&mut rx, &mut deadlines).await {
+                Ok(event) => event,
+                Err(kind) => return timeout_error_response(kind),
+            }
+        } else {
+            None
         };
+        let stream_log = StreamLogGuard::new(
+            request_id_from_extension(request_id_ext),
+            "POST",
+            "/v1/chat/completions",
+            request_started,
+        );
         let stream = build_chat_sse_stream(
             id,
             created,
@@ -1985,6 +2009,7 @@ async fn chat_completions_handler(
             guard,
             deadlines,
             first_event,
+            stream_log,
         );
         return Sse::new(stream)
             .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)).text("keepalive"))
@@ -2153,6 +2178,7 @@ struct ChatSseState {
     guard: CancelGuard,
     deadlines: RequestDeadlines,
     pending: Option<StreamEvent>,
+    stream_log: StreamLogGuard,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2168,6 +2194,7 @@ fn build_chat_sse_stream(
     guard: CancelGuard,
     deadlines: RequestDeadlines,
     first_event: Option<StreamEvent>,
+    stream_log: StreamLogGuard,
 ) -> impl Stream<Item = Result<Event, Infallible>> {
     let state = ChatSseState {
         id,
@@ -2180,6 +2207,7 @@ fn build_chat_sse_stream(
         guard,
         deadlines,
         pending: first_event,
+        stream_log,
     };
 
     futures_util::stream::unfold(state, move |mut st| async move {
@@ -2197,6 +2225,7 @@ fn build_chat_sse_stream(
                 StreamRecv::Event(ev) => ev,
                 StreamRecv::Timeout(kind) => {
                     st.guard.cancel_now();
+                    st.stream_log.set_outcome("timeout");
                     st.done_stage = 2;
                     return Some((Ok(timeout_sse_error_event(kind)), st));
                 }
@@ -2293,6 +2322,7 @@ fn build_chat_sse_stream(
                 completion_tokens,
             } => {
                 st.guard.completed = true;
+                st.stream_log.set_outcome("completed");
                 st.done_stage = 1;
                 let chunk = SseChatChunk {
                     id: &st.id,
@@ -2326,6 +2356,7 @@ fn build_chat_sse_stream(
             StreamEvent::Error { message, poisoned } => {
                 // Gate G7: terminal SSE `error` event WITHOUT `[DONE]`!
                 st.guard.completed = true;
+                st.stream_log.set_outcome("error");
                 st.done_stage = 2;
                 let payload = json!({
                     "error": {
@@ -2378,6 +2409,7 @@ struct CompletionsRequest {
 async fn completions_handler(
     State(engine): State<EngineHandle>,
     Extension(state): Extension<Arc<ServerState>>,
+    request_id_ext: Option<Extension<RequestId>>,
     headers: HeaderMap,
     Json(req): Json<CompletionsRequest>,
 ) -> Response {
@@ -2459,12 +2491,33 @@ async fn completions_handler(
             choices: [SseTextChoice<'a>; 1],
         }
         let guard = CancelGuard::new(req_id, engine.clone());
-        let first_event = match await_first_stream_event(&mut rx, &mut deadlines).await {
-            Ok(event) => event,
-            Err(kind) => return timeout_error_response(kind),
+        // Without configured timeouts, return SSE headers immediately (no first-event
+        // prefetch) so the 15 s keepalive stays active during long prefills.
+        let first_event = if deadlines.has_any_timeout() {
+            match await_first_stream_event(&mut rx, &mut deadlines).await {
+                Ok(event) => event,
+                Err(kind) => return timeout_error_response(kind),
+            }
+        } else {
+            None
         };
+        let stream_log = StreamLogGuard::new(
+            request_id_from_extension(request_id_ext),
+            "POST",
+            "/v1/completions",
+            request_started,
+        );
         let stream = futures_util::stream::unfold(
-            (id, model_name, rx, 0u8, guard, deadlines, first_event),
+            (
+                id,
+                model_name,
+                rx,
+                0u8,
+                guard,
+                deadlines,
+                first_event,
+                stream_log,
+            ),
             move |(
                 id,
                 model_name,
@@ -2473,6 +2526,7 @@ async fn completions_handler(
                 mut guard,
                 mut deadlines,
                 mut pending,
+                mut stream_log,
             )| async move {
                 if done_stage == 2 {
                     return None;
@@ -2481,7 +2535,16 @@ async fn completions_handler(
                     done_stage = 2;
                     return Some((
                         Ok::<Event, Infallible>(Event::default().data("[DONE]")),
-                        (id, model_name, rx, done_stage, guard, deadlines, pending),
+                        (
+                            id,
+                            model_name,
+                            rx,
+                            done_stage,
+                            guard,
+                            deadlines,
+                            pending,
+                            stream_log,
+                        ),
                     ));
                 }
                 let ev = if let Some(ev) = pending.take() {
@@ -2491,10 +2554,20 @@ async fn completions_handler(
                         StreamRecv::Event(ev) => ev,
                         StreamRecv::Timeout(kind) => {
                             guard.cancel_now();
+                            stream_log.set_outcome("timeout");
                             done_stage = 2;
                             return Some((
                                 Ok(timeout_sse_error_event(kind)),
-                                (id, model_name, rx, done_stage, guard, deadlines, pending),
+                                (
+                                    id,
+                                    model_name,
+                                    rx,
+                                    done_stage,
+                                    guard,
+                                    deadlines,
+                                    pending,
+                                    stream_log,
+                                ),
                             ));
                         }
                         StreamRecv::Closed => return None,
@@ -2517,11 +2590,21 @@ async fn completions_handler(
                             serde_json::to_string(&chunk).unwrap_or_else(|_| "{}".to_string());
                         Some((
                             Ok(Event::default().data(data)),
-                            (id, model_name, rx, done_stage, guard, deadlines, pending),
+                            (
+                                id,
+                                model_name,
+                                rx,
+                                done_stage,
+                                guard,
+                                deadlines,
+                                pending,
+                                stream_log,
+                            ),
                         ))
                     }
                     StreamEvent::Done { finish_reason, .. } => {
                         guard.disarm();
+                        stream_log.set_outcome("completed");
                         done_stage = 1;
                         let chunk = SseTextChunk {
                             id: &id,
@@ -2538,17 +2621,36 @@ async fn completions_handler(
                             serde_json::to_string(&chunk).unwrap_or_else(|_| "{}".to_string());
                         Some((
                             Ok(Event::default().data(data)),
-                            (id, model_name, rx, done_stage, guard, deadlines, pending),
+                            (
+                                id,
+                                model_name,
+                                rx,
+                                done_stage,
+                                guard,
+                                deadlines,
+                                pending,
+                                stream_log,
+                            ),
                         ))
                     }
                     StreamEvent::Error { message, .. } => {
                         guard.disarm();
+                        stream_log.set_outcome("error");
                         done_stage = 2;
                         Some((
                             Ok(Event::default()
                                 .event("error")
                                 .data(json!({"error": {"message": message}}).to_string())),
-                            (id, model_name, rx, done_stage, guard, deadlines, pending),
+                            (
+                                id,
+                                model_name,
+                                rx,
+                                done_stage,
+                                guard,
+                                deadlines,
+                                pending,
+                                stream_log,
+                            ),
                         ))
                     }
                 }
@@ -3171,6 +3273,7 @@ fn input_value_to_messages(input: &Value) -> Vec<ChatMessage> {
 async fn responses_http_handler(
     State(engine): State<EngineHandle>,
     Extension(state): Extension<Arc<ServerState>>,
+    request_id_ext: Option<Extension<RequestId>>,
     headers: HeaderMap,
     Json(req): Json<ResponsesRequest>,
 ) -> Response {
@@ -3346,10 +3449,22 @@ async fn responses_http_handler(
 
     if req.stream {
         let guard = CancelGuard::new(req_id, engine.clone());
-        let first_event = match await_first_stream_event(&mut rx, &mut deadlines).await {
-            Ok(event) => event,
-            Err(kind) => return timeout_error_response(kind),
+        // Without configured timeouts, return SSE headers immediately (no first-event
+        // prefetch) so the 15 s keepalive stays active during long prefills.
+        let first_event = if deadlines.has_any_timeout() {
+            match await_first_stream_event(&mut rx, &mut deadlines).await {
+                Ok(event) => event,
+                Err(kind) => return timeout_error_response(kind),
+            }
+        } else {
+            None
         };
+        let stream_log = StreamLogGuard::new(
+            request_id_from_extension(request_id_ext),
+            "POST",
+            "/v1/responses",
+            request_started,
+        );
         let stream = futures_util::stream::unfold(
             (
                 rx,
@@ -3360,6 +3475,7 @@ async fn responses_http_handler(
                 guard,
                 deadlines,
                 first_event,
+                stream_log,
             ),
             move |(
                 mut rx,
@@ -3370,6 +3486,7 @@ async fn responses_http_handler(
                 mut guard,
                 mut deadlines,
                 mut prefetched,
+                mut stream_log,
             )| {
                 let resp_id = resp_id.clone();
                 let model_name = model_name.clone();
@@ -3386,6 +3503,7 @@ async fn responses_http_handler(
                                 guard,
                                 deadlines,
                                 prefetched,
+                                stream_log,
                             ),
                         ));
                     }
@@ -3414,6 +3532,7 @@ async fn responses_http_handler(
                                 guard,
                                 deadlines,
                                 prefetched,
+                                stream_log,
                             ),
                         ));
                     }
@@ -3425,6 +3544,7 @@ async fn responses_http_handler(
                                 StreamRecv::Event(ev) => ev,
                                 StreamRecv::Timeout(kind) => {
                                     guard.cancel_now();
+                                    stream_log.set_outcome("timeout");
                                     done = true;
                                     return Some((
                                         Ok(timeout_sse_error_event(kind)),
@@ -3437,6 +3557,7 @@ async fn responses_http_handler(
                                             guard,
                                             deadlines,
                                             prefetched,
+                                            stream_log,
                                         ),
                                     ));
                                 }
@@ -3510,6 +3631,7 @@ async fn responses_http_handler(
                                             guard,
                                             deadlines,
                                             prefetched,
+                                            stream_log,
                                         ),
                                     ));
                                 }
@@ -3521,6 +3643,7 @@ async fn responses_http_handler(
                                 ..
                             } => {
                                 guard.disarm();
+                                stream_log.set_outcome("completed");
                                 done = true;
                                 let ev = Event::default()
                                     .event("response.completed")
@@ -3554,11 +3677,13 @@ async fn responses_http_handler(
                                         guard,
                                         deadlines,
                                         prefetched,
+                                        stream_log,
                                     ),
                                 ));
                             }
                             StreamEvent::Error { message, .. } => {
                                 guard.disarm();
+                                stream_log.set_outcome("error");
                                 done = true;
                                 let ev = Event::default()
                                     .event("error")
@@ -3574,6 +3699,7 @@ async fn responses_http_handler(
                                         guard,
                                         deadlines,
                                         prefetched,
+                                        stream_log,
                                     ),
                                 ));
                             }
@@ -4634,6 +4760,7 @@ enum AnthropicOpenBlock {
 async fn messages_handler(
     State(engine): State<EngineHandle>,
     Extension(state): Extension<Arc<ServerState>>,
+    request_id_ext: Option<Extension<RequestId>>,
     headers: HeaderMap,
     Json(req): Json<AnthropicMessagesRequest>,
 ) -> Response {
@@ -4750,10 +4877,22 @@ async fn messages_handler(
 
     if req.stream {
         let guard = CancelGuard::new(req_id, engine.clone());
-        let first_event = match await_first_stream_event(&mut rx, &mut deadlines).await {
-            Ok(event) => event,
-            Err(kind) => return timeout_error_response(kind),
+        // Without configured timeouts, return SSE headers immediately (no first-event
+        // prefetch) so the 15 s keepalive stays active during long prefills.
+        let first_event = if deadlines.has_any_timeout() {
+            match await_first_stream_event(&mut rx, &mut deadlines).await {
+                Ok(event) => event,
+                Err(kind) => return timeout_error_response(kind),
+            }
+        } else {
+            None
         };
+        let stream_log = StreamLogGuard::new(
+            request_id_from_extension(request_id_ext),
+            "POST",
+            "/v1/messages",
+            request_started,
+        );
         let stream = futures_util::stream::unfold(
             (
                 rx,
@@ -4766,6 +4905,7 @@ async fn messages_handler(
                 guard,
                 deadlines,
                 first_event,
+                stream_log,
             ),
             move |(
                 mut rx,
@@ -4778,6 +4918,7 @@ async fn messages_handler(
                 mut guard,
                 mut deadlines,
                 mut prefetched,
+                mut stream_log,
             )| {
                 let msg_id = msg_id.clone();
                 let model_name = model_name.clone();
@@ -4796,6 +4937,7 @@ async fn messages_handler(
                                 guard,
                                 deadlines,
                                 prefetched,
+                                stream_log,
                             ),
                         ));
                     }
@@ -4835,6 +4977,7 @@ async fn messages_handler(
                                 guard,
                                 deadlines,
                                 prefetched,
+                                stream_log,
                             ),
                         ));
                     }
@@ -4846,6 +4989,7 @@ async fn messages_handler(
                                 StreamRecv::Event(ev) => ev,
                                 StreamRecv::Timeout(kind) => {
                                     guard.cancel_now();
+                                    stream_log.set_outcome("timeout");
                                     done = true;
                                     return Some((
                                         Ok(timeout_sse_error_event(kind)),
@@ -4860,6 +5004,7 @@ async fn messages_handler(
                                             guard,
                                             deadlines,
                                             prefetched,
+                                            stream_log,
                                         ),
                                     ));
                                 }
@@ -5039,6 +5184,7 @@ async fn messages_handler(
                                             guard,
                                             deadlines,
                                             prefetched,
+                                            stream_log,
                                         ),
                                     ));
                                 }
@@ -5050,6 +5196,7 @@ async fn messages_handler(
                                 ..
                             } => {
                                 guard.disarm();
+                                stream_log.set_outcome("completed");
                                 done = true;
                                 match open_block {
                                     AnthropicOpenBlock::Thinking(prev)
@@ -5105,11 +5252,13 @@ async fn messages_handler(
                                         guard,
                                         deadlines,
                                         prefetched,
+                                        stream_log,
                                     ),
                                 ));
                             }
                             StreamEvent::Error { message, .. } => {
                                 guard.disarm();
+                                stream_log.set_outcome("error");
                                 done = true;
                                 let ev = Event::default().event("error").data(
                                     json!({"type": "error", "error": {"message": message}})
@@ -5128,6 +5277,7 @@ async fn messages_handler(
                                         guard,
                                         deadlines,
                                         prefetched,
+                                        stream_log,
                                     ),
                                 ));
                             }
@@ -6718,6 +6868,303 @@ mod tests {
             assert_eq!(suffix.len(), 32);
             assert!(suffix.chars().all(|c| c.is_ascii_hexdigit()));
         }
+    }
+
+    #[derive(Debug, Clone)]
+    struct CapturedTracingEvent {
+        level: tracing::Level,
+        target: String,
+        fields: HashMap<String, String>,
+    }
+
+    #[derive(Default)]
+    struct CapturedFields {
+        fields: HashMap<String, String>,
+    }
+
+    impl tracing::field::Visit for CapturedFields {
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            self.fields
+                .insert(field.name().to_string(), format!("{value:?}"));
+        }
+
+        fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+            self.fields
+                .insert(field.name().to_string(), value.to_string());
+        }
+
+        fn record_u64(&mut self, field: &tracing::field::Field, value: u64) {
+            self.fields
+                .insert(field.name().to_string(), value.to_string());
+        }
+
+        fn record_u128(&mut self, field: &tracing::field::Field, value: u128) {
+            self.fields
+                .insert(field.name().to_string(), value.to_string());
+        }
+    }
+
+    struct CapturingTracingSubscriber {
+        events: Arc<std::sync::Mutex<Vec<CapturedTracingEvent>>>,
+    }
+
+    impl tracing::Subscriber for CapturingTracingSubscriber {
+        fn enabled(&self, _metadata: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+
+        fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+
+        fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+
+        fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+
+        fn event(&self, event: &tracing::Event<'_>) {
+            let metadata = event.metadata();
+            let mut recorder = CapturedFields::default();
+            event.record(&mut recorder);
+            self.events
+                .lock()
+                .expect("capture mutex")
+                .push(CapturedTracingEvent {
+                    level: *metadata.level(),
+                    target: metadata.target().to_string(),
+                    fields: recorder.fields,
+                });
+        }
+
+        fn enter(&self, _span: &tracing::span::Id) {}
+
+        fn exit(&self, _span: &tracing::span::Id) {}
+    }
+
+    #[test]
+    fn http_access_log_and_stream_log_emit_real_tracing_events() {
+        let events: Arc<std::sync::Mutex<Vec<CapturedTracingEvent>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let subscriber = CapturingTracingSubscriber {
+            events: Arc::clone(&events),
+        };
+
+        tracing::subscriber::with_default(subscriber, || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("tokio runtime");
+            rt.block_on(async {
+                let app = Router::new()
+                    .route("/ok", get(|| async { "ok" }))
+                    .route("/bad", get(|| async { StatusCode::BAD_REQUEST }))
+                    .route("/boom", get(|| async { StatusCode::INTERNAL_SERVER_ERROR }))
+                    .layer(middleware::from_fn(request_id_and_access_log_middleware));
+
+                for (path, expected_status, expected_id) in [
+                    ("/ok", StatusCode::OK, "client-trace-ok"),
+                    ("/bad", StatusCode::BAD_REQUEST, "client-trace-bad"),
+                    (
+                        "/boom",
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "client-trace-boom",
+                    ),
+                ] {
+                    let req = axum::http::Request::builder()
+                        .uri(path)
+                        .header("x-request-id", expected_id)
+                        .body(axum::body::Body::empty())
+                        .unwrap();
+                    let resp = app.clone().oneshot(req).await.unwrap();
+                    assert_eq!(resp.status(), expected_status);
+                    assert_eq!(
+                        resp.headers()
+                            .get("x-request-id")
+                            .unwrap()
+                            .to_str()
+                            .unwrap(),
+                        expected_id
+                    );
+                }
+
+                // Completed stream -> info.
+                let mut completed = StreamLogGuard::new(
+                    "stream-completed".to_string(),
+                    "POST",
+                    "/v1/chat/completions",
+                    Instant::now(),
+                );
+                completed.set_outcome("completed");
+                drop(completed);
+
+                // Dropped without terminal event -> client_disconnect warn.
+                let disconnected = StreamLogGuard::new(
+                    "stream-disconnect".to_string(),
+                    "POST",
+                    "/v1/completions",
+                    Instant::now(),
+                );
+                drop(disconnected);
+
+                // Timeout and error outcomes -> warn.
+                let mut timed_out = StreamLogGuard::new(
+                    "stream-timeout".to_string(),
+                    "POST",
+                    "/v1/messages",
+                    Instant::now(),
+                );
+                timed_out.set_outcome("timeout");
+                drop(timed_out);
+
+                let mut errored = StreamLogGuard::new(
+                    "stream-error".to_string(),
+                    "POST",
+                    "/v1/responses",
+                    Instant::now(),
+                );
+                errored.set_outcome("error");
+                drop(errored);
+            });
+        });
+
+        let captured = events.lock().expect("capture mutex");
+        let http_events: Vec<&CapturedTracingEvent> = captured
+            .iter()
+            .filter(|event| event.target == "superalloy::http")
+            .collect();
+        assert_eq!(http_events.len(), 7, "captured: {http_events:?}");
+
+        let assert_access = |event: &CapturedTracingEvent,
+                             level: tracing::Level,
+                             request_id: &str,
+                             path: &str,
+                             status: &str| {
+            assert_eq!(event.level, level);
+            assert_eq!(event.fields.get("message").map(String::as_str), Some("http_request"));
+            assert_eq!(
+                event.fields.get("request_id").map(String::as_str),
+                Some(request_id)
+            );
+            assert_eq!(event.fields.get("method").map(String::as_str), Some("GET"));
+            assert_eq!(event.fields.get("path").map(String::as_str), Some(path));
+            assert_eq!(event.fields.get("status").map(String::as_str), Some(status));
+            assert!(event.fields.contains_key("latency_ms"));
+        };
+
+        assert_access(
+            http_events[0],
+            tracing::Level::INFO,
+            "client-trace-ok",
+            "/ok",
+            "200",
+        );
+        assert_access(
+            http_events[1],
+            tracing::Level::WARN,
+            "client-trace-bad",
+            "/bad",
+            "400",
+        );
+        assert_access(
+            http_events[2],
+            tracing::Level::ERROR,
+            "client-trace-boom",
+            "/boom",
+            "500",
+        );
+
+        let assert_stream = |event: &CapturedTracingEvent,
+                             level: tracing::Level,
+                             request_id: &str,
+                             method: &str,
+                             path: &str,
+                             outcome: &str| {
+            assert_eq!(event.level, level);
+            assert_eq!(
+                event.fields.get("message").map(String::as_str),
+                Some("http_stream_end")
+            );
+            assert_eq!(
+                event.fields.get("request_id").map(String::as_str),
+                Some(request_id)
+            );
+            assert_eq!(event.fields.get("method").map(String::as_str), Some(method));
+            assert_eq!(event.fields.get("path").map(String::as_str), Some(path));
+            assert_eq!(
+                event.fields.get("outcome").map(String::as_str),
+                Some(outcome)
+            );
+            assert!(event.fields.contains_key("latency_ms"));
+        };
+
+        assert_stream(
+            http_events[3],
+            tracing::Level::INFO,
+            "stream-completed",
+            "POST",
+            "/v1/chat/completions",
+            "completed",
+        );
+        assert_stream(
+            http_events[4],
+            tracing::Level::WARN,
+            "stream-disconnect",
+            "POST",
+            "/v1/completions",
+            "client_disconnect",
+        );
+        assert_stream(
+            http_events[5],
+            tracing::Level::WARN,
+            "stream-timeout",
+            "POST",
+            "/v1/messages",
+            "timeout",
+        );
+        assert_stream(
+            http_events[6],
+            tracing::Level::WARN,
+            "stream-error",
+            "POST",
+            "/v1/responses",
+            "error",
+        );
+    }
+
+    #[test]
+    fn request_deadlines_has_any_timeout_tracks_configured_deadlines() {
+        let started = Instant::now();
+        assert!(!RequestDeadlines::new(started, &ServerTransportConfig::default()).has_any_timeout());
+        assert!(
+            RequestDeadlines::new(
+                started,
+                &ServerTransportConfig {
+                    queue_timeout: Some(Duration::from_millis(10)),
+                    ..Default::default()
+                },
+            )
+            .has_any_timeout()
+        );
+        assert!(
+            RequestDeadlines::new(
+                started,
+                &ServerTransportConfig {
+                    request_timeout: Some(Duration::from_millis(10)),
+                    ..Default::default()
+                },
+            )
+            .has_any_timeout()
+        );
+        assert!(
+            RequestDeadlines::new(
+                started,
+                &ServerTransportConfig {
+                    queue_timeout: Some(Duration::from_millis(10)),
+                    request_timeout: Some(Duration::from_millis(20)),
+                    ..Default::default()
+                },
+            )
+            .has_any_timeout()
+        );
     }
 
     #[test]
