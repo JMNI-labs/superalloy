@@ -748,6 +748,12 @@ impl ProgramExecutor {
         self.registered_collective_regions.len()
     }
 
+    /// Attached multi-rank [`CollectiveTransport`], if running in distributed mode.
+    #[inline]
+    pub fn collective_transport(&self) -> Option<&Arc<dyn CollectiveTransport>> {
+        self.collective_transport.as_ref()
+    }
+
     pub fn model(&self) -> &NativeModel {
         self.model.as_ref().expect("NativeModel present while active")
     }

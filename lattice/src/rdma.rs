@@ -1384,8 +1384,15 @@ impl<B: RdmaBackend> UcLink<B> {
 
     /// Deregister a previously registered region on this link's protection domain.
     pub fn deregister_region(&mut self, region_id: u64) {
+        let _ = self.deregister_region_checked(region_id);
+    }
+
+    pub(crate) fn deregister_region_checked(&mut self, region_id: u64) -> bool {
         if let Some(mr) = self.registered_mrs.remove(&region_id) {
             self.backend.dereg_mr(self.dev, mr.handle);
+            true
+        } else {
+            false
         }
     }
 
@@ -2401,9 +2408,11 @@ impl<B: RdmaBackend> RegisteredUcBuffer<'_, B> {
 
 impl<B: RdmaBackend> Drop for RegisteredUcBuffer<'_, B> {
     fn drop(&mut self) {
-        self.transport.deregister_region_all(self.region_id);
         if let Some(layout) = self.owned_layout {
+            self.transport.deregister_region_all(self.region_id);
             unsafe { std::alloc::dealloc(self.ptr, layout) };
+        } else {
+            self.transport.deregister_external_raw_id(self.region_id);
         }
     }
 }
@@ -2417,11 +2426,16 @@ pub struct UcCollectiveTransport<B: RdmaBackend> {
     shape: FabricShape,
     rails_per_peer: usize,
     physical_rails: usize,
+    total_qps: usize,
     multi_rail_min_bytes: usize,
     op_timeout: Duration,
     poisoned: AtomicBool,
     ops_completed: AtomicU64,
     bytes_transferred: AtomicU64,
+    collective_time_us_total: AtomicU64,
+    last_op_us: AtomicU64,
+    max_op_us: AtomicU64,
+    registered_external_regions: AtomicU64,
     next_region_id: AtomicU64,
     /// `peer_links[peer_rank]` holds `rails_per_peer` links for directly connected peers.
     peer_links: Vec<Vec<Mutex<UcLink<B>>>>,
@@ -2490,11 +2504,16 @@ impl<B: RdmaBackend> UcCollectiveTransport<B> {
             shape,
             rails_per_peer,
             physical_rails: rails_per_peer,
+            total_qps,
             multi_rail_min_bytes: multi_rail_min_bytes.max(16),
             op_timeout,
             poisoned: AtomicBool::new(false),
             ops_completed: AtomicU64::new(0),
             bytes_transferred: AtomicU64::new(0),
+            collective_time_us_total: AtomicU64::new(0),
+            last_op_us: AtomicU64::new(0),
+            max_op_us: AtomicU64::new(0),
+            registered_external_regions: AtomicU64::new(0),
             next_region_id: AtomicU64::new(1),
             peer_links: wrapped,
             // Size pool for all `total_qps` so FullMesh dispatches all peers × rails in one epoch
@@ -2551,11 +2570,16 @@ impl<B: RdmaBackend> UcCollectiveTransport<B> {
             shape: FabricShape::Ring,
             rails_per_peer,
             physical_rails: rails_per_peer,
+            total_qps,
             multi_rail_min_bytes: multi_rail_min_bytes.max(16),
             op_timeout,
             poisoned: AtomicBool::new(false),
             ops_completed: AtomicU64::new(0),
             bytes_transferred: AtomicU64::new(0),
+            collective_time_us_total: AtomicU64::new(0),
+            last_op_us: AtomicU64::new(0),
+            max_op_us: AtomicU64::new(0),
+            registered_external_regions: AtomicU64::new(0),
             next_region_id: AtomicU64::new(1),
             peer_links,
             // Ring steps run send(right_links) and recv(left_links) concurrently across 2*rails lanes.
@@ -2568,13 +2592,15 @@ impl<B: RdmaBackend> UcCollectiveTransport<B> {
         self.shape
     }
 
-    fn deregister_region_all(&self, region_id: u64) {
+    fn deregister_region_all(&self, region_id: u64) -> bool {
+        let mut removed = false;
         for links in &self.peer_links {
             for lm in links {
                 let mut guard = lm.lock().unwrap_or_else(|e| e.into_inner());
-                guard.deregister_region(region_id);
+                removed |= guard.deregister_region_checked(region_id);
             }
         }
+        removed
     }
 
     /// Allocate a 16 KiB-aligned zero-copy buffer registered across every active UC link.
@@ -2624,12 +2650,20 @@ impl<B: RdmaBackend> UcCollectiveTransport<B> {
         }
         let region_id = self.next_region_id.fetch_add(1, Ordering::Relaxed);
         unsafe { self.register_region_all(region_id, ptr, len)? };
+        self.registered_external_regions
+            .fetch_add(1, Ordering::Relaxed);
         Ok(region_id)
     }
 
     /// Deregister a region previously created via [`Self::register_external_raw_id`].
     pub fn deregister_external_raw_id(&self, region_id: u64) {
-        self.deregister_region_all(region_id);
+        if self.deregister_region_all(region_id) {
+            let _ = self.registered_external_regions.fetch_update(
+                Ordering::AcqRel,
+                Ordering::Acquire,
+                |cur| Some(cur.saturating_sub(1)),
+            );
+        }
     }
 
     /// Zero-copy register a caller-owned 4 KiB-aligned UMA buffer (e.g. Metal `MTLStorageModeShared`)
@@ -2710,6 +2744,46 @@ impl<B: RdmaBackend> UcCollectiveTransport<B> {
 
     pub fn bytes_transferred(&self) -> u64 {
         self.bytes_transferred.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn physical_rails(&self) -> usize {
+        self.physical_rails
+    }
+
+    #[inline]
+    pub fn active_qps(&self) -> u32 {
+        self.total_qps as u32
+    }
+
+    #[inline]
+    pub fn collective_time_us_total(&self) -> u64 {
+        self.collective_time_us_total.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn last_op_us(&self) -> u64 {
+        self.last_op_us.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn max_op_us(&self) -> u64 {
+        self.max_op_us.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn registered_external_regions(&self) -> u64 {
+        self.registered_external_regions.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn record_completed_op(&self, elapsed: Duration) {
+        let us = elapsed.as_micros().min(u64::MAX as u128) as u64;
+        self.ops_completed.fetch_add(1, Ordering::Relaxed);
+        self.collective_time_us_total
+            .fetch_add(us, Ordering::Relaxed);
+        self.last_op_us.store(us, Ordering::Relaxed);
+        self.max_op_us.fetch_max(us, Ordering::Relaxed);
     }
 
     fn ensure_healthy(&self) -> Result<(), LatticeError> {
@@ -3416,6 +3490,7 @@ impl<B: RdmaBackend> UcCollectiveTransport<B> {
         if world != 2 {
             return crate::transport::CollectiveTransport::all_gather(self, src_slice, dst_slice);
         }
+        let op_start = Instant::now();
         let peer = 1 - local;
         let links = &self.peer_links[peer];
         let active_rails = self.active_rails_for(chunk);
@@ -3491,7 +3566,7 @@ impl<B: RdmaBackend> UcCollectiveTransport<B> {
         } else {
             self.bytes_transferred
                 .fetch_add((chunk * 2) as u64, Ordering::Relaxed);
-            self.bump_ops();
+            self.record_completed_op(op_start.elapsed());
         }
         res
     }
@@ -3634,9 +3709,10 @@ impl<B: RdmaBackend> UcCollectiveTransport<B> {
         if self.world_size != 2 {
             return crate::transport::CollectiveTransport::all_reduce_sum(self, dtype, src, dst);
         }
+        let op_start = Instant::now();
         let peer = (1 - self.local_rank) as usize;
         self.tp2_fused_exchange_reduce_registered(peer, dtype, src_region_id, src, src, dst)?;
-        self.bump_ops();
+        self.record_completed_op(op_start.elapsed());
         Ok(())
     }
 
@@ -3690,6 +3766,7 @@ impl<B: RdmaBackend> UcCollectiveTransport<B> {
                 self, dtype, src, dst,
             );
         }
+        let op_start = Instant::now();
         let peer = 1 - local;
         let send_shard = &src[peer * shard..(peer + 1) * shard];
         let local_shard = &src[local * shard..(local + 1) * shard];
@@ -3701,7 +3778,7 @@ impl<B: RdmaBackend> UcCollectiveTransport<B> {
             local_shard,
             dst,
         )?;
-        self.bump_ops();
+        self.record_completed_op(op_start.elapsed());
         Ok(())
     }
 
@@ -3757,6 +3834,7 @@ impl<B: RdmaBackend> UcCollectiveTransport<B> {
         if world != 2 {
             return crate::transport::CollectiveTransport::all_to_all(self, src_slice, dst_slice);
         }
+        let op_start = Instant::now();
         let chunk = src_slice.len() / 2;
         let peer = 1 - local;
         let links = &self.peer_links[peer];
@@ -3836,7 +3914,7 @@ impl<B: RdmaBackend> UcCollectiveTransport<B> {
         } else {
             self.bytes_transferred
                 .fetch_add((chunk * 2) as u64, Ordering::Relaxed);
-            self.bump_ops();
+            self.record_completed_op(op_start.elapsed());
         }
         res
     }
@@ -3892,9 +3970,10 @@ impl<B: RdmaBackend> UcCollectiveTransport<B> {
         if self.world_size != 2 {
             return crate::transport::CollectiveTransport::broadcast(self, root, buf);
         }
+        let op_start = Instant::now();
         let total = buf.len();
         if total == 0 {
-            self.bump_ops();
+            self.record_completed_op(op_start.elapsed());
             return Ok(());
         }
         let peer = (1 - self.local_rank) as usize;
@@ -3975,7 +4054,7 @@ impl<B: RdmaBackend> UcCollectiveTransport<B> {
         } else {
             self.bytes_transferred
                 .fetch_add(total as u64, Ordering::Relaxed);
-            self.bump_ops();
+            self.record_completed_op(op_start.elapsed());
         }
         res
     }

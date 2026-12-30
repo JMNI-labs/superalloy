@@ -36,8 +36,9 @@ pub use pool::RailThreadPool;
 pub use reduce::{reduce_sum_in_place, reduce_sum_pair, reduce_sum_rank_order};
 pub use topology::{RankEndpoint, RankId, WorldTopology, MAX_WORLD_SIZE};
 pub use transport::{
-    CollectiveDtype, CollectiveStats, CollectiveTransport, RegisteredRegionId, TcpRailListeners,
-    TcpRailTransport, DEFAULT_MULTI_RAIL_MIN_BYTES, DEFAULT_RSAG_MIN_BYTES,
+    CollectiveDtype, CollectiveStats, CollectiveTelemetrySnapshot, CollectiveTransport,
+    RegisteredRegionId, TcpRailListeners, TcpRailTransport, DEFAULT_MULTI_RAIL_MIN_BYTES,
+    DEFAULT_RSAG_MIN_BYTES,
 };
 
 #[cfg(test)]
@@ -1436,5 +1437,177 @@ Hardware Port: Thunderbolt 3\nDevice: en4\n";
             !g0.is_poisoned(),
             "graceful follower shutdown MUST NOT poison leader coordinator"
         );
+    }
+
+    #[test]
+    fn uc_and_tcp_transports_report_lock_free_collective_telemetry() {
+        use std::sync::Arc;
+
+        // 1. Mock UC RDMA transport with 3 physical rails × 2 streams/rail = 6 QPs.
+        let mock = MockRdma::new();
+        let mut links_r0 = Vec::with_capacity(6);
+        let mut links_r1 = Vec::with_capacity(6);
+        for q in 0..6 {
+            let l0 = UcLink::open(mock.clone(), &format!("rdma_tel0_{q}"), 100 + q as u32)
+                .expect("open r0");
+            let l1 = UcLink::open(mock.clone(), &format!("rdma_tel1_{q}"), 200 + q as u32)
+                .expect("open r1");
+            l0.connect(&l1.local_destination()).expect("connect r0->r1");
+            l1.connect(&l0.local_destination()).expect("connect r1->r0");
+            links_r0.push(l0);
+            links_r1.push(l1);
+        }
+        let t0: Arc<dyn CollectiveTransport> = Arc::new(
+            UcCollectiveTransport::new(
+                2,
+                0,
+                vec![vec![], links_r0],
+                8 * 1024,
+                Duration::from_millis(500),
+            )
+            .expect("t0")
+            .with_streams_per_rail(2),
+        );
+        let t1: Arc<dyn CollectiveTransport> = Arc::new(
+            UcCollectiveTransport::new(
+                2,
+                1,
+                vec![links_r1, vec![]],
+                8 * 1024,
+                Duration::from_millis(500),
+            )
+            .expect("t1")
+            .with_streams_per_rail(2),
+        );
+
+        // Register two 4 KiB-aligned external buffers via object-safe trait API.
+        let layout = std::alloc::Layout::from_size_align(16_384, 4096).unwrap();
+        let ext_a = unsafe { std::alloc::alloc_zeroed(layout) };
+        let ext_b = unsafe { std::alloc::alloc_zeroed(layout) };
+        let reg_a = unsafe { t0.register_external_region(ext_a, 16_384) }
+            .expect("reg a")
+            .expect("uc returns Some region");
+        let reg_b = unsafe { t0.register_external_region(ext_b, 16_384) }
+            .expect("reg b")
+            .expect("uc returns Some region");
+        assert_eq!(t0.telemetry().registered_external_regions, 2);
+
+        // Execute both staged and zero-copy registered collectives.
+        let src0 = vec![1u8; 16_384];
+        let src1 = vec![2u8; 16_384];
+        let mut dst0 = vec![0u8; 16_384];
+        let mut dst1 = vec![0u8; 16_384];
+        let ext_slice = unsafe { std::slice::from_raw_parts(ext_a, 16_384) };
+        std::thread::scope(|s| {
+            let h0 = s.spawn(|| {
+                t0.all_reduce_sum(CollectiveDtype::U8, &src0, &mut dst0)
+                    .unwrap();
+                unsafe {
+                    t0.all_reduce_sum_registered_raw(
+                        CollectiveDtype::U8,
+                        reg_a,
+                        ext_slice,
+                        &mut dst0,
+                    )
+                    .unwrap();
+                }
+            });
+            let h1 = s.spawn(|| {
+                t1.all_reduce_sum(CollectiveDtype::U8, &src1, &mut dst1)
+                    .unwrap();
+                t1.all_reduce_sum(CollectiveDtype::U8, &src1, &mut dst1)
+                    .unwrap();
+            });
+            h0.join().unwrap();
+            h1.join().unwrap();
+        });
+
+        let snap0 = t0.telemetry();
+        assert_eq!(snap0.backend_name, "tb5-rdma-uc");
+        assert_eq!(snap0.world_size, 2);
+        assert_eq!(snap0.rank, 0);
+        assert_eq!(snap0.active_rails, 3);
+        assert_eq!(snap0.active_qps, 6);
+        assert_eq!(snap0.ops_completed, 2);
+        assert_eq!(snap0.bytes_transferred, (16_384 * 2 * 2) as u64);
+        assert_eq!(snap0.registered_external_regions, 2);
+        assert!(snap0.max_op_us >= snap0.last_op_us);
+        assert!(snap0.collective_time_us_total >= snap0.max_op_us);
+        assert!(!snap0.poisoned);
+
+        // Deregister once and twice (double deregister must not underflow).
+        t0.deregister_external_region(reg_a);
+        t0.deregister_external_region(reg_a);
+        assert_eq!(t0.telemetry().registered_external_regions, 1);
+        t0.deregister_external_region(reg_b);
+        assert_eq!(t0.telemetry().registered_external_regions, 0);
+        unsafe {
+            std::alloc::dealloc(ext_a, layout);
+            std::alloc::dealloc(ext_b, layout);
+        }
+
+        // 2. Multi-rail TCP transport telemetry.
+        let bind_addrs = vec![
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        ];
+        let l0 = TcpRailListeners::bind(&bind_addrs).expect("bind l0");
+        let l1 = TcpRailListeners::bind(&bind_addrs).expect("bind l1");
+        let all_addrs = vec![
+            l0.advertised_addrs().to_vec(),
+            l1.advertised_addrs().to_vec(),
+        ];
+        let (tcp0, tcp1) = std::thread::scope(|s| {
+            let h0 = s.spawn(|| {
+                TcpRailTransport::connect_mesh(
+                    2,
+                    0,
+                    l0,
+                    &all_addrs,
+                    8 * 1024,
+                    Duration::from_secs(2),
+                )
+                .expect("tcp0")
+            });
+            let h1 = s.spawn(|| {
+                TcpRailTransport::connect_mesh(
+                    2,
+                    1,
+                    l1,
+                    &all_addrs,
+                    8 * 1024,
+                    Duration::from_secs(2),
+                )
+                .expect("tcp1")
+            });
+            (h0.join().unwrap(), h1.join().unwrap())
+        });
+        let mut out0 = vec![0u8; 32_768];
+        let mut out1 = vec![0u8; 32_768];
+        let in0 = vec![3u8; 16_384];
+        let in1 = vec![4u8; 16_384];
+        std::thread::scope(|s| {
+            let h0 = s.spawn(|| tcp0.all_gather(&in0, &mut out0).unwrap());
+            let h1 = s.spawn(|| tcp1.all_gather(&in1, &mut out1).unwrap());
+            h0.join().unwrap();
+            h1.join().unwrap();
+        });
+        let tcp_snap = tcp0.telemetry();
+        assert_eq!(tcp_snap.backend_name, "tcp-rails");
+        assert_eq!(tcp_snap.world_size, 2);
+        assert_eq!(tcp_snap.rank, 0);
+        assert_eq!(tcp_snap.active_rails, 2);
+        assert_eq!(tcp_snap.active_qps, 0);
+        assert_eq!(tcp_snap.ops_completed, 1);
+        assert_eq!(tcp_snap.bytes_transferred, (16_384 * 2) as u64);
+        assert_eq!(tcp_snap.registered_external_regions, 0);
+        assert!(tcp_snap.max_op_us >= tcp_snap.last_op_us);
+        assert!(tcp_snap.collective_time_us_total >= tcp_snap.max_op_us);
+        assert!(!tcp_snap.poisoned);
+
+        // 3. Default `CollectiveTelemetrySnapshot` is loopback world_size=1.
+        let def = CollectiveTelemetrySnapshot::default();
+        assert_eq!(def.backend_name, "loopback");
+        assert_eq!(def.world_size, 1);
     }
 }

@@ -8,7 +8,7 @@ use serde::Serialize;
 use serde_json::{Map, Value, json};
 
 use crate::config::NodeConfig;
-use crate::history::{ClusterHistory, Derived, Health};
+use crate::history::{ClusterHistory, Derived, Health, LatticeTelemetry};
 use crate::sample::Sample;
 
 /// One GPU and who currently holds it.
@@ -58,6 +58,8 @@ pub struct RankRow {
     pub finished_rps: f64,
     pub preemptions: f64,
     pub poisoned: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lattice: Option<LatticeTelemetry>,
 }
 
 /// Aggregate liveness of a serving group.
@@ -106,6 +108,8 @@ pub struct GroupSummary {
     pub finished_rps: f64,
     pub preemptions: f64,
     pub poisoned: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lattice: Option<LatticeTelemetry>,
 }
 
 impl GroupSummary {
@@ -235,6 +239,7 @@ fn rank_row(
         row.finished_rps = derived.finished_rps_30s;
         row.preemptions = derived.preemptions_30s;
         row.poisoned = derived.poisoned;
+        row.lattice = derived.lattice.clone();
     } else {
         row.standalone_proc = standalone_proc(sample);
     }
@@ -366,6 +371,10 @@ fn finish(name: &str, mut ranks: Vec<RankRow>) -> GroupSummary {
     group.tpot_p95_ms = busiest
         .tpot_p95_ms
         .or_else(|| serving.iter().find_map(|r| r.tpot_p95_ms));
+    group.lattice = busiest
+        .lattice
+        .clone()
+        .or_else(|| serving.iter().find_map(|r| r.lattice.clone()));
     group.ranks = ranks;
     group
 }
@@ -715,5 +724,49 @@ mod tests {
 
         let _ = NodeHistory::new();
         let _ = Derived::default();
+    }
+
+    #[test]
+    fn group_summary_and_snapshot_propagate_lattice_only_when_world_gt_one() {
+        let mut cluster = ClusterHistory::new();
+        let n0 = node("r0", Some("tp2"), Some("10.0.0.1"));
+        let n1 = node("r1", Some("tp2"), Some("10.0.0.2"));
+
+        let mut s0a = stateful_sample(100, 0, 1, 0, 0, Some(25.0));
+        let mut s0b = stateful_sample(101, 1000, 1, 100, 50, Some(30.0));
+        for (s, ops, bytes, secs) in [
+            (&mut s0a, 10u64, 10_000_000u64, 0.002),
+            (&mut s0b, 110u64, 260_000_000u64, 0.022),
+        ] {
+            let sv = s.serve.as_mut().unwrap();
+            sv.lattice_world_size = 2;
+            sv.lattice_rank = 0;
+            sv.lattice_rails_active = 3;
+            sv.lattice_qps_active = 6;
+            sv.lattice_pinned_metal_regions = 4;
+            sv.lattice_collectives_total = ops;
+            sv.lattice_collective_bytes_total = bytes;
+            sv.lattice_collective_seconds_total = secs;
+            sv.lattice_collective_max_seconds = 0.000350;
+        }
+        cluster.push_sample("r0", s0a);
+        cluster.push_sample("r0", s0b);
+        cluster.push_sample("r1", stateful_sample(101, 1000, 0, 0, 0, None));
+
+        let nodes = vec![n0, n1];
+        let groups = summaries(&cluster, &nodes, 1.0, 101, false);
+        let lat = groups[0].lattice.as_ref().expect("tp2 group has lattice");
+        assert_eq!(lat.world_size, 2);
+        assert_eq!(lat.rails_active, 3);
+        assert_eq!(lat.qps_active, 6);
+        assert_eq!(lat.pinned_metal_regions, 4);
+        // 250_000_000 B/s * 8 / 1e9 = 2.0 Gb/s; 0.020 s / 100 ops = 200 µs/op.
+        assert!((lat.collective_gbps - 2.0).abs() < 1e-9);
+        assert!((lat.collective_avg_us.unwrap() - 200.0).abs() < 1e-6);
+
+        let snap = snapshot_json(&cluster, &nodes, 1.0, 101);
+        assert_eq!(snap["groups"][0]["lattice"]["world_size"], 2);
+        assert_eq!(snap["groups"][0]["lattice"]["qps_active"], 6);
+        assert!(snap["nodes"][1].get("lattice").is_none());
     }
 }

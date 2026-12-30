@@ -23,7 +23,9 @@ pub use graph::{
     BrailleAreaChart, DualBrailleChart, GraphPalette, MultiSeriesChart, fmt_bytes,
     fmt_bytes_per_sec, fmt_pct, fmt_rate_short, nice_ceiling,
 };
-pub use history::{ClusterHistory, Derived, Health, MAX_HISTORY_SECS, NodeHistory};
+pub use history::{
+    ClusterHistory, Derived, Health, LatticeTelemetry, MAX_HISTORY_SECS, NodeHistory,
+};
 pub use parse::{
     MACOS_PROBE_DELIM_PREFIX, build_macos_probe_script, parse_macos_probe_output,
     parse_models_json, parse_prometheus_metrics,

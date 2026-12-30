@@ -141,6 +141,16 @@ pub struct ForgeMetrics {
     pub hist_decode_time_seconds: AtomicHistogram,
     pub hist_prompt_tokens: AtomicHistogram,
     pub hist_output_tokens: AtomicHistogram,
+    // Multi-rank Lattice collective telemetry (exported only when `world_size > 1`).
+    pub lattice_world_size: AtomicU64,
+    pub lattice_rank: AtomicU64,
+    pub lattice_rails_active: AtomicU64,
+    pub lattice_qps_active: AtomicU64,
+    pub lattice_pinned_metal_regions: AtomicU64,
+    pub lattice_collectives_total: AtomicU64,
+    pub lattice_collective_bytes_total: AtomicU64,
+    pub lattice_collective_time_us_total: AtomicU64,
+    pub lattice_collective_max_us: AtomicU64,
 }
 
 impl ForgeMetrics {
@@ -189,7 +199,55 @@ impl ForgeMetrics {
             hist_decode_time_seconds: AtomicHistogram::new(LATENCY_BUCKETS_SEC),
             hist_prompt_tokens: AtomicHistogram::new(TOKEN_COUNT_BUCKETS),
             hist_output_tokens: AtomicHistogram::new(TOKEN_COUNT_BUCKETS),
+            lattice_world_size: AtomicU64::new(1),
+            lattice_rank: AtomicU64::new(0),
+            lattice_rails_active: AtomicU64::new(0),
+            lattice_qps_active: AtomicU64::new(0),
+            lattice_pinned_metal_regions: AtomicU64::new(0),
+            lattice_collectives_total: AtomicU64::new(0),
+            lattice_collective_bytes_total: AtomicU64::new(0),
+            lattice_collective_time_us_total: AtomicU64::new(0),
+            lattice_collective_max_us: AtomicU64::new(0),
         })
+    }
+
+    /// Refresh multi-rank Lattice RDMA/TCP collective telemetry atomics.
+    pub fn update_lattice_telemetry(
+        &self,
+        snap: superalloy_lattice::CollectiveTelemetrySnapshot,
+        pinned_metal_regions: usize,
+    ) {
+        self.lattice_world_size
+            .store(u64::from(snap.world_size), Ordering::Relaxed);
+        self.lattice_rank
+            .store(u64::from(snap.rank), Ordering::Relaxed);
+        self.lattice_rails_active
+            .store(u64::from(snap.active_rails), Ordering::Relaxed);
+        self.lattice_qps_active
+            .store(u64::from(snap.active_qps), Ordering::Relaxed);
+        self.lattice_pinned_metal_regions.store(
+            snap.registered_external_regions
+                .max(pinned_metal_regions as u64),
+            Ordering::Relaxed,
+        );
+        self.lattice_collectives_total
+            .store(snap.ops_completed, Ordering::Relaxed);
+        self.lattice_collective_bytes_total
+            .store(snap.bytes_transferred, Ordering::Relaxed);
+        self.lattice_collective_time_us_total
+            .store(snap.collective_time_us_total, Ordering::Relaxed);
+        self.lattice_collective_max_us
+            .store(snap.max_op_us, Ordering::Relaxed);
+    }
+
+    /// Refresh multi-rank Lattice collective telemetry from an active [`crate::executor::ProgramExecutor`].
+    pub fn update_lattice_from_executor(&self, executor: &crate::executor::ProgramExecutor) {
+        if let Some(transport) = executor.collective_transport() {
+            self.update_lattice_telemetry(
+                transport.telemetry(),
+                executor.registered_collective_region_count(),
+            );
+        }
     }
 
     pub fn update_scheduler_snapshot(&self, snap: SchedulerMetricsSnapshot) {
@@ -418,6 +476,101 @@ impl ForgeMetrics {
             "Histogram of generated output token counts per request",
             &mut out,
         );
+
+        let world_size = self.lattice_world_size.load(Ordering::Relaxed);
+        if world_size > 1 {
+            let collective_secs =
+                self.lattice_collective_time_us_total.load(Ordering::Relaxed) as f64 / 1_000_000.0;
+            let collective_max_secs =
+                self.lattice_collective_max_us.load(Ordering::Relaxed) as f64 / 1_000_000.0;
+            let _ = write!(
+                out,
+                "# HELP superalloy_lattice_world_size Active Lattice distributed world size\n\
+                 # TYPE superalloy_lattice_world_size gauge\n\
+                 superalloy_lattice_world_size {}\n\
+                 # HELP superalloy_lattice_rank Local Lattice rank index\n\
+                 # TYPE superalloy_lattice_rank gauge\n\
+                 superalloy_lattice_rank {}\n\
+                 # HELP superalloy_lattice_rails_active Active physical Lattice transport rails\n\
+                 # TYPE superalloy_lattice_rails_active gauge\n\
+                 superalloy_lattice_rails_active {}\n\
+                 # HELP superalloy_lattice_qps_active Active RDMA queue pairs on this host\n\
+                 # TYPE superalloy_lattice_qps_active gauge\n\
+                 superalloy_lattice_qps_active {}\n\
+                 # HELP superalloy_lattice_pinned_metal_regions Persistent Metal 4 MTLStorageModeShared buffers pinned for zero-copy RDMA\n\
+                 # TYPE superalloy_lattice_pinned_metal_regions gauge\n\
+                 superalloy_lattice_pinned_metal_regions {}\n\
+                 # HELP superalloy_lattice_collectives_total Total Lattice collective operations completed\n\
+                 # TYPE superalloy_lattice_collectives_total counter\n\
+                 superalloy_lattice_collectives_total {}\n\
+                 # HELP superalloy_lattice_collective_bytes_total Total bytes transferred by Lattice collectives\n\
+                 # TYPE superalloy_lattice_collective_bytes_total counter\n\
+                 superalloy_lattice_collective_bytes_total {}\n\
+                 # HELP superalloy_lattice_collective_seconds_total Cumulative wall seconds spent inside Lattice collectives\n\
+                 # TYPE superalloy_lattice_collective_seconds_total counter\n\
+                 superalloy_lattice_collective_seconds_total {:.6}\n\
+                 # HELP superalloy_lattice_collective_max_seconds Maximum observed single Lattice collective wall duration in seconds\n\
+                 # TYPE superalloy_lattice_collective_max_seconds gauge\n\
+                 superalloy_lattice_collective_max_seconds {:.6}\n",
+                world_size,
+                self.lattice_rank.load(Ordering::Relaxed),
+                self.lattice_rails_active.load(Ordering::Relaxed),
+                self.lattice_qps_active.load(Ordering::Relaxed),
+                self.lattice_pinned_metal_regions.load(Ordering::Relaxed),
+                self.lattice_collectives_total.load(Ordering::Relaxed),
+                self.lattice_collective_bytes_total.load(Ordering::Relaxed),
+                collective_secs,
+                collective_max_secs,
+            );
+        }
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use superalloy_lattice::CollectiveTelemetrySnapshot;
+
+    #[test]
+    fn single_rank_prometheus_omits_lattice_series() {
+        let metrics = ForgeMetrics::new(Arc::new(AtomicU64::new(1)), 64, 1024);
+        let poison = PoisonState::new();
+        let body = metrics.render_prometheus(&poison);
+        assert!(body.contains("superalloy_kv_pages_total 64"));
+        assert!(!body.contains("superalloy_lattice_"));
+    }
+
+    #[test]
+    fn multi_rank_prometheus_exports_all_lattice_series() {
+        let metrics = ForgeMetrics::new(Arc::new(AtomicU64::new(1)), 128, 4096);
+        let poison = PoisonState::new();
+        metrics.update_lattice_telemetry(
+            CollectiveTelemetrySnapshot {
+                backend_name: "tb5-rdma-uc",
+                world_size: 2,
+                rank: 0,
+                active_rails: 3,
+                active_qps: 6,
+                ops_completed: 256,
+                bytes_transferred: 8_388_608,
+                collective_time_us_total: 42_500,
+                last_op_us: 140,
+                max_op_us: 450,
+                registered_external_regions: 4,
+                poisoned: false,
+            },
+            4,
+        );
+        let body = metrics.render_prometheus(&poison);
+        assert!(body.contains("superalloy_lattice_world_size 2\n"));
+        assert!(body.contains("superalloy_lattice_rank 0\n"));
+        assert!(body.contains("superalloy_lattice_rails_active 3\n"));
+        assert!(body.contains("superalloy_lattice_qps_active 6\n"));
+        assert!(body.contains("superalloy_lattice_pinned_metal_regions 4\n"));
+        assert!(body.contains("superalloy_lattice_collectives_total 256\n"));
+        assert!(body.contains("superalloy_lattice_collective_bytes_total 8388608\n"));
+        assert!(body.contains("superalloy_lattice_collective_seconds_total 0.042500\n"));
+        assert!(body.contains("superalloy_lattice_collective_max_seconds 0.000450\n"));
     }
 }

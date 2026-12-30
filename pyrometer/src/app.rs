@@ -1238,6 +1238,26 @@ fn render_once_text(
             fmt_latency_ms(group.tpot_p95_ms),
             poisoned,
         ));
+        if let Some(lat) = group.lattice.as_ref().filter(|l| l.world_size > 1) {
+            let avg = lat
+                .collective_avg_us
+                .map(|v| format!("{v:.0} µs/op"))
+                .unwrap_or_else(|| "—".to_string());
+            let max = lat
+                .collective_max_us
+                .map(|v| format!(" (max {v:.0} µs)"))
+                .unwrap_or_default();
+            out.push_str(&format!(
+                "    lattice: TP{} r{} · {} rails · {} QPs · {:.2} Gb/s · {avg}{max} · {} ops · {} Metal MRs\n",
+                lat.world_size,
+                lat.rank,
+                lat.rails_active,
+                lat.qps_active,
+                lat.collective_gbps,
+                lat.collectives_total,
+                lat.pinned_metal_regions,
+            ));
+        }
     }
     out
 }
