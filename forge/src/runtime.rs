@@ -451,19 +451,7 @@ impl EngineHandle {
         let max_vision_batch_bytes = declared_image_cap
             .map(|c| c.min(staging_image_ceiling))
             .unwrap_or(staging_image_ceiling);
-        let vision_patch_bytes = if info.vision_capacity.is_vision_enabled() {
-            let ps = if info.vision_capacity.patch_size > 0 {
-                info.vision_capacity.patch_size as usize
-            } else {
-                DEFAULT_PATCH_SIZE as usize
-            };
-            3usize
-                .saturating_mul(ps)
-                .saturating_mul(ps)
-                .saturating_mul(4)
-        } else {
-            0
-        };
+        let vision_patch_bytes = vision_patch_bytes_for_capacity(&info.vision_capacity);
         let max_image_tensor_bytes = if info.vision_capacity.is_vision_enabled() && vision_patch_bytes > 0 {
             let ppf = info.vision_capacity.patches_per_feature.max(1);
             let max_per_call = info.vision_capacity.patch_capacities.last().copied().unwrap_or(0);
@@ -986,9 +974,11 @@ enum FollowerControlOp {
         bytes: Vec<u8>,
     },
     /// Append `num_features` rows from `state.vision_features` on each rank after a micro-batch
-    /// `ProgramKind::Vision` execution, writing the concatenated buffer back when `commit == true`.
+    /// `ProgramKind::Vision` execution, clearing any prior stale accumulator when `reset == true`
+    /// and writing the concatenated buffer back when `commit == true`.
     VisionBatchCollect {
         num_features: u32,
+        reset: bool,
         commit: bool,
     },
 }
@@ -1018,6 +1008,7 @@ enum FollowerControlOpRef<'a> {
     },
     VisionBatchCollect {
         num_features: u32,
+        reset: bool,
         commit: bool,
     },
 }
@@ -1070,11 +1061,12 @@ impl FollowerControlOpRef<'_> {
             }
             Self::VisionBatchCollect {
                 num_features,
+                reset,
                 commit,
             } => {
                 out.push(6);
                 out.extend_from_slice(&num_features.to_le_bytes());
-                out.push(u8::from(commit));
+                out.push((u8::from(reset) << 1) | u8::from(commit));
             }
         }
         out
@@ -1118,9 +1110,11 @@ impl FollowerControlOp {
             .encode(),
             Self::VisionBatchCollect {
                 num_features,
+                reset,
                 commit,
             } => FollowerControlOpRef::VisionBatchCollect {
                 num_features: *num_features,
+                reset: *reset,
                 commit: *commit,
             }
             .encode(),
@@ -1214,17 +1208,14 @@ impl FollowerControlOp {
             }
             6 => {
                 let num_features = read_u32(&mut cursor)?;
-                let commit_byte = read_u8(&mut cursor)?;
-                let commit = match commit_byte {
-                    0 => false,
-                    1 => true,
-                    other => {
-                        return Err(format!("invalid VisionBatchCollect commit flag {other}"));
-                    }
-                };
+                let flags = read_u8(&mut cursor)?;
+                if flags > 3 {
+                    return Err(format!("invalid VisionBatchCollect flags {flags}"));
+                }
                 Self::VisionBatchCollect {
                     num_features,
-                    commit,
+                    reset: (flags & 0b10) != 0,
+                    commit: (flags & 0b01) != 0,
                 }
             }
             other => {
@@ -1397,12 +1388,19 @@ fn run_follower_loop(
                 .map_err(|e| format!("follower write_kv_page_bytes failed: {e}")),
             FollowerControlOp::VisionBatchCollect {
                 num_features,
+                reset,
                 commit,
             } => (|| {
-                executor
+                if reset {
+                    follower_vision_features.clear();
+                }
+                if let Err(e) = executor
                     .model()
                     .read_vision_features_prefix(num_features as usize, &mut follower_vision_features)
-                    .map_err(|e| format!("follower read_vision_features_prefix failed: {e}"))?;
+                {
+                    follower_vision_features.clear();
+                    return Err(format!("follower read_vision_features_prefix failed: {e}"));
+                }
                 if commit {
                     let res = executor
                         .model_mut()
@@ -1416,6 +1414,7 @@ fn run_follower_loop(
         };
 
         if let Err(msg) = exec_res {
+            follower_vision_features.clear();
             executor.inject_fault(msg.clone());
             coordinator.poison(&msg);
             break;
@@ -1903,6 +1902,21 @@ fn run_worker_loop(
                                     vision_failed = true;
                                     break;
                                 };
+                                // R1-SF2: fail closed if the selected tightest vision bucket has a
+                                // smaller declared `ImageTensor` allocation than this micro-batch.
+                                let batch_img_len = batch.byte_end.saturating_sub(batch.byte_start);
+                                if let Some(chosen_img_cap) =
+                                    declared_program_image_tensor_bytes(executor.model(), vision_prog_idx)
+                                {
+                                    if batch_img_len > chosen_img_cap {
+                                        executor.inject_fault(format!(
+                                            "vision micro-batch ({batch_img_len} B) exceeds selected program `{}` ImageTensor allocation ({chosen_img_cap} B)",
+                                            executor.model().programs()[vision_prog_idx].contract.name
+                                        ));
+                                        vision_failed = true;
+                                        break;
+                                    }
+                                }
                                 let vision_plan =
                                     build_vision_lane_plan(vision_prog_idx, &plan, lane.clone());
                                 let vision_override = multi_batch.then(|| VisionBatchOverride {
@@ -1989,6 +2003,7 @@ fn run_worker_loop(
                                         coordinator.as_ref(),
                                         FollowerControlOpRef::VisionBatchCollect {
                                             num_features: batch.feature_count as u32,
+                                            reset: b_idx == 0,
                                             commit: is_last,
                                         },
                                     ) {
@@ -3086,6 +3101,51 @@ fn pending_vision_lanes_for_plan(
         .collect()
 }
 
+/// Byte size of one f32 RGB patch (`3 * patch_size^2 * 4`) for a vision-enabled capacity, or 0.
+#[inline]
+fn vision_patch_bytes_for_capacity(capacity: &VisionCapacity) -> usize {
+    if !capacity.is_vision_enabled() {
+        return 0;
+    }
+    let ps = if capacity.patch_size > 0 {
+        capacity.patch_size as usize
+    } else {
+        DEFAULT_PATCH_SIZE as usize
+    };
+    3usize
+        .saturating_mul(ps)
+        .saturating_mul(ps)
+        .saturating_mul(4)
+}
+
+/// Available bytes in a program's declared `ValueSource::ImageTensor` allocation, if bound.
+fn declared_program_image_tensor_bytes(model: &NativeModel, program_index: usize) -> Option<usize> {
+    model.programs()[program_index]
+        .contract
+        .inputs
+        .iter()
+        .find(|b| ValueSource::try_from(b.source) == Ok(ValueSource::ImageTensor))
+        .and_then(|b| {
+            model
+                .allocation(b.allocation_id)
+                .map(|a| a.buffer.len().saturating_sub(b.byte_offset as usize))
+        })
+}
+
+/// Pack `[t, gh, gw, patch_count]` rows into zero-padded `i32` little-endian `VisionGridThw` bytes.
+fn encode_vision_grid_thw(grid: &[[u32; 4]], avail_bytes: usize, out: &mut Vec<u8>) {
+    out.clear();
+    out.resize(avail_bytes, 0);
+    let max_slots = avail_bytes / 16;
+    for (i, &[t, gh, gw, patch_count]) in grid.iter().take(max_slots).enumerate() {
+        let base = i * 16;
+        out[base..base + 4].copy_from_slice(&(t as i32).to_le_bytes());
+        out[base + 4..base + 8].copy_from_slice(&(gh as i32).to_le_bytes());
+        out[base + 8..base + 12].copy_from_slice(&(gw as i32).to_le_bytes());
+        out[base + 12..base + 16].copy_from_slice(&(patch_count as i32).to_le_bytes());
+    }
+}
+
 /// Slice override staged into `ValueSource::ImageTensor` and `ValueSource::VisionGridThw`
 /// during multi-batch auxiliary `ProgramKind::Vision` execution (zero payload cloning).
 #[derive(Debug, Clone, Copy)]
@@ -3143,12 +3203,22 @@ fn partition_vision_batches(
         ));
     }
 
+    // Validate every image's patch count alignment before taking either the single-batch fast path
+    // or the multi-batch splitting loop so malformed/misaligned `grid_thw` always fails closed.
+    let mut total_patches = 0usize;
+    for (idx, g) in grid.iter().enumerate() {
+        let pc = g[3] as usize;
+        if pc == 0 || pc % patches_per_feature != 0 {
+            return Err(ForgeError::InvalidRequest(format!(
+                "image {idx} patch_count {pc} must be a positive multiple of patches_per_feature ({patches_per_feature})"
+            )));
+        }
+        total_patches = total_patches.saturating_add(pc);
+    }
+
     // Fast path: when all images already fit inside a single Vision pass (patch count, byte
     // capacity, and grid slots), avoid slicing `image_tensor_bytes` altogether so both
     // single-batch production requests and synthetic tests run with zero copy overhead.
-    let total_patches: usize = grid
-        .iter()
-        .fold(0usize, |acc, g| acc.saturating_add(g[3] as usize));
     if total_patches <= max_batch_patches
         && total_image_bytes <= max_batch_bytes
         && grid.len() <= max_batch_images
@@ -3173,11 +3243,6 @@ fn partition_vision_batches(
 
     for (idx, g) in grid.iter().enumerate() {
         let pc = g[3] as usize;
-        if pc == 0 || pc % patches_per_feature != 0 {
-            return Err(ForgeError::InvalidRequest(format!(
-                "image {idx} patch_count {pc} must be a positive multiple of patches_per_feature ({patches_per_feature})"
-            )));
-        }
         let img_bytes = pc
             .checked_mul(patch_bytes)
             .ok_or_else(|| ForgeError::Capacity("image byte size overflow".to_string()))?;
@@ -3241,30 +3306,14 @@ fn build_lane_vision_batches(
     total_image_bytes: usize,
     grid_thw: Option<&[[u32; 4]]>,
 ) -> Result<Vec<VisionMicroBatch>, ForgeError> {
-    let ps = if vision_capacity.patch_size > 0 {
-        vision_capacity.patch_size as usize
-    } else {
-        DEFAULT_PATCH_SIZE as usize
-    };
-    let patch_bytes = 3usize
-        .saturating_mul(ps)
-        .saturating_mul(ps)
-        .saturating_mul(4);
+    let patch_bytes = vision_patch_bytes_for_capacity(vision_capacity);
     let ppf = usize::try_from(vision_capacity.patches_per_feature)
         .unwrap_or(1)
         .max(1);
     let contract = &model.programs()[largest_vision_prog_idx].contract;
     let staging_ceiling = MAX_FRAME_STAGING_BYTES.saturating_sub(IMAGE_STAGING_HEADROOM_BYTES);
-    let declared_img_bytes = contract
-        .inputs
-        .iter()
-        .find(|b| ValueSource::try_from(b.source) == Ok(ValueSource::ImageTensor))
-        .and_then(|b| {
-            model
-                .allocation(b.allocation_id)
-                .map(|a| a.buffer.len().saturating_sub(b.byte_offset as usize))
-        })
-        .unwrap_or(staging_ceiling);
+    let declared_img_bytes =
+        declared_program_image_tensor_bytes(model, largest_vision_prog_idx).unwrap_or(staging_ceiling);
     let max_batch_bytes = declared_img_bytes.min(staging_ceiling);
     let declared_grid_slots = contract
         .inputs
@@ -3723,20 +3772,14 @@ fn encode_value_source_into(
             if avail_bytes == 0 {
                 return false;
             }
-            out.resize(avail_bytes, 0);
             if let Some(grid) = plan.lanes.iter().find_map(|l| {
                 streams
                     .get(&l.request_id)
-                    .and_then(|st| st.vision_grid_thw.as_ref())
+                    .and_then(|st| st.vision_grid_thw.as_deref())
             }) {
-                let max_slots = avail_bytes / 16;
-                for (i, &[t, gh, gw, patch_count]) in grid.iter().take(max_slots).enumerate() {
-                    let base = i * 16;
-                    out[base..base + 4].copy_from_slice(&(t as i32).to_le_bytes());
-                    out[base + 4..base + 8].copy_from_slice(&(gh as i32).to_le_bytes());
-                    out[base + 8..base + 12].copy_from_slice(&(gw as i32).to_le_bytes());
-                    out[base + 12..base + 16].copy_from_slice(&(patch_count as i32).to_le_bytes());
-                }
+                encode_vision_grid_thw(grid, avail_bytes, out);
+            } else {
+                out.resize(avail_bytes, 0);
             }
             true
         }
@@ -4893,18 +4936,7 @@ fn upload_plan_inputs_with_vision_override(
             continue;
         } else if src == ValueSource::VisionGridThw && avail_bytes > 0 && vision_override.is_some()
         {
-            let ov = vision_override.unwrap();
-            scratch_bytes.clear();
-            scratch_bytes.resize(avail_bytes, 0);
-            let max_slots = avail_bytes / 16;
-            for (i, &[t, gh, gw, patch_count]) in ov.grid_thw.iter().take(max_slots).enumerate() {
-                let base = i * 16;
-                scratch_bytes[base..base + 4].copy_from_slice(&(t as i32).to_le_bytes());
-                scratch_bytes[base + 4..base + 8].copy_from_slice(&(gh as i32).to_le_bytes());
-                scratch_bytes[base + 8..base + 12].copy_from_slice(&(gw as i32).to_le_bytes());
-                scratch_bytes[base + 12..base + 16]
-                    .copy_from_slice(&(patch_count as i32).to_le_bytes());
-            }
+            encode_vision_grid_thw(vision_override.unwrap().grid_thw, avail_bytes, scratch_bytes);
             executor.stage_input_write(
                 binding.allocation_id,
                 binding.byte_offset,
@@ -8552,10 +8584,17 @@ mod tests {
             },
             FollowerControlOp::VisionBatchCollect {
                 num_features: 1024,
+                reset: true,
                 commit: false,
             },
             FollowerControlOp::VisionBatchCollect {
                 num_features: 512,
+                reset: false,
+                commit: true,
+            },
+            FollowerControlOp::VisionBatchCollect {
+                num_features: 256,
+                reset: true,
                 commit: true,
             },
         ];
@@ -8646,5 +8685,22 @@ mod tests {
             64,
         )
         .is_err());
+
+        // 5. Single-batch fast path still rejects zero or misaligned patch counts (R1-SF1).
+        for bad in [vec![[1, 0, 0, 0]], vec![[1, 2, 3, 6]]] {
+            assert!(
+                partition_vision_batches(
+                    6 * patch_bytes,
+                    Some(&bad),
+                    patch_bytes,
+                    4,
+                    max_batch_bytes,
+                    max_batch_patches,
+                    64,
+                )
+                .is_err(),
+                "single-batch fast path must reject invalid grid {bad:?}"
+            );
+        }
     }
 }
