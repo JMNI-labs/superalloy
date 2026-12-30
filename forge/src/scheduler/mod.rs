@@ -117,6 +117,10 @@ pub struct ActiveRequestStageRef<'a> {
     pub core_parameters: &'a [f32],
     /// Maximum n-gram order declared by the core (`max_ngram_order - 1` trailing tokens needed).
     pub max_ngram_order: usize,
+    /// Prefix snapshot state row (`SnapshotId.0`) to restore from on `ProgramKind::Restore` (`0` if none).
+    pub prefix_state_row: u32,
+    /// Target snapshot state row (`SnapshotId.0`) to write on `ProgramKind::Snapshot` (`0` if none).
+    pub snapshot_state_row: u32,
 }
 
 impl<'a> ActiveRequestStageRef<'a> {
@@ -269,9 +273,11 @@ struct ResidentRequest {
     has_host_stops: bool,
     needs_init: bool,
     needs_restore: bool,
+    restore_snapshot: Option<SnapshotId>,
     needs_uma_restore: Option<SnapshotId>,
     needs_resume: bool,
     needs_terminal_snapshot: bool,
+    terminal_snapshot: Option<SnapshotId>,
     preempting: bool,
     terminal_since_ns: u64,
     pinned_checkpoint: Option<CheckpointId>,
@@ -1129,6 +1135,7 @@ impl UsefulWorkScheduler {
             let mut pinned_cp = None;
             let mut pinned_pages_cache = Vec::new();
             let mut needs_restore = false;
+            let mut restore_snapshot = None;
             let mut needs_uma_restore = None;
             let mut needs_resume = false;
             if let Some(m) = gpu_match {
@@ -1142,6 +1149,7 @@ impl UsefulWorkScheduler {
                     .saturating_add(resident_consumed);
                 if self.has_program_kind(ProgramKind::Restore) {
                     needs_restore = true;
+                    restore_snapshot = Some(m.snapshot);
                 } else {
                     needs_uma_restore = Some(m.snapshot);
                 }
@@ -1186,9 +1194,11 @@ impl UsefulWorkScheduler {
                 has_host_stops: waiting_item.req.has_host_stops,
                 needs_init,
                 needs_restore,
+                restore_snapshot,
                 needs_uma_restore,
                 needs_resume,
                 needs_terminal_snapshot: false,
+                terminal_snapshot: None,
                 preempting: false,
                 terminal_since_ns: 0,
                 pinned_checkpoint: pinned_cp,
@@ -1742,10 +1752,12 @@ impl UsefulWorkScheduler {
                 }
                 PlannedPhase::Restore => {
                     res.needs_restore = false;
+                    res.restore_snapshot = None;
                 }
                 PlannedPhase::Snapshot => {
                     let was_preempt = res.preempting;
                     res.needs_terminal_snapshot = false;
+                    res.terminal_snapshot = None;
                     slots_to_retire.push((lane.slot, was_preempt));
                 }
                 PlannedPhase::Prefill { tokens, terminal } => {
@@ -2263,6 +2275,16 @@ impl UsefulWorkScheduler {
             .last()
             .copied()
             .or_else(|| r.prompt_tokens.last().copied());
+        let prefix_state_row = r
+            .restore_snapshot
+            .or_else(|| {
+                r.pinned_checkpoint
+                    .and_then(|cid| self.prefix_tree.get(cid))
+                    .map(|node| node.snapshot)
+            })
+            .map(|s| s.0)
+            .unwrap_or(0);
+        let snapshot_state_row = r.terminal_snapshot.map(|s| s.0).unwrap_or(0);
         Some(ActiveRequestStageRef {
             prompt_tokens: &r.prompt_tokens,
             consumed_tokens: staged_consumed,
@@ -2279,6 +2301,8 @@ impl UsefulWorkScheduler {
             seed: r.seed,
             core_parameters: &r.core_parameters_staged,
             max_ngram_order: self.max_ngram_order,
+            prefix_state_row,
+            snapshot_state_row,
         })
     }
 

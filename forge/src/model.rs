@@ -1854,17 +1854,26 @@ pub fn plan_serving_capacity(
     for _iteration in 0..=max_iterations {
         let execution_state_rows = (u64::from(active) * state_rows_per_req) as u32;
         let first_snapshot_row = 1 + execution_state_rows;
-        let min_state_rows = (1 + execution_state_rows + active).max(2);
+        let state_row_cap = state_row_max.min(u64::from(u32::MAX)) as u32;
+        let hard_min_state_rows = first_snapshot_row.saturating_add(1).max(2);
+        let desired_min_state_rows = (1 + execution_state_rows + active).max(2);
+        let effective_min_state_rows = desired_min_state_rows
+            .min(state_row_cap)
+            .max(hard_min_state_rows);
         let max_state_rows_by_budget = if state_row_bytes > 0 {
             (available / state_row_bytes).min(u64::from(u32::MAX)) as u32
         } else {
             u32::MAX
         };
-        let default_state_rows = (min_state_rows.saturating_mul(4))
-            .min(state_row_max.min(u64::from(u32::MAX)) as u32)
-            .min(max_state_rows_by_budget.max(min_state_rows))
-            .max(min_state_rows);
-        let total_state_rows = config.state_rows_override.unwrap_or(default_state_rows);
+        let default_state_rows = (desired_min_state_rows.saturating_mul(4))
+            .min(state_row_cap)
+            .min(max_state_rows_by_budget.max(effective_min_state_rows))
+            .max(effective_min_state_rows)
+            .min(state_row_cap);
+        let total_state_rows = config
+            .state_rows_override
+            .unwrap_or(default_state_rows)
+            .min(state_row_cap);
         if total_state_rows < 2 || total_state_rows <= execution_state_rows {
             if active > 1 {
                 active -= 1;
@@ -4061,6 +4070,31 @@ mod tests {
         assert_eq!(select_vision_program_index(&multi, Some(0)), Some(12));
         assert_eq!(select_vision_program_index(&multi, None), Some(12));
         assert_eq!(select_vision_program_index(&multi, Some(32768)), Some(12));
+    }
+
+    #[test]
+    fn plan_dynamic_sizing_honors_explicit_state_row_maximum() {
+        // Regression test: when an ingot caps STATE_ROWS via DynamicSizing.maximum
+        // (e.g. max_active = 16, maximum = 21 = 1 null + 16 live + 4 snapshots),
+        // plan_dynamic_sizing MUST NOT exceed `maximum` (which would cause GPU kernels
+        // with baked `num_state_rows = maximum` to drop snapshots >= maximum).
+        let dev = synthetic_device(88);
+        let serving = synthetic_serving(16, 131_072, 64);
+        let st_alloc = dyn_alloc(1, DynamicCapacityGroup::StateRows, 72 << 20, 21);
+        let kv_alloc = dyn_alloc(2, DynamicCapacityGroup::KvPages, 512 << 10, 0);
+        let specs = [&st_alloc, &kv_alloc];
+        let cfg = ModelLoadConfig {
+            memory_limit: Some(MemoryLimit::Bytes(87 << 30)),
+            kv_cache_limit: KvCacheLimit::Memory,
+            max_concurrency_override: Some(16),
+            ..ModelLoadConfig::default()
+        };
+        let sizing = plan_dynamic_sizing(&serving, &specs, &dev, 74 << 30, 448 << 20, &cfg)
+            .expect("capped STATE_ROWS sizing must succeed");
+        assert_eq!(sizing.effective_max_active, 16);
+        assert_eq!(sizing.first_snapshot_row, 17);
+        assert_eq!(sizing.total_state_rows, 21);
+        assert_eq!(sizing.snapshot_rows, 4);
     }
 }
 
