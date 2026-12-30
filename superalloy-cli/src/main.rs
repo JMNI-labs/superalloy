@@ -744,7 +744,7 @@ enum ModelsAction {
     Pull {
         /// Repository ID in `namespace/name` format (e.g. `JMNI-Labs/Model-Superalloy`).
         repo_id: String,
-        /// Git revision, tag, or commit SHA [default: main].
+        /// Git revision, tag, or commit SHA.
         #[arg(long, default_value = "main", value_name = "REV")]
         revision: String,
         /// Destination directory [default: ~/.cache/superalloy/ingots/<namespace>--<name>].
@@ -756,6 +756,9 @@ enum ModelsAction {
         /// Hub base URL [default: https://huggingface.co].
         #[arg(long, value_name = "URL")]
         hub_url: Option<String>,
+        /// Path to a file containing a Hugging Face bearer token for private/gated repositories (never passed on curl argv)
+        #[arg(long, value_name = "PATH")]
+        token_file: Option<PathBuf>,
         /// Emit machine-readable JSON pull summary.
         #[arg(long, default_value_t = false)]
         json: bool,
@@ -2160,11 +2163,28 @@ async fn dispatch(cli: Cli) -> Result<(), SuperalloyError> {
                 output_dir,
                 hf_cache,
                 hub_url,
+                token_file,
                 json,
             } => {
                 let mut hub_cfg = HubConfig::default();
                 if let Some(url) = hub_url {
                     hub_cfg.base_url = url;
+                }
+                if let Some(path) = token_file {
+                    let raw = std::fs::read_to_string(&path).map_err(|e| {
+                        SuperalloyError::Config(format!(
+                            "failed to read token file {}: {e}",
+                            path.display()
+                        ))
+                    })?;
+                    let token = raw.trim();
+                    if token.is_empty() {
+                        return Err(SuperalloyError::Config(format!(
+                            "token file {} is empty or whitespace-only",
+                            path.display()
+                        )));
+                    }
+                    hub_cfg.auth_token = Some(token.to_string());
                 }
                 let client = HubClient::new(hub_cfg);
                 let output_dir =
@@ -3581,6 +3601,8 @@ mKWh3zQg9EjZZ4j+WC61fNr/h7UEeA==
             "main",
             "--output-dir",
             "/tmp/out",
+            "--token-file",
+            "/tmp/token.txt",
             "--json",
         ])
         .expect("parse models pull");
@@ -3593,6 +3615,7 @@ mKWh3zQg9EjZZ4j+WC61fNr/h7UEeA==
             output_dir,
             hf_cache,
             hub_url,
+            token_file,
             json,
         } = models.action
         else {
@@ -3603,6 +3626,7 @@ mKWh3zQg9EjZZ4j+WC61fNr/h7UEeA==
         assert_eq!(output_dir, Some(PathBuf::from("/tmp/out")));
         assert!(hf_cache.is_none());
         assert!(hub_url.is_none());
+        assert_eq!(token_file, Some(PathBuf::from("/tmp/token.txt")));
         assert!(json);
 
         // Defaults parse cleanly: revision=main, optional dirs/url omitted, json=false.
@@ -3621,6 +3645,7 @@ mKWh3zQg9EjZZ4j+WC61fNr/h7UEeA==
             output_dir,
             hf_cache,
             hub_url,
+            token_file,
             json,
             ..
         } = models.action
@@ -3631,6 +3656,7 @@ mKWh3zQg9EjZZ4j+WC61fNr/h7UEeA==
         assert!(output_dir.is_none());
         assert!(hf_cache.is_none());
         assert!(hub_url.is_none());
+        assert!(token_file.is_none());
         assert!(!json);
     }
 }

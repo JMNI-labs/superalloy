@@ -554,9 +554,7 @@ impl HubClient {
     ) -> Result<PullCoreReport, SuperalloyError> {
         validate_repo_and_revision(repo_id, revision)?;
         let base = validate_https_base_url(&self.config.base_url)?.to_string();
-        let mut entries = self.list_repo_files(repo_id, revision)?;
-        // Fetch `config.json` first so the Hub counts the download even on later failure.
-        entries.sort_by_key(|entry| u8::from(entry.path != HUB_CONFIG_FILENAME));
+        let entries = prepare_pull_entries(self.list_repo_files(repo_id, revision)?);
 
         fs::create_dir_all(output_dir)?;
 
@@ -567,9 +565,6 @@ impl HubClient {
         let mut progress = HubReuseProgress::new();
 
         for entry in &entries {
-            if entry.path == ".gitattributes" {
-                continue;
-            }
             let dest = resolve_safe_destination(output_dir, &entry.path)?;
             files_total += 1;
 
@@ -581,8 +576,9 @@ impl HubClient {
 
             let mut reused = false;
             if let (Some(cache_root), Some(sha_hex)) = (hf_cache_root, expected_sha.as_deref()) {
-                if let Some(blob) = find_hf_cache_blob(cache_root, repo_id, sha_hex) {
-                    let adopted = adopt_cached_blob(&blob, &dest, sha_hex)?;
+                if let Some(adopted) =
+                    try_adopt_cached_blob(cache_root, repo_id, entry, &dest, sha_hex)
+                {
                     progress.record_adopted(adopted.bytes, adopted.cow_cloned);
                     files_reused += 1;
                     reused = true;
@@ -619,6 +615,65 @@ impl HubClient {
     }
 }
 
+/// Validate a repository-relative file path as a safe `/`-separated sequence of segments.
+///
+/// Rejects empty paths, leading or trailing `/`, backslashes, control characters, and any
+/// empty, `.`, or `..` segment. Names containing `..` inside a segment (e.g.
+/// `model..safetensors`) are valid.
+fn validate_repo_rel_path(path: &str) -> Result<(), SuperalloyError> {
+    let reject = || {
+        SuperalloyError::Hub(format!("refusing unsafe repository path `{path}`"))
+    };
+    if path.is_empty()
+        || path.starts_with('/')
+        || path.ends_with('/')
+        || path.contains('\\')
+        || path.chars().any(|c| c.is_control())
+    {
+        return Err(reject());
+    }
+    if path
+        .split('/')
+        .any(|segment| segment.is_empty() || segment == "." || segment == "..")
+    {
+        return Err(reject());
+    }
+    Ok(())
+}
+
+/// Filter `.gitattributes` and order entries so `config.json` is pulled first (ensuring the Hub
+/// download counter increments even if a later file fails).
+fn prepare_pull_entries(entries: Vec<HubTreeEntry>) -> Vec<HubTreeEntry> {
+    let mut entries: Vec<HubTreeEntry> = entries
+        .into_iter()
+        .filter(|entry| entry.path != ".gitattributes")
+        .collect();
+    entries.sort_by_key(|entry| u8::from(entry.path != HUB_CONFIG_FILENAME));
+    entries
+}
+
+/// Return false for `config.json`, which must always be downloaded over HTTPS so the Hub's
+/// download counter increments and [`PullCoreReport::config_json_fetched`] is genuine.
+fn should_try_hf_cache(entry: &HubTreeEntry) -> bool {
+    entry.path != HUB_CONFIG_FILENAME
+}
+
+/// Attempt local HF cache adoption for one entry, treating any cache miss or adoption failure
+/// (corrupt/unreadable blob) as `None` so the caller falls back to an HTTPS download.
+fn try_adopt_cached_blob(
+    cache_root: &Path,
+    repo_id: &str,
+    entry: &HubTreeEntry,
+    dest: &Path,
+    sha_hex: &str,
+) -> Option<AdoptedBlobReport> {
+    if !should_try_hf_cache(entry) {
+        return None;
+    }
+    let blob = find_hf_cache_blob(cache_root, repo_id, sha_hex)?;
+    adopt_cached_blob(&blob, dest, sha_hex).ok()
+}
+
 /// Build a percent-encoded HTTPS resolve URL for one repository file.
 fn build_file_url(
     base: &str,
@@ -627,17 +682,8 @@ fn build_file_url(
     path: &str,
 ) -> Result<String, SuperalloyError> {
     validate_repo_and_revision(repo_id, revision)?;
-    if path.is_empty()
-        || path.starts_with('/')
-        || path.contains('\\')
-        || path
-            .split('/')
-            .any(|seg| seg.is_empty() || seg == "." || seg == "..")
-    {
-        return Err(SuperalloyError::Hub(format!(
-            "refusing unsafe repository path `{path}`"
-        )));
-    }
+    let base = validate_https_base_url(base)?;
+    validate_repo_rel_path(path)?;
     let encoded_path = path
         .split('/')
         .map(percent_encode_query_value)
@@ -655,17 +701,7 @@ fn resolve_safe_destination(
     output_dir: &Path,
     rel_path: &str,
 ) -> Result<PathBuf, SuperalloyError> {
-    if rel_path.is_empty()
-        || rel_path.starts_with('/')
-        || rel_path.contains('\\')
-        || rel_path
-            .split('/')
-            .any(|seg| seg.is_empty() || seg == "." || seg == "..")
-    {
-        return Err(SuperalloyError::Hub(format!(
-            "refusing unsafe repository path `{rel_path}`"
-        )));
-    }
+    validate_repo_rel_path(rel_path)?;
     let mut dest = output_dir.to_path_buf();
     for segment in rel_path.split('/') {
         dest.push(segment);
@@ -673,21 +709,10 @@ fn resolve_safe_destination(
     Ok(dest)
 }
 
-/// Return true when a tree entry path is unsafe to write beneath an output directory.
-fn is_unsafe_tree_path(path: &str) -> bool {
-    path.is_empty()
-        || path.starts_with('/')
-        || path.contains("..")
-        || path.contains('\\')
-        || path
-            .chars()
-            .any(|c| c.is_control() || c == '\u{0}')
-}
-
 /// Parse a Hugging Face `/api/models/{repo_id}/tree/{revision}?recursive=true` JSON response.
 ///
-/// Keeps only `type == "file"` entries and skips unsafe paths containing `..`, a leading `/`,
-/// or `\`. Extracts `path`, `size`, `oid`, and `lfs.oid` as `lfs_sha256`.
+/// Keeps only `type == "file"` entries whose raw `path` passes [`validate_repo_rel_path`].
+/// Extracts `path`, `size`, `oid`, and `lfs.oid` as `lfs_sha256`.
 pub fn parse_hub_tree_response(raw: &str) -> Result<Vec<HubTreeEntry>, SuperalloyError> {
     let value: serde_json::Value = serde_json::from_str(raw).map_err(|e| {
         SuperalloyError::Hub(format!("failed to parse Hub tree JSON response: {e}"))
@@ -706,15 +731,10 @@ pub fn parse_hub_tree_response(raw: &str) -> Result<Vec<HubTreeEntry>, Superallo
         if obj.get("type").and_then(serde_json::Value::as_str) != Some("file") {
             continue;
         }
-        let Some(path) = obj
-            .get("path")
-            .and_then(serde_json::Value::as_str)
-            .map(str::trim)
-            .filter(|p| !p.is_empty())
-        else {
+        let Some(path) = obj.get("path").and_then(serde_json::Value::as_str) else {
             continue;
         };
-        if is_unsafe_tree_path(path) {
+        if validate_repo_rel_path(path).is_err() {
             continue;
         }
         let size = json_u64(obj.get("size"));
@@ -2052,5 +2072,192 @@ mod tests {
                 "unexpected error: {err}"
             );
         }
+    }
+
+    #[test]
+    fn validate_repo_rel_path_enforces_segment_rules() {
+        for good in [
+            "config.json",
+            "weights/shard-00001.safetensors",
+            "model..safetensors",
+            "a/b/c..d/e.txt",
+        ] {
+            assert!(
+                validate_repo_rel_path(good).is_ok(),
+                "path `{good}` must be accepted"
+            );
+        }
+        for bad in [
+            "",
+            "/abs",
+            "dir/",
+            "a//b",
+            "../escape",
+            "a/../b",
+            "./a",
+            "a/./b",
+            "a\\b",
+            "bad\npath",
+            "bad\tpath",
+            "bad\0path",
+        ] {
+            assert!(
+                validate_repo_rel_path(bad).is_err(),
+                "path `{bad:?}` must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn build_file_url_encodes_segments_and_rejects_bad_inputs() {
+        let url = build_file_url(
+            "https://huggingface.co/",
+            "org/model-core",
+            "main",
+            "weights/shard 01 (final)+x.safetensors",
+        )
+        .expect("valid file url");
+        assert_eq!(
+            url,
+            "https://huggingface.co/org/model-core/resolve/main/weights/shard%2001%20%28final%29%2Bx.safetensors"
+        );
+
+        let nested = build_file_url(
+            "https://huggingface.co",
+            "org/model-core",
+            "v1.2.3",
+            "a/b/c..d/model.safetensors",
+        )
+        .expect("nested file url");
+        assert_eq!(
+            nested,
+            "https://huggingface.co/org/model-core/resolve/v1.2.3/a/b/c..d/model.safetensors"
+        );
+
+        for bad_path in ["", "/abs", "dir/", "a//b", "../escape", "a/../b", "./a", "a\\b"] {
+            assert!(
+                build_file_url("https://huggingface.co", "org/model-core", "main", bad_path)
+                    .is_err(),
+                "path `{bad_path:?}` must be rejected"
+            );
+        }
+        assert!(
+            build_file_url("http://huggingface.co", "org/model-core", "main", "config.json")
+                .is_err(),
+            "non-https base must be rejected"
+        );
+        assert!(
+            build_file_url("https://huggingface.co/@evil", "org/model-core", "main", "config.json")
+                .is_err(),
+            "userinfo-style base must be rejected"
+        );
+    }
+
+    #[test]
+    fn resolve_safe_destination_composes_nested_paths_and_rejects_traversal() {
+        let root = Path::new("/tmp/superalloy-out");
+        assert_eq!(
+            resolve_safe_destination(root, "weights/sub/shard-00001.safetensors")
+                .expect("nested destination"),
+            PathBuf::from("/tmp/superalloy-out/weights/sub/shard-00001.safetensors")
+        );
+        assert_eq!(
+            resolve_safe_destination(root, "model..safetensors").expect("dotdot filename"),
+            PathBuf::from("/tmp/superalloy-out/model..safetensors")
+        );
+        for bad in ["", "/abs", "dir/", "a//b", "../escape", "a/../b", "./a", "a\\b", "bad\npath"] {
+            assert!(
+                resolve_safe_destination(root, bad).is_err(),
+                "path `{bad:?}` must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn prepare_pull_entries_skips_gitattributes_and_orders_config_first() {
+        let entry = |path: &str| HubTreeEntry {
+            path: path.to_string(),
+            size: 1,
+            oid: None,
+            lfs_sha256: None,
+        };
+        let entries = prepare_pull_entries(vec![
+            entry("weights/shard-00001.safetensors"),
+            entry(".gitattributes"),
+            entry("tokenizer.json"),
+            entry("config.json"),
+            entry(".gitattributes"),
+        ]);
+        let paths: Vec<&str> = entries.iter().map(|e| e.path.as_str()).collect();
+        assert_eq!(
+            paths,
+            vec![
+                "config.json",
+                "weights/shard-00001.safetensors",
+                "tokenizer.json"
+            ]
+        );
+    }
+
+    #[test]
+    fn should_try_hf_cache_and_adoption_fallback_handles_config_and_corrupt_blobs() {
+        let config_entry = HubTreeEntry {
+            path: HUB_CONFIG_FILENAME.to_string(),
+            size: 1,
+            oid: None,
+            lfs_sha256: None,
+        };
+        let weights_entry = HubTreeEntry {
+            path: "model.safetensors".to_string(),
+            size: 1,
+            oid: None,
+            lfs_sha256: None,
+        };
+        assert!(!should_try_hf_cache(&config_entry));
+        assert!(should_try_hf_cache(&weights_entry));
+
+        let root = temp_dir("hf_adopt_fallback");
+        let _c = Cleanup(root.clone());
+        let good_data = b"expected weights payload".to_vec();
+        let sha = sha_hex(&good_data);
+        let blob = root
+            .join("hub")
+            .join("models--org--repo")
+            .join("blobs")
+            .join(&sha);
+        fs::create_dir_all(blob.parent().unwrap()).unwrap();
+
+        // config.json must never be adopted from cache even when a matching blob exists.
+        fs::write(&blob, &good_data).unwrap();
+        let config_dest = root.join("out").join("config.json");
+        assert!(try_adopt_cached_blob(
+            &root,
+            "org/repo",
+            &config_entry,
+            &config_dest,
+            &sha
+        )
+        .is_none());
+        assert!(!config_dest.exists());
+
+        // A corrupt cache blob yields None (fall back to HTTPS) and leaves dest untouched.
+        fs::write(&blob, b"corrupt cache blob").unwrap();
+        let weights_dest = root.join("out").join("model.safetensors");
+        assert!(try_adopt_cached_blob(
+            &root,
+            "org/repo",
+            &weights_entry,
+            &weights_dest,
+            &sha
+        )
+        .is_none());
+        assert!(!weights_dest.exists());
+
+        // A healthy cache blob adopts cleanly.
+        fs::write(&blob, &good_data).unwrap();
+        let adopted = try_adopt_cached_blob(&root, "org/repo", &weights_entry, &weights_dest, &sha)
+            .expect("healthy blob adopts");
+        assert_eq!(adopted.bytes, good_data.len() as u64);
+        assert_eq!(fs::read(&weights_dest).unwrap(), good_data);
     }
 }

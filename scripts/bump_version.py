@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
 """Lockstep release version bumper for the superalloy workspace.
 
-Keeps the ``[package]`` version in every top-level Cargo crate manifest and the
-``[project]`` version in ``pyproject.toml`` at a single SemVer version. Only the
-manifest's own version line is rewritten; dependency version specifiers are
-never touched.
+Keeps the ``[package]`` version in every top-level Cargo crate manifest, the
+``[project]`` version in ``pyproject.toml`` (root and top-level projects such as
+``crucible/pyproject.toml``), and the local ``[[package]]`` entries in every
+top-level ``Cargo.lock`` at a single SemVer version. Only each manifest's own
+version line and the versions of local path/workspace crates in lockfiles are
+rewritten; dependency version specifiers and external (registry/git) lockfile
+packages are never touched.
 
 Usage:
     python3 scripts/bump_version.py --check
@@ -18,7 +21,7 @@ import argparse
 import re
 import sys
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Sequence
 
@@ -26,15 +29,32 @@ DEFAULT_ROOT = Path(__file__).resolve().parent.parent
 
 SEMVER_PATTERN = re.compile(r"^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$")
 
-_SECTION_HEADER = re.compile(r"^\s*\[(?P<name>[^\[\]]+)\]\s*(?:#.*)?$")
+# Section headers include TOML tables (``[package]``) and arrays of tables
+# (``[[package]]``); the name captures the bare header text.
+_SECTION_HEADER = re.compile(
+    r"^\s*\[+(?P<name>[^\[\]]+)\]+(?P<rest>\s*(?:#.*)?)$"
+)
 _VERSION_LINE = re.compile(
     r'^(?P<prefix>\s*version\s*=\s*)(?P<quote>["\'])(?P<version>[^"\']+)(?P=quote)(?P<suffix>\s*(?:#.*)?)$'
 )
+_NAME_LINE = re.compile(
+    r'^\s*name\s*=\s*(?P<quote>["\'])(?P<name>[^"\']+)(?P=quote)(?P<suffix>\s*(?:#.*)?)$'
+)
+_SOURCE_LINE = re.compile(r"^\s*source\s*=")
 
 # Cargo manifests carry their own version under [package]; pyproject.toml under
 # [project]. Cargo files fall back to [project] only if no [package] exists.
 _CRATE_SECTIONS: tuple[str, ...] = ("package", "project")
 _PYPROJECT_SECTIONS: tuple[str, ...] = ("project",)
+
+# Top-level directories that hold local research checkouts, caches, or build
+# output rather than workspace members.
+_IGNORED_DIRS: frozenset[str] = frozenset(
+    {"research", ".venv", ".git", "target", "build", "dist", "node_modules"}
+)
+
+_LOCK_PACKAGE_HEADER = re.compile(r"^\s*\[\[package\]\]\s*(?:#.*)?$")
+_LOCK_SECTION_START = re.compile(r"^\s*\[")
 
 
 @dataclass(frozen=True)
@@ -45,20 +65,37 @@ class VersionCheckResult:
     manifests: tuple[Path, ...]
     versions: dict[Path, str]
     mismatches: list[tuple[Path, str]]
+    lockfiles: tuple[Path, ...] = ()
+    lockfile_versions: dict[Path, dict[str, str]] = field(default_factory=dict)
+    lockfile_mismatches: list[tuple[Path, str, str]] = field(default_factory=list)
 
     @property
     def ok(self) -> bool:
-        return bool(self.manifests) and not self.mismatches
+        return (
+            bool(self.manifests)
+            and not self.mismatches
+            and not self.lockfile_mismatches
+        )
 
 
 @dataclass(frozen=True)
 class ManifestChange:
-    """A single manifest's before/after version for a bump operation."""
+    """A single manifest's or lockfile's before/after version for a bump operation."""
 
     path: Path
     old_version: str
     new_version: str
     changed: bool
+
+
+@dataclass(frozen=True)
+class _LockPackage:
+    """Parsed fields of a single ``[[package]]`` block in a ``Cargo.lock``."""
+
+    name: str | None
+    version: str | None
+    version_line: int | None
+    has_source: bool
 
 
 def validate_semver(version: str) -> str:
@@ -83,6 +120,14 @@ def _split_line_ending(line: str) -> tuple[str, str]:
     if line.endswith("\r"):
         return line[:-1], "\r"
     return line, ""
+
+
+def _is_ignored_child(path: Path, root: Path) -> bool:
+    try:
+        relative = path.relative_to(root)
+    except ValueError:
+        return False
+    return bool(relative.parts) and relative.parts[0] in _IGNORED_DIRS
 
 
 def _locate_version_line(path: Path) -> tuple[list[str], int, str]:
@@ -118,6 +163,24 @@ def read_manifest_version(path: Path) -> str:
     return version
 
 
+def _read_package_name(path: Path) -> str | None:
+    """Read the ``[package]`` ``name`` field from a Cargo manifest."""
+
+    text = Path(path).read_text(encoding="utf-8")
+    section: str | None = None
+    for raw_line in text.splitlines(keepends=True):
+        body, _ = _split_line_ending(raw_line)
+        header = _SECTION_HEADER.match(body)
+        if header:
+            section = header.group("name").strip()
+            continue
+        if section == "package":
+            match = _NAME_LINE.match(body)
+            if match:
+                return match.group("name")
+    return None
+
+
 def rewrite_manifest_version(
     path: Path,
     new_version: str,
@@ -147,47 +210,208 @@ def rewrite_manifest_version(
     return old_version, new_version
 
 
-def find_manifests(root: Path = DEFAULT_ROOT) -> list[Path]:
-    """Discover all top-level crate manifests plus ``pyproject.toml``.
+def _manifest_version_or_none(path: Path) -> str | None:
+    try:
+        return read_manifest_version(path)
+    except ValueError:
+        return None
 
-    Only direct ``*/Cargo.toml`` children containing a ``[package]``-style
-    version line are included, so vendored/nested research checkouts are
-    ignored.
+
+def find_manifests(root: Path = DEFAULT_ROOT) -> list[Path]:
+    """Discover all workspace manifests under ``root``.
+
+    Includes top-level ``*/Cargo.toml`` manifests that carry a ``[package]``
+    version, top-level ``*/pyproject.toml`` projects (for example
+    ``crucible/pyproject.toml``), and the root ``pyproject.toml``. Ignored
+    directories (``research``, caches, build output) and nested vendor
+    checkouts are skipped.
     """
 
     root = Path(root)
     manifests: list[Path] = []
+
     for cargo in sorted(root.glob("*/Cargo.toml")):
-        if not cargo.is_file():
+        if not cargo.is_file() or _is_ignored_child(cargo, root):
             continue
-        try:
-            read_manifest_version(cargo)
-        except ValueError:
+        if _manifest_version_or_none(cargo) is None:
             continue
         manifests.append(cargo)
 
-    pyproject = root / "pyproject.toml"
-    if pyproject.is_file():
-        try:
-            read_manifest_version(pyproject)
-        except ValueError:
-            pass
-        else:
-            manifests.append(pyproject)
+    for pyproject in sorted(root.glob("*/pyproject.toml")):
+        if not pyproject.is_file() or _is_ignored_child(pyproject, root):
+            continue
+        if _manifest_version_or_none(pyproject) is None:
+            continue
+        manifests.append(pyproject)
+
+    root_pyproject = root / "pyproject.toml"
+    if root_pyproject.is_file() and _manifest_version_or_none(root_pyproject) is not None:
+        manifests.append(root_pyproject)
     return manifests
 
 
-def check_versions(root: Path = DEFAULT_ROOT) -> VersionCheckResult:
-    """Check whether every manifest shares one version."""
+def find_lockfiles(root: Path = DEFAULT_ROOT) -> list[Path]:
+    """Discover all top-level ``*/Cargo.lock`` files under ``root``."""
 
+    root = Path(root)
+    lockfiles: list[Path] = []
+    for lockfile in sorted(root.glob("*/Cargo.lock")):
+        if not lockfile.is_file() or _is_ignored_child(lockfile, root):
+            continue
+        lockfiles.append(lockfile)
+    return lockfiles
+
+
+def _local_crate_names_from_manifests(manifests: Sequence[Path]) -> set[str]:
+    names: set[str] = set()
+    for manifest in manifests:
+        if manifest.name != "Cargo.toml":
+            continue
+        name = _read_package_name(manifest)
+        if name is not None:
+            names.add(name)
+    return names
+
+
+def local_crate_names(root: Path = DEFAULT_ROOT) -> set[str]:
+    """Return the ``[package] name`` of every discovered Cargo manifest."""
+
+    return _local_crate_names_from_manifests(find_manifests(root))
+
+
+def _lockfile_package_blocks(lines: list[str]) -> list[tuple[int, int]]:
+    """Return ``(start, end)`` content slices for each ``[[package]]`` block."""
+
+    blocks: list[tuple[int, int]] = []
+    content_start: int | None = None
+    for index, raw_line in enumerate(lines):
+        body, _ = _split_line_ending(raw_line)
+        if _LOCK_SECTION_START.match(body):
+            if content_start is not None:
+                blocks.append((content_start, index))
+                content_start = None
+            if _LOCK_PACKAGE_HEADER.match(body):
+                content_start = index + 1
+    if content_start is not None:
+        blocks.append((content_start, len(lines)))
+    return blocks
+
+
+def _parse_lock_package(
+    lines: list[str], start: int, end: int
+) -> _LockPackage | None:
+    name: str | None = None
+    version: str | None = None
+    version_line: int | None = None
+    has_source = False
+    for index in range(start, end):
+        body, _ = _split_line_ending(lines[index])
+        if name is None:
+            name_match = _NAME_LINE.match(body)
+            if name_match:
+                name = name_match.group("name")
+                continue
+        if _SOURCE_LINE.match(body):
+            has_source = True
+            continue
+        if version_line is None:
+            version_match = _VERSION_LINE.match(body)
+            if version_match:
+                version = version_match.group("version")
+                version_line = index
+    if name is None:
+        return None
+    return _LockPackage(
+        name=name,
+        version=version,
+        version_line=version_line,
+        has_source=has_source,
+    )
+
+
+def _local_lockfile_versions(
+    text: str, local_crates: set[str]
+) -> dict[str, str]:
+    """Return ``{package_name: version}`` for local (sourceless) packages."""
+
+    lines = text.splitlines(keepends=True)
+    versions: dict[str, str] = {}
+    for start, end in _lockfile_package_blocks(lines):
+        package = _parse_lock_package(lines, start, end)
+        if (
+            package is None
+            or package.has_source
+            or package.name not in local_crates
+            or package.version is None
+        ):
+            continue
+        versions[package.name] = package.version
+    return versions
+
+
+def read_lockfile_local_versions(
+    path: Path, local_crates: set[str]
+) -> dict[str, str]:
+    """Read local workspace/path package versions from a ``Cargo.lock``."""
+
+    text = Path(path).read_text(encoding="utf-8")
+    return _local_lockfile_versions(text, local_crates)
+
+
+def rewrite_lockfile_versions(
+    text: str,
+    local_crates: set[str],
+    new_version: str,
+) -> tuple[str, int]:
+    """Rewrite local workspace/path crate versions in ``Cargo.lock`` text.
+
+    A ``[[package]]`` block is treated as local if and only if its ``name`` is
+    in ``local_crates`` and it has no ``source`` field (external registry/git
+    packages are always left untouched). Returns ``(new_text, updated_count)``
+    where ``updated_count`` is the number of local blocks whose version line
+    changed.
+    """
+
+    validate_semver(new_version)
+    lines = text.splitlines(keepends=True)
+    updated = 0
+    for start, end in _lockfile_package_blocks(lines):
+        package = _parse_lock_package(lines, start, end)
+        if (
+            package is None
+            or package.has_source
+            or package.name not in local_crates
+            or package.version_line is None
+        ):
+            continue
+        if package.version == new_version:
+            continue
+        body, ending = _split_line_ending(lines[package.version_line])
+        match = _VERSION_LINE.match(body)
+        assert match is not None  # guaranteed by _parse_lock_package
+        quote = match.group("quote")
+        lines[package.version_line] = (
+            f"{match.group('prefix')}{quote}{new_version}{quote}"
+            f"{match.group('suffix')}{ending}"
+        )
+        updated += 1
+    return "".join(lines), updated
+
+
+def check_versions(root: Path = DEFAULT_ROOT) -> VersionCheckResult:
+    """Check that every manifest and local lockfile package shares one version."""
+
+    root = Path(root)
     manifests = find_manifests(root)
     versions = {manifest: read_manifest_version(manifest) for manifest in manifests}
+    lockfiles = tuple(find_lockfiles(root))
     if not versions:
         return VersionCheckResult(
             version=None,
             manifests=(),
             versions={},
             mismatches=[],
+            lockfiles=lockfiles,
         )
     canonical = Counter(versions.values()).most_common(1)[0][0]
     mismatches = [
@@ -195,11 +419,23 @@ def check_versions(root: Path = DEFAULT_ROOT) -> VersionCheckResult:
         for manifest, version in versions.items()
         if version != canonical
     ]
+    local_crates = _local_crate_names_from_manifests(manifests)
+    lockfile_versions: dict[Path, dict[str, str]] = {}
+    lockfile_mismatches: list[tuple[Path, str, str]] = []
+    for lockfile in lockfiles:
+        entries = read_lockfile_local_versions(lockfile, local_crates)
+        lockfile_versions[lockfile] = entries
+        for name, version in entries.items():
+            if version != canonical:
+                lockfile_mismatches.append((lockfile, name, version))
     return VersionCheckResult(
         version=canonical,
         manifests=tuple(manifests),
         versions=versions,
         mismatches=mismatches,
+        lockfiles=lockfiles,
+        lockfile_versions=lockfile_versions,
+        lockfile_mismatches=lockfile_mismatches,
     )
 
 
@@ -209,15 +445,18 @@ def bump_versions(
     *,
     dry_run: bool = False,
 ) -> list[ManifestChange]:
-    """Set every discovered manifest to ``new_version``.
+    """Set every discovered manifest and local lockfile entry to ``new_version``.
 
-    Returns one ``ManifestChange`` per manifest. With ``dry_run=True`` nothing
-    is written and ``changed`` reports whether the file would change.
+    Returns one ``ManifestChange`` per manifest plus one per ``*/Cargo.lock``
+    that contains local crate entries. With ``dry_run=True`` nothing is written
+    and ``changed`` reports whether the file would change.
     """
 
     validate_semver(new_version)
+    root = Path(root)
     changes: list[ManifestChange] = []
-    for manifest in find_manifests(root):
+    manifests = find_manifests(root)
+    for manifest in manifests:
         old_version = read_manifest_version(manifest)
         rewrite_manifest_version(manifest, new_version, dry_run=dry_run)
         changes.append(
@@ -226,6 +465,26 @@ def bump_versions(
                 old_version=old_version,
                 new_version=new_version,
                 changed=old_version != new_version,
+            )
+        )
+
+    local_crates = _local_crate_names_from_manifests(manifests)
+    for lockfile in find_lockfiles(root):
+        text = lockfile.read_text(encoding="utf-8")
+        local_versions = _local_lockfile_versions(text, local_crates)
+        if not local_versions:
+            continue
+        new_text, updated = rewrite_lockfile_versions(text, local_crates, new_version)
+        if updated and not dry_run:
+            lockfile.write_text(new_text, encoding="utf-8")
+        distinct = sorted(set(local_versions.values()))
+        old_version = distinct[0] if len(distinct) == 1 else ",".join(distinct)
+        changes.append(
+            ManifestChange(
+                path=lockfile,
+                old_version=old_version,
+                new_version=new_version,
+                changed=updated > 0,
             )
         )
     return changes
@@ -243,7 +502,8 @@ def _build_parser() -> argparse.ArgumentParser:
         prog="bump_version.py",
         description=(
             "Bump or check the lockstep release version across all superalloy "
-            "Cargo crate manifests and pyproject.toml."
+            "Cargo crate manifests, pyproject.toml projects, and local crates "
+            "in Cargo.lock files."
         ),
     )
     parser.add_argument(
@@ -254,7 +514,7 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--check",
         action="store_true",
-        help="print the current version and verify all manifests agree",
+        help="print the current version and verify all manifests and lockfiles agree",
     )
     parser.add_argument(
         "--dry-run",
@@ -287,16 +547,27 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(f"error: no manifests found under {root}", file=sys.stderr)
             return 1
         if result.ok:
-            print(f"{result.version} ({len(result.manifests)} manifests match)")
+            print(
+                f"{result.version} ({len(result.manifests)} manifests and "
+                f"{len(result.lockfiles)} lockfiles match)"
+            )
             return 0
         print(
             f"version mismatch: expected {result.version} "
-            f"({len(result.mismatches)} of {len(result.manifests)} manifests differ)",
+            f"({len(result.mismatches)} of {len(result.manifests)} manifests "
+            f"differ, {len(result.lockfile_mismatches)} local package entries in "
+            f"{len(result.lockfiles)} lockfiles differ)",
             file=sys.stderr,
         )
         for path, version in result.mismatches:
             print(
                 f"  {_display_path(path, root)}: found {version}, expected {result.version}",
+                file=sys.stderr,
+            )
+        for path, name, version in result.lockfile_mismatches:
+            print(
+                f"  {_display_path(path, root)}: local package {name} found "
+                f"{version}, expected {result.version}",
                 file=sys.stderr,
             )
         return 1
@@ -326,8 +597,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     changed_count = sum(1 for change in changes if change.changed)
     verb = "would update" if args.dry_run else "updated"
     print(
-        f"{prefix}{verb} {changed_count} of {len(changes)} manifests "
-        f"to {args.new_version}"
+        f"{prefix}{verb} {changed_count} of {len(changes)} manifests and "
+        f"lockfiles to {args.new_version}"
     )
     return 0
 
