@@ -1411,20 +1411,19 @@ impl UsefulWorkScheduler {
             return false;
         };
 
-        if self.has_program_kind(ProgramKind::Snapshot) {
-            if self.resident.contains_key(&slot) {
-                self.arm_terminal_snapshot(slot, self.last_completed_fence);
-                if let Some(r) = self.resident.get_mut(&slot) {
-                    r.preempting = true;
-                }
-                self.preemptions_total += 1;
-                return true;
+        if self.has_program_kind(ProgramKind::Snapshot)
+            && self.arm_terminal_snapshot(slot, self.last_completed_fence)
+        {
+            if let Some(r) = self.resident.get_mut(&slot) {
+                r.preempting = true;
             }
-            return false;
+            self.preemptions_total += 1;
+            return true;
         }
 
-        // If the loaded core has no Snapshot program, immediately release and re-enqueue at head
-        // (safe because victim selection guaranteed `r.last_submitted_fence <= last_completed_fence`).
+        // If the loaded core has no Snapshot program (or all snapshot rows are pinned/exhausted),
+        // immediately release and re-enqueue at head (safe because victim selection guaranteed
+        // `r.last_submitted_fence <= last_completed_fence`).
         if let Some(r) = self.resident.remove(&slot) {
             debug_assert!(r.last_submitted_fence <= self.last_completed_fence);
             self.release_resident_resources(&r, Fence(self.last_completed_fence));
@@ -1837,8 +1836,6 @@ impl UsefulWorkScheduler {
                     }
                     if finished {
                         if has_snapshot_prog {
-                            res.needs_terminal_snapshot = true;
-                            res.terminal_since_ns = self.now_ns;
                             slots_needing_terminal_snapshot.push(lane.slot);
                         } else {
                             slots_to_retire.push((lane.slot, false));
@@ -1961,8 +1958,6 @@ impl UsefulWorkScheduler {
                     });
                     if finished {
                         if has_snapshot_prog {
-                            res.needs_terminal_snapshot = true;
-                            res.terminal_since_ns = self.now_ns;
                             slots_needing_terminal_snapshot.push(lane.slot);
                         } else {
                             slots_to_retire.push((lane.slot, false));
@@ -1973,8 +1968,12 @@ impl UsefulWorkScheduler {
         }
 
         // Allocate real destination `SnapshotId`s for slots entering `ProgramKind::Snapshot`.
+        // If all snapshot rows are pinned/exhausted, fall back to direct retirement instead of
+        // dispatching a GPU `Snapshot` into immutable null row 0.
         for slot in slots_needing_terminal_snapshot {
-            self.arm_terminal_snapshot(slot, fence);
+            if !self.arm_terminal_snapshot(slot, fence) {
+                slots_to_retire.push((slot, false));
+            }
         }
 
         // 2a. Update exploration ledgers (using measured counterfactual decode excess for
@@ -2664,25 +2663,31 @@ impl UsefulWorkScheduler {
         Ok(())
     }
 
-    fn arm_terminal_snapshot(&mut self, slot: usize, fence: u64) {
-        let needs_alloc = self
-            .resident
-            .get(&slot)
-            .is_some_and(|r| r.terminal_snapshot.is_none());
-        let snap = if needs_alloc {
+    fn arm_terminal_snapshot(&mut self, slot: usize, fence: u64) -> bool {
+        let Some(existing_snap) = self.resident.get(&slot).map(|r| r.terminal_snapshot) else {
+            return false;
+        };
+        let snap = if existing_snap.is_some() {
+            existing_snap
+        } else {
             self.ensure_free_snapshot(fence);
             self.prefix_tree.snapshots.alloc()
-        } else {
-            None
+        };
+        let Some(snap_id) = snap else {
+            return false;
         };
         if let Some(r) = self.resident.get_mut(&slot) {
             r.needs_terminal_snapshot = true;
             r.terminal_since_ns = self.now_ns;
             if r.terminal_snapshot.is_none() {
-                r.terminal_snapshot = snap;
+                r.terminal_snapshot = Some(snap_id);
             }
-        } else if let Some(s) = snap {
-            self.prefix_tree.snapshots.free(s);
+            true
+        } else {
+            if existing_snap.is_none() {
+                self.prefix_tree.snapshots.free(snap_id);
+            }
+            false
         }
     }
 
@@ -4474,5 +4479,137 @@ mod tests {
         fence += 1;
         sched.commit(&f2, fence).unwrap();
         assert_eq!(sched.inflight_count(), 2);
+    }
+
+    #[test]
+    fn terminal_snapshot_exhausted_falls_back_without_arming_row_zero() {
+        let mut graphs = simple_graphs();
+        graphs.push(GraphContract {
+            name: "snapshot_b1".to_string(),
+            kind: ProgramKind::Snapshot as i32,
+            batch_capacity: 1,
+            token_capacity: 1,
+            packed_token_capacity: 1,
+            state_rows_per_request: 1,
+            ..GraphContract::default()
+        });
+        let mut sched = UsefulWorkScheduler::new(
+            "test-exhausted-snap",
+            &graphs,
+            2,
+            256,
+            16,
+            1024,
+            256,
+            8,
+            3,
+            1,
+            8,
+            PolicyConfig::balanced(),
+            None,
+        )
+        .unwrap();
+
+        // Exhaust the sole snapshot row so `snapshots.alloc()` returns `None`.
+        let held = sched
+            .prefix_tree
+            .snapshots
+            .alloc()
+            .expect("sole snapshot row");
+        assert!(sched.prefix_tree.snapshots.alloc().is_none());
+
+        // 1. Finish path: when no snapshot row is free, request retires directly instead of
+        //    arming a GPU `ProgramKind::Snapshot` with null row 0.
+        let mut req1 = make_req(1, vec![1, 2, 3, 4]);
+        req1.max_output_tokens = 1;
+        sched.enqueue_request(req1).unwrap();
+        sched.advance_to(1_000).unwrap();
+        let plan = sched.plan().expect("terminal prefill plan");
+        assert_eq!(plan.kind, ProgramKind::TerminalPrefill);
+        sched.commit(&plan, 1).unwrap();
+        let rec = CompletionRecord {
+            lane: 0,
+            generation: plan.lanes[0].generation as i64,
+            submission_sequence: 1,
+            consumed_tokens: 4,
+            generated_tokens: 1,
+            token_id: 99,
+            status: CompletionStatus::StoppedLength,
+            error_code: 0,
+            emitted_count: 1,
+            offered_drafts: 0,
+            accepted_drafts: 0,
+            copy_offered_mask: 0,
+            draft_cache_consumed: -1,
+            verification_width: 1,
+            tokens: vec![99],
+        };
+        let timing = FrameTiming {
+            fence: 1,
+            frame_index: 0,
+            gpu_duration_ns: 100_000,
+            wall_duration_ns: 100_000,
+            was_isolated: true,
+        };
+        let bursts = sched.complete(1, &[rec], timing, 2_000).unwrap();
+        assert_eq!(bursts.len(), 1);
+        assert!(bursts[0].finished);
+        assert_eq!(
+            sched.active_count(),
+            0,
+            "finished request must retire directly when snapshot rows are exhausted"
+        );
+        assert!(
+            sched.plan().is_none(),
+            "must never schedule ProgramKind::Snapshot with row 0"
+        );
+
+        // 2. Preempt path: when no snapshot row is free, preemption falls back to immediate
+        //    release + requeue instead of arming a row-0 Snapshot.
+        let req2 = make_req(2, vec![5, 6, 7, 8]);
+        sched.enqueue_request(req2).unwrap();
+        sched.advance_to(3_000).unwrap();
+        let plan2 = sched.plan().expect("req2 terminal prefill");
+        sched.commit(&plan2, 2).unwrap();
+        let rec2 = CompletionRecord {
+            lane: 0,
+            generation: plan2.lanes[0].generation as i64,
+            submission_sequence: 2,
+            consumed_tokens: 4,
+            generated_tokens: 1,
+            token_id: 42,
+            status: CompletionStatus::Running,
+            error_code: 0,
+            emitted_count: 1,
+            offered_drafts: 0,
+            accepted_drafts: 0,
+            copy_offered_mask: 0,
+            draft_cache_consumed: -1,
+            verification_width: 1,
+            tokens: vec![42],
+        };
+        sched.complete(2, &[rec2], timing, 4_000).unwrap();
+        assert_eq!(sched.active_count(), 1);
+        assert!(sched.preempt_newest_decoder(None));
+        assert_eq!(
+            sched.active_count(),
+            0,
+            "preempted request must be released immediately when snapshot rows are exhausted"
+        );
+        assert_eq!(
+            sched.waiting.len(),
+            1,
+            "preempted request must be re-enqueued for recompute"
+        );
+        assert!(
+            sched
+                .resident
+                .values()
+                .all(|r| !r.needs_terminal_snapshot || r.terminal_snapshot.is_some()),
+            "no resident request may arm needs_terminal_snapshot without a SnapshotId"
+        );
+
+        // Release held row so Drop/sanity is clean.
+        sched.prefix_tree.snapshots.free(held);
     }
 }
