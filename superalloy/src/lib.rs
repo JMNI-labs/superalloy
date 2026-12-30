@@ -17,7 +17,7 @@ pub use error::SuperalloyError;
 pub use hub::{
     adopt_cached_blob, find_hf_cache_blob, format_byte_count, parse_hub_search_response,
     AdoptedBlobReport, DownloadPlan, HubClient, HubConfig, HubCoreRef, HubReuseProgress,
-    ModelSearchQuery, PublishedCoreEntry, DEFAULT_SEARCH_LIMIT, HUB_CONFIG_FILENAME,
+    ModelSearchQuery, PublishedCoreEntry, DEFAULT_SEARCH_LIMIT,
 };
 pub use session::{
     build_ingot_inspect_report, inspect_ingot_json, inspect_ingot_json_with_options,

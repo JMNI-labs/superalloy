@@ -20,9 +20,6 @@ use crate::error::SuperalloyError;
 /// Default result cap for [`ModelSearchQuery`] / Hub searches.
 pub const DEFAULT_SEARCH_LIMIT: usize = 25;
 
-/// Tracked Hugging Face repository config filename (increments repository `downloads`).
-pub const HUB_CONFIG_FILENAME: &str = "config.json";
-
 /// Streaming SHA-256 hash chunk size (4 MiB) for zero-RAM-blowup blob verification.
 const SHA256_STREAM_CHUNK_BYTES: usize = 4 * 1024 * 1024;
 
@@ -425,121 +422,6 @@ impl HubClient {
         })
     }
 
-    /// Resolve a [`HubCoreRef`] into its canonical HTTPS `config.json` download URL and cache
-    /// coordinates.
-    pub fn plan_config_download(
-        &self,
-        core_ref: &HubCoreRef,
-        staging_root: impl Into<PathBuf>,
-    ) -> Result<DownloadPlan, SuperalloyError> {
-        if hf_cache_repo_dir_name(&core_ref.repo_id).is_none() {
-            return Err(SuperalloyError::Hub(format!(
-                "repo_id `{}` must have valid `namespace/name` format",
-                core_ref.repo_id
-            )));
-        }
-        if core_ref.revision.is_empty()
-            || core_ref
-                .revision
-                .chars()
-                .any(|c| c.is_whitespace() || c.is_control())
-            || core_ref.revision.contains('/')
-        {
-            return Err(SuperalloyError::Hub(format!(
-                "revision `{}` must be a non-empty single path segment",
-                core_ref.revision
-            )));
-        }
-        let base = validate_https_base_url(&self.config.base_url)?;
-        let url = format!(
-            "{base}/{}/resolve/{}/{}",
-            core_ref.repo_id, core_ref.revision, HUB_CONFIG_FILENAME
-        );
-        let cache_model_key = core_ref.repo_id.replace('/', "--");
-        let cache_entry_id = core_ref.revision.clone();
-        let staging_path = staging_root.into().join(format!(
-            "{cache_model_key}_{cache_entry_id}_config.json"
-        ));
-        Ok(DownloadPlan {
-            url,
-            cache_model_key,
-            cache_entry_id,
-            staging_path,
-        })
-    }
-
-    /// Fetch the tracked `config.json` for a repository, returning `Ok(None)` on HTTP 404.
-    pub fn fetch_config_json(
-        &self,
-        core_ref: &HubCoreRef,
-    ) -> Result<Option<Vec<u8>>, SuperalloyError> {
-        validate_https_base_url(&self.config.base_url)?;
-        let plan = self.plan_config_download(core_ref, PathBuf::new())?;
-        validate_https_request_url(&plan.url)?;
-        let auth_config = self
-            .config
-            .auth_token
-            .as_deref()
-            .map(str::trim)
-            .filter(|t| !t.is_empty())
-            .map(curl_auth_config)
-            .transpose()?;
-
-        let mut cmd = Command::new("/usr/bin/curl");
-        cmd.args([
-            "--proto",
-            "=https",
-            "--proto-redir",
-            "=https",
-            "-sS",
-            "-L",
-            "--max-time",
-            "15",
-            "-w",
-            "\n%{http_code}",
-        ]);
-        if auth_config.is_some() {
-            cmd.arg("--config").arg("-");
-        }
-        cmd.arg("--url").arg(&plan.url);
-        cmd.stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-
-        let mut child = cmd.spawn().map_err(|e| {
-            SuperalloyError::Hub(format!("failed to invoke /usr/bin/curl for Hub config: {e}"))
-        })?;
-        if let Some(config) = auth_config {
-            let mut stdin = child.stdin.take().ok_or_else(|| {
-                SuperalloyError::Hub("failed to open curl stdin for Hub auth config".to_string())
-            })?;
-            stdin.write_all(config.as_bytes()).map_err(|e| {
-                SuperalloyError::Hub(format!("failed to write Hub auth config to curl: {e}"))
-            })?;
-            drop(stdin);
-        }
-        let output = child.wait_with_output().map_err(|e| {
-            SuperalloyError::Hub(format!("failed to invoke /usr/bin/curl for Hub config: {e}"))
-        })?;
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            return Err(SuperalloyError::Hub(format!(
-                "Hub config request failed (curl status {}): {}",
-                output.status,
-                stderr.trim()
-            )));
-        }
-        let (status, body) = parse_curl_status_response(&output.stdout)?;
-        match status {
-            200 => Ok(Some(body)),
-            404 => Ok(None),
-            other => Err(SuperalloyError::Hub(format!(
-                "Hub config request for {} failed with HTTP status {other}",
-                core_ref.repo_id
-            ))),
-        }
-    }
-
     /// Build the Hugging Face `/api/models` search URL for `superalloy`-tagged core repos.
     pub fn build_search_url(&self, query: &ModelSearchQuery) -> Result<String, SuperalloyError> {
         let base = validate_https_base_url(&self.config.base_url)?;
@@ -638,30 +520,6 @@ fn validate_https_request_url(url: &str) -> Result<(), SuperalloyError> {
         )));
     }
     Ok(())
-}
-
-/// Split curl's `-w "\n%{http_code}"` output into `(status_code, body_bytes)`.
-fn parse_curl_status_response(raw: &[u8]) -> Result<(u16, Vec<u8>), SuperalloyError> {
-    let Some(pos) = raw.iter().rposition(|&b| b == b'\n') else {
-        return Err(SuperalloyError::Hub(
-            "Hub config response is missing the trailing HTTP status line".to_string(),
-        ));
-    };
-    let body = raw[..pos].to_vec();
-    let status_bytes = &raw[pos + 1..];
-    if status_bytes.len() != 3 || !status_bytes.iter().all(|b| b.is_ascii_digit()) {
-        return Err(SuperalloyError::Hub(format!(
-            "Hub config response has a malformed HTTP status `{}`",
-            String::from_utf8_lossy(status_bytes)
-        )));
-    }
-    let status_str = std::str::from_utf8(status_bytes).map_err(|e| {
-        SuperalloyError::Hub(format!("Hub config response status is not valid UTF-8: {e}"))
-    })?;
-    let status = status_str.parse::<u16>().map_err(|e| {
-        SuperalloyError::Hub(format!("Hub config response status is not numeric: {e}"))
-    })?;
-    Ok((status, body))
 }
 
 /// Build a curl `--config` line carrying the Authorization header so the bearer token is passed
@@ -1581,114 +1439,6 @@ mod tests {
             assert!(
                 curl_auth_config(bad).is_err(),
                 "token `{bad:?}` must be rejected"
-            );
-        }
-    }
-
-    #[test]
-    fn plan_config_download_builds_canonical_config_json_url() {
-        let client = HubClient::new(HubConfig::default());
-        let core_ref = HubCoreRef {
-            repo_id: "org/model-core".to_string(),
-            revision: "abc1234".to_string(),
-            filename: "model.safetensors".to_string(),
-        };
-        let plan = client
-            .plan_config_download(&core_ref, "/tmp/staging")
-            .expect("plan config download");
-        assert_eq!(
-            plan.url,
-            "https://huggingface.co/org/model-core/resolve/abc1234/config.json"
-        );
-        assert_eq!(plan.cache_model_key, "org--model-core");
-        assert_eq!(plan.cache_entry_id, "abc1234");
-        assert_eq!(
-            plan.staging_path,
-            PathBuf::from("/tmp/staging/org--model-core_abc1234_config.json")
-        );
-        assert!(plan.url.ends_with(HUB_CONFIG_FILENAME));
-
-        // Invalid repo ids, revisions, and non-HTTPS base URLs fail closed.
-        for bad_ref in [
-            HubCoreRef {
-                repo_id: "org".to_string(),
-                revision: "abc1234".to_string(),
-                filename: String::new(),
-            },
-            HubCoreRef {
-                repo_id: "org/bad name".to_string(),
-                revision: "abc1234".to_string(),
-                filename: String::new(),
-            },
-            HubCoreRef {
-                repo_id: "org/model\u{0007}".to_string(),
-                revision: "abc1234".to_string(),
-                filename: String::new(),
-            },
-            HubCoreRef {
-                repo_id: "org/../escape".to_string(),
-                revision: "abc1234".to_string(),
-                filename: String::new(),
-            },
-            HubCoreRef {
-                repo_id: "org/model-core".to_string(),
-                revision: String::new(),
-                filename: String::new(),
-            },
-            HubCoreRef {
-                repo_id: "org/model-core".to_string(),
-                revision: "bad rev".to_string(),
-                filename: String::new(),
-            },
-            HubCoreRef {
-                repo_id: "org/model-core".to_string(),
-                revision: "a/b".to_string(),
-                filename: String::new(),
-            },
-        ] {
-            assert!(
-                client.plan_config_download(&bad_ref, "/tmp/staging").is_err(),
-                "invalid ref must be rejected: {bad_ref:?}"
-            );
-        }
-        let insecure = HubClient::new(HubConfig {
-            base_url: "http://huggingface.co".to_string(),
-            ..HubConfig::default()
-        });
-        assert!(insecure
-            .plan_config_download(&core_ref, "/tmp/staging")
-            .is_err());
-    }
-
-    #[test]
-    fn parse_curl_status_response_handles_200_404_and_errors() {
-        let (status, body) =
-            parse_curl_status_response(b"{\"ok\":true}\n200").expect("200 response");
-        assert_eq!(status, 200);
-        assert_eq!(body, b"{\"ok\":true}");
-
-        let (status, body) = parse_curl_status_response(b"\n404").expect("empty 404 body");
-        assert_eq!(status, 404);
-        assert!(body.is_empty());
-
-        let (status, body) = parse_curl_status_response(b"a\nb\n500").expect("multiline body");
-        assert_eq!(status, 500);
-        assert_eq!(body, b"a\nb");
-
-        for bad in [
-            &b""[..],
-            &b"200"[..],
-            &b"body\n"[..],
-            &b"body\nabc"[..],
-            &b"body\n20"[..],
-            &b"body\n2000"[..],
-            &b"body\n-01"[..],
-            &b"body\n200\n"[..],
-        ] {
-            let err = parse_curl_status_response(bad).expect_err("malformed response must fail");
-            assert!(
-                err.to_string().contains("Hub config response"),
-                "unexpected error for {bad:?}: {err}"
             );
         }
     }

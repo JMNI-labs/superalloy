@@ -237,6 +237,32 @@ def build_hub_config_json(
     return payload
 
 
+def _write_hub_config_json(
+    out_path: Path,
+    contract: ServingContractSpec,
+    *,
+    hardware_identity: str,
+    publisher_id: str | None,
+    output_format: IngotOutputFormat,
+) -> str:
+    """Write ``out_path / "config.json"`` and return the emitted relative filename."""
+    hub_config_json = (
+        json.dumps(
+            build_hub_config_json(
+                contract,
+                hardware_identity=hardware_identity,
+                publisher_id=publisher_id,
+                output_format=output_format,
+            ),
+            indent=2,
+            sort_keys=True,
+        )
+        + "\n"
+    )
+    (out_path / "config.json").write_text(hub_config_json, encoding="utf-8")
+    return "config.json"
+
+
 class RuntimeCoreExporter:
     """Orchestrates the 9-stage preparation pipeline into a directory or packed ``ingot``."""
 
@@ -568,20 +594,13 @@ class RuntimeCoreExporter:
                         if src_path.resolve() != dst_path.resolve():
                             dst_path.parent.mkdir(parents=True, exist_ok=True)
                             shutil.copy2(src_path, dst_path)
-                    hub_config_json = (
-                        json.dumps(
-                            build_hub_config_json(
-                                contract,
-                                hardware_identity=self.device.hardware_identity,
-                                publisher_id=resolved_publisher_id,
-                                output_format=output_format,
-                            ),
-                            indent=2,
-                            sort_keys=True,
-                        )
-                        + "\n"
+                    _write_hub_config_json(
+                        out_path,
+                        contract,
+                        hardware_identity=self.device.hardware_identity,
+                        publisher_id=resolved_publisher_id,
+                        output_format=output_format,
                     )
-                    (out_path / "config.json").write_text(hub_config_json, encoding="utf-8")
                     emitted = sorted(
                         str(p.relative_to(out_path))
                         for p in out_path.rglob("*")
@@ -609,20 +628,13 @@ class RuntimeCoreExporter:
                     (out_path / "contract.json").write_bytes(contract_json)
                     (out_path / "allocations.json").write_bytes(allocations_json)
                     (out_path / "archive.mtl4archive").write_bytes(archive_bytes)
-                    hub_config_json = (
-                        json.dumps(
-                            build_hub_config_json(
-                                contract,
-                                hardware_identity=self.device.hardware_identity,
-                                publisher_id=resolved_publisher_id,
-                                output_format=output_format,
-                            ),
-                            indent=2,
-                            sort_keys=True,
-                        )
-                        + "\n"
+                    _write_hub_config_json(
+                        out_path,
+                        contract,
+                        hardware_identity=self.device.hardware_identity,
+                        publisher_id=resolved_publisher_id,
+                        output_format=output_format,
                     )
-                    (out_path / "config.json").write_text(hub_config_json, encoding="utf-8")
                     emitted.extend(
                         [
                             "contract.pb",
