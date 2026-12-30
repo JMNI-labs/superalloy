@@ -472,7 +472,7 @@ pub struct ProgramExecutor {
     /// Pre-allocated reusable command list scratch buffer for staged-copy + prepared-program
     /// submission (eliminates per-step `Program` / per-op `Vec` allocations).
     staged_program: Program,
-    shared_event: SharedEvent,
+    shared_event: Arc<SharedEvent>,
     /// Dedicated CPU->GPU `MTLSharedEvent` for recipe-free layer-pipelined multi-table embedding
     /// gather (orthogonal to GPU-signaled frame completion `shared_event`).
     pipelined_embed_event: SharedEvent,
@@ -521,6 +521,7 @@ pub struct ProgramExecutor {
 
 struct AsyncErrorContext {
     poison: Arc<PoisonState>,
+    shared_event: Arc<SharedEvent>,
 }
 
 extern "C" fn metal_commit_error_cb(status: QuenchStatus, msg: *const c_char, ctx: *mut c_void) {
@@ -537,6 +538,9 @@ extern "C" fn metal_commit_error_cb(status: QuenchStatus, msg: *const c_char, ct
     // SAFETY: `async_err_ctx` outlives all committed command buffers (or is leaked on failed drain).
     let ctx_ref = unsafe { &*(ctx as *const AsyncErrorContext) };
     ctx_ref.poison.poison(detail);
+    // Wake any blocked `wait_next_completion` immediately so the real Metal error surfaces
+    // instead of waiting out the full fence timeout.
+    let _ = ctx_ref.shared_event.signal(u64::MAX);
 }
 
 // SAFETY: ProgramExecutor is moved once onto the dedicated P-core model thread.
@@ -607,7 +611,7 @@ impl ProgramExecutor {
         let ptrs1: Vec<*mut superalloy_quench::ffi::QuenchCmdBuf> =
             cbs1.iter().map(CommandBuffer::raw_ptr).collect();
 
-        let shared_event = model.device.create_shared_event(0)?;
+        let shared_event = Arc::new(model.device.create_shared_event(0)?);
         let pipelined_embed_event = model.device.create_shared_event(0)?;
         let draft_done_event = model.device.create_shared_event(0)?;
         let collective_gpu_done_event = model.device.create_shared_event(0)?;
@@ -640,6 +644,7 @@ impl ProgramExecutor {
 
         let async_err_ctx = Box::new(AsyncErrorContext {
             poison: Arc::clone(&poison),
+            shared_event: Arc::clone(&shared_event),
         });
 
         Ok(Self {
@@ -1656,7 +1661,7 @@ impl ProgramExecutor {
                     );
                     Some((&self.draft_done_event, d_seq))
                 } else if is_last {
-                    Some((&self.shared_event, fence))
+                    Some((self.shared_event.as_ref(), fence))
                 } else {
                     None
                 };

@@ -58,6 +58,7 @@ pub struct SuperalloyConfig {
     pub scheduler_terminal_value: Option<f64>,
     pub scheduler_terminal_age_price: Option<f64>,
     pub scheduler_checkpoint_extra_work_fraction: Option<f64>,
+    pub max_prefill_chunk: Option<usize>,
 
     // [speculation]
     pub mtp_draft_tokens: Option<usize>,
@@ -265,6 +266,14 @@ fn apply_kv(cfg: &mut SuperalloyConfig, key: &str, raw_val: &str) -> Result<(), 
                 return Err("checkpoint_extra_work_fraction must be finite in 0.0..=1.0".into());
             }
             cfg.scheduler_checkpoint_extra_work_fraction = Some(v);
+        }
+        "scheduler.max_prefill_chunk" | "max_prefill_chunk" => {
+            let v = parse_toml_u64(raw_val)?;
+            let v = usize::try_from(v).map_err(|_| "max_prefill_chunk overflow")?;
+            if v == 0 {
+                return Err("max_prefill_chunk must be >= 1".into());
+            }
+            cfg.max_prefill_chunk = Some(v);
         }
 
         "speculation.mtp_draft_tokens" | "speculation.draft_tokens" | "mtp_draft_tokens" => {

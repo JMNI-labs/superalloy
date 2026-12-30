@@ -95,6 +95,16 @@ pub struct PolicyConfig {
     /// smaller `<= 200 ms` buckets achieve less than `65%` of the larger bucket's `tok/ms`
     /// efficiency.
     pub balanced_prefill_min_efficiency_ratio: f64,
+    /// Optional hard cap on prefill/terminal-prefill graph token capacity (`None` preserves the full catalog).
+    pub max_prefill_chunk: Option<usize>,
+    /// Automatic macOS GPU watchdog safety ceiling in milliseconds for single prefill frames.
+    /// Prefill buckets whose observed or extrapolated duration exceeds this ceiling are skipped
+    /// whenever a smaller prefill bucket fits within the ceiling (`0.0` disables).
+    pub watchdog_prefill_ceiling_ms: f64,
+    /// Safe cold-start prefill chunk cap in tokens used until at least one prefill bucket
+    /// has an observed duration in `CostCatalog`, preventing first-request GPU watchdog timeouts
+    /// on narrower GPUs running ingots exported with large (e.g. 4096/8192) prefill buckets.
+    pub watchdog_cold_start_cap: usize,
 }
 
 impl Default for PolicyConfig {
@@ -121,6 +131,9 @@ impl PolicyConfig {
             balanced_prefill_itl_guard_ms: 200.0,
             balanced_prefill_hard_ceiling_ms: 600.0,
             balanced_prefill_min_efficiency_ratio: 0.65,
+            max_prefill_chunk: None,
+            watchdog_prefill_ceiling_ms: 3_200.0,
+            watchdog_cold_start_cap: 2048,
         }
     }
 
@@ -323,6 +336,83 @@ struct Candidate {
     last_activity_ns: u64,
 }
 
+/// Automatic macOS GPU watchdog safety ceiling for prefill buckets.
+///
+/// Returns the largest prefill capacity that is safe to schedule given observed prefill timings,
+/// or the conservative cold-start cap when no prefill timing has been observed yet. Returns `None`
+/// when the full catalog is safe (or the watchdog ceiling is disabled).
+fn watchdog_max_prefill_cap(
+    catalog: &[CatalogProgram],
+    costs: &CostCatalog,
+    policy: &PolicyConfig,
+) -> Option<usize> {
+    if policy.watchdog_prefill_ceiling_ms <= 0.0 {
+        return None;
+    }
+    let mut prefill_caps: Vec<usize> = Vec::new();
+    let mut observed_max_ns: std::collections::BTreeMap<usize, u64> =
+        std::collections::BTreeMap::new();
+    for c in catalog {
+        if !matches!(c.kind, ProgramKind::Prefill | ProgramKind::TerminalPrefill) {
+            continue;
+        }
+        let cap = (c.contract.token_capacity as usize).max(1);
+        prefill_caps.push(cap);
+        if let Some(entry) = costs.get(&c.cost_key) {
+            if entry.estimated_duration_ns > 0 {
+                observed_max_ns
+                    .entry(cap)
+                    .and_modify(|cur| *cur = (*cur).max(entry.estimated_duration_ns))
+                    .or_insert(entry.estimated_duration_ns);
+            }
+        }
+    }
+    prefill_caps.sort_unstable();
+    prefill_caps.dedup();
+    if prefill_caps.len() <= 1 {
+        return None;
+    }
+    let min_prefill_cap = prefill_caps[0];
+    let max_catalog_cap = *prefill_caps.last().unwrap();
+
+    if observed_max_ns.is_empty() {
+        if policy.watchdog_cold_start_cap == 0 {
+            return None;
+        }
+        let cold = policy.watchdog_cold_start_cap;
+        let has_small_prefill = catalog.iter().any(|c| {
+            c.kind == ProgramKind::Prefill
+                && (c.contract.token_capacity as usize).max(1) <= cold
+        });
+        let has_large_prefill = prefill_caps.iter().any(|&cap| cap > cold);
+        return (has_small_prefill && has_large_prefill).then_some(cold);
+    }
+
+    let ceiling = policy.watchdog_prefill_ceiling_ms;
+    let (&ref_cap, &ref_ns) = observed_max_ns.iter().next_back().unwrap();
+    let ref_ms = (ref_ns as f64) / 1_000_000.0;
+    let ref_ms_per_tok = ref_ms / (ref_cap as f64);
+
+    let mut max_safe_cap: Option<usize> = None;
+    for &cap in &prefill_caps {
+        let obs_ms = observed_max_ns
+            .get(&cap)
+            .map(|&ns| (ns as f64) / 1_000_000.0);
+        let safe = match obs_ms {
+            Some(ms) => ms <= ceiling,
+            // Conservative 1.15x extrapolation for unobserved larger buckets.
+            None if cap > ref_cap => ref_ms_per_tok * (cap as f64) * 1.15 <= ceiling,
+            None => true,
+        };
+        if safe {
+            max_safe_cap = Some(cap);
+        }
+    }
+    // Never eliminate every prefill bucket: fall back to the smallest catalog capacity.
+    let max_safe_cap = max_safe_cap.unwrap_or(min_prefill_cap);
+    (max_safe_cap < max_catalog_cap).then_some(max_safe_cap)
+}
+
 /// Select the highest-useful-work-per-second [`ScheduledPlan`] across all loaded prepared
 /// programs, honoring discovery, funded timing refresh, funded acceptance learning, dominance
 /// pruning, and feedback-window gating.
@@ -428,6 +518,7 @@ pub fn select_plan(
             .iter()
             .any(|r| !r.constrained && !r.has_host_stops && r.remaining_output_budget > 1);
 
+    let watchdog_max_cap = watchdog_max_prefill_cap(catalog, costs, policy);
     let best_fit_prefill_cap = |kind: ProgramKind, tokens_needed: usize| -> Option<usize> {
         let mut max_cap = 0usize;
         let mut min_ge: Option<usize> = None;
@@ -436,6 +527,9 @@ pub fn select_plan(
                 continue;
             }
             let cap = (c.contract.token_capacity as usize).max(1);
+            if watchdog_max_cap.is_some_and(|max_safe| cap > max_safe) {
+                continue;
+            }
             max_cap = max_cap.max(cap);
             if cap >= tokens_needed {
                 min_ge = Some(min_ge.map_or(cap, |cur| cur.min(cap)));
@@ -453,6 +547,7 @@ pub fn select_plan(
         .iter()
         .filter(|c| c.kind == ProgramKind::TerminalPrefill)
         .map(|c| (c.contract.token_capacity as usize).max(1))
+        .filter(|&cap| watchdog_max_cap.is_none_or(|max_safe| cap <= max_safe))
         .max()
         .unwrap_or(0);
     let active_balanced_decoders = !decoders.is_empty() && policy.decode_age_price > 0.0;
@@ -686,6 +781,9 @@ pub fn select_plan(
                     continue;
                 }
                 let cap = (prog.contract.token_capacity as usize).max(1);
+                if watchdog_max_cap.is_some_and(|max_safe| cap > max_safe) {
+                    continue;
+                }
                 let is_terminal_prog = prog.kind == ProgramKind::TerminalPrefill;
 
                 // Evaluate best prefiller for this capacity with checkpoint-target pausing and
@@ -794,6 +892,9 @@ pub fn select_plan(
                                 }
                                 let c_cap = (c.contract.token_capacity as usize).max(1);
                                 if c_cap >= cap || c_cap > max_smaller {
+                                    return false;
+                                }
+                                if watchdog_max_cap.is_some_and(|max_safe| c_cap > max_safe) {
                                     return false;
                                 }
                                 let c_est_ms = costs
@@ -2145,6 +2246,99 @@ mod tests {
         );
         // All Prefill chunks stay at inflight == 1 (macOS GPU watchdog safety).
         assert!(plan_pause.requires_empty_window);
+    }
+
+    #[test]
+    fn watchdog_cold_start_ramps_via_2048_then_unlocks_8192_on_fast_gpu_and_blocks_8192_on_slow_gpu() {
+        let catalog = vec![
+            make_prefill_prog(0, "prefill_512", ProgramKind::Prefill, 512),
+            make_prefill_prog(1, "prefill_2048", ProgramKind::Prefill, 2048),
+            make_prefill_prog(2, "prefill_4096", ProgramKind::Prefill, 4096),
+            make_prefill_prog(3, "prefill_8192", ProgramKind::Prefill, 8192),
+        ];
+        let ledgers = RefreshLedgers::new();
+        let pop = PopulationPrior::new();
+        let req = vec![RunnableRequestView {
+            index: 0,
+            request_id: 1,
+            slot: 1,
+            generation: 1,
+            needs_init: false,
+            needs_restore: false,
+            needs_resume: false,
+            needs_terminal_snapshot: false,
+            terminal_since_ns: 0,
+            consumed_tokens: 0,
+            remaining_prompt_tokens: 8252,
+            next_checkpoint_target: None,
+            remaining_output_budget: 64,
+            constrained: false,
+            has_host_stops: false,
+            has_host_pending_tokens: false,
+            service: RequestServiceState::new(0),
+            acceptance: AcceptanceProfile::from_population(&pop),
+        }];
+        let key_2048 = catalog[1].cost_key;
+        let key_4096 = catalog[2].cost_key;
+        let now_ns = 2_000;
+        let select = |costs: &CostCatalog, policy: PolicyConfig| {
+            select_plan(&catalog, &req, costs, &ledgers, &policy, now_ns, 0).unwrap()
+        };
+
+        // Cold start: no prefill timings observed yet -> ramp through the 2048 cold-start cap.
+        let mut costs = CostCatalog::new(DEFAULT_ESTIMATE_TTL_NS);
+        for p in &catalog {
+            costs.register(p.cost_key);
+        }
+        for preset in [PolicyPreset::Balanced, PolicyPreset::Throughput] {
+            let plan = select(&costs, PolicyConfig::for_preset(preset));
+            assert_eq!(plan.program_name, "prefill_2048", "preset={preset:?}");
+            assert_eq!(
+                plan.lanes[0].phase,
+                PlannedPhase::Prefill {
+                    tokens: 2048,
+                    terminal: false
+                }
+            );
+        }
+
+        // Fast GPU: prefill_2048 observed at 550 ms (0.27 ms/tok) -> 8192 extrap ~2,525 ms <= 3,200 ms.
+        let mut fast = costs.clone();
+        fast.seed_estimate(key_2048, 550_000_000, now_ns);
+        for preset in [PolicyPreset::Balanced, PolicyPreset::Throughput] {
+            let plan = select(&fast, PolicyConfig::for_preset(preset));
+            assert_eq!(plan.program_name, "prefill_8192", "preset={preset:?}");
+            assert_eq!(
+                plan.lanes[0].phase,
+                PlannedPhase::Prefill {
+                    tokens: 8192,
+                    terminal: false
+                }
+            );
+        }
+
+        // Slower GPU: prefill_2048 observed at 1,450 ms (0.71 ms/tok) -> 4096 extrap ~3,335 ms > 3,200 ms.
+        let mut slow = costs.clone();
+        slow.seed_estimate(key_2048, 1_450_000_000, now_ns);
+        for preset in [PolicyPreset::Balanced, PolicyPreset::Throughput] {
+            let plan = select(&slow, PolicyConfig::for_preset(preset));
+            assert_eq!(plan.program_name, "prefill_2048", "preset={preset:?}");
+            assert_eq!(
+                plan.lanes[0].phase,
+                PlannedPhase::Prefill {
+                    tokens: 2048,
+                    terminal: false
+                }
+            );
+        }
+
+        // Deep-context step-down: prefill_4096 observed at 3,600 ms > 3,200 ms -> steps back to 2048.
+        let mut deep = fast.clone();
+        deep.seed_estimate(key_4096, 3_600_000_000, now_ns);
+        for preset in [PolicyPreset::Balanced, PolicyPreset::Throughput] {
+            let plan = select(&deep, PolicyConfig::for_preset(preset));
+            assert_eq!(plan.program_name, "prefill_2048", "preset={preset:?}");
+        }
     }
 
     #[test]
