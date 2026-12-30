@@ -730,6 +730,63 @@ fn build_rsync_ssh_transport(ip_override: Option<Ipv4Addr>, connect_timeout_secs
     parts.join(" ")
 }
 
+fn ssh_capture_stdout_stdin(
+    spec: &HostSpec,
+    ip_override: Option<Ipv4Addr>,
+    remote_cmd: &str,
+    stdin_payload: &[u8],
+    connect_timeout_secs: u64,
+) -> Result<String, SuperalloyError> {
+    let mut cmd = Command::new("ssh");
+    cmd.args(build_ssh_base_args(ip_override, connect_timeout_secs));
+    cmd.arg("--");
+    cmd.arg(spec.ssh_target());
+    cmd.arg(remote_cmd);
+    cmd.stdin(Stdio::piped());
+    cmd.stdout(Stdio::piped());
+    cmd.stderr(Stdio::piped());
+
+    let mut child = cmd.spawn().map_err(|e| {
+        SuperalloyError::Config(format!(
+            "failed executing ssh to `{}`: {e}",
+            spec.ssh_target()
+        ))
+    })?;
+
+    let mut stdin = child.stdin.take().ok_or_else(|| {
+        SuperalloyError::Config(format!(
+            "failed opening stdin pipe to ssh `{}`",
+            spec.ssh_target()
+        ))
+    })?;
+    let payload = stdin_payload.to_vec();
+    let writer = std::thread::spawn(move || {
+        use std::io::Write;
+        let _ = stdin.write_all(&payload);
+        let _ = stdin.flush();
+        drop(stdin);
+    });
+
+    let out = child.wait_with_output().map_err(|e| {
+        SuperalloyError::Config(format!(
+            "failed waiting for ssh to `{}`: {e}",
+            spec.ssh_target()
+        ))
+    })?;
+    let _ = writer.join();
+
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        return Err(SuperalloyError::Config(format!(
+            "ssh to `{}` failed ({}): {}",
+            spec.ssh_target(),
+            out.status,
+            stderr.trim()
+        )));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
 fn ssh_capture_stdout(
     spec: &HostSpec,
     ip_override: Option<Ipv4Addr>,
@@ -899,10 +956,11 @@ fn build_local_inventory(
     })
 }
 
-/// Build the remote verification script that checks:
+/// Build the remote verification script (streamed via `sh -s` stdin) that checks:
 /// 1. `model.safetensors` (or packed ingot) exact SHA-256 digest,
 /// 2. `publisher.json` exact SHA-256 digest (when staged),
-/// 3. every required companion & rank shard file's existence and exact byte size.
+/// 3. every required companion & rank shard file's existence and exact byte size in batched
+///    `stat` chunks (avoiding both OS `ARG_MAX` / `E2BIG` and per-file fork overhead).
 fn build_remote_verify_script(
     remote_ingot_path: &str,
     remote_trust_path: Option<&str>,
@@ -916,38 +974,57 @@ fn build_remote_verify_script(
     let primary_q = shell_quote(&primary_path);
     let mut script = String::new();
     script.push_str(&format!(
-        "if [ ! -f {primary_q} ]; then printf 'MISSING_PRIMARY\\n'; exit 0; fi; \
-         p_sha=$(shasum -a 256 {primary_q} | awk '{{print $1}}'); \
-         if [ \"$p_sha\" != {} ]; then printf 'SHA_MISMATCH\\n'; exit 0; fi; ",
+        "if [ ! -f {primary_q} ]; then printf 'MISSING_PRIMARY\\n'; exit 0; fi\n\
+         p_sha=$(shasum -a 256 {primary_q} | awk '{{print $1}}')\n\
+         if [ \"$p_sha\" != {} ]; then printf 'SHA_MISMATCH\\n'; exit 0; fi\n",
         shell_quote(&inv.primary_sha256)
     ));
 
     if let (Some(tp), Some(expected_trust_sha)) = (remote_trust_path, inv.trust_sha256.as_deref()) {
         let tp_q = shell_quote(tp);
         script.push_str(&format!(
-            "if [ ! -f {tp_q} ]; then printf 'MISSING_TRUST\\n'; exit 0; fi; \
-             t_sha=$(shasum -a 256 {tp_q} | awk '{{print $1}}'); \
-             if [ \"$t_sha\" != {} ]; then printf 'TRUST_MISMATCH\\n'; exit 0; fi; ",
+            "if [ ! -f {tp_q} ]; then printf 'MISSING_TRUST\\n'; exit 0; fi\n\
+             t_sha=$(shasum -a 256 {tp_q} | awk '{{print $1}}')\n\
+             if [ \"$t_sha\" != {} ]; then printf 'TRUST_MISMATCH\\n'; exit 0; fi\n",
             shell_quote(expected_trust_sha)
         ));
     }
 
     if inv.is_dir {
-        for (rel, expected_size) in &inv.file_sizes {
-            if rel == &inv.primary_rel {
-                continue;
+        let companions: Vec<(&String, u64)> = inv
+            .file_sizes
+            .iter()
+            .filter(|(rel, _)| rel.as_str() != inv.primary_rel.as_str())
+            .map(|(rel, &sz)| (rel, sz))
+            .collect();
+        if !companions.is_empty() {
+            script.push_str(
+                "check_chunk() {\n\
+                 expected=\"$1\"; shift\n\
+                 actual=$(stat -f '%z' \"$@\" 2>/dev/null || stat -c '%s' \"$@\" 2>/dev/null) || { printf 'MISSING_FILE\\n'; exit 0; }\n\
+                 if [ \"$actual\" != \"$expected\" ]; then printf 'SIZE_MISMATCH\\n'; exit 0; fi\n\
+                 }\n",
+            );
+            let root = remote_ingot_path.trim_end_matches('/');
+            for chunk in companions.chunks(128) {
+                let expected = chunk
+                    .iter()
+                    .map(|(_, sz)| sz.to_string())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                script.push_str("check_chunk ");
+                script.push_str(&shell_quote(&expected));
+                for (rel, _) in chunk {
+                    let full = format!("{root}/{rel}");
+                    script.push(' ');
+                    script.push_str(&shell_quote(&full));
+                }
+                script.push('\n');
             }
-            let full = format!("{}/{}", remote_ingot_path.trim_end_matches('/'), rel);
-            let full_q = shell_quote(&full);
-            script.push_str(&format!(
-                "if [ ! -f {full_q} ]; then printf 'MISSING_FILE\\n'; exit 0; fi; \
-                 sz=$(stat -f '%z' {full_q} 2>/dev/null || stat -c '%s' {full_q} 2>/dev/null); \
-                 if [ \"$sz\" != '{expected_size}' ]; then printf 'SIZE_MISMATCH\\n'; exit 0; fi; "
-            ));
         }
     }
 
-    script.push_str("printf 'MATCH\\n'");
+    script.push_str("printf 'MATCH\\n'\n");
     Ok(script)
 }
 
@@ -958,10 +1035,13 @@ fn check_remote_ingot_matches(
     inv: &LocalIngotInventory,
 ) -> Result<bool, SuperalloyError> {
     let script = build_remote_verify_script(remote_ingot_path, remote_trust_path, inv)?;
-    let out = ssh_capture_stdout(
+    // Stream the verification script over stdin (`sh -s`) rather than argv so large
+    // multi-thousand-shard directory ingots never hit OS `ARG_MAX` (`E2BIG`).
+    let out = ssh_capture_stdout_stdin(
         &peer.spec,
         peer.staging_ip_override,
-        &script,
+        "sh -s",
+        script.as_bytes(),
         SSH_CONNECT_TIMEOUT_SECS,
     )?;
     Ok(out.trim() == "MATCH")
@@ -990,10 +1070,15 @@ fn rsync_path_to_peer(
     };
     let mkdir_cmd = if private_file_mode {
         // Only apply restrictive `umask 077` when creating a new directory; never `chmod 700` an
-        // already-existing directory such as `~/.config/superalloy`. File privacy is enforced via
-        // `rsync --chmod=F600`.
-        let q = shell_quote(&mkdir_target);
-        format!("if [ ! -d {q} ]; then umask 077 && mkdir -p {q}; fi")
+        // already-existing directory such as `~/.config/superalloy`. Pre-create the destination
+        // file with mode `0600` (portable across macOS openrsync and GNU rsync, which reject
+        // GNU-only `--chmod=F600`).
+        let dir_q = shell_quote(&mkdir_target);
+        let file_q = shell_quote(&remote_str);
+        format!(
+            "if [ ! -d {dir_q} ]; then umask 077 && mkdir -p {dir_q}; fi; \
+             umask 077 && touch {file_q} && chmod 600 {file_q}"
+        )
     } else {
         format!("mkdir -p {}", shell_quote(&mkdir_target))
     };
@@ -1026,7 +1111,9 @@ fn rsync_path_to_peer(
         cmd.arg("--delete");
     }
     if private_file_mode {
-        cmd.arg("--chmod=F600");
+        // Preserve remote 0600 permissions rather than copying local perms (compatible with
+        // macOS stock openrsync, which rejects GNU `--chmod=F600`).
+        cmd.arg("--no-p");
     }
     cmd.args(["-e", &ssh_rsh, "--", &src_arg, &dst_arg]);
 
@@ -1044,6 +1131,15 @@ fn rsync_path_to_peer(
             out.status,
             stderr.trim()
         )));
+    }
+    if private_file_mode {
+        let chmod_cmd = format!("chmod 600 {}", shell_quote(&remote_str));
+        ssh_capture_stdout(
+            &peer.spec,
+            peer.staging_ip_override,
+            &chmod_cmd,
+            SSH_CONNECT_TIMEOUT_SECS,
+        )?;
     }
     Ok(())
 }
@@ -2460,5 +2556,66 @@ en2: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 1500
             .check_followers_alive_within(Duration::from_millis(200))
             .expect_err("immediately exiting follower must be caught within bounded check");
         assert!(err.to_string().contains("exited prematurely"), "got: {err}");
+    }
+
+    #[test]
+    fn remote_verify_script_streams_over_stdin_for_large_dir_ingots() {
+        let dir = std::env::temp_dir().join(format!(
+            "superalloy-cluster-verify-stdin-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("weights/rank-0")).unwrap();
+        fs::write(dir.join("model.safetensors"), b"primary-ingot-bytes").unwrap();
+        fs::write(dir.join("publisher.json"), b"{\"namespace\":\"test\"}").unwrap();
+        // Create 300 companion files (> 2 batches of 128) to exercise chunked `stat` over `sh -s` stdin.
+        for i in 0..300u32 {
+            fs::write(
+                dir.join(format!("weights/rank-0/shard_{i:04}.safetensors")),
+                vec![b'x'; (i as usize % 37) + 1],
+            )
+            .unwrap();
+        }
+        let trust_path = dir.join("publisher.json");
+        let inv = build_local_inventory(&dir, Some(&trust_path)).unwrap();
+        assert_eq!(inv.file_sizes.len(), 302);
+
+        let run_sh_stdin = |script: &str| -> String {
+            let mut child = Command::new("sh")
+                .arg("-s")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .expect("spawn sh -s");
+            {
+                use std::io::Write;
+                let mut stdin = child.stdin.take().unwrap();
+                stdin.write_all(script.as_bytes()).unwrap();
+            }
+            let out = child.wait_with_output().unwrap();
+            assert!(
+                out.status.success(),
+                "sh -s failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+
+        let dir_str = dir.to_str().unwrap();
+        let trust_str = trust_path.to_str().unwrap();
+        let script = build_remote_verify_script(dir_str, Some(trust_str), &inv).unwrap();
+        assert_eq!(run_sh_stdin(&script), "MATCH");
+
+        // Mutate one shard's size -> must detect SIZE_MISMATCH.
+        let sample_shard = dir.join("weights/rank-0/shard_0200.safetensors");
+        fs::write(&sample_shard, b"changed-size-payload-much-longer-than-original").unwrap();
+        assert_eq!(run_sh_stdin(&script), "SIZE_MISMATCH");
+
+        // Delete one shard -> must detect MISSING_FILE.
+        fs::remove_file(&sample_shard).unwrap();
+        assert_eq!(run_sh_stdin(&script), "MISSING_FILE");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
