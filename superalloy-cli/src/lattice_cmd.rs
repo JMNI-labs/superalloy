@@ -1,7 +1,7 @@
 //! `superalloy lattice` CLI subcommands (`probe`, `setup`, and `bench`) for multi-Mac TB5 bring-up.
 
 use std::collections::HashSet;
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
@@ -60,7 +60,7 @@ impl From<CliFleetTopology> for FleetTopology {
 pub struct LatticeSetupArgs {
     /// Ordered comma-separated list of cluster hosts (`localhost` / local hostname runs locally;
     /// remote hosts run via `ssh -o BatchMode=yes -o ConnectTimeout=5`).
-    #[arg(long, value_delimiter = ',', value_name = "HOST,...")]
+    #[arg(long, value_delimiter = ',', required = true, value_name = "HOST,...")]
     pub hosts: Vec<String>,
 
     /// Optional SSH username override for remote hosts that do not specify `user@host`.
@@ -425,17 +425,17 @@ fn extract_tb5_links(
             .cloned()
             .collect()
     } else {
-        // Fallback when hardware port map is unavailable: include active interfaces with private
-        // point-to-point / link-local IPv4 or `anri*` RDMA netifs.
+        // Fallback when hardware port map is unavailable: include `anri*` RDMA netifs or active
+        // non-loopback interfaces carrying a `/30` (`255.255.255.252` / `0xfffffffc`) point-to-point
+        // netmask or link-local (`169.254.0.0/16`) IPv4 address.
         interfaces
             .iter()
             .filter(|iface| {
                 iface.is_rdma_netif
                     || (iface.active
-                        && iface.ipv4.is_some_and(|ip| {
-                            let o = ip.octets();
-                            (o[0] == 10 && o[1] == 200) || (o[0] == 169 && o[1] == 254)
-                        }))
+                        && iface.ipv4.is_some_and(|ip| !ip.is_loopback())
+                        && (iface.ipv4_netmask == Some(Ipv4Addr::new(255, 255, 255, 252))
+                            || iface.ipv4.is_some_and(|ip| ip.is_link_local())))
             })
             .cloned()
             .collect()
@@ -954,6 +954,20 @@ struct FleetSetupApplyReport {
     verification_errors: Vec<String>,
 }
 
+fn validate_fleet_apply_allowed(plan: &FleetSetupPlan) -> Result<(), SuperalloyError> {
+    if plan.used_receptacle_fallback {
+        return Err(SuperalloyError::Config(
+            "refusing `--apply` on a receptacle-order fallback plan (no inter-host Thunderbolt \
+             domain_uuid_key cables were matched): applying /30 subnets without verified peer UUID \
+             wiring risks assigning mismatched subnets to the wrong physical ports. Verify TB5 \
+             cables are connected (`system_profiler SPThunderboltDataType`) or omit `--apply` to \
+             inspect the dry-run plan."
+                .to_string(),
+        ));
+    }
+    Ok(())
+}
+
 fn run_setup(args: LatticeSetupArgs) -> Result<(), SuperalloyError> {
     let hosts: Vec<String> = args
         .hosts
@@ -989,10 +1003,80 @@ fn run_setup(args: LatticeSetupArgs) -> Result<(), SuperalloyError> {
     )
     .map_err(|e| SuperalloyError::Config(e.to_string()))?;
 
+    if args.apply {
+        validate_fleet_apply_allowed(&plan)?;
+    }
+
     if args.persist {
         let persist_cmd = bridge0_persist_install_command();
         for host_plan in &mut plan.hosts {
             host_plan.commands.push(persist_cmd.clone());
+        }
+    }
+
+    let mut needs_rdma = Vec::new();
+    if !args.json {
+        let mode_label = if args.apply { "apply" } else { "dry-run" };
+        println!(
+            "=== superalloy lattice setup [{mode_label}] ({} hosts, topology={:?}, {} cables/pair, {} links, prefix {}.x.y/30) ===",
+            plan.hosts.len(),
+            plan.topology,
+            plan.cables_per_pair,
+            plan.links.len(),
+            plan.subnet_prefix
+        );
+        if !plan.warnings.is_empty() {
+            println!("Preflight warnings:");
+            for w in &plan.warnings {
+                println!("  [WARN] {w}");
+            }
+        }
+        println!("Planned 80 Gb/s Thunderbolt 5 /30 point-to-point wiring:");
+        for link in &plan.links {
+            println!(
+                "  cable #{}: rank {} ({}:{} {}) <==[{}]==> rank {} ({}:{} {})",
+                link.link_index,
+                link.rank_a,
+                link.host_a,
+                link.iface_a,
+                link.ip_a,
+                link.speed,
+                link.rank_b,
+                link.host_b,
+                link.iface_b,
+                link.ip_b
+            );
+        }
+
+        println!(
+            "\nHost targets & {} commands:",
+            if args.apply { "executing" } else { "planned (dry-run)" }
+        );
+        for h in &plan.hosts {
+            let target_label = if is_local_host_with_name(&h.host, local_ref) {
+                "local".to_string()
+            } else {
+                format!(
+                    "ssh -o BatchMode=yes -o ConnectTimeout=5 {}",
+                    format_ssh_target(&h.host, ssh_user)
+                )
+            };
+            let rdma_summary = if h.rdma_ctl_status == "enabled" {
+                format!("enabled ({})", h.rdma_devices.join(", "))
+            } else {
+                needs_rdma.push(h.host.clone());
+                format!(
+                    "{} (TCP works now; Recovery `rdma_ctl enable` unlocks <50us RDMA)",
+                    h.rdma_ctl_status
+                )
+            };
+            println!(
+                "  [rank {}] {} [{}] | rdma_ctl: {}",
+                h.rank, h.host, target_label, rdma_summary
+            );
+            for cmd in &h.commands {
+                println!("    {cmd}");
+            }
         }
     }
 
@@ -1042,74 +1126,6 @@ fn run_setup(args: LatticeSetupArgs) -> Result<(), SuperalloyError> {
             .map_err(|e| SuperalloyError::Config(format!("serialize setup plan: {e}")))?;
         println!("{out}");
         return Ok(());
-    }
-
-    let mode_label = if args.apply { "apply" } else { "dry-run" };
-    println!(
-        "=== superalloy lattice setup [{mode_label}] ({} hosts, topology={:?}, {} cables/pair, {} links, prefix {}.x.y/30) ===",
-        plan.hosts.len(),
-        plan.topology,
-        plan.cables_per_pair,
-        plan.links.len(),
-        plan.subnet_prefix
-    );
-    if !plan.warnings.is_empty() {
-        println!("Preflight warnings:");
-        for w in &plan.warnings {
-            println!("  [WARN] {w}");
-        }
-    }
-    if plan.links.is_empty() {
-        println!("No inter-host Thunderbolt 5 cables matched between the supplied hosts.");
-    } else {
-        println!("Planned 80 Gb/s Thunderbolt 5 /30 point-to-point wiring:");
-        for link in &plan.links {
-            println!(
-                "  cable #{}: rank {} ({}:{} {}) <==[{}]==> rank {} ({}:{} {})",
-                link.link_index,
-                link.rank_a,
-                link.host_a,
-                link.iface_a,
-                link.ip_a,
-                link.speed,
-                link.rank_b,
-                link.host_b,
-                link.iface_b,
-                link.ip_b
-            );
-        }
-    }
-
-    let mut needs_rdma = Vec::new();
-    println!(
-        "\nHost targets & {} commands:",
-        if args.apply { "applied" } else { "planned (dry-run)" }
-    );
-    for h in &plan.hosts {
-        let target_label = if is_local_host_with_name(&h.host, local_ref) {
-            "local".to_string()
-        } else {
-            format!(
-                "ssh -o BatchMode=yes -o ConnectTimeout=5 {}",
-                format_ssh_target(&h.host, ssh_user)
-            )
-        };
-        let rdma_summary = if h.rdma_ctl_status == "enabled" {
-            format!("enabled ({})", h.rdma_devices.join(", "))
-        } else {
-            needs_rdma.push(h.host.clone());
-            format!(
-                "{} (TCP works now; Recovery `rdma_ctl enable` unlocks <50us RDMA)",
-                h.rdma_ctl_status
-            )
-        };
-        println!(
-            "  [rank {}] {} [{}] | rdma_ctl: {}",
-            h.rank, h.host, target_label, rdma_summary
-        );
-        for cmd in &h.commands {
-            println!("    {cmd}");
-        }
     }
 
     if let Some((probes, verify_errs)) = post_apply_probe {
@@ -2109,6 +2125,7 @@ mod tests {
             .map(|(name, ip)| LocalInterface {
                 name: (*name).to_string(),
                 ipv4: Some(*ip),
+                ipv4_netmask: Some(Ipv4Addr::new(255, 255, 255, 252)),
                 active: true,
                 is_rdma_netif: false,
                 is_bridge_member: false,
@@ -2240,6 +2257,9 @@ mod tests {
             }
             other => panic!("unexpected command: {other:?}"),
         }
+
+        // 5. `lattice setup` without `--hosts` must fail clap parsing (`required = true`).
+        assert!(TestLatticeCli::try_parse_from(["superalloy", "lattice", "setup"]).is_err());
     }
 
     #[test]
@@ -2321,6 +2341,30 @@ bridge0: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 1500
         assert!(!bad.ready);
         assert!(bad.bridge0.loop_hazard);
         assert_eq!(bad.issues.len(), 3);
+
+        // Fallback without `networksetup` hardware ports matches any custom `/30` subnet
+        // (`0xfffffffc` / `255.255.255.252`) without hardcoding `10.200`, and ignores `/24` LANs.
+        let raw_custom_prefix = "\
+===HOSTNAME===
+studio3.local
+===RDMA_CTL===
+enabled
+===IBV_DEVICES===
+    rdma_en1        0011223344556679
+===HW_PORTS===
+===IFCONFIG===
+en0: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 1500
+\tinet 192.168.50.10 netmask 0xffffff00 broadcast 192.168.50.255
+\tstatus: active
+en1: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 1500
+\tinet 172.31.4.2 netmask 0xfffffffc broadcast 172.31.4.3
+\tstatus: active
+";
+        let custom = parse_remote_probe_output("studio3", "studio3", raw_custom_prefix);
+        assert!(custom.ready, "issues: {:?}", custom.issues);
+        assert_eq!(custom.tb5_links.len(), 1);
+        assert_eq!(custom.tb5_links[0].name, "en1");
+        assert_eq!(custom.tb5_links[0].ipv4, Some(Ipv4Addr::new(172, 31, 4, 2)));
     }
 
     #[test]
@@ -2397,6 +2441,7 @@ bridge0: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 1500
             cables_per_pair: 1,
             required_ports_per_host: 1,
             subnet_prefix: "10.200".to_string(),
+            used_receptacle_fallback: false,
             bridge0_hazard_hosts: vec![],
             warnings: vec![],
             links: vec![],
@@ -2445,6 +2490,16 @@ bridge0: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 1500
             make_healthy_probe("studio1", &[("en1", Ipv4Addr::new(10, 200, 1, 2))]),
         ];
         verify_post_apply_fleet(&plan, &good_probes).expect("clean post-apply probes pass");
+        validate_fleet_apply_allowed(&plan).expect("UUID-matched plan allows --apply");
+
+        let mut fallback_plan = plan.clone();
+        fallback_plan.used_receptacle_fallback = true;
+        let refuse_err = validate_fleet_apply_allowed(&fallback_plan)
+            .expect_err("receptacle-order fallback plan must refuse --apply");
+        assert!(
+            refuse_err.to_string().contains("domain_uuid_key"),
+            "unexpected error: {refuse_err}"
+        );
 
         let mut bad_probes = good_probes;
         bad_probes[1].interfaces[0].ipv4 = None;

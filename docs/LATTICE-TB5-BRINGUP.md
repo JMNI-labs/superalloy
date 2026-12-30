@@ -58,6 +58,23 @@ EOF
 sudo launchctl bootstrap system /Library/LaunchDaemons/com.superalloy.disable-tb-bridge.plist
 ```
 
+### Fleet Preflight & Multi-Host Setup (`--hosts`)
+For 2-node, 3-node, and 4-node Full-Mesh or multi-node Ring clusters, `superalloy lattice` orchestrates readiness checks and deterministic `/30` subnet setup across all hosts (`localhost`/local hostname runs locally; peers run in parallel over `ssh -o BatchMode=yes -o ConnectTimeout=5`):
+
+```bash
+# 1. Parallel fleet readiness table (use --json for array output; --ssh-user to override SSH user):
+superalloy lattice probe --hosts localhost,studio1,studio2,studio3 --strict
+
+# 2. Dry-run deterministic /30 Mesh or Ring plan (prints exact commands & preflight bridge0 warnings):
+superalloy lattice setup --hosts localhost,studio1,studio2,studio3 --topology mesh
+superalloy lattice setup --hosts localhost,studio1,studio2,studio3 --topology ring
+
+# 3. Apply bridge0 teardown, /30 subnets, and persistent LaunchDaemon via non-interactive `sudo -n`,
+#    followed by automatic post-apply fleet verification:
+superalloy lattice setup --hosts localhost,studio1,studio2,studio3 --topology mesh --apply --persist
+```
+- **UUID-match safety requirement for `--apply`:** `superalloy lattice setup --apply` requires live inter-host Thunderbolt `domain_uuid_key` cable matches so `/30` subnets are never written to mismatched physical ports. Offline/unconnected receptacle-order fallback requires explicit `--cables-per-pair <N>` and is restricted to dry-run (`--apply` fails closed).
+
 ---
 
 ## 2. Enabling RDMA over Thunderbolt 5 (`rdma_ctl enable` — One-Time per Mac)

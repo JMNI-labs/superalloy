@@ -93,6 +93,8 @@ impl RailPlan {
 pub struct LocalInterface {
     pub name: String,
     pub ipv4: Option<Ipv4Addr>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ipv4_netmask: Option<Ipv4Addr>,
     pub active: bool,
     pub is_rdma_netif: bool,
     pub is_bridge_member: bool,
@@ -196,6 +198,14 @@ fn run_stdout(cmd: &str, args: &[&str]) -> Option<String> {
     Some(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
+fn parse_ifconfig_netmask(token: &str) -> Option<Ipv4Addr> {
+    if let Some(hex_str) = token.strip_prefix("0x").or_else(|| token.strip_prefix("0X")) {
+        u32::from_str_radix(hex_str, 16).ok().map(Ipv4Addr::from)
+    } else {
+        token.parse::<Ipv4Addr>().ok()
+    }
+}
+
 /// Parse `ifconfig -a` output into `bridge0` loop-hazard status and active interface metadata.
 pub fn parse_ifconfig_snapshot(text: &str) -> (BridgeStatus, Vec<LocalInterface>) {
     let mut bridge0 = BridgeStatus {
@@ -209,12 +219,14 @@ pub fn parse_ifconfig_snapshot(text: &str) -> (BridgeStatus, Vec<LocalInterface>
     let mut current_up = false;
     let mut current_active = false;
     let mut current_ipv4: Option<Ipv4Addr> = None;
+    let mut current_netmask: Option<Ipv4Addr> = None;
     let mut current_members: Vec<String> = Vec::new();
 
     let flush = |name: Option<String>,
                  up: bool,
                  active: bool,
                  ipv4: Option<Ipv4Addr>,
+                 ipv4_netmask: Option<Ipv4Addr>,
                  members: Vec<String>,
                  bridge0: &mut BridgeStatus,
                  interfaces: &mut Vec<LocalInterface>| {
@@ -233,6 +245,7 @@ pub fn parse_ifconfig_snapshot(text: &str) -> (BridgeStatus, Vec<LocalInterface>
                 is_bridge_member: false,
                 name,
                 ipv4,
+                ipv4_netmask,
                 active,
             });
         }
@@ -245,6 +258,7 @@ pub fn parse_ifconfig_snapshot(text: &str) -> (BridgeStatus, Vec<LocalInterface>
                 current_up,
                 current_active,
                 current_ipv4.take(),
+                current_netmask.take(),
                 std::mem::take(&mut current_members),
                 &mut bridge0,
                 &mut interfaces,
@@ -254,6 +268,7 @@ pub fn parse_ifconfig_snapshot(text: &str) -> (BridgeStatus, Vec<LocalInterface>
                 current_up = rest.contains("<UP") || rest.contains(",UP,") || rest.contains(",UP>");
                 current_active = false;
                 current_ipv4 = None;
+                current_netmask = None;
             }
             continue;
         }
@@ -261,10 +276,18 @@ pub fn parse_ifconfig_snapshot(text: &str) -> (BridgeStatus, Vec<LocalInterface>
         if let Some(rest) = trimmed.strip_prefix("status:") {
             current_active = rest.trim() == "active";
         } else if let Some(rest) = trimmed.strip_prefix("inet ") {
-            if let Some(ip_str) = rest.split_whitespace().next()
+            let mut tokens = rest.split_whitespace();
+            if let Some(ip_str) = tokens.next()
                 && let Ok(ip) = ip_str.parse::<Ipv4Addr>()
             {
                 current_ipv4 = Some(ip);
+                current_netmask = None;
+                while let Some(tok) = tokens.next() {
+                    if tok == "netmask" {
+                        current_netmask = tokens.next().and_then(parse_ifconfig_netmask);
+                        break;
+                    }
+                }
             }
         } else if let Some(rest) = trimmed.strip_prefix("member:")
             && let Some(member) = rest.split_whitespace().next()
@@ -277,6 +300,7 @@ pub fn parse_ifconfig_snapshot(text: &str) -> (BridgeStatus, Vec<LocalInterface>
         current_up,
         current_active,
         current_ipv4,
+        current_netmask,
         current_members,
         &mut bridge0,
         &mut interfaces,
@@ -422,6 +446,9 @@ pub struct FleetSetupPlan {
     pub cables_per_pair: usize,
     pub required_ports_per_host: usize,
     pub subnet_prefix: String,
+    /// True when no inter-host Thunderbolt `domain_uuid_key` cables matched and local ports were
+    /// assigned in deterministic receptacle order instead. Callers must refuse `--apply` when true.
+    pub used_receptacle_fallback: bool,
     pub bridge0_hazard_hosts: Vec<String>,
     pub warnings: Vec<String>,
     pub links: Vec<CableLink>,
@@ -923,13 +950,12 @@ pub fn plan_fleet_tb5_setup(
             }
         }
         None => {
-            let direct_peers = match resolved_topology {
-                FleetTopology::Ring if host_count >= 3 => 2,
-                _ => host_count - 1,
-            };
-            let min_ports = sorted_ports.iter().map(Vec::len).min().unwrap_or(0);
-            let max_by_qp = (MAX_UC_QPS_PER_HOST / direct_peers).clamp(1, 3);
-            (min_ports / direct_peers).clamp(1, max_by_qp)
+            return Err(LatticeError::InvalidTopology(
+                "no inter-host Thunderbolt domain_uuid_key cables matched between hosts; connect \
+                 TB5 cables for automatic discovery, or pass explicit `--cables-per-pair <N>` for \
+                 dry-run receptacle-order planning (note: `--apply` requires UUID-matched cables)"
+                    .to_string(),
+            ));
         }
     };
 
@@ -940,63 +966,33 @@ pub fn plan_fleet_tb5_setup(
         subnet_prefix,
     )?;
 
-    let mut links = Vec::with_capacity(subnet_plan.links.len());
-    let mut per_host_links: Vec<Vec<HostLinkAssignment>> = vec![Vec::new(); host_count];
-
-    if using_uuid_matches {
-        for slot in &subnet_plan.links {
-            let matched = pair_cables.get(&(slot.src_rank, slot.dst_rank));
-            let Some(&(p_src, p_dst)) = matched.and_then(|v| v.get(slot.cable_idx)) else {
-                let found = matched.map_or(0, Vec::len);
-                return Err(LatticeError::InvalidTopology(format!(
-                    "port-count mismatch between rank {} ({}) and rank {} ({}): {:?} topology \
-                     with {} cable(s)/pair requires cable #{}, but only {} physical TB5 cable(s) matched",
-                    slot.src_rank,
-                    snapshots[slot.src_rank].host,
-                    slot.dst_rank,
-                    snapshots[slot.dst_rank].host,
-                    subnet_plan.topology,
-                    subnet_plan.cables_per_pair,
-                    slot.cable_idx + 1,
-                    found
-                )));
-            };
-            let port_a = &sorted_ports[slot.src_rank][p_src];
-            let port_b = &sorted_ports[slot.dst_rank][p_dst];
-            let speed = port_a.speed.clone();
-            links.push(CableLink {
-                link_index: slot.subnet_id as usize,
-                rank_a: slot.src_rank,
-                host_a: snapshots[slot.src_rank].host.clone(),
-                iface_a: port_a.iface.clone(),
-                ip_a: slot.src_ip,
-                rank_b: slot.dst_rank,
-                host_b: snapshots[slot.dst_rank].host.clone(),
-                iface_b: port_b.iface.clone(),
-                ip_b: slot.dst_ip,
-                speed: speed.clone(),
-            });
-            per_host_links[slot.src_rank].push(HostLinkAssignment {
-                iface: port_a.iface.clone(),
-                rdma_device: format!("rdma_{}", port_a.iface),
-                local_ip: slot.src_ip,
-                peer_rank: slot.dst_rank,
-                peer_host: snapshots[slot.dst_rank].host.clone(),
-                peer_iface: port_b.iface.clone(),
-                peer_ip: slot.dst_ip,
-                speed: speed.clone(),
-            });
-            per_host_links[slot.dst_rank].push(HostLinkAssignment {
-                iface: port_b.iface.clone(),
-                rdma_device: format!("rdma_{}", port_b.iface),
-                local_ip: slot.dst_ip,
-                peer_rank: slot.src_rank,
-                peer_host: snapshots[slot.src_rank].host.clone(),
-                peer_iface: port_a.iface.clone(),
-                peer_ip: slot.src_ip,
-                speed,
-            });
-        }
+    let used_receptacle_fallback = !using_uuid_matches;
+    let resolved_port_pairs: Vec<(usize, usize)> = if using_uuid_matches {
+        subnet_plan
+            .links
+            .iter()
+            .map(|slot| {
+                let matched = pair_cables.get(&(slot.src_rank, slot.dst_rank));
+                matched
+                    .and_then(|v| v.get(slot.cable_idx))
+                    .copied()
+                    .ok_or_else(|| {
+                        let found = matched.map_or(0, Vec::len);
+                        LatticeError::InvalidTopology(format!(
+                            "port-count mismatch between rank {} ({}) and rank {} ({}): {:?} topology \
+                             with {} cable(s)/pair requires cable #{}, but only {} physical TB5 cable(s) matched",
+                            slot.src_rank,
+                            snapshots[slot.src_rank].host,
+                            slot.dst_rank,
+                            snapshots[slot.dst_rank].host,
+                            subnet_plan.topology,
+                            subnet_plan.cables_per_pair,
+                            slot.cable_idx + 1,
+                            found
+                        ))
+                    })
+            })
+            .collect::<Result<Vec<_>, _>>()?
     } else {
         for (rank, ports) in sorted_ports.iter().enumerate() {
             if ports.len() < subnet_plan.required_ports_per_host {
@@ -1013,46 +1009,55 @@ pub fn plan_fleet_tb5_setup(
             }
         }
         warnings.push(
-            "no inter-host Thunderbolt domain UUID peers matched; mapping local TB5 ports in deterministic receptacle order"
+            "no inter-host Thunderbolt domain UUID peers matched; mapping local TB5 ports in \
+             deterministic receptacle order (dry-run only; --apply requires UUID-matched cables)"
                 .to_string(),
         );
-        for slot in &subnet_plan.links {
-            let port_a = &sorted_ports[slot.src_rank][slot.src_port_slot];
-            let port_b = &sorted_ports[slot.dst_rank][slot.dst_port_slot];
-            let speed = port_a.speed.clone();
-            links.push(CableLink {
-                link_index: slot.subnet_id as usize,
-                rank_a: slot.src_rank,
-                host_a: snapshots[slot.src_rank].host.clone(),
-                iface_a: port_a.iface.clone(),
-                ip_a: slot.src_ip,
-                rank_b: slot.dst_rank,
-                host_b: snapshots[slot.dst_rank].host.clone(),
-                iface_b: port_b.iface.clone(),
-                ip_b: slot.dst_ip,
-                speed: speed.clone(),
-            });
-            per_host_links[slot.src_rank].push(HostLinkAssignment {
-                iface: port_a.iface.clone(),
-                rdma_device: format!("rdma_{}", port_a.iface),
-                local_ip: slot.src_ip,
-                peer_rank: slot.dst_rank,
-                peer_host: snapshots[slot.dst_rank].host.clone(),
-                peer_iface: port_b.iface.clone(),
-                peer_ip: slot.dst_ip,
-                speed: speed.clone(),
-            });
-            per_host_links[slot.dst_rank].push(HostLinkAssignment {
-                iface: port_b.iface.clone(),
-                rdma_device: format!("rdma_{}", port_b.iface),
-                local_ip: slot.dst_ip,
-                peer_rank: slot.src_rank,
-                peer_host: snapshots[slot.src_rank].host.clone(),
-                peer_iface: port_a.iface.clone(),
-                peer_ip: slot.src_ip,
-                speed,
-            });
-        }
+        subnet_plan
+            .links
+            .iter()
+            .map(|slot| (slot.src_port_slot, slot.dst_port_slot))
+            .collect()
+    };
+
+    let mut links = Vec::with_capacity(subnet_plan.links.len());
+    let mut per_host_links: Vec<Vec<HostLinkAssignment>> = vec![Vec::new(); host_count];
+    for (slot, (p_src, p_dst)) in subnet_plan.links.iter().zip(resolved_port_pairs) {
+        let port_a = &sorted_ports[slot.src_rank][p_src];
+        let port_b = &sorted_ports[slot.dst_rank][p_dst];
+        let speed = port_a.speed.clone();
+        links.push(CableLink {
+            link_index: slot.subnet_id as usize,
+            rank_a: slot.src_rank,
+            host_a: snapshots[slot.src_rank].host.clone(),
+            iface_a: port_a.iface.clone(),
+            ip_a: slot.src_ip,
+            rank_b: slot.dst_rank,
+            host_b: snapshots[slot.dst_rank].host.clone(),
+            iface_b: port_b.iface.clone(),
+            ip_b: slot.dst_ip,
+            speed: speed.clone(),
+        });
+        per_host_links[slot.src_rank].push(HostLinkAssignment {
+            iface: port_a.iface.clone(),
+            rdma_device: format!("rdma_{}", port_a.iface),
+            local_ip: slot.src_ip,
+            peer_rank: slot.dst_rank,
+            peer_host: snapshots[slot.dst_rank].host.clone(),
+            peer_iface: port_b.iface.clone(),
+            peer_ip: slot.dst_ip,
+            speed: speed.clone(),
+        });
+        per_host_links[slot.dst_rank].push(HostLinkAssignment {
+            iface: port_b.iface.clone(),
+            rdma_device: format!("rdma_{}", port_b.iface),
+            local_ip: slot.dst_ip,
+            peer_rank: slot.src_rank,
+            peer_host: snapshots[slot.src_rank].host.clone(),
+            peer_iface: port_a.iface.clone(),
+            peer_ip: slot.src_ip,
+            speed,
+        });
     }
 
     let teardown_cmd = build_bridge0_teardown_command();
@@ -1082,6 +1087,7 @@ pub fn plan_fleet_tb5_setup(
         cables_per_pair: subnet_plan.cables_per_pair,
         required_ports_per_host: subnet_plan.required_ports_per_host,
         subnet_prefix: subnet_prefix.to_string(),
+        used_receptacle_fallback,
         bridge0_hazard_hosts,
         warnings,
         links,
@@ -1281,6 +1287,7 @@ mod tests {
             .expect("4-node full-mesh setup");
         assert_eq!(plan.topology, FleetTopology::Mesh);
         assert_eq!(plan.cables_per_pair, 1);
+        assert!(!plan.used_receptacle_fallback);
         assert_eq!(plan.links.len(), 6);
         assert_eq!(plan.bridge0_hazard_hosts, vec!["studio2".to_string()]);
         assert!(!plan.warnings.is_empty());
@@ -1304,37 +1311,32 @@ mod tests {
             "unexpected error: {err}"
         );
 
-        // 3. Offline local-port planning rejects a host with fewer ports than required.
-        let offline_bad = vec![
-            HostTbSnapshot {
-                host: "h0".into(),
+        // 3. Offline local-port planning without explicit `--cables-per-pair` fails closed,
+        //    while explicit `Some(1)` marks `used_receptacle_fallback = true` (dry-run only).
+        let offline_ok: Vec<HostTbSnapshot> = (0..4)
+            .map(|r| HostTbSnapshot {
+                host: format!("h{r}"),
                 rdma_ctl_status: "enabled".into(),
                 rdma_devices: vec![],
                 bridge0_members: vec![],
-                ports: make_local_ports(0, 3),
-            },
-            HostTbSnapshot {
-                host: "h1".into(),
-                rdma_ctl_status: "enabled".into(),
-                rdma_devices: vec![],
-                bridge0_members: vec![],
-                ports: make_local_ports(1, 3),
-            },
-            HostTbSnapshot {
-                host: "h2".into(),
-                rdma_ctl_status: "enabled".into(),
-                rdma_devices: vec![],
-                bridge0_members: vec![],
-                ports: make_local_ports(2, 2), // needs 3 for 4-node mesh!
-            },
-            HostTbSnapshot {
-                host: "h3".into(),
-                rdma_ctl_status: "enabled".into(),
-                rdma_devices: vec![],
-                bridge0_members: vec![],
-                ports: make_local_ports(3, 3),
-            },
-        ];
+                ports: make_local_ports(r, 3),
+            })
+            .collect();
+        let err_implicit = plan_fleet_tb5_setup(&offline_ok, FleetTopology::Mesh, None, "10.200")
+            .expect_err("UUID-less fallback without explicit cables_per_pair must fail closed");
+        assert!(
+            err_implicit.to_string().contains("cables-per-pair"),
+            "unexpected error: {err_implicit}"
+        );
+        let fallback_plan =
+            plan_fleet_tb5_setup(&offline_ok, FleetTopology::Mesh, Some(1), "10.200")
+                .expect("explicit cables_per_pair allows dry-run receptacle fallback");
+        assert!(fallback_plan.used_receptacle_fallback);
+        assert_eq!(fallback_plan.links.len(), 6);
+
+        // 4. Offline local-port planning rejects a host with fewer ports than required.
+        let mut offline_bad = offline_ok;
+        offline_bad[2].ports = make_local_ports(2, 2); // needs 3 for 4-node mesh!
         let err2 = plan_fleet_tb5_setup(&offline_bad, FleetTopology::Mesh, Some(1), "10.200")
             .expect_err("host with 2 ports cannot satisfy 4-node mesh");
         assert!(err2.to_string().contains("h2"), "unexpected error: {err2}");
