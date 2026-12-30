@@ -1870,10 +1870,15 @@ pub fn plan_serving_capacity(
             .min(max_state_rows_by_budget.max(effective_min_state_rows))
             .max(effective_min_state_rows)
             .min(state_row_cap);
-        let total_state_rows = config
-            .state_rows_override
-            .unwrap_or(default_state_rows)
-            .min(state_row_cap);
+        let total_state_rows = match config.state_rows_override {
+            Some(ov) if ov > state_row_cap => {
+                return Err(ForgeError::Capacity(format!(
+                    "state_rows_override ({ov}) exceeds ingot STATE_ROWS maximum ({state_row_cap})"
+                )));
+            }
+            Some(ov) => ov,
+            None => default_state_rows,
+        };
         if total_state_rows < 2 || total_state_rows <= execution_state_rows {
             if active > 1 {
                 active -= 1;

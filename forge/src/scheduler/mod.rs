@@ -1412,10 +1412,11 @@ impl UsefulWorkScheduler {
         };
 
         if self.has_program_kind(ProgramKind::Snapshot) {
-            if let Some(r) = self.resident.get_mut(&slot) {
-                r.needs_terminal_snapshot = true;
-                r.preempting = true;
-                r.terminal_since_ns = self.now_ns;
+            if self.resident.contains_key(&slot) {
+                self.arm_terminal_snapshot(slot, self.last_completed_fence);
+                if let Some(r) = self.resident.get_mut(&slot) {
+                    r.preempting = true;
+                }
                 self.preemptions_total += 1;
                 return true;
             }
@@ -1721,6 +1722,7 @@ impl UsefulWorkScheduler {
         let mut probe_emitted_tokens: u64 = 0;
         let mut bursts = Vec::new();
         let mut slots_to_retire: Vec<(usize, bool)> = Vec::new();
+        let mut slots_needing_terminal_snapshot: Vec<usize> = Vec::new();
         let mut checkpoints_to_publish: Vec<(usize, usize, RetentionRole)> = Vec::new();
 
         let has_snapshot_prog = self.has_program_kind(ProgramKind::Snapshot);
@@ -1757,7 +1759,8 @@ impl UsefulWorkScheduler {
                 PlannedPhase::Snapshot => {
                     let was_preempt = res.preempting;
                     res.needs_terminal_snapshot = false;
-                    res.terminal_snapshot = None;
+                    // Keep `res.terminal_snapshot` populated until `release_resident_resources`
+                    // retires it behind `Fence(fence)`.
                     slots_to_retire.push((lane.slot, was_preempt));
                 }
                 PlannedPhase::Prefill { tokens, terminal } => {
@@ -1836,6 +1839,7 @@ impl UsefulWorkScheduler {
                         if has_snapshot_prog {
                             res.needs_terminal_snapshot = true;
                             res.terminal_since_ns = self.now_ns;
+                            slots_needing_terminal_snapshot.push(lane.slot);
                         } else {
                             slots_to_retire.push((lane.slot, false));
                         }
@@ -1959,12 +1963,18 @@ impl UsefulWorkScheduler {
                         if has_snapshot_prog {
                             res.needs_terminal_snapshot = true;
                             res.terminal_since_ns = self.now_ns;
+                            slots_needing_terminal_snapshot.push(lane.slot);
                         } else {
                             slots_to_retire.push((lane.slot, false));
                         }
                     }
                 }
             }
+        }
+
+        // Allocate real destination `SnapshotId`s for slots entering `ProgramKind::Snapshot`.
+        for slot in slots_needing_terminal_snapshot {
+            self.arm_terminal_snapshot(slot, fence);
         }
 
         // 2a. Update exploration ledgers (using measured counterfactual decode excess for
@@ -2275,15 +2285,7 @@ impl UsefulWorkScheduler {
             .last()
             .copied()
             .or_else(|| r.prompt_tokens.last().copied());
-        let prefix_state_row = r
-            .restore_snapshot
-            .or_else(|| {
-                r.pinned_checkpoint
-                    .and_then(|cid| self.prefix_tree.get(cid))
-                    .map(|node| node.snapshot)
-            })
-            .map(|s| s.0)
-            .unwrap_or(0);
+        let prefix_state_row = r.restore_snapshot.map(|s| s.0).unwrap_or(0);
         let snapshot_state_row = r.terminal_snapshot.map(|s| s.0).unwrap_or(0);
         Some(ActiveRequestStageRef {
             prompt_tokens: &r.prompt_tokens,
@@ -2662,15 +2664,37 @@ impl UsefulWorkScheduler {
         Ok(())
     }
 
+    fn arm_terminal_snapshot(&mut self, slot: usize, fence: u64) {
+        let needs_alloc = self
+            .resident
+            .get(&slot)
+            .is_some_and(|r| r.terminal_snapshot.is_none());
+        let snap = if needs_alloc {
+            self.ensure_free_snapshot(fence);
+            self.prefix_tree.snapshots.alloc()
+        } else {
+            None
+        };
+        if let Some(r) = self.resident.get_mut(&slot) {
+            r.needs_terminal_snapshot = true;
+            r.terminal_since_ns = self.now_ns;
+            if r.terminal_snapshot.is_none() {
+                r.terminal_snapshot = snap;
+            }
+        } else if let Some(s) = snap {
+            self.prefix_tree.snapshots.free(s);
+        }
+    }
+
     fn release_resident_resources(&mut self, r: &ResidentRequest, fence: Fence) {
         if let Some(cid) = r.pinned_checkpoint {
             let _ = self.prefix_tree.unpin(cid);
         }
-        if !r.owned_pages.is_empty() {
+        if !r.owned_pages.is_empty() || r.terminal_snapshot.is_some() {
             self.prefix_tree
                 .enqueue_retired(superalloy_temper::RetiredResources {
                     pages: r.owned_pages.clone(),
-                    snapshot: None,
+                    snapshot: r.terminal_snapshot,
                     retire_after: fence,
                 });
         }

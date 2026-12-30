@@ -3833,46 +3833,31 @@ fn encode_value_source_into(
             }
             true
         }
-        ValueSource::LiveStateRows => {
+        ValueSource::LiveStateRows
+        | ValueSource::PrefixStateRow
+        | ValueSource::SnapshotStateRow => {
             let n = lane_cap.min(avail_bytes / 4);
             if n == 0 {
                 return false;
             }
             out.reserve(n * 4);
             for i in 0..n {
-                let row = plan.lanes.get(i).map(|l| l.slot as u32).unwrap_or(0u32);
-                out.extend_from_slice(&row.to_le_bytes());
-            }
-            true
-        }
-        ValueSource::PrefixStateRow => {
-            let n = lane_cap.min(avail_bytes / 4);
-            if n == 0 {
-                return false;
-            }
-            out.reserve(n * 4);
-            for i in 0..n {
-                let row = lane_views
-                    .get(i)
-                    .and_then(|v| v.as_ref())
-                    .map(|v| v.prefix_state_row)
-                    .unwrap_or(0u32);
-                out.extend_from_slice(&row.to_le_bytes());
-            }
-            true
-        }
-        ValueSource::SnapshotStateRow => {
-            let n = lane_cap.min(avail_bytes / 4);
-            if n == 0 {
-                return false;
-            }
-            out.reserve(n * 4);
-            for i in 0..n {
-                let row = lane_views
-                    .get(i)
-                    .and_then(|v| v.as_ref())
-                    .map(|v| v.snapshot_state_row)
-                    .unwrap_or(0u32);
+                let row = match src {
+                    ValueSource::LiveStateRows => {
+                        plan.lanes.get(i).map(|l| l.slot as u32).unwrap_or(0u32)
+                    }
+                    ValueSource::PrefixStateRow => lane_views
+                        .get(i)
+                        .and_then(|v| v.as_ref())
+                        .map(|v| v.prefix_state_row)
+                        .unwrap_or(0u32),
+                    ValueSource::SnapshotStateRow => lane_views
+                        .get(i)
+                        .and_then(|v| v.as_ref())
+                        .map(|v| v.snapshot_state_row)
+                        .unwrap_or(0u32),
+                    _ => unreachable!(),
+                };
                 out.extend_from_slice(&row.to_le_bytes());
             }
             true
@@ -8951,7 +8936,10 @@ mod tests {
                     .chunks_exact(4)
                     .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
                     .collect();
-                assert_eq!(snap_rows, vec![0, 0, 0, 0]);
+                assert!(
+                    (5..9).contains(&snap_rows[0]) && snap_rows[1..] == [0, 0, 0],
+                    "expected SnapshotStateRow to encode allocated snapshot row in 5..9, got {snap_rows:?}"
+                );
             }
             fence += 1;
             assert!(fence <= 12);
