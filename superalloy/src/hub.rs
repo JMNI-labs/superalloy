@@ -5,11 +5,12 @@
 //! `VerifiedBlobCache`. Actual remote transport is intentionally decoupled so offline
 //! local-ingot serving and tests never require network connectivity.
 
+use std::collections::HashSet;
 use std::fmt;
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
@@ -19,6 +20,9 @@ use crate::error::SuperalloyError;
 
 /// Default result cap for [`ModelSearchQuery`] / Hub searches.
 pub const DEFAULT_SEARCH_LIMIT: usize = 25;
+
+/// Hub configuration file downloaded first (and tracked for download-counter increments).
+pub const HUB_CONFIG_FILENAME: &str = "config.json";
 
 /// Streaming SHA-256 hash chunk size (4 MiB) for zero-RAM-blowup blob verification.
 const SHA256_STREAM_CHUNK_BYTES: usize = 4 * 1024 * 1024;
@@ -56,6 +60,28 @@ pub struct DownloadPlan {
     pub cache_model_key: String,
     pub cache_entry_id: String,
     pub staging_path: PathBuf,
+}
+
+/// One file entry parsed from the Hugging Face repository tree API.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HubTreeEntry {
+    pub path: String,
+    pub size: u64,
+    pub oid: Option<String>,
+    pub lfs_sha256: Option<String>,
+}
+
+/// Summary of a completed [`HubClient::pull_core`] download into a local directory.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PullCoreReport {
+    pub repo_id: String,
+    pub revision: String,
+    pub output_dir: PathBuf,
+    pub files_total: usize,
+    pub files_reused: usize,
+    pub files_downloaded: usize,
+    pub config_json_fetched: bool,
+    pub progress: HubReuseProgress,
 }
 
 /// Aggregated local-cache reuse vs. network download accounting for a shard set.
@@ -182,6 +208,47 @@ fn hf_cache_repo_dir_name(repo_id: &str) -> Option<String> {
         return None;
     }
     Some(format!("models--{namespace}--{name}"))
+}
+
+/// Validate a repository ID (`namespace/name`) and revision for safe Hub URLs and paths.
+///
+/// Enforces that both repo segments are safe path components and that the revision is non-empty
+/// with no `/`, whitespace, control characters, or URL-delimiter characters.
+pub fn validate_repo_and_revision(
+    repo_id: &str,
+    revision: &str,
+) -> Result<(), SuperalloyError> {
+    let (namespace, name) = repo_id.split_once('/').ok_or_else(|| {
+        SuperalloyError::Hub(format!(
+            "repo_id `{repo_id}` must have `namespace/name` format"
+        ))
+    })?;
+    if name.contains('/')
+        || !valid_hf_repo_component(namespace)
+        || !valid_hf_repo_component(name)
+    {
+        return Err(SuperalloyError::Hub(format!(
+            "repo_id `{repo_id}` must have safe `namespace/name` path segments"
+        )));
+    }
+    if revision.is_empty() {
+        return Err(SuperalloyError::Hub(
+            "revision must be non-empty".to_string(),
+        ));
+    }
+    if revision == "."
+        || revision == ".."
+        || revision.contains('/')
+        || revision.contains('\\')
+        || revision
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '?' | '#' | '@'))
+    {
+        return Err(SuperalloyError::Hub(format!(
+            "revision `{revision}` must not contain `/`, whitespace, control, or URL-delimiter characters"
+        )));
+    }
+    Ok(())
 }
 
 /// Locate an existing Hugging Face cache blob for `repo_id` content-addressed by `sha256_hex`.
@@ -330,7 +397,7 @@ fn stream_verify_sha256(path: &Path, expected_hex: &str) -> Result<u64, Superall
     let actual = hex::encode(hasher.finalize());
     if actual != expected_hex {
         return Err(SuperalloyError::Hub(format!(
-            "adopted blob {} failed SHA-256 verification: expected {expected_hex}, got {actual}",
+            "file {} failed SHA-256 verification: expected {expected_hex}, got {actual}",
             path.display()
         )));
     }
@@ -388,17 +455,7 @@ impl HubClient {
         core_ref: &HubCoreRef,
         staging_root: impl Into<PathBuf>,
     ) -> Result<DownloadPlan, SuperalloyError> {
-        if core_ref.repo_id.is_empty() || !core_ref.repo_id.contains('/') {
-            return Err(SuperalloyError::Hub(format!(
-                "repo_id `{}` must have `namespace/name` format",
-                core_ref.repo_id
-            )));
-        }
-        if core_ref.revision.is_empty() {
-            return Err(SuperalloyError::Hub(
-                "revision must be non-empty".to_string(),
-            ));
-        }
+        validate_repo_and_revision(&core_ref.repo_id, &core_ref.revision)?;
         let filename = if core_ref.filename.is_empty() {
             "model.safetensors"
         } else {
@@ -460,6 +517,424 @@ impl HubClient {
         };
         parse_hub_search_response(&body, query)
     }
+
+    /// Build the recursive Hugging Face tree API URL for a repository revision.
+    pub fn build_tree_url(&self, repo_id: &str, revision: &str) -> Result<String, SuperalloyError> {
+        validate_repo_and_revision(repo_id, revision)?;
+        let base = validate_https_base_url(&self.config.base_url)?;
+        Ok(format!(
+            "{base}/api/models/{repo_id}/tree/{}?recursive=true",
+            percent_encode_query_value(revision)
+        ))
+    }
+
+    /// List every file in `repo_id` at `revision` via the Hugging Face tree API.
+    ///
+    /// The tree endpoint paginates and advertises the next page through the HTTP `Link` header
+    /// (`rel="next"`). Follow that chain page by page, enforcing a hard page cap and rejecting
+    /// repeated URLs so pagination cannot loop or silently truncate.
+    pub fn list_repo_files(
+        &self,
+        repo_id: &str,
+        revision: &str,
+    ) -> Result<Vec<HubTreeEntry>, SuperalloyError> {
+        const MAX_TREE_PAGES: usize = 100;
+        let mut entries = Vec::new();
+        let mut visited: HashSet<String> = HashSet::new();
+        let mut page_count = 0usize;
+        let mut next_url = Some(self.build_tree_url(repo_id, revision)?);
+
+        while let Some(url) = next_url.take() {
+            if page_count >= MAX_TREE_PAGES {
+                return Err(SuperalloyError::Hub(format!(
+                    "Hub tree listing for {repo_id}@{revision} exceeded MAX_TREE_PAGES ({MAX_TREE_PAGES})"
+                )));
+            }
+            if !visited.insert(url.clone()) {
+                return Err(SuperalloyError::Hub(format!(
+                    "Hub tree pagination for {repo_id}@{revision} repeated URL `{url}`"
+                )));
+            }
+            page_count += 1;
+            let (body, headers) =
+                curl_fetch_json_with_headers(&url, self.config.auth_token.as_deref())?;
+            entries.extend(parse_hub_tree_response(&body)?);
+            next_url = parse_next_link_header(&headers, &self.config.base_url)?;
+        }
+
+        Ok(entries)
+    }
+
+    /// Pull every published file in `repo_id` at `revision` into `output_dir`.
+    ///
+    /// `config.json` is fetched first so Hugging Face increments its download counter even if a
+    /// later file fails. When `hf_cache_root` is provided, files with a known SHA-256 that exist
+    /// in the local Hugging Face cache are adopted via APFS `clonefile(2)` CoW with streaming
+    /// SHA-256 verification; remaining files are downloaded over HTTPS `curl` into a temporary
+    /// sibling and atomically renamed into place.
+    pub fn pull_core(
+        &self,
+        repo_id: &str,
+        revision: &str,
+        output_dir: &Path,
+        hf_cache_root: Option<&Path>,
+    ) -> Result<PullCoreReport, SuperalloyError> {
+        validate_repo_and_revision(repo_id, revision)?;
+        let base = validate_https_base_url(&self.config.base_url)?.to_string();
+        let entries = prepare_pull_entries(self.list_repo_files(repo_id, revision)?);
+
+        fs::create_dir_all(output_dir)?;
+
+        let mut files_total = 0usize;
+        let mut files_reused = 0usize;
+        let mut files_downloaded = 0usize;
+        let mut config_json_fetched = false;
+        let mut progress = HubReuseProgress::new();
+
+        for entry in &entries {
+            let dest = resolve_safe_destination(output_dir, &entry.path)?;
+            files_total += 1;
+
+            let expected_sha = entry
+                .lfs_sha256
+                .as_deref()
+                .and_then(normalize_sha256_hex)
+                .or_else(|| entry.oid.as_deref().and_then(normalize_sha256_hex));
+
+            let mut reused = false;
+            if let (Some(cache_root), Some(sha_hex)) = (hf_cache_root, expected_sha.as_deref()) {
+                if let Some(adopted) =
+                    try_adopt_cached_blob(cache_root, repo_id, entry, &dest, sha_hex)
+                {
+                    progress.record_adopted(adopted.bytes, adopted.cow_cloned);
+                    files_reused += 1;
+                    reused = true;
+                }
+            }
+
+            if !reused {
+                let url = build_file_url(&base, repo_id, revision, &entry.path)?;
+                let bytes = download_file_verified(
+                    &url,
+                    &dest,
+                    expected_sha.as_deref(),
+                    self.config.auth_token.as_deref(),
+                )?;
+                progress.record_downloaded(bytes);
+                files_downloaded += 1;
+            }
+
+            if entry.path == HUB_CONFIG_FILENAME {
+                config_json_fetched = true;
+            }
+        }
+
+        Ok(PullCoreReport {
+            repo_id: repo_id.to_string(),
+            revision: revision.to_string(),
+            output_dir: output_dir.to_path_buf(),
+            files_total,
+            files_reused,
+            files_downloaded,
+            config_json_fetched,
+            progress,
+        })
+    }
+}
+
+/// Validate a repository-relative file path as a safe `/`-separated sequence of segments.
+///
+/// Rejects empty paths, leading or trailing `/`, backslashes, control characters, and any
+/// empty, `.`, or `..` segment. Names containing `..` inside a segment (e.g.
+/// `model..safetensors`) are valid.
+fn validate_repo_rel_path(path: &str) -> Result<(), SuperalloyError> {
+    let reject = || {
+        SuperalloyError::Hub(format!("refusing unsafe repository path `{path}`"))
+    };
+    if path.is_empty()
+        || path.starts_with('/')
+        || path.ends_with('/')
+        || path.contains('\\')
+        || path.chars().any(|c| c.is_control())
+    {
+        return Err(reject());
+    }
+    if path
+        .split('/')
+        .any(|segment| segment.is_empty() || segment == "." || segment == "..")
+    {
+        return Err(reject());
+    }
+    Ok(())
+}
+
+/// Filter `.gitattributes` and order entries so `config.json` is pulled first (ensuring the Hub
+/// download counter increments even if a later file fails).
+fn prepare_pull_entries(entries: Vec<HubTreeEntry>) -> Vec<HubTreeEntry> {
+    let mut entries: Vec<HubTreeEntry> = entries
+        .into_iter()
+        .filter(|entry| entry.path != ".gitattributes")
+        .collect();
+    entries.sort_by_key(|entry| u8::from(entry.path != HUB_CONFIG_FILENAME));
+    entries
+}
+
+/// Return false for `config.json`, which must always be downloaded over HTTPS so the Hub's
+/// download counter increments and [`PullCoreReport::config_json_fetched`] is genuine.
+fn should_try_hf_cache(entry: &HubTreeEntry) -> bool {
+    entry.path != HUB_CONFIG_FILENAME
+}
+
+/// Attempt local HF cache adoption for one entry, treating any cache miss or adoption failure
+/// (corrupt/unreadable blob) as `None` so the caller falls back to an HTTPS download.
+fn try_adopt_cached_blob(
+    cache_root: &Path,
+    repo_id: &str,
+    entry: &HubTreeEntry,
+    dest: &Path,
+    sha_hex: &str,
+) -> Option<AdoptedBlobReport> {
+    if !should_try_hf_cache(entry) {
+        return None;
+    }
+    let blob = find_hf_cache_blob(cache_root, repo_id, sha_hex)?;
+    adopt_cached_blob(&blob, dest, sha_hex).ok()
+}
+
+/// Build a percent-encoded HTTPS resolve URL for one repository file.
+fn build_file_url(
+    base: &str,
+    repo_id: &str,
+    revision: &str,
+    path: &str,
+) -> Result<String, SuperalloyError> {
+    validate_repo_and_revision(repo_id, revision)?;
+    let base = validate_https_base_url(base)?;
+    validate_repo_rel_path(path)?;
+    let encoded_path = path
+        .split('/')
+        .map(percent_encode_query_value)
+        .collect::<Vec<_>>()
+        .join("/");
+    Ok(format!(
+        "{base}/{}/resolve/{}/{encoded_path}",
+        percent_encode_query_value(repo_id).replace("%2F", "/"),
+        percent_encode_query_value(revision)
+    ))
+}
+
+/// Resolve a repository-relative path safely beneath `output_dir`.
+fn resolve_safe_destination(
+    output_dir: &Path,
+    rel_path: &str,
+) -> Result<PathBuf, SuperalloyError> {
+    validate_repo_rel_path(rel_path)?;
+    let mut dest = output_dir.to_path_buf();
+    for segment in rel_path.split('/') {
+        dest.push(segment);
+    }
+    Ok(dest)
+}
+
+/// Parse a Hugging Face `/api/models/{repo_id}/tree/{revision}?recursive=true` JSON response.
+///
+/// Keeps only `type == "file"` entries whose raw `path` passes [`validate_repo_rel_path`].
+/// Extracts `path`, `size`, `oid`, and `lfs.oid` as `lfs_sha256`.
+pub fn parse_hub_tree_response(raw: &str) -> Result<Vec<HubTreeEntry>, SuperalloyError> {
+    let value: serde_json::Value = serde_json::from_str(raw).map_err(|e| {
+        SuperalloyError::Hub(format!("failed to parse Hub tree JSON response: {e}"))
+    })?;
+    let items = value.as_array().ok_or_else(|| {
+        SuperalloyError::Hub(
+            "Hub tree JSON response must be an array of file entries".to_string(),
+        )
+    })?;
+
+    let mut entries = Vec::new();
+    for item in items {
+        let Some(obj) = item.as_object() else {
+            continue;
+        };
+        if obj.get("type").and_then(serde_json::Value::as_str) != Some("file") {
+            continue;
+        }
+        let Some(path) = obj.get("path").and_then(serde_json::Value::as_str) else {
+            continue;
+        };
+        if validate_repo_rel_path(path).is_err() {
+            continue;
+        }
+        let size = json_u64(obj.get("size"));
+        let oid = obj
+            .get("oid")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string)
+            .filter(|s| !s.is_empty());
+        let lfs_sha256 = obj
+            .get("lfs")
+            .and_then(|lfs| lfs.get("oid"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string)
+            .filter(|s| !s.is_empty());
+        entries.push(HubTreeEntry {
+            path: path.to_string(),
+            size,
+            oid,
+            lfs_sha256,
+        });
+    }
+    Ok(entries)
+}
+
+/// Spawn `/usr/bin/curl` with strict HTTPS flags and optional stdin auth config.
+///
+/// The bearer token is passed via `--config -` on stdin so it never appears in process argv.
+/// On stdin write failure the child is killed and reaped before returning the error.
+fn spawn_curl_with_auth(
+    extra_args: &[&str],
+    auth_token: Option<&str>,
+    context: &str,
+) -> Result<Child, SuperalloyError> {
+    let auth_config = auth_token
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .map(curl_auth_config)
+        .transpose()?;
+
+    let mut cmd = Command::new("/usr/bin/curl");
+    cmd.args([
+        "--fail",
+        "--silent",
+        "--show-error",
+        "--proto",
+        "=https",
+        "--proto-redir",
+        "=https",
+    ]);
+    cmd.args(extra_args);
+    if auth_config.is_some() {
+        cmd.arg("--config").arg("-");
+    }
+    cmd.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let mut child = cmd.spawn().map_err(|e| {
+        SuperalloyError::Hub(format!("failed to invoke /usr/bin/curl for {context}: {e}"))
+    })?;
+
+    if let Some(config) = auth_config {
+        let write_result = match child.stdin.take() {
+            Some(mut stdin) => match stdin.write_all(config.as_bytes()) {
+                Ok(()) => {
+                    drop(stdin);
+                    Ok(())
+                }
+                Err(e) => Err(format!(
+                    "failed to write Hub auth config to curl for {context}: {e}"
+                )),
+            },
+            None => Err(format!(
+                "failed to open curl stdin for Hub auth config during {context}"
+            )),
+        };
+        if let Err(message) = write_result {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(SuperalloyError::Hub(message));
+        }
+    }
+
+    Ok(child)
+}
+
+/// Download one repository file to a temporary sibling, optionally verify its SHA-256, and
+/// atomically rename it into `dest`. Removes the temporary file on any failure.
+fn download_file_verified(
+    url: &str,
+    dest: &Path,
+    expected_sha256: Option<&str>,
+    auth_token: Option<&str>,
+) -> Result<u64, SuperalloyError> {
+    validate_https_request_url(url)?;
+    let parent = dest
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
+    let file_name = dest.file_name().ok_or_else(|| {
+        SuperalloyError::Hub(format!(
+            "destination path {} has no file name",
+            dest.display()
+        ))
+    })?;
+    let tmp_path = parent.join(format!(
+        ".{}.pull.{}.{}.tmp",
+        file_name.to_string_lossy(),
+        std::process::id(),
+        ADOPT_SEQ.fetch_add(1, Ordering::Relaxed),
+    ));
+    let tmp_str = tmp_path.to_str().ok_or_else(|| {
+        SuperalloyError::Hub(format!(
+            "temporary download path {} is not valid UTF-8",
+            tmp_path.display()
+        ))
+    })?;
+
+    let result: Result<u64, SuperalloyError> = (|| {
+        let child = spawn_curl_with_auth(
+            &[
+                "--location",
+                "--fail",
+                "--silent",
+                "--show-error",
+                "--output",
+                tmp_str,
+                "--url",
+                url,
+            ],
+            auth_token,
+            "Hub file download",
+        )?;
+        let output = child.wait_with_output().map_err(|e| {
+            SuperalloyError::Hub(format!(
+                "failed to wait for /usr/bin/curl Hub file download: {e}"
+            ))
+        })?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(SuperalloyError::Hub(format!(
+                "Hub file download failed for `{url}` (curl status {}): {}",
+                output.status,
+                stderr.trim()
+            )));
+        }
+
+        let bytes = match expected_sha256 {
+            Some(expected) => {
+                let normalized = normalize_sha256_hex(expected).ok_or_else(|| {
+                    SuperalloyError::Hub(format!(
+                        "expected SHA-256 `{expected}` must be exactly 64 hexadecimal characters"
+                    ))
+                })?;
+                stream_verify_sha256(&tmp_path, &normalized)?
+            }
+            None => fs::symlink_metadata(&tmp_path)?.len(),
+        };
+
+        if let Err(e) = fs::rename(&tmp_path, dest) {
+            return Err(SuperalloyError::Hub(format!(
+                "failed to publish downloaded file to {}: {e}",
+                dest.display()
+            )));
+        }
+        Ok(bytes)
+    })();
+
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp_path);
+    }
+    result
 }
 
 /// Fetch a Hub JSON search response body with `/usr/bin/curl` over strict HTTPS.
@@ -545,61 +1020,229 @@ fn curl_auth_config(token: &str) -> Result<String, SuperalloyError> {
 
 fn curl_fetch_json(url: &str, auth_token: Option<&str>) -> Result<String, SuperalloyError> {
     validate_https_request_url(url)?;
-    let auth_config = auth_token
-        .map(str::trim)
-        .filter(|t| !t.is_empty())
-        .map(curl_auth_config)
-        .transpose()?;
-
-    let mut cmd = Command::new("/usr/bin/curl");
-    cmd.args([
-        "--fail",
-        "--silent",
-        "--show-error",
-        "--max-time",
-        "15",
-        "--proto",
-        "=https",
-        "--proto-redir",
-        "=https",
-    ]);
-    if auth_config.is_some() {
-        cmd.arg("--config").arg("-");
-    }
-    cmd.arg("--header")
-        .arg("Accept: application/json")
-        .arg("--url")
-        .arg(url);
-    cmd.stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-
-    let mut child = cmd.spawn().map_err(|e| {
-        SuperalloyError::Hub(format!("failed to invoke /usr/bin/curl for Hub search: {e}"))
-    })?;
-    if let Some(config) = auth_config {
-        let mut stdin = child.stdin.take().ok_or_else(|| {
-            SuperalloyError::Hub("failed to open curl stdin for Hub auth config".to_string())
-        })?;
-        stdin.write_all(config.as_bytes()).map_err(|e| {
-            SuperalloyError::Hub(format!("failed to write Hub auth config to curl: {e}"))
-        })?;
-        drop(stdin);
-    }
+    let child = spawn_curl_with_auth(
+        &[
+            "--max-time",
+            "15",
+            "--header",
+            "Accept: application/json",
+            "--url",
+            url,
+        ],
+        auth_token,
+        "Hub JSON request",
+    )?;
     let output = child.wait_with_output().map_err(|e| {
-        SuperalloyError::Hub(format!("failed to invoke /usr/bin/curl for Hub search: {e}"))
+        SuperalloyError::Hub(format!(
+            "failed to wait for /usr/bin/curl Hub JSON request: {e}"
+        ))
     })?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         return Err(SuperalloyError::Hub(format!(
-            "Hub search request failed (curl status {}): {}",
+            "Hub JSON request failed (curl status {}): {}",
             output.status,
             stderr.trim()
         )));
     }
     String::from_utf8(output.stdout).map_err(|e| {
-        SuperalloyError::Hub(format!("Hub search response is not valid UTF-8: {e}"))
+        SuperalloyError::Hub(format!("Hub JSON response is not valid UTF-8: {e}"))
     })
+}
+
+/// Parse a Hugging Face tree API HTTP `Link` header for a `rel="next"` URL.
+///
+/// Only the final HTTP response header block is inspected (redirects produce multiple blocks).
+/// A present `rel="next"` URL must be a well-formed HTTPS URL with the same origin as
+/// `expected_base_url`; malformed, non-HTTPS, or cross-origin next links are hard errors.
+fn parse_next_link_header(
+    headers: &str,
+    expected_base_url: &str,
+) -> Result<Option<String>, SuperalloyError> {
+    let expected_origin = https_origin(expected_base_url).map_err(|_| {
+        SuperalloyError::Hub(format!(
+            "Hub base_url `{expected_base_url}` is not a valid HTTPS origin"
+        ))
+    })?;
+
+    let mut final_block_start = None;
+    for (index, line) in headers.lines().enumerate() {
+        if line.starts_with("HTTP/") {
+            final_block_start = Some(index);
+        }
+    }
+    let Some(start) = final_block_start else {
+        return Ok(None);
+    };
+
+    for line in headers.lines().skip(start + 1) {
+        if line.trim().is_empty() {
+            break;
+        }
+        let Some((name, value)) = line.split_once(':') else {
+            continue;
+        };
+        if !name.trim().eq_ignore_ascii_case("link") {
+            continue;
+        }
+        for entry in split_link_header_entries(value) {
+            let entry = entry.trim();
+            if !entry.starts_with('<') {
+                continue;
+            }
+            let Some(close) = entry.find('>') else {
+                continue;
+            };
+            let url = &entry[1..close];
+            let params = &entry[close + 1..];
+            let mut is_next = false;
+            for param in params.split(';') {
+                let param = param.trim();
+                if param.is_empty() {
+                    continue;
+                }
+                let Some((key, raw_value)) = param.split_once('=') else {
+                    continue;
+                };
+                if !key.trim().eq_ignore_ascii_case("rel") {
+                    continue;
+                }
+                let value = raw_value.trim();
+                let rel = value
+                    .strip_prefix('"')
+                    .and_then(|v| v.strip_suffix('"'))
+                    .unwrap_or(value);
+                if rel.eq_ignore_ascii_case("next") {
+                    is_next = true;
+                }
+            }
+            if !is_next {
+                continue;
+            }
+            let url = url.trim();
+            let origin = https_origin(url).map_err(|_| {
+                SuperalloyError::Hub(format!(
+                    "Hub tree pagination Link rel=\"next\" URL `{url}` is malformed or not HTTPS"
+                ))
+            })?;
+            if origin != expected_origin {
+                return Err(SuperalloyError::Hub(format!(
+                    "Hub tree pagination Link rel=\"next\" URL `{url}` is cross-origin \
+                     (expected `{expected_origin}`)"
+                )));
+            }
+            return Ok(Some(url.to_string()));
+        }
+    }
+    Ok(None)
+}
+
+/// Split a `Link` header value on top-level commas, ignoring commas inside `<...>` or quotes.
+fn split_link_header_entries(value: &str) -> Vec<&str> {
+    let mut entries = Vec::new();
+    let mut start = 0usize;
+    let mut in_angle = false;
+    let mut in_quotes = false;
+    for (idx, ch) in value.char_indices() {
+        match ch {
+            '<' if !in_quotes => in_angle = true,
+            '>' if !in_quotes => in_angle = false,
+            '"' if !in_angle => in_quotes = !in_quotes,
+            ',' if !in_angle && !in_quotes => {
+                entries.push(&value[start..idx]);
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    entries.push(&value[start..]);
+    entries
+}
+
+/// Validate an HTTPS URL and return its normalized `https://host[:port]` origin.
+fn https_origin(url: &str) -> Result<String, SuperalloyError> {
+    validate_https_request_url(url)?;
+    let rest = url.strip_prefix("https://").ok_or_else(|| {
+        SuperalloyError::Hub(format!("Hub request URL `{url}` must use https://"))
+    })?;
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    if authority.is_empty() {
+        return Err(SuperalloyError::Hub(format!(
+            "Hub request URL `{url}` is missing a host"
+        )));
+    }
+    Ok(format!("https://{}", authority.to_ascii_lowercase()))
+}
+
+/// RAII guard that removes a temporary curl header dump file when dropped.
+struct TempHeaderFile(PathBuf);
+
+impl Drop for TempHeaderFile {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+/// Fetch a Hub JSON response body together with the raw HTTP response headers.
+///
+/// Headers are dumped to a uniquely named temporary file removed on return or error.
+fn curl_fetch_json_with_headers(
+    url: &str,
+    auth_token: Option<&str>,
+) -> Result<(String, String), SuperalloyError> {
+    validate_https_request_url(url)?;
+    let header_path = std::env::temp_dir().join(format!(
+        "superalloy_hub_headers_{}_{}.tmp",
+        std::process::id(),
+        ADOPT_SEQ.fetch_add(1, Ordering::Relaxed),
+    ));
+    let _header_guard = TempHeaderFile(header_path.clone());
+    let header_str = header_path.to_str().ok_or_else(|| {
+        SuperalloyError::Hub(format!(
+            "temporary Hub header path {} is not valid UTF-8",
+            header_path.display()
+        ))
+    })?;
+
+    let child = spawn_curl_with_auth(
+        &[
+            "--location",
+            "--max-time",
+            "15",
+            "--header",
+            "Accept: application/json",
+            "--dump-header",
+            header_str,
+            "--url",
+            url,
+        ],
+        auth_token,
+        "Hub JSON request",
+    )?;
+    let output = child.wait_with_output().map_err(|e| {
+        SuperalloyError::Hub(format!(
+            "failed to wait for /usr/bin/curl Hub JSON request: {e}"
+        ))
+    })?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(SuperalloyError::Hub(format!(
+            "Hub JSON request failed (curl status {}): {}",
+            output.status,
+            stderr.trim()
+        )));
+    }
+    let body = String::from_utf8(output.stdout).map_err(|e| {
+        SuperalloyError::Hub(format!("Hub JSON response is not valid UTF-8: {e}"))
+    })?;
+    let header_bytes = fs::read(&header_path).map_err(|e| {
+        SuperalloyError::Hub(format!(
+            "failed to read Hub response headers from {}: {e}",
+            header_path.display()
+        ))
+    })?;
+    let headers = String::from_utf8_lossy(&header_bytes).into_owned();
+    Ok((body, headers))
 }
 
 fn percent_encode_query_value(value: &str) -> String {
@@ -1484,5 +2127,461 @@ mod tests {
         .expect("coerced numbers");
         assert_eq!(coerced[0].downloads, 123);
         assert_eq!(coerced[0].likes, 7);
+    }
+
+    #[test]
+    fn parse_hub_tree_response_parses_files_lfs_sha256_and_skips_unsafe_paths() {
+        let lfs_sha = "a".repeat(64);
+        let git_oid = "b".repeat(40);
+        let raw = serde_json::json!([
+            {
+                "type": "file",
+                "path": "config.json",
+                "size": 512,
+                "oid": git_oid,
+            },
+            {
+                "type": "file",
+                "path": "weights/model.safetensors",
+                "size": 1024,
+                "oid": git_oid,
+                "lfs": { "oid": lfs_sha, "size": 1024, "pointerSize": 135 }
+            },
+            { "type": "directory", "path": "weights", "size": 0 },
+            { "type": "file", "path": "../escape.txt", "size": 1 },
+            { "type": "file", "path": "/abs/path", "size": 1 },
+            { "type": "file", "path": "dir\\evil.txt", "size": 1 },
+            { "type": "file", "path": "a/../../b", "size": 1 },
+            { "type": "file", "size": 1 },
+            { "type": "file", "path": "bad\nname", "size": 1 },
+            null,
+            { "type": "file", "path": "tokenizer.json", "size": "42" }
+        ])
+        .to_string();
+
+        let entries = parse_hub_tree_response(&raw).expect("parse tree");
+        let paths: Vec<&str> = entries.iter().map(|e| e.path.as_str()).collect();
+        assert_eq!(
+            paths,
+            vec![
+                "config.json",
+                "weights/model.safetensors",
+                "tokenizer.json"
+            ]
+        );
+        assert_eq!(entries[0].size, 512);
+        assert_eq!(entries[0].oid.as_deref(), Some(git_oid.as_str()));
+        assert_eq!(entries[0].lfs_sha256, None);
+        assert_eq!(entries[1].size, 1024);
+        assert_eq!(entries[1].lfs_sha256.as_deref(), Some(lfs_sha.as_str()));
+        assert_eq!(entries[2].size, 42);
+        assert!(entries[2].oid.is_none());
+
+        for bad in ["", "{not json", "{}", "null", "42", "\"x\""] {
+            assert!(
+                parse_hub_tree_response(bad).is_err(),
+                "malformed tree JSON `{bad}` must fail"
+            );
+        }
+        assert!(
+            parse_hub_tree_response("[]")
+                .expect("empty tree")
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn parse_next_link_header_extracts_next_alongside_prev() {
+        let headers = concat!(
+            "HTTP/2 200\r\n",
+            "content-type: application/json\r\n",
+            "link: <https://huggingface.co/api/models/org/model/tree/main?recursive=true&cursor=prev>; rel=\"prev\", ",
+            "<https://huggingface.co/api/models/org/model/tree/main?recursive=true&cursor=next&foo=bar>; rel=\"next\"; foo=\"bar\"\r\n",
+            "\r\n",
+        );
+        let next = parse_next_link_header(headers, "https://huggingface.co")
+            .expect("parse link")
+            .expect("next url");
+        assert_eq!(
+            next,
+            "https://huggingface.co/api/models/org/model/tree/main?recursive=true&cursor=next&foo=bar"
+        );
+
+        // Unquoted rel=next and case-insensitive header/parameter names are accepted.
+        let headers = "HTTP/2 200\r\nLINK: <https://huggingface.co/next>; REL=NEXT\r\n\r\n";
+        assert_eq!(
+            parse_next_link_header(headers, "https://huggingface.co/")
+                .expect("parse link")
+                .as_deref(),
+            Some("https://huggingface.co/next")
+        );
+    }
+
+    #[test]
+    fn parse_next_link_header_uses_only_final_header_block() {
+        let headers = concat!(
+            "HTTP/2 301\r\n",
+            "location: https://huggingface.co/api/models/org/model/tree/main?recursive=true\r\n",
+            "link: <https://huggingface.co/api/models/org/model/tree/main?cursor=stale>; rel=\"next\"\r\n",
+            "\r\n",
+            "HTTP/2 200\r\n",
+            "link: <https://huggingface.co/api/models/org/model/tree/main?cursor=fresh>; rel=\"next\"\r\n",
+            "\r\n",
+        );
+        assert_eq!(
+            parse_next_link_header(headers, "https://huggingface.co")
+                .expect("parse link")
+                .as_deref(),
+            Some("https://huggingface.co/api/models/org/model/tree/main?cursor=fresh")
+        );
+
+        // A redirect block's Link header is ignored when the final block has none.
+        let headers = concat!(
+            "HTTP/2 301\r\n",
+            "link: <https://huggingface.co/stale>; rel=\"next\"\r\n",
+            "\r\n",
+            "HTTP/2 200\r\n",
+            "content-type: application/json\r\n",
+            "\r\n",
+        );
+        assert_eq!(
+            parse_next_link_header(headers, "https://huggingface.co").expect("parse link"),
+            None
+        );
+    }
+
+    #[test]
+    fn parse_next_link_header_returns_none_without_next() {
+        assert_eq!(
+            parse_next_link_header("", "https://huggingface.co").expect("empty"),
+            None
+        );
+        assert_eq!(
+            parse_next_link_header(
+                "HTTP/2 200\r\ncontent-type: application/json\r\n\r\n",
+                "https://huggingface.co"
+            )
+            .expect("no link header"),
+            None
+        );
+        assert_eq!(
+            parse_next_link_header(
+                "HTTP/2 200\r\nlink: <https://huggingface.co/prev>; rel=\"prev\"\r\n\r\n",
+                "https://huggingface.co"
+            )
+            .expect("prev only"),
+            None
+        );
+    }
+
+    #[test]
+    fn parse_next_link_header_rejects_non_https_and_cross_origin_next() {
+        for bad in [
+            "HTTP/2 200\r\nlink: <http://huggingface.co/next>; rel=\"next\"\r\n\r\n",
+            "HTTP/2 200\r\nlink: <https://evil.example/next>; rel=\"next\"\r\n\r\n",
+            "HTTP/2 200\r\nlink: <https://huggingface.co@evil.example/next>; rel=\"next\"\r\n\r\n",
+            "HTTP/2 200\r\nlink: <https://huggingface.co:8443/next>; rel=\"next\"\r\n\r\n",
+            "HTTP/2 200\r\nlink: <https://huggingface.co/bad path>; rel=\"next\"\r\n\r\n",
+        ] {
+            let err = parse_next_link_header(bad, "https://huggingface.co")
+                .expect_err("invalid next link must fail");
+            assert!(
+                err.to_string().to_lowercase().contains("hub"),
+                "unexpected error for `{bad:?}`: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_repo_and_revision_rejects_traversal_and_control_chars() {
+        assert!(validate_repo_and_revision("org/model-core", "main").is_ok());
+        assert!(validate_repo_and_revision("org/model.v1", "v1.2.3").is_ok());
+
+        for bad_repo in [
+            "",
+            "org",
+            "/repo",
+            "org/",
+            "../repo",
+            "org/..",
+            "org/../repo",
+            "org/repo/extra",
+            "org\\repo",
+            "org/re po",
+            "./repo",
+        ] {
+            assert!(
+                validate_repo_and_revision(bad_repo, "main").is_err(),
+                "repo `{bad_repo}` must be rejected"
+            );
+        }
+        for bad_rev in [
+            "",
+            "a/b",
+            "..",
+            ".",
+            "main branch",
+            "main\nnext",
+            "main\tnext",
+            "main\0next",
+            "bad?rev",
+            "bad#rev",
+            "a\\b",
+        ] {
+            assert!(
+                validate_repo_and_revision("org/model-core", bad_rev).is_err(),
+                "revision `{bad_rev:?}` must be rejected"
+            );
+        }
+
+        // `build_tree_url` and `pull_core` enforce the same validation before any network I/O.
+        let client = HubClient::new(HubConfig::default());
+        let tree_url = client
+            .build_tree_url("org/model-core", "main")
+            .expect("valid tree url");
+        assert_eq!(
+            tree_url,
+            "https://huggingface.co/api/models/org/model-core/tree/main?recursive=true"
+        );
+        assert!(client.build_tree_url("../escape", "main").is_err());
+        assert!(client.build_tree_url("org/model-core", "a/b").is_err());
+        assert!(client
+            .pull_core("org/../escape", "main", Path::new("/tmp/unused"), None)
+            .is_err());
+        assert!(client
+            .pull_core("org/repo", "bad\nrev", Path::new("/tmp/unused"), None)
+            .is_err());
+    }
+
+    #[test]
+    fn plan_download_uses_shared_ref_validation() {
+        let client = HubClient::new(HubConfig::default());
+        let plan = client
+            .plan_download(
+                &HubCoreRef {
+                    repo_id: "org/model-core".to_string(),
+                    revision: "main".to_string(),
+                    filename: "model.safetensors".to_string(),
+                },
+                "/tmp/staging",
+            )
+            .expect("valid plan");
+        assert_eq!(
+            plan.url,
+            "https://huggingface.co/org/model-core/resolve/main/model.safetensors"
+        );
+
+        for (bad_repo, bad_rev) in [
+            ("../escape", "main"),
+            ("org/..", "main"),
+            ("org/repo/extra", "main"),
+            ("org/bad rev", "main"),
+            ("org/good", ""),
+            ("org/good", "a/b"),
+            ("org/good", "main\nnext"),
+            ("org/good", "main\0next"),
+        ] {
+            let err = client
+                .plan_download(
+                    &HubCoreRef {
+                        repo_id: bad_repo.to_string(),
+                        revision: bad_rev.to_string(),
+                        filename: "model.safetensors".to_string(),
+                    },
+                    "/tmp/staging",
+                )
+                .expect_err("invalid ref must fail");
+            assert!(
+                err.to_string().to_lowercase().contains("hub"),
+                "unexpected error: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_repo_rel_path_enforces_segment_rules() {
+        for good in [
+            "config.json",
+            "weights/shard-00001.safetensors",
+            "model..safetensors",
+            "a/b/c..d/e.txt",
+        ] {
+            assert!(
+                validate_repo_rel_path(good).is_ok(),
+                "path `{good}` must be accepted"
+            );
+        }
+        for bad in [
+            "",
+            "/abs",
+            "dir/",
+            "a//b",
+            "../escape",
+            "a/../b",
+            "./a",
+            "a/./b",
+            "a\\b",
+            "bad\npath",
+            "bad\tpath",
+            "bad\0path",
+        ] {
+            assert!(
+                validate_repo_rel_path(bad).is_err(),
+                "path `{bad:?}` must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn build_file_url_encodes_segments_and_rejects_bad_inputs() {
+        let url = build_file_url(
+            "https://huggingface.co/",
+            "org/model-core",
+            "main",
+            "weights/shard 01 (final)+x.safetensors",
+        )
+        .expect("valid file url");
+        assert_eq!(
+            url,
+            "https://huggingface.co/org/model-core/resolve/main/weights/shard%2001%20%28final%29%2Bx.safetensors"
+        );
+
+        let nested = build_file_url(
+            "https://huggingface.co",
+            "org/model-core",
+            "v1.2.3",
+            "a/b/c..d/model.safetensors",
+        )
+        .expect("nested file url");
+        assert_eq!(
+            nested,
+            "https://huggingface.co/org/model-core/resolve/v1.2.3/a/b/c..d/model.safetensors"
+        );
+
+        for bad_path in ["", "/abs", "dir/", "a//b", "../escape", "a/../b", "./a", "a\\b"] {
+            assert!(
+                build_file_url("https://huggingface.co", "org/model-core", "main", bad_path)
+                    .is_err(),
+                "path `{bad_path:?}` must be rejected"
+            );
+        }
+        assert!(
+            build_file_url("http://huggingface.co", "org/model-core", "main", "config.json")
+                .is_err(),
+            "non-https base must be rejected"
+        );
+        assert!(
+            build_file_url("https://huggingface.co/@evil", "org/model-core", "main", "config.json")
+                .is_err(),
+            "userinfo-style base must be rejected"
+        );
+    }
+
+    #[test]
+    fn resolve_safe_destination_composes_nested_paths_and_rejects_traversal() {
+        let root = Path::new("/tmp/superalloy-out");
+        assert_eq!(
+            resolve_safe_destination(root, "weights/sub/shard-00001.safetensors")
+                .expect("nested destination"),
+            PathBuf::from("/tmp/superalloy-out/weights/sub/shard-00001.safetensors")
+        );
+        assert_eq!(
+            resolve_safe_destination(root, "model..safetensors").expect("dotdot filename"),
+            PathBuf::from("/tmp/superalloy-out/model..safetensors")
+        );
+        for bad in ["", "/abs", "dir/", "a//b", "../escape", "a/../b", "./a", "a\\b", "bad\npath"] {
+            assert!(
+                resolve_safe_destination(root, bad).is_err(),
+                "path `{bad:?}` must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn prepare_pull_entries_skips_gitattributes_and_orders_config_first() {
+        let entry = |path: &str| HubTreeEntry {
+            path: path.to_string(),
+            size: 1,
+            oid: None,
+            lfs_sha256: None,
+        };
+        let entries = prepare_pull_entries(vec![
+            entry("weights/shard-00001.safetensors"),
+            entry(".gitattributes"),
+            entry("tokenizer.json"),
+            entry("config.json"),
+            entry(".gitattributes"),
+        ]);
+        let paths: Vec<&str> = entries.iter().map(|e| e.path.as_str()).collect();
+        assert_eq!(
+            paths,
+            vec![
+                "config.json",
+                "weights/shard-00001.safetensors",
+                "tokenizer.json"
+            ]
+        );
+    }
+
+    #[test]
+    fn should_try_hf_cache_and_adoption_fallback_handles_config_and_corrupt_blobs() {
+        let config_entry = HubTreeEntry {
+            path: HUB_CONFIG_FILENAME.to_string(),
+            size: 1,
+            oid: None,
+            lfs_sha256: None,
+        };
+        let weights_entry = HubTreeEntry {
+            path: "model.safetensors".to_string(),
+            size: 1,
+            oid: None,
+            lfs_sha256: None,
+        };
+        assert!(!should_try_hf_cache(&config_entry));
+        assert!(should_try_hf_cache(&weights_entry));
+
+        let root = temp_dir("hf_adopt_fallback");
+        let _c = Cleanup(root.clone());
+        let good_data = b"expected weights payload".to_vec();
+        let sha = sha_hex(&good_data);
+        let blob = root
+            .join("hub")
+            .join("models--org--repo")
+            .join("blobs")
+            .join(&sha);
+        fs::create_dir_all(blob.parent().unwrap()).unwrap();
+
+        // config.json must never be adopted from cache even when a matching blob exists.
+        fs::write(&blob, &good_data).unwrap();
+        let config_dest = root.join("out").join("config.json");
+        assert!(try_adopt_cached_blob(
+            &root,
+            "org/repo",
+            &config_entry,
+            &config_dest,
+            &sha
+        )
+        .is_none());
+        assert!(!config_dest.exists());
+
+        // A corrupt cache blob yields None (fall back to HTTPS) and leaves dest untouched.
+        fs::write(&blob, b"corrupt cache blob").unwrap();
+        let weights_dest = root.join("out").join("model.safetensors");
+        assert!(try_adopt_cached_blob(
+            &root,
+            "org/repo",
+            &weights_entry,
+            &weights_dest,
+            &sha
+        )
+        .is_none());
+        assert!(!weights_dest.exists());
+
+        // A healthy cache blob adopts cleanly.
+        fs::write(&blob, &good_data).unwrap();
+        let adopted = try_adopt_cached_blob(&root, "org/repo", &weights_entry, &weights_dest, &sha)
+            .expect("healthy blob adopts");
+        assert_eq!(adopted.bytes, good_data.len() as u64);
+        assert_eq!(fs::read(&weights_dest).unwrap(), good_data);
     }
 }
