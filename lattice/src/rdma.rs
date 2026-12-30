@@ -499,6 +499,20 @@ pub struct RdmaDestination {
 }
 
 impl RdmaDestination {
+    /// Extract the IPv4 address if `gid` is an IPv4-mapped GID (`::ffff:a.b.c.d`).
+    pub fn ipv4_addr(&self) -> Option<std::net::Ipv4Addr> {
+        if is_ipv4_mapped_gid(&self.gid) {
+            Some(std::net::Ipv4Addr::new(
+                self.gid[12],
+                self.gid[13],
+                self.gid[14],
+                self.gid[15],
+            ))
+        } else {
+            None
+        }
+    }
+
     /// Extract the IPv4 `/30` subnet key `(a, b, c, d & !3)` if `gid` is an IPv4-mapped GID.
     pub fn ipv4_slash30_subnet(&self) -> Option<[u8; 4]> {
         if is_ipv4_mapped_gid(&self.gid) {
@@ -512,6 +526,362 @@ impl RdmaDestination {
             None
         }
     }
+}
+
+/// Choose how many UC QPs to pre-open per active local RDMA device before rendezvous while
+/// strictly respecting Apple Silicon's `MAX_UC_QPS_PER_HOST` (`10`) ceiling.
+pub fn preopen_streams_per_device(active_device_count: usize) -> usize {
+    if active_device_count == 0 {
+        0
+    } else if active_device_count * 2 <= MAX_UC_QPS_PER_HOST {
+        2
+    } else {
+        1
+    }
+}
+
+/// One paired UC QP connection between a local rank and a remote peer on a matched `/30` cable.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PairedUcLink {
+    /// Peer rank index (`0..world_size`, `!= local_rank`).
+    pub peer_rank: usize,
+    /// Shared IPv4 `/30` subnet key `[a, b, c, d & !3]`.
+    pub subnet: [u8; 4],
+    /// Index into the local rank's advertised `rdma_destinations` (and pre-opened `UcLink`s).
+    pub local_dest_idx: usize,
+    /// Index into the peer rank's advertised `rdma_destinations`.
+    pub peer_dest_idx: usize,
+    /// Parallel QP stream ordinal on this physical cable (`0..streams_per_cable`).
+    pub stream_idx: usize,
+}
+
+/// Deterministic multi-node UC RDMA fabric plan computed identically on every rank from
+/// `RendezvousWelcome::all_rdma_destinations`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MultiNodeRdmaPlan {
+    pub world_size: u32,
+    pub shape: FabricShape,
+    /// Number of physical `/30` cables selected per directly connected peer (`1..=MAX_RAILS`).
+    pub cables_per_peer: usize,
+    /// Number of parallel UC QPs paired per selected physical cable (`>= 1`).
+    pub streams_per_cable: usize,
+    /// Total UC QPs per direct peer (`cables_per_peer * streams_per_cable`).
+    pub rails_per_peer: usize,
+    /// Total active UC QPs on each host (`<= MAX_UC_QPS_PER_HOST`).
+    pub qps_per_rank: usize,
+    /// Per-rank, per-peer paired link schedule: `per_rank_peers[rank][peer]` is empty for
+    /// non-adjacent peers (and `peer == rank`) and has length `rails_per_peer` (ordered with
+    /// stream index outer and canonical `/30` subnet inner) for every directly connected peer.
+    pub per_rank_peers: Vec<Vec<Vec<PairedUcLink>>>,
+}
+
+/// Match physical TB5 RDMA links across `world_size` (`2..=16`, power of two) ranks by shared
+/// IPv4 `/30` subnet (`(ip_a & 0xfffffffc) == (ip_b & 0xfffffffc)` and `ip_a != ip_b`), detect
+/// the connected fabric shape (`PointToPoint`, `FullMesh`, or `Ring`), and allocate balanced UC
+/// QPs per peer within `MAX_UC_QPS_PER_HOST`.
+///
+/// Returns `None` when the advertised RDMA destinations cannot form a complete `PointToPoint`,
+/// `FullMesh`, or `Ring` topology (signaling every rank to fall back cleanly to TCP).
+pub fn plan_multinode_rdma_fabric(
+    world_size: u32,
+    all_destinations: &[Vec<RdmaDestination>],
+) -> Option<MultiNodeRdmaPlan> {
+    use std::collections::BTreeMap;
+    use std::net::Ipv4Addr;
+
+    if world_size < 2
+        || world_size > crate::topology::MAX_WORLD_SIZE
+        || !world_size.is_power_of_two()
+        || all_destinations.len() != world_size as usize
+    {
+        return None;
+    }
+
+    // Group IPv4-mapped destinations by `/30` subnet -> rank -> Vec<(dest_idx, ipv4, device_name)>.
+    let mut by_subnet: BTreeMap<[u8; 4], BTreeMap<usize, Vec<(usize, Ipv4Addr, &str)>>> =
+        BTreeMap::new();
+    for (rank, dests) in all_destinations.iter().enumerate() {
+        for (dest_idx, dst) in dests.iter().enumerate() {
+            let Some(ip) = dst.ipv4_addr() else {
+                continue;
+            };
+            if ip.is_unspecified() || ip.is_loopback() {
+                continue;
+            }
+            let Some(subnet) = dst.ipv4_slash30_subnet() else {
+                continue;
+            };
+            by_subnet
+                .entry(subnet)
+                .or_default()
+                .entry(rank)
+                .or_default()
+                .push((dest_idx, ip, dst.device_name.as_str()));
+        }
+    }
+
+    struct MatchedCable {
+        subnet: [u8; 4],
+        dests_a: Vec<usize>,
+        dests_b: Vec<usize>,
+    }
+
+    // Each valid point-to-point `/30` cable connects exactly 2 distinct ranks with distinct IPs.
+    let mut pair_cables: BTreeMap<(usize, usize), Vec<MatchedCable>> = BTreeMap::new();
+    for (subnet, rank_entries) in by_subnet {
+        if rank_entries.len() != 2 {
+            continue;
+        }
+        let mut iter = rank_entries.into_iter();
+        let (rank_a, entries_a) = iter.next()?;
+        let (rank_b, entries_b) = iter.next()?;
+        let ip_a = entries_a[0].1;
+        let ip_b = entries_b[0].1;
+        if ip_a == ip_b {
+            continue;
+        }
+        let dev_a = entries_a[0].2;
+        let dev_b = entries_b[0].2;
+        if !entries_a
+            .iter()
+            .all(|(_, ip, dev)| *ip == ip_a && (dev_a.is_empty() || dev.is_empty() || *dev == dev_a))
+            || !entries_b
+                .iter()
+                .all(|(_, ip, dev)| *ip == ip_b && (dev_b.is_empty() || dev.is_empty() || *dev == dev_b))
+        {
+            continue;
+        }
+        let dests_a = entries_a.into_iter().map(|(idx, _, _)| idx).collect();
+        let dests_b = entries_b.into_iter().map(|(idx, _, _)| idx).collect();
+        pair_cables
+            .entry((rank_a, rank_b))
+            .or_default()
+            .push(MatchedCable {
+                subnet,
+                dests_a,
+                dests_b,
+            });
+    }
+
+    let world = world_size as usize;
+    let mut candidates: Vec<(FabricShape, usize, Vec<(usize, usize)>)> = Vec::new();
+    if world == 2 {
+        candidates.push((FabricShape::PointToPoint, 1, vec![(0, 1)]));
+    } else {
+        let mesh_peers = world - 1;
+        if mesh_peers <= MAX_UC_QPS_PER_HOST {
+            let mut mesh_edges = Vec::with_capacity(world * (world - 1) / 2);
+            for a in 0..world {
+                for b in (a + 1)..world {
+                    mesh_edges.push((a, b));
+                }
+            }
+            candidates.push((FabricShape::FullMesh, mesh_peers, mesh_edges));
+        }
+        let mut ring_edges = Vec::with_capacity(world);
+        for r in 0..world {
+            let next = (r + 1) % world;
+            ring_edges.push((r.min(next), r.max(next)));
+        }
+        ring_edges.sort_unstable();
+        ring_edges.dedup();
+        candidates.push((FabricShape::Ring, 2, ring_edges));
+    }
+
+    for (shape, direct_peers, required_edges) in candidates {
+        if !required_edges
+            .iter()
+            .all(|e| pair_cables.get(e).is_some_and(|c| !c.is_empty()))
+        {
+            continue;
+        }
+        let max_qps_per_peer = MAX_UC_QPS_PER_HOST / direct_peers;
+        if max_qps_per_peer == 0 {
+            continue;
+        }
+        let min_cables = required_edges
+            .iter()
+            .map(|e| pair_cables[e].len())
+            .min()
+            .unwrap_or(0);
+        let cables_per_peer = min_cables
+            .min(max_qps_per_peer)
+            .min(crate::fabric::MAX_RAILS);
+        if cables_per_peer == 0 {
+            continue;
+        }
+        let max_common_streams = required_edges
+            .iter()
+            .flat_map(|e| pair_cables[e].iter().take(cables_per_peer))
+            .map(|c| c.dests_a.len().min(c.dests_b.len()))
+            .min()
+            .unwrap_or(0);
+        let budget_streams = max_qps_per_peer / cables_per_peer;
+        let streams_per_cable = max_common_streams.min(budget_streams);
+        if streams_per_cable == 0 {
+            continue;
+        }
+        let rails_per_peer = cables_per_peer * streams_per_cable;
+        let qps_per_rank = direct_peers * rails_per_peer;
+        if qps_per_rank > MAX_UC_QPS_PER_HOST {
+            continue;
+        }
+
+        // Build symmetric `per_rank_peers[rank][peer]` ordered stream-outer, canonical-subnet-inner.
+        let mut per_rank_peers: Vec<Vec<Vec<PairedUcLink>>> = (0..world)
+            .map(|_| (0..world).map(|_| Vec::new()).collect())
+            .collect();
+        for &(rank_a, rank_b) in &required_edges {
+            let selected = &pair_cables[&(rank_a, rank_b)][..cables_per_peer];
+            for stream_idx in 0..streams_per_cable {
+                for cable in selected {
+                    let idx_a = cable.dests_a[stream_idx];
+                    let idx_b = cable.dests_b[stream_idx];
+                    per_rank_peers[rank_a][rank_b].push(PairedUcLink {
+                        peer_rank: rank_b,
+                        subnet: cable.subnet,
+                        local_dest_idx: idx_a,
+                        peer_dest_idx: idx_b,
+                        stream_idx,
+                    });
+                    per_rank_peers[rank_b][rank_a].push(PairedUcLink {
+                        peer_rank: rank_a,
+                        subnet: cable.subnet,
+                        local_dest_idx: idx_b,
+                        peer_dest_idx: idx_a,
+                        stream_idx,
+                    });
+                }
+            }
+        }
+
+        return Some(MultiNodeRdmaPlan {
+            world_size,
+            shape,
+            cables_per_peer,
+            streams_per_cable,
+            rails_per_peer,
+            qps_per_rank,
+            per_rank_peers,
+        });
+    }
+
+    None
+}
+
+/// Pre-open balanced UC queue pairs across `device_names` before rendezvous while staying within
+/// Apple Silicon's `MAX_UC_QPS_PER_HOST` (`10`) ceiling.
+///
+/// Opens [`preopen_streams_per_device`] QPs per device in stream-outer, device-inner order so each
+/// device's advertised destinations appear in deterministic stream order.
+pub fn preopen_uc_links<B: RdmaBackend>(
+    backend: B,
+    local_rank: u32,
+    device_names: &[String],
+) -> Result<(Vec<UcLink<B>>, Vec<RdmaDestination>), LatticeError> {
+    let usable_devs = device_names.len().min(MAX_UC_QPS_PER_HOST);
+    let streams_per_dev = preopen_streams_per_device(usable_devs);
+    let total = (usable_devs * streams_per_dev).min(MAX_UC_QPS_PER_HOST);
+    let mut links = Vec::with_capacity(total);
+    let mut dests = Vec::with_capacity(total);
+    for stream_idx in 0..streams_per_dev {
+        for (dev_idx, dev_name) in device_names.iter().take(usable_devs).enumerate() {
+            if links.len() >= MAX_UC_QPS_PER_HOST {
+                break;
+            }
+            let chan_idx = stream_idx * usable_devs + dev_idx;
+            let psn = 1000 + local_rank * 64 + chan_idx as u32;
+            let link = UcLink::open(backend.clone(), dev_name, psn)?;
+            dests.push(link.local_destination());
+            links.push(link);
+        }
+    }
+    Ok((links, dests))
+}
+
+/// Connect `local_rank`'s matched `UcLink`s according to `plan`, tear down any unused pre-opened
+/// links, execute `post_rts_barrier`, and construct the matching [`UcCollectiveTransport`]
+/// (`PointToPoint`, `FullMesh`, or `Ring`).
+pub fn connect_multinode_uc_transport<B: RdmaBackend, F>(
+    plan: &MultiNodeRdmaPlan,
+    local_rank: u32,
+    preopened_links: Vec<UcLink<B>>,
+    all_destinations: &[Vec<RdmaDestination>],
+    multi_rail_min_bytes: usize,
+    op_timeout: Duration,
+    post_rts_barrier: F,
+) -> Result<UcCollectiveTransport<B>, LatticeError>
+where
+    F: FnOnce() -> Result<(), LatticeError>,
+{
+    let world = plan.world_size as usize;
+    let local = local_rank as usize;
+    if local >= world || plan.per_rank_peers.len() != world || all_destinations.len() != world {
+        return Err(LatticeError::InvalidTopology(format!(
+            "invalid multi-node RDMA plan for world_size={} local_rank={local_rank}",
+            plan.world_size
+        )));
+    }
+    let mut slots: Vec<Option<UcLink<B>>> = preopened_links.into_iter().map(Some).collect();
+    let mut peer_links: Vec<Vec<UcLink<B>>> = (0..world).map(|_| Vec::new()).collect();
+    for (peer, pairs) in plan.per_rank_peers[local].iter().enumerate() {
+        for pair in pairs {
+            let link = slots
+                .get_mut(pair.local_dest_idx)
+                .and_then(Option::take)
+                .ok_or_else(|| {
+                    LatticeError::InvalidTopology(format!(
+                        "missing or duplicate pre-opened UC link index {} for peer rank {peer}",
+                        pair.local_dest_idx
+                    ))
+                })?;
+            let peer_dest = all_destinations[peer]
+                .get(pair.peer_dest_idx)
+                .ok_or_else(|| {
+                    LatticeError::InvalidTopology(format!(
+                        "missing peer rank {peer} RDMA destination index {}",
+                        pair.peer_dest_idx
+                    ))
+                })?;
+            link.connect(peer_dest).map_err(|e| {
+                LatticeError::Transport(format!(
+                    "UC QP connect (rank {local_rank} '{}' <-> rank {peer} '{}') failed: {e}",
+                    link.local_destination().device_name,
+                    peer_dest.device_name
+                ))
+            })?;
+            peer_links[peer].push(link);
+        }
+    }
+    // Explicitly tear down any unused pre-opened links before the post-RTS barrier.
+    drop(slots);
+
+    post_rts_barrier()?;
+
+    let transport = match plan.shape {
+        FabricShape::PointToPoint | FabricShape::FullMesh => UcCollectiveTransport::new(
+            plan.world_size,
+            local_rank,
+            peer_links,
+            multi_rail_min_bytes,
+            op_timeout,
+        )?,
+        FabricShape::Ring => {
+            let left_peer = (local + world - 1) % world;
+            let right_peer = (local + 1) % world;
+            let left_links = std::mem::take(&mut peer_links[left_peer]);
+            let right_links = std::mem::take(&mut peer_links[right_peer]);
+            UcCollectiveTransport::new_ring(
+                plan.world_size,
+                local_rank,
+                left_links,
+                right_links,
+                multi_rail_min_bytes,
+                op_timeout,
+            )?
+        }
+    };
+    Ok(transport.with_streams_per_rail(plan.streams_per_cable))
 }
 
 /// Work request descriptor for batched linked-list `ibv_post_send` / `ibv_post_recv`.
@@ -4466,19 +4836,48 @@ impl<B: RdmaBackend> UcCollectiveTransport<B> {
 
     pub fn run_fabric_check(&self) -> Result<(), LatticeError> {
         self.ensure_healthy()?;
+        let mut jobs: Vec<(usize, usize)> = Vec::with_capacity(self.total_qps);
         for (peer, links) in self.peer_links.iter().enumerate() {
             if peer as u32 == self.local_rank {
                 continue;
             }
-            for link_mutex in links {
-                let mut guard = link_mutex
-                    .lock()
-                    .map_err(|_| LatticeError::Transport("UC link mutex poisoned".into()))?;
-                if let Err(e) = guard.fabric_check(self.local_rank, peer as u32, self.op_timeout) {
-                    self.poisoned.store(true, Ordering::Release);
-                    return Err(e);
+            for link_idx in 0..links.len() {
+                jobs.push((peer, link_idx));
+            }
+        }
+        if jobs.is_empty() {
+            return Ok(());
+        }
+        let local_rank = self.local_rank;
+        let timeout = self.op_timeout;
+        if jobs.len() == 1 {
+            let (peer, link_idx) = jobs[0];
+            let mut guard = self.peer_links[peer][link_idx]
+                .lock()
+                .map_err(|_| LatticeError::Transport("UC link mutex poisoned".into()))?;
+            if let Err(e) = guard.fabric_check(local_rank, peer as u32, timeout) {
+                self.poisoned.store(true, Ordering::Release);
+                return Err(e);
+            }
+            return Ok(());
+        }
+        let first_err: Mutex<Option<LatticeError>> = Mutex::new(None);
+        self.rail_pool.run(jobs.len(), |lane| {
+            let (peer, link_idx) = jobs[lane];
+            let step = self.peer_links[peer][link_idx]
+                .lock()
+                .map_err(|_| LatticeError::Transport("UC link mutex poisoned".into()))
+                .and_then(|mut g| g.fabric_check(local_rank, peer as u32, timeout));
+            if let Err(e) = step {
+                let mut err_guard = first_err.lock().unwrap();
+                if err_guard.is_none() {
+                    *err_guard = Some(e);
                 }
             }
+        });
+        if let Some(e) = first_err.into_inner().unwrap() {
+            self.poisoned.store(true, Ordering::Release);
+            return Err(e);
         }
         Ok(())
     }
@@ -4530,6 +4929,7 @@ struct MockFabricInner {
     cqs: HashMap<u64, VecDeque<RdmaCompletion>>,
     qps: HashMap<u32, MockQpState>,
     active_mrs: std::collections::HashSet<u64>,
+    device_ipv4: HashMap<String, std::net::Ipv4Addr>,
     send_doorbells: u64,
     recv_doorbells: u64,
     send_wrs: u64,
@@ -4551,12 +4951,20 @@ impl MockRdma {
                 cqs: HashMap::new(),
                 qps: HashMap::new(),
                 active_mrs: std::collections::HashSet::new(),
+                device_ipv4: HashMap::new(),
                 send_doorbells: 0,
                 recv_doorbells: 0,
                 send_wrs: 0,
                 recv_wrs: 0,
             })),
         }
+    }
+
+    /// Assign a deterministic IPv4 address (`::ffff:a.b.c.d` GID) to a named mock RDMA device so
+    /// tests can exercise `/30` subnet discovery and multi-node QP pairing end to end.
+    pub fn set_device_ipv4(&self, device_name: &str, ip: std::net::Ipv4Addr) {
+        let mut g = self.inner.lock().unwrap();
+        g.device_ipv4.insert(device_name.to_string(), ip);
     }
 
     /// Return `(send_doorbells, recv_doorbells, send_wrs, recv_wrs)` counters for batching tests.
@@ -4606,10 +5014,14 @@ impl RdmaBackend for MockRdma {
         let mut gid = [0u8; 16];
         gid[10] = 0xff;
         gid[11] = 0xff;
-        gid[12] = 169;
-        gid[13] = 254;
-        gid[14] = hash[0];
-        gid[15] = (id as u8).max(1);
+        if let Some(&ip) = g.device_ipv4.get(name) {
+            gid[12..16].copy_from_slice(&ip.octets());
+        } else {
+            gid[12] = 169;
+            gid[13] = 254;
+            gid[14] = hash[0];
+            gid[15] = (id as u8).max(1);
+        }
         Ok((
             id,
             RdmaPortInfo {
