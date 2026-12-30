@@ -62,28 +62,11 @@ const MAX_VISION_HTTP_BODY_BYTES: usize = 256 * 1024 * 1024;
 /// Derive the Axum request body limit from the loaded core's `VisionCapacity` so text-only and
 /// small-vision cores remain bounded at 64 MiB while large multi-image cores admit up to 256 MiB.
 fn resolve_http_body_limit(vision_capacity: &superalloy_ingot::proto::VisionCapacity) -> usize {
-    if !vision_capacity.is_vision_enabled() {
+    let patch_bytes = crate::runtime::vision_patch_bytes_for_capacity(vision_capacity);
+    let max_total_patches = crate::runtime::vision_max_total_patches_for_capacity(vision_capacity);
+    if patch_bytes == 0 || max_total_patches == 0 {
         return DEFAULT_HTTP_BODY_BYTES;
     }
-    let ps = if vision_capacity.patch_size > 0 {
-        vision_capacity.patch_size as usize
-    } else {
-        crate::frontend::DEFAULT_PATCH_SIZE as usize
-    };
-    let patch_bytes = 3usize
-        .saturating_mul(ps)
-        .saturating_mul(ps)
-        .saturating_mul(4);
-    let ppf = vision_capacity.patches_per_feature.max(1);
-    let max_per_call = vision_capacity.patch_capacities.last().copied().unwrap_or(0);
-    let max_total_patches = if vision_capacity.features_per_request > 0 {
-        vision_capacity
-            .features_per_request
-            .saturating_mul(ppf)
-            .max(max_per_call)
-    } else {
-        max_per_call
-    };
     let tensor_bytes = usize::try_from(max_total_patches)
         .unwrap_or(usize::MAX)
         .saturating_mul(patch_bytes);

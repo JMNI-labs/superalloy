@@ -452,17 +452,8 @@ impl EngineHandle {
             .map(|c| c.min(staging_image_ceiling))
             .unwrap_or(staging_image_ceiling);
         let vision_patch_bytes = vision_patch_bytes_for_capacity(&info.vision_capacity);
-        let max_image_tensor_bytes = if info.vision_capacity.is_vision_enabled() && vision_patch_bytes > 0 {
-            let ppf = info.vision_capacity.patches_per_feature.max(1);
-            let max_per_call = info.vision_capacity.patch_capacities.last().copied().unwrap_or(0);
-            let max_total_patches = if info.vision_capacity.features_per_request > 0 {
-                info.vision_capacity
-                    .features_per_request
-                    .saturating_mul(ppf)
-                    .max(max_per_call)
-            } else {
-                max_per_call
-            };
+        let max_total_patches = vision_max_total_patches_for_capacity(&info.vision_capacity);
+        let max_image_tensor_bytes = if vision_patch_bytes > 0 && max_total_patches > 0 {
             usize::try_from(max_total_patches)
                 .unwrap_or(usize::MAX)
                 .saturating_mul(vision_patch_bytes)
@@ -1902,20 +1893,26 @@ fn run_worker_loop(
                                     vision_failed = true;
                                     break;
                                 };
-                                // R1-SF2: fail closed if the selected tightest vision bucket has a
-                                // smaller declared `ImageTensor` allocation than this micro-batch.
-                                let batch_img_len = batch.byte_end.saturating_sub(batch.byte_start);
-                                if let Some(chosen_img_cap) =
-                                    declared_program_image_tensor_bytes(executor.model(), vision_prog_idx)
-                                {
-                                    if batch_img_len > chosen_img_cap {
-                                        executor.inject_fault(format!(
-                                            "vision micro-batch ({batch_img_len} B) exceeds selected program `{}` ImageTensor allocation ({chosen_img_cap} B)",
-                                            executor.model().programs()[vision_prog_idx].contract.name
-                                        ));
-                                        vision_failed = true;
-                                        break;
-                                    }
+                                // R1-SF2 / R2-SF1: fail closed if the selected tightest vision
+                                // bucket declares smaller `ImageTensor` bytes or `VisionGridThw`
+                                // slots than this micro-batch requires.
+                                let chosen_name =
+                                    &executor.model().programs()[vision_prog_idx].contract.name;
+                                if let Err(msg) = validate_vision_batch_for_program_caps(
+                                    chosen_name,
+                                    batch,
+                                    declared_program_image_tensor_bytes(
+                                        executor.model(),
+                                        vision_prog_idx,
+                                    ),
+                                    declared_program_vision_grid_slots(
+                                        executor.model(),
+                                        vision_prog_idx,
+                                    ),
+                                ) {
+                                    executor.inject_fault(msg);
+                                    vision_failed = true;
+                                    break;
                                 }
                                 let vision_plan =
                                     build_vision_lane_plan(vision_prog_idx, &plan, lane.clone());
@@ -3103,7 +3100,7 @@ fn pending_vision_lanes_for_plan(
 
 /// Byte size of one f32 RGB patch (`3 * patch_size^2 * 4`) for a vision-enabled capacity, or 0.
 #[inline]
-fn vision_patch_bytes_for_capacity(capacity: &VisionCapacity) -> usize {
+pub(crate) fn vision_patch_bytes_for_capacity(capacity: &VisionCapacity) -> usize {
     if !capacity.is_vision_enabled() {
         return 0;
     }
@@ -3118,6 +3115,25 @@ fn vision_patch_bytes_for_capacity(capacity: &VisionCapacity) -> usize {
         .saturating_mul(4)
 }
 
+/// Total per-request patch budget derived from `VisionCapacity` (`max(features_per_request * ppf,
+/// largest patch_capacity)`), or 0 for text-only cores.
+#[inline]
+pub(crate) fn vision_max_total_patches_for_capacity(capacity: &VisionCapacity) -> u64 {
+    if !capacity.is_vision_enabled() {
+        return 0;
+    }
+    let ppf = capacity.patches_per_feature.max(1);
+    let max_per_call = capacity.patch_capacities.last().copied().unwrap_or(0);
+    if capacity.features_per_request > 0 {
+        capacity
+            .features_per_request
+            .saturating_mul(ppf)
+            .max(max_per_call)
+    } else {
+        max_per_call
+    }
+}
+
 /// Available bytes in a program's declared `ValueSource::ImageTensor` allocation, if bound.
 fn declared_program_image_tensor_bytes(model: &NativeModel, program_index: usize) -> Option<usize> {
     model.programs()[program_index]
@@ -3130,6 +3146,48 @@ fn declared_program_image_tensor_bytes(model: &NativeModel, program_index: usize
                 .allocation(b.allocation_id)
                 .map(|a| a.buffer.len().saturating_sub(b.byte_offset as usize))
         })
+}
+
+/// Available 16-byte image-grid slots in a program's declared `ValueSource::VisionGridThw`
+/// allocation, if bound.
+fn declared_program_vision_grid_slots(model: &NativeModel, program_index: usize) -> Option<usize> {
+    model.programs()[program_index]
+        .contract
+        .inputs
+        .iter()
+        .find(|b| ValueSource::try_from(b.source) == Ok(ValueSource::VisionGridThw))
+        .and_then(|b| {
+            model
+                .allocation(b.allocation_id)
+                .map(|a| a.buffer.len().saturating_sub(b.byte_offset as usize) / 16)
+        })
+}
+
+/// Fail closed if a routed micro-batch exceeds the selected vision bucket's declared
+/// `ImageTensor` byte capacity or `VisionGridThw` slot count.
+fn validate_vision_batch_for_program_caps(
+    program_name: &str,
+    batch: &VisionMicroBatch,
+    declared_img_bytes: Option<usize>,
+    declared_grid_slots: Option<usize>,
+) -> Result<(), String> {
+    let batch_img_len = batch.byte_end.saturating_sub(batch.byte_start);
+    if let Some(chosen_img_cap) = declared_img_bytes {
+        if batch_img_len > chosen_img_cap {
+            return Err(format!(
+                "vision micro-batch ({batch_img_len} B) exceeds selected program `{program_name}` ImageTensor allocation ({chosen_img_cap} B)"
+            ));
+        }
+    }
+    let batch_grid_rows = batch.grid_end.saturating_sub(batch.grid_start);
+    if let Some(chosen_grid_slots) = declared_grid_slots {
+        if batch_grid_rows > chosen_grid_slots {
+            return Err(format!(
+                "vision micro-batch ({batch_grid_rows} grid rows) exceeds selected program `{program_name}` VisionGridThw capacity ({chosen_grid_slots} slots)"
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Pack `[t, gh, gw, patch_count]` rows into zero-padded `i32` little-endian `VisionGridThw` bytes.
@@ -3315,16 +3373,8 @@ fn build_lane_vision_batches(
     let declared_img_bytes =
         declared_program_image_tensor_bytes(model, largest_vision_prog_idx).unwrap_or(staging_ceiling);
     let max_batch_bytes = declared_img_bytes.min(staging_ceiling);
-    let declared_grid_slots = contract
-        .inputs
-        .iter()
-        .find(|b| ValueSource::try_from(b.source) == Ok(ValueSource::VisionGridThw))
-        .and_then(|b| {
-            model
-                .allocation(b.allocation_id)
-                .map(|a| a.buffer.len().saturating_sub(b.byte_offset as usize) / 16)
-        })
-        .unwrap_or(1);
+    let declared_grid_slots =
+        declared_program_vision_grid_slots(model, largest_vision_prog_idx).unwrap_or(1);
     let max_images_cap = usize::try_from(vision_capacity.max_images)
         .unwrap_or(1)
         .max(1);
@@ -8702,5 +8752,36 @@ mod tests {
                 "single-batch fast path must reject invalid grid {bad:?}"
             );
         }
+
+        // 6. Tighter routed bucket fails closed on both ImageTensor bytes and VisionGridThw slots.
+        let sample = VisionMicroBatch {
+            byte_start: 0,
+            byte_end: 512 * patch_bytes,
+            grid_start: 0,
+            grid_end: 4,
+            patch_count: 512,
+            feature_count: 128,
+        };
+        assert!(validate_vision_batch_for_program_caps(
+            "vision_512",
+            &sample,
+            Some(512 * patch_bytes),
+            Some(4),
+        )
+        .is_ok());
+        assert!(validate_vision_batch_for_program_caps(
+            "vision_512",
+            &sample,
+            Some(256 * patch_bytes),
+            Some(4),
+        )
+        .is_err());
+        assert!(validate_vision_batch_for_program_caps(
+            "vision_512",
+            &sample,
+            Some(512 * patch_bytes),
+            Some(2),
+        )
+        .is_err());
     }
 }
