@@ -216,6 +216,19 @@ pub trait CollectiveTransport: Send + Sync {
         self.all_to_all(src, dst)
     }
 
+    /// Zero-copy Broadcast in-place on a pre-registered region from `root` to all ranks.
+    ///
+    /// # Safety
+    /// `buf` must lie strictly within the memory range registered under `region`.
+    unsafe fn broadcast_registered_raw(
+        &self,
+        root: u32,
+        _region: RegisteredRegionId,
+        buf: &mut [u8],
+    ) -> Result<(), LatticeError> {
+        self.broadcast(root, buf)
+    }
+
     fn stats(&self) -> CollectiveStats;
 
     /// Lock-free snapshot of transport geometry, op/byte counters, wall latency, and pinned MRs.
@@ -1606,6 +1619,15 @@ impl<B: RdmaBackend> CollectiveTransport for UcCollectiveTransport<B> {
         dst: &mut [u8],
     ) -> Result<(), LatticeError> {
         unsafe { self.all_to_all_registered_slices(src_region.0, src, dst_region.0, dst) }
+    }
+
+    unsafe fn broadcast_registered_raw(
+        &self,
+        root: u32,
+        region: RegisteredRegionId,
+        buf: &mut [u8],
+    ) -> Result<(), LatticeError> {
+        unsafe { self.broadcast_registered_slices(root, region.0, buf) }
     }
 
     fn stats(&self) -> CollectiveStats {

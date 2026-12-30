@@ -11369,3 +11369,691 @@ async fn e2e_metal4_leader_follower_step_broadcast_and_clean_shutdown() {
 
     let _ = fs::remove_dir_all(&tmp);
 }
+
+#[tokio::test]
+async fn e2e_metal4_heterogeneous_embedding_skip_and_zero_copy_rdma_broadcast() {
+    use std::net::SocketAddr;
+    use std::sync::Arc;
+    use superalloy_forge::ple_store::{write_ple_shard, EmbeddingTableRuntimeConfig};
+    use superalloy_forge::{EmbeddingTableStorage, InferenceRequest, StreamEvent};
+    use superalloy_ingot::proto::EmbeddingTableDesc;
+    use superalloy_lattice::{
+        CollectiveTransport, MockRdma, RankEndpoint, RankId, RendezvousConfig, RendezvousHello,
+        TcpRankCoordinator, UcCollectiveTransport, UcLink, WorldTopology,
+    };
+
+    let dir = temp_dir("e2e_hetero_emb_rdma_bcast");
+    let _cleanup = TempCleanup(dir.clone());
+
+    // 4-row shard x 8,192 B/row gathered across 512 prompt tokens => 4 MiB EmbeddingRows buffer
+    // (>= 65,536 B auto-pin threshold and multi-rail RDMA threshold).
+    const NUM_TOKENS: usize = 512;
+    const ROW_BYTES: usize = 8_192;
+    const TOTAL_EMB_BYTES: usize = NUM_TOKENS * ROW_BYTES; // 4 MiB
+    const ROWS: usize = 4;
+
+    let mut shard_data = vec![0u8; ROWS * ROW_BYTES];
+    let mut row_xors = [0u32; ROWS];
+    for r in 0..ROWS {
+        let base = r * ROW_BYTES;
+        let mut x = 0u32;
+        for w in 0..(ROW_BYTES / 4) {
+            let val = ((r as u32 + 1) << 24) ^ ((w as u32).wrapping_mul(0x9E37_79B9));
+            shard_data[base + w * 4..base + (w + 1) * 4].copy_from_slice(&val.to_le_bytes());
+            x ^= val;
+        }
+        row_xors[r] = x;
+    }
+    let shard_path = dir.join("emb_hetero.ple");
+    let hdr =
+        write_ple_shard(&shard_path, ROWS as u64, ROW_BYTES, &shard_data).expect("write ple");
+
+    // Prompt tokens cycle [1, 2, 3, 0, 1, 2, 3, 0, ...] across 512 tokens: each row appears 128
+    // times, so total XOR of all words is 0; token 0 maps to row 1 and token 511 maps to row 0.
+    let prompt_tokens: Vec<u32> = (0..NUM_TOKENS).map(|i| ((i + 1) % ROWS) as u32).collect();
+    let expected_first_word = u32::from_le_bytes(
+        shard_data[ROW_BYTES..ROW_BYTES + 4].try_into().unwrap(),
+    );
+    let expected_last_word = u32::from_le_bytes(
+        shard_data[ROW_BYTES - 4..ROW_BYTES].try_into().unwrap(),
+    );
+    let expected_total_xor: u32 = prompt_tokens
+        .iter()
+        .fold(0u32, |acc, &t| acc ^ row_xors[t as usize]);
+
+    let msl = format!(
+        r#"
+#include <metal_stdlib>
+using namespace metal;
+
+kernel void verify_4mib_rdma_emb_step(
+    device const int* frame_idx_buf [[buffer(0)]],
+    device const long* seq_buf [[buffer(1)]],
+    device const int* request_slots [[buffer(2)]],
+    device const long* request_gens [[buffer(3)]],
+    device const uint* emb_rows [[buffer(4)]],
+    device long* completions [[buffer(5)]],
+    uint tid [[thread_position_in_grid]])
+{{
+    if (tid != 0) return;
+    int frame = frame_idx_buf[0] & 1;
+    long seq = seq_buf[0];
+    int slot = request_slots[0];
+    long gen = request_gens[0];
+    uint base = uint(frame) * 24u;
+    for (uint i = 0; i < 24u; ++i) completions[base + i] = 0L;
+    if (slot <= 0) {{
+        completions[base + 12] = -1L;
+        completions[base + 13] = -1L;
+        return;
+    }}
+    const uint total_words = {total_words}u;
+    uint acc = 0u;
+    for (uint i = 0u; i < total_words; ++i) {{
+        acc ^= emb_rows[i];
+    }}
+    bool ok = (emb_rows[0] == {first_word}u)
+        && (emb_rows[total_words - 1u] == {last_word}u)
+        && (acc == {total_xor}u);
+    completions[base + 0] = gen;
+    completions[base + 1] = seq;
+    completions[base + 2] = {num_tokens}L;
+    completions[base + 3] = 1L;
+    completions[base + 4] = ok ? 79L : 69L;
+    completions[base + 5] = ok ? 2L : 4L;
+    completions[base + 6] = ok ? 0L : 88L;
+    completions[base + 8] = 1L;
+    completions[base + 12] = -1L;
+    completions[base + 13] = -1L;
+    completions[base + 15] = 1L;
+    for (uint k = 0; k < 8u; ++k) completions[base + 16u + k] = -1L;
+    completions[base + 16] = ok ? 79L : 69L;
+}}
+"#,
+        total_words = TOTAL_EMB_BYTES / 4,
+        first_word = expected_first_word,
+        last_word = expected_last_word,
+        total_xor = expected_total_xor,
+        num_tokens = NUM_TOKENS,
+    );
+
+    let dev = Device::open(0).expect("Metal 4 device required");
+    let comp = dev.create_compiler(true).expect("create compiler");
+    let lib = comp
+        .compile_library(&msl, None)
+        .expect("compile 4mib rdma emb MSL 4.1");
+    let _p = comp
+        .build_pipeline(
+            &lib,
+            "verify_4mib_rdma_emb_step",
+            "verify_4mib_rdma_emb_step",
+            0,
+            false,
+        )
+        .expect("build verify_4mib_rdma_emb_step");
+    let archive_tmp = dir.join("hetero_emb.mtl4archive");
+    comp.flush_archive(&archive_tmp).expect("flush archive");
+    let archive_bytes = fs::read(&archive_tmp).expect("read archive");
+    let enc_archive =
+        encode_executable(1, ExecutableKind::Mtl4Archive, &archive_bytes).expect("encode archive");
+
+    let buf_arg = |slot: u8, allocation_id: u32| SymbolicArg::BufferOffset {
+        slot,
+        allocation_id,
+        byte_offset: 0,
+    };
+    let bundle = SerializedProgramBundle {
+        version: PROGRAM_BUNDLE_VERSION,
+        pipelines: vec![PipelineSpec {
+            fn_name: "verify_4mib_rdma_emb_step".to_string(),
+            archive_label: "verify_4mib_rdma_emb_step".to_string(),
+            req_threads_x: 0,
+            support_icb: false,
+        }],
+        programs: vec![SerializedProgram {
+            name: "terminal_prefill_512".to_string(),
+            ops: vec![SymbolicOp::ComputeDispatch {
+                pipeline_idx: 0,
+                grid: [1, 1, 1],
+                tg: [1, 1, 1],
+                tg_mem_bytes: 0,
+                barrier_before: 0,
+                bindings: vec![
+                    buf_arg(0, 1),
+                    buf_arg(1, 2),
+                    buf_arg(2, 3),
+                    buf_arg(3, 4),
+                    buf_arg(4, 5),
+                    buf_arg(5, 6),
+                ],
+            }],
+        }],
+    };
+    let bundle_bytes = bundle.to_bytes().expect("serialize bundle");
+    let enc_prog =
+        encode_executable(2, ExecutableKind::Program, &bundle_bytes).expect("encode program");
+
+    let vb = |allocation_id: u32, source: ValueSource, indexing: InputIndexing| ValueBinding {
+        allocation_id,
+        byte_offset: 0,
+        source: source as i32,
+        indexing: indexing as i32,
+        value_offset: 0,
+        padding: 0,
+        core_parameter_index: 0,
+        embedding_table_id: 0,
+    };
+
+    let serving = ServingContract {
+        model_id: "org/hetero-emb-rdma-4mib".to_string(),
+        identity: "hetero-emb-rdma-4mib-v1".to_string(),
+        execution_abi: 6,
+        model_contract_version: 3,
+        payload_format_version: SUPPORTED_PAYLOAD_FORMAT_VERSION,
+        vocab: Some(VocabContract {
+            vocabulary: 256,
+            input_vocabulary: 256,
+            eos_token_ids: vec![0],
+            rejected_tokens: vec![],
+        }),
+        sampling_defaults: Some(DefaultSamplingParameters {
+            seed: Some(1),
+            temperature: 1.0,
+            top_k: 0,
+            top_p: 1.0,
+            min_p: 0.0,
+            repetition_penalty: 1.0,
+            presence_penalty: 0.0,
+            frequency_penalty: 0.0,
+            ranges: None,
+        }),
+        vision: Some(VisionCapacity::text_only()),
+        frontend: None,
+        cache_geometry: Some(CacheGeometry {
+            page_tokens: 64,
+            planes: vec![PagePlane {
+                name: "kv.layer0.k".to_string(),
+                unit_bytes: 4096,
+            }],
+            row_plane_name: "continuation.rows".to_string(),
+            row_bytes: 256,
+        }),
+        continuation: Some(ContinuationLayout {
+            row_bytes: 256,
+            regions: vec![],
+            state_rows_per_request: 1,
+        }),
+        max_active: 1,
+        max_sequence_tokens: 1024,
+        prefill_chunk_size: 512,
+        page_tokens: 64,
+        completion_token_capacity: 8,
+        reserve_bytes: Some(64 * 1024 * 1024),
+        embedding_tables: vec![EmbeddingTableDesc {
+            id: 0,
+            name: "emb_hetero".to_string(),
+            rows: ROWS as u64,
+            embedding_width: (ROW_BYTES / 2) as u32,
+            scale_block: 0,
+            row_bytes: ROW_BYTES as u32,
+            scale_row_bytes: 0,
+            ngram_max_order: 1,
+            hash_multipliers: vec![],
+            head_vocab_sizes: vec![],
+            head_offsets: vec![],
+            canonical_map_asset: String::new(),
+            shard_filename: "emb_hetero.ple".to_string(),
+            shard_sha256: hdr.sha256.to_vec(),
+        }],
+        graphs: vec![GraphContract {
+            name: "terminal_prefill_512".to_string(),
+            kind: ProgramKind::TerminalPrefill as i32,
+            batch_capacity: 1,
+            token_capacity: NUM_TOKENS as u64,
+            prefill_capacity: NUM_TOKENS as u64,
+            draft_tokens: None,
+            verify_tokens: None,
+            packed_token_capacity: NUM_TOKENS as u64,
+            state_rows_per_request: 1,
+            inputs: vec![
+                vb(1, ValueSource::FrameIndex, InputIndexing::Scalar),
+                vb(2, ValueSource::SubmissionSequence, InputIndexing::Scalar),
+                vb(3, ValueSource::RequestSlot, InputIndexing::SubmissionRow),
+                vb(4, ValueSource::RequestGeneration, InputIndexing::SubmissionRow),
+                vb(5, ValueSource::EmbeddingRows, InputIndexing::PackedToken),
+            ],
+            state: vec![],
+            draft_cursor: None,
+            embedding_tables: vec![0],
+            tuned_bindings: vec![],
+            arg_bindings: vec![],
+        }],
+        startup_tuning: vec![],
+        tensors: vec![],
+        core_parameters: vec![],
+        speculative: None,
+    };
+
+    let make_ret = |id: u32, name: &str, nbytes: u64| Allocation {
+        id,
+        name: name.to_string(),
+        storage_class: StorageClass::RetainedStorage as i32,
+        nbytes,
+        alignment: 4096,
+        sizing: None,
+        relocations: vec![],
+    };
+    let make_allocs = || {
+        vec![
+            make_ret(1, ALLOC_FRAME_INDEX, 256),
+            make_ret(2, ALLOC_SUBMISSION_SEQUENCE, 256),
+            make_ret(3, "abi.request_slots", 256),
+            make_ret(4, "abi.request_gens", 256),
+            make_ret(5, "abi.emb_rows", TOTAL_EMB_BYTES as u64),
+            make_ret(6, ALLOC_COMPLETION_RECORDS, 4096),
+            Allocation {
+                id: 7,
+                name: "continuation.rows".to_string(),
+                storage_class: StorageClass::RetainedStorage as i32,
+                nbytes: 0,
+                alignment: 256,
+                sizing: Some(DynamicSizing {
+                    group: DynamicCapacityGroup::StateRows as i32,
+                    unit_bytes: 256,
+                    maximum: 8,
+                }),
+                relocations: vec![],
+            },
+            Allocation {
+                id: 8,
+                name: "kv.layer0.k".to_string(),
+                storage_class: StorageClass::RetainedStorage as i32,
+                nbytes: 0,
+                alignment: 16_384,
+                sizing: Some(DynamicSizing {
+                    group: DynamicCapacityGroup::KvPages as i32,
+                    unit_bytes: 4096,
+                    maximum: 64,
+                }),
+                relocations: vec![],
+            },
+        ]
+    };
+
+    let make_rank_body = |rank: u32| RankBody {
+        rank,
+        deployment_id: "apple10-tp2".to_string(),
+        allocations: make_allocs(),
+        initializers: vec![],
+        payloads: vec![
+            PayloadDescriptor {
+                id: enc_archive.payload_id.to_vec(),
+                nbytes: enc_archive.compressed_bytes.len() as u64,
+            },
+            PayloadDescriptor {
+                id: enc_prog.payload_id.to_vec(),
+                nbytes: enc_prog.compressed_bytes.len() as u64,
+            },
+        ],
+        resources: vec![enc_archive.resource.clone(), enc_prog.resource.clone()],
+    };
+    let dep_body = DeploymentBody {
+        deployment_id: "apple10-tp2".to_string(),
+        tensor_parallel: 2,
+        contract: Some(serving),
+        payloads: vec![],
+        ranks: vec![],
+    };
+    let namespace = "superalloy-test".to_string();
+    let core_body = CoreBody {
+        format_version: SUPPORTED_PAYLOAD_FORMAT_VERSION,
+        core_id: vec![0x95; 32],
+        model_identity: "hetero-emb-rdma-4mib-v1".to_string(),
+        hardware_identity: "apple10".to_string(),
+        publisher: Some(PublisherMetadata {
+            namespace: namespace.clone(),
+            official_source: "https://example.invalid/superalloy-test/hetero-emb-rdma".to_string(),
+            development: true,
+            license_name: "Apache-2.0".to_string(),
+            license_link: "https://www.apache.org/licenses/LICENSE-2.0".to_string(),
+            ranks: 2,
+        }),
+        payloads: vec![],
+        assets: vec![],
+        deployments: vec![],
+    };
+    let key = SigningKey::from_bytes(&[0x71u8; 32]);
+    let protected = sign_protected_core(
+        &key,
+        core_body,
+        vec![(dep_body, vec![make_rank_body(0), make_rank_body(1)])],
+    )
+    .expect("sign");
+
+    let ingot_path = dir.join("hetero_emb_tp2.safetensors");
+    write_packed_ingot(
+        &ingot_path,
+        &protected,
+        vec!["apple10-tp2".to_string()],
+        &[
+            NamedPayload {
+                payload_id: enc_archive.payload_id,
+                directory_rel_path: String::new(),
+                packed_tensor_name: "exec.archive".to_string(),
+                bytes: &enc_archive.compressed_bytes,
+            },
+            NamedPayload {
+                payload_id: enc_prog.payload_id,
+                directory_rel_path: String::new(),
+                packed_tensor_name: "exec.program".to_string(),
+                bytes: &enc_prog.compressed_bytes,
+            },
+        ],
+    )
+    .expect("write packed ingot");
+
+    let mut trust = PublisherTrustStore::new();
+    trust
+        .add_profile(PublisherProfile {
+            name: "Local Test".to_string(),
+            namespace: namespace.clone(),
+            public_key: key.verifying_key().to_bytes(),
+            development: true,
+        })
+        .expect("add profile");
+
+    let make_rdma_pair = || {
+        let mock = MockRdma::new();
+        let mut links0 = Vec::new();
+        let mut links1 = Vec::new();
+        for r in 0..3u32 {
+            let l0 = UcLink::open(mock.clone(), &format!("r0_{r}"), 100 + r).unwrap();
+            let l1 = UcLink::open(mock.clone(), &format!("r1_{r}"), 200 + r).unwrap();
+            l0.connect(&l1.local_destination()).unwrap();
+            l1.connect(&l0.local_destination()).unwrap();
+            links0.push(l0);
+            links1.push(l1);
+        }
+        let t0 = Arc::new(
+            UcCollectiveTransport::new(2, 0, vec![vec![], links0], 4096, Duration::from_secs(5))
+                .unwrap(),
+        );
+        let t1 = Arc::new(
+            UcCollectiveTransport::new(2, 1, vec![links1, vec![]], 4096, Duration::from_secs(5))
+                .unwrap(),
+        );
+        (mock, t0, t1)
+    };
+
+    let load_rank = |rank: u32, tag: &str| {
+        let verified = VerifiedCore::open(&ingot_path, &trust).unwrap();
+        let authorized = verified.authorize(&namespace, true).unwrap();
+        let cfg = ModelLoadConfig {
+            rank,
+            cache_dir: dir.join(format!("cache_{tag}_r{rank}")),
+            min_cached_tokens_per_active: 64,
+            state_rows_override: Some(4),
+            kv_pages_override: Some(32),
+            // Follower points at a nonexistent shard directory to prove `skip_embedding_store`
+            // never opens local shards or allocates embedding host RAM!
+            embedding_shard_dir: Some(if rank == 0 {
+                dir.clone()
+            } else {
+                dir.join("no_shards_on_follower")
+            }),
+            embedding_table_config: EmbeddingTableRuntimeConfig {
+                storage: EmbeddingTableStorage::Ram,
+                cache_size_bytes: 0,
+                resident_scales: false,
+                worker_threads: 1,
+            },
+            skip_embedding_store: rank > 0,
+            ..ModelLoadConfig::default()
+        };
+        NativeModel::load(&authorized, cfg).unwrap()
+    };
+
+    // 1. Direct ProgramExecutor verification:
+    //    - Rank 0 opens RAM EmbeddingTableStore; Rank 1 skips it (`embedding_store().is_none()`).
+    //    - `with_collective_transport` auto-pins the 4 MiB EmbeddingRows Metal buffer on BOTH ranks.
+    //    - `broadcast_allocation_slice` zero-copy DMAs 4 MiB straight into Rank 1's Metal buffer.
+    {
+        let m0 = load_rank(0, "direct");
+        let m1 = load_rank(1, "direct");
+        assert!(m0.embedding_store().is_some());
+        assert!(m0.embedding_host_ram_bytes() >= (ROWS * ROW_BYTES) as u64);
+        assert!(m1.embedding_store().is_none());
+        assert_eq!(m1.embedding_host_ram_bytes(), 0);
+
+        let (mock, t0, t1) = make_rdma_pair();
+        let mrs_before = mock.active_mr_count();
+        let mut exec0 = ProgramExecutor::new(m0, PoisonState::new(), Arc::new(AtomicU64::new(0)))
+            .unwrap()
+            .with_collective_transport(Arc::clone(&t0) as Arc<dyn CollectiveTransport>);
+        let mut exec1 = ProgramExecutor::new(m1, PoisonState::new(), Arc::new(AtomicU64::new(0)))
+            .unwrap()
+            .with_collective_transport(Arc::clone(&t1) as Arc<dyn CollectiveTransport>);
+
+        assert_eq!(exec0.registered_collective_region_count(), 1);
+        assert_eq!(exec1.registered_collective_region_count(), 1);
+        assert_eq!(
+            mock.active_mr_count(),
+            mrs_before + 6,
+            "1 EmbeddingRows Metal buffer * 3 RDMA rails * 2 ranks = 6 external MRs"
+        );
+
+        let pattern: Vec<u8> = (0..TOTAL_EMB_BYTES)
+            .map(|i| ((i.wrapping_mul(31) ^ (i >> 9)) & 0xFF) as u8)
+            .collect();
+        exec0
+            .model_mut()
+            .write_allocation_bytes(5, 0, &pattern)
+            .unwrap();
+        exec1
+            .model_mut()
+            .allocation_mut(5)
+            .unwrap()
+            .buffer
+            .as_bytes_mut()
+            .fill(0);
+
+        std::thread::scope(|s| {
+            let h0 = s.spawn(|| {
+                exec0
+                    .broadcast_allocation_slice(5, 0, TOTAL_EMB_BYTES, 0)
+                    .unwrap()
+            });
+            let h1 = s.spawn(|| {
+                exec1
+                    .broadcast_allocation_slice(5, 0, TOTAL_EMB_BYTES, 0)
+                    .unwrap()
+            });
+            h0.join().unwrap();
+            h1.join().unwrap();
+        });
+
+        let mut received = vec![0u8; TOTAL_EMB_BYTES];
+        exec1
+            .model()
+            .read_allocation_into(5, 0, &mut received)
+            .unwrap();
+        assert_eq!(
+            received, pattern,
+            "zero-copy RDMA broadcast must deliver bit-exact 4 MiB into Rank 1 Metal buffer"
+        );
+        assert!(t0.stats().bytes_transferred >= TOTAL_EMB_BYTES as u64);
+        assert!(t1.stats().bytes_transferred >= TOTAL_EMB_BYTES as u64);
+
+        assert!(exec0.shutdown_drain(Duration::from_secs(5)));
+        assert!(exec1.shutdown_drain(Duration::from_secs(5)));
+        assert_eq!(
+            mock.active_mr_count(),
+            mrs_before,
+            "all externally pinned EmbeddingRows MRs must deregister cleanly on executor drop"
+        );
+    }
+
+    // 2. Full 2-rank distributed EngineHandle E2E:
+    //    Rank 0 gathers 4 MiB directly from its RAM EmbeddingTableStore into Metal UMA, sends the
+    //    21-byte `FollowerControlOp::BroadcastAllocation`, DMAs 4 MiB over zero-copy RDMA into
+    //    Rank 1's Metal buffer (zero embedding bytes on TCP control!), and both ranks verify every
+    //    single word on GPU + pass ABI 6 SHA-256 consensus!
+    let port = {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap().port()
+    };
+    let addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+    let endpoints = vec![
+        RankEndpoint {
+            rank: RankId(0),
+            host: "127.0.0.1".to_string(),
+            port,
+            device_ordinal: 0,
+        },
+        RankEndpoint {
+            rank: RankId(1),
+            host: "127.0.0.1".to_string(),
+            port,
+            device_ordinal: 0,
+        },
+    ];
+    let topo0 = WorldTopology::new(2, RankId(0), endpoints.clone()).unwrap();
+    let topo1 = WorldTopology::new(2, RankId(1), endpoints).unwrap();
+    let fp = topo0.fingerprint();
+    let rdv_cfg = RendezvousConfig::new(addr);
+    let h0 = RendezvousHello {
+        rank: 0,
+        world_size: 2,
+        topology_fingerprint: fp,
+        proposed_capacity_bytes: 16 * 1024 * 1024 * 1024,
+        grant: None,
+        rail_addrs: vec![],
+        rdma_destinations: vec![],
+    };
+    let h1 = RendezvousHello {
+        rank: 1,
+        world_size: 2,
+        topology_fingerprint: fp,
+        proposed_capacity_bytes: 16 * 1024 * 1024 * 1024,
+        grant: None,
+        rail_addrs: vec![],
+        rdma_destinations: vec![],
+    };
+    let (coord0, coord1) = std::thread::scope(|s| {
+        let t0 = s.spawn(|| TcpRankCoordinator::bootstrap(topo0, &rdv_cfg, h0).unwrap());
+        std::thread::sleep(Duration::from_millis(20));
+        let t1 = s.spawn(|| TcpRankCoordinator::bootstrap(topo1, &rdv_cfg, h1).unwrap());
+        (t0.join().unwrap(), t1.join().unwrap())
+    });
+
+    let (_mock, t0, t1) = make_rdma_pair();
+    let t0_obs = Arc::clone(&t0);
+    let t1_obs = Arc::clone(&t1);
+
+    let m0 = load_rank(0, "engine");
+    let m1 = load_rank(1, "engine");
+    assert!(m0.embedding_store().is_some());
+    assert!(m1.embedding_store().is_none());
+
+    let leader = EngineHandle::start_with_distributed(
+        m0,
+        NativeTokenizer::byte_fallback(256, vec![0]),
+        ChatTemplate::from_authorized_core(
+            &VerifiedCore::open(&ingot_path, &trust)
+                .unwrap()
+                .authorize(&namespace, true)
+                .unwrap(),
+        )
+        .unwrap(),
+        None,
+        EngineConfig {
+            drain_timeout: Duration::from_secs(5),
+            ..EngineConfig::default()
+        },
+        Some(Box::new(coord0)),
+        Some(t0 as Arc<dyn CollectiveTransport>),
+    )
+    .unwrap();
+    let follower = EngineHandle::start_with_distributed(
+        m1,
+        NativeTokenizer::byte_fallback(256, vec![0]),
+        ChatTemplate::from_authorized_core(
+            &VerifiedCore::open(&ingot_path, &trust)
+                .unwrap()
+                .authorize(&namespace, true)
+                .unwrap(),
+        )
+        .unwrap(),
+        None,
+        EngineConfig {
+            drain_timeout: Duration::from_secs(5),
+            ..EngineConfig::default()
+        },
+        Some(Box::new(coord1)),
+        Some(t1 as Arc<dyn CollectiveTransport>),
+    )
+    .unwrap();
+
+    let sampling = leader
+        .resolve_sampling(Some(0.0), None, None, None, None, None, None)
+        .unwrap();
+    let (_req_id, mut rx) = leader
+        .submit(InferenceRequest {
+            prompt_tokens,
+            message_cuts: vec![],
+            initial_start: OutputStart::Content,
+            max_output_tokens: 4,
+            sampling,
+            core_parameters: vec![],
+            cache_salt: None,
+            skip_prefix_cache_write: false,
+            thinking_token_budget: None,
+            disable_tool_parsing: true,
+            registered_tool_names: vec![],
+            initial_recipient: None,
+            seed: 42,
+            verbatim: true,
+            stops: StopConfig::default(),
+            grammar: None,
+            image_tensor_bytes: None,
+            vision_grid_thw: None,
+        })
+        .unwrap();
+
+    let mut out_text = String::new();
+    let mut got_done = false;
+    while let Some(ev) = rx.recv().await {
+        match ev {
+            StreamEvent::Delta { content, .. } => out_text.push_str(&content),
+            StreamEvent::Done { .. } => {
+                got_done = true;
+                break;
+            }
+            StreamEvent::Error { message, .. } => panic!("unexpected stream error: {message}"),
+        }
+    }
+    assert!(got_done);
+    assert_eq!(
+        out_text, "O",
+        "both ranks must verify bit-exact 4 MiB embedding rows on Metal 4 GPU and reach consensus"
+    );
+    assert_eq!(t0_obs.telemetry().registered_external_regions, 1);
+    assert_eq!(t1_obs.telemetry().registered_external_regions, 1);
+    assert!(
+        t0_obs.stats().bytes_transferred >= TOTAL_EMB_BYTES as u64,
+        "4 MiB embedding rows must traverse RDMA data plane, got {} B",
+        t0_obs.stats().bytes_transferred
+    );
+    assert!(
+        t1_obs.stats().bytes_transferred >= TOTAL_EMB_BYTES as u64,
+        "follower must receive 4 MiB embedding rows over RDMA data plane, got {} B",
+        t1_obs.stats().bytes_transferred
+    );
+    assert!(!leader.is_poisoned());
+    assert!(!follower.is_poisoned());
+
+    leader.shutdown_drain();
+    follower.wait_worker_exit();
+    assert!(!leader.is_poisoned());
+    assert!(!follower.is_poisoned());
+}

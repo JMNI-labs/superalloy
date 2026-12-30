@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use superalloy_ingot::proto::ProgramKind;
+use superalloy_ingot::proto::{ProgramKind, ValueSource};
 use superalloy_lattice::{CollectiveTransport, RegisteredRegionId};
 use superalloy_quench::ffi::QuenchStatus;
 use superalloy_quench::{
@@ -694,19 +694,33 @@ impl ProgramExecutor {
     }
 
     /// Attach a multi-rank [`CollectiveTransport`] (TB5 RDMA or multi-rail TCP) for programs
-    /// containing [`crate::program_format::SymbolicOp::Collective`] stages, and automatically pin
-    /// all referenced `MTLStorageModeShared` Metal allocations for zero-copy NIC DMA when
-    /// supported by the transport.
+    /// containing [`crate::program_format::SymbolicOp::Collective`] stages or auxiliary embedding
+    /// bindings, and automatically pin referenced `MTLStorageModeShared` Metal allocations for
+    /// zero-copy NIC DMA when supported by the transport.
     pub fn with_collective_transport(
         mut self,
         transport: Arc<dyn CollectiveTransport>,
     ) -> Self {
+        const MIN_EMBED_PIN_BYTES: usize = 65_536;
         self.registered_collective_regions.clear();
         let mut alloc_ids = HashSet::new();
         for prog in self.model().programs() {
             for st in &prog.collective_stages {
                 alloc_ids.insert(st.src_allocation_id);
                 alloc_ids.insert(st.dst_allocation_id);
+            }
+            for binding in &prog.contract.inputs {
+                let src = ValueSource::try_from(binding.source).unwrap_or(ValueSource::Unspecified);
+                if matches!(
+                    src,
+                    ValueSource::EmbeddingRows | ValueSource::EmbeddingScales
+                ) && self
+                    .model()
+                    .allocation(binding.allocation_id)
+                    .is_some_and(|a| a.buffer.len() >= MIN_EMBED_PIN_BYTES)
+                {
+                    alloc_ids.insert(binding.allocation_id);
+                }
             }
         }
         for alloc_id in alloc_ids {
@@ -739,6 +753,70 @@ impl ProgramExecutor {
         }
         self.collective_transport = Some(transport);
         self
+    }
+
+    /// Broadcast `[offset .. offset + len)` of a shared UMA Metal allocation from `root` to every
+    /// rank over the attached [`CollectiveTransport`].
+    ///
+    /// Uses zero-copy NIC-to-UMA [`CollectiveTransport::broadcast_registered_raw`] whenever
+    /// `alloc_id` was pinned in `registered_collective_regions`, falling back cleanly to
+    /// [`CollectiveTransport::broadcast`] otherwise.
+    pub fn broadcast_allocation_slice(
+        &mut self,
+        alloc_id: u32,
+        offset: usize,
+        len: usize,
+        root: u32,
+    ) -> Result<(), ForgeError> {
+        self.check_not_poisoned()?;
+        if len == 0 {
+            return Ok(());
+        }
+        let transport = self.collective_transport.clone().ok_or_else(|| {
+            ForgeError::Contract(
+                "broadcast_allocation_slice called without an attached CollectiveTransport"
+                    .to_string(),
+            )
+        })?;
+        if self.next_fence > self.completed_fence {
+            if let Err(e) = self.shared_event.wait(self.next_fence, 60_000) {
+                self.poison
+                    .poison(format!("GPU drain before allocation broadcast failed: {e}"));
+                return Err(ForgeError::Poisoned(e.to_string()));
+            }
+            self.completed_fence = self.next_fence;
+        }
+        let end = offset.checked_add(len).ok_or_else(|| {
+            ForgeError::Contract("broadcast_allocation_slice range overflow".to_string())
+        })?;
+        let region = self
+            .registered_collective_regions
+            .get(&alloc_id)
+            .map(|g| g.region);
+        let model = self.model.as_mut().expect("NativeModel present");
+        let alloc = model.allocation_mut(alloc_id).ok_or_else(|| {
+            ForgeError::Contract(format!(
+                "broadcast_allocation_slice allocation {alloc_id} missing"
+            ))
+        })?;
+        let bytes = alloc.buffer.as_bytes_mut();
+        if end > bytes.len() {
+            return Err(ForgeError::Contract(format!(
+                "broadcast_allocation_slice [{offset}..{end}) exceeds allocation `{}` len {}",
+                alloc.name,
+                bytes.len()
+            )));
+        }
+        let slice = &mut bytes[offset..end];
+        let res = match region {
+            Some(reg) => unsafe { transport.broadcast_registered_raw(root, reg, slice) },
+            None => transport.broadcast(root, slice),
+        };
+        res.map_err(|e| {
+            ForgeError::Poisoned(format!(
+                "lattice broadcast_allocation_slice(alloc={alloc_id}, off={offset}, len={len}) failed: {e}"
+            ))
+        })
     }
 
     /// Number of persistent Metal `MTLStorageModeShared` allocations currently pinned with the
