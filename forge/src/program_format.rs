@@ -51,6 +51,18 @@ pub enum CollectiveOpKind {
     AllToAll,
 }
 
+impl CollectiveOpKind {
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::AllReduceSum => "all_reduce_sum",
+            Self::ReduceScatterSum => "reduce_scatter_sum",
+            Self::AllGather => "all_gather",
+            Self::AllToAll => "all_to_all",
+        }
+    }
+}
+
 /// Element dtype for [`SymbolicOp::Collective`] reductions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -63,11 +75,20 @@ pub enum CollectiveOpDtype {
 
 impl CollectiveOpDtype {
     #[inline]
-    pub const fn element_bytes(self) -> usize {
+    pub const fn as_str(self) -> &'static str {
         match self {
-            Self::Bf16 | Self::F16 => 2,
-            Self::F32 => 4,
-            Self::U8 => 1,
+            Self::Bf16 => "bf16",
+            Self::F16 => "f16",
+            Self::F32 => "f32",
+            Self::U8 => "u8",
+        }
+    }
+
+    #[inline]
+    pub const fn element_bytes(self) -> usize {
+        match superalloy_ingot::collective_dtype_element_bytes(self.as_str()) {
+            Some(n) => n,
+            None => unreachable!(),
         }
     }
 

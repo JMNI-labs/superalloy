@@ -26,6 +26,26 @@ pub const STATE_ALIGNMENT_BYTES: u64 = 256;
 pub const METAL_ARG_TABLE_MAX_SLOT: u32 = 30;
 pub const TENSOR_STRIDE_ALIGN_BYTES: u64 = 128;
 
+/// Canonical `SymbolicOp::Collective` operation kinds shared by `crucible` (export validation)
+/// and `forge` (runtime loading).
+pub const COLLECTIVE_OP_KINDS: &[&str] = &[
+    "all_reduce_sum",
+    "reduce_scatter_sum",
+    "all_gather",
+    "all_to_all",
+];
+
+/// Canonical element byte width for `SymbolicOp::Collective` dtypes shared by `crucible` and `forge`.
+#[inline]
+pub const fn collective_dtype_element_bytes(dtype: &str) -> Option<usize> {
+    match dtype.as_bytes() {
+        b"bf16" | b"f16" => Some(2),
+        b"f32" => Some(4),
+        b"u8" => Some(1),
+        _ => None,
+    }
+}
+
 /// Clamped numeric request sampling parameters derived from `DefaultSamplingParameters`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ResolvedSamplingRequest {

@@ -39,8 +39,9 @@ use superalloy_forge::{
 };
 use superalloy_ingot::proto::*;
 use superalloy_ingot::{
-    encode_executable, sha256_bytes, sign_protected_core, write_packed_ingot, NamedPayload,
-    PublisherProfile, PublisherTrustStore, VerifiedCore, SUPPORTED_PAYLOAD_FORMAT_VERSION,
+    encode_executable, sha256_bytes, sign_protected_core, write_directory_ingot,
+    write_packed_ingot, NamedPayload, PublisherProfile, PublisherTrustStore, VerifiedCore,
+    SUPPORTED_PAYLOAD_FORMAT_VERSION,
 };
 use superalloy_quench::Device;
 use superalloy_temper::{
@@ -9705,5 +9706,301 @@ fn e2e_metal4_two_rank_symbolic_collective_and_completion_digest() {
     drop(t1_keep);
     // Dropping the transports MUST deregister every remaining MR (zero leaks).
     assert_eq!(mock.active_mr_count(), 0);
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn e2e_metal4_single_tp2_directory_ingot_loads_rank0_and_rank1() {
+    use superalloy_forge::{CollectiveOpDtype, CollectiveOpKind};
+
+    let key = SigningKey::from_bytes(&[0x6Bu8; 32]);
+    let mut trust = PublisherTrustStore::new();
+    trust
+        .add_profile(PublisherProfile {
+            name: "Test".to_string(),
+            namespace: "test".to_string(),
+            public_key: key.verifying_key().to_bytes(),
+            development: true,
+        })
+        .expect("add profile");
+
+    let bundle = SerializedProgramBundle {
+        version: PROGRAM_BUNDLE_VERSION,
+        pipelines: vec![],
+        programs: vec![SerializedProgram {
+            name: "tp2_step".to_string(),
+            ops: vec![SymbolicOp::Collective {
+                kind: CollectiveOpKind::AllReduceSum,
+                dtype: CollectiveOpDtype::Bf16,
+                src_allocation_id: 2,
+                src_offset: 0,
+                dst_allocation_id: 3,
+                dst_offset: 0,
+                byte_len: 4096,
+                dst_byte_len: 4096,
+                barrier_before: 0,
+            }],
+        }],
+    };
+    let enc_prog = encode_executable(
+        1,
+        ExecutableKind::Program,
+        &bundle.to_bytes().expect("serialize tp2 bundle"),
+    )
+    .expect("encode tp2 program");
+
+    let shared_bytes = vec![0xAAu8; 4096];
+    let shard0_bytes = vec![0x11u8; 4096];
+    let shard1_bytes = vec![0x22u8; 4096];
+    let shared_id = sha256_bytes(&shared_bytes);
+    let shard0_id = sha256_bytes(&shard0_bytes);
+    let shard1_id = sha256_bytes(&shard1_bytes);
+
+    let serving = ServingContract {
+        model_id: "test/tp2-dir".to_string(),
+        identity: "tp2-dir-v1".to_string(),
+        execution_abi: 6,
+        model_contract_version: 3,
+        payload_format_version: SUPPORTED_PAYLOAD_FORMAT_VERSION,
+        vocab: Some(VocabContract {
+            vocabulary: 256,
+            input_vocabulary: 256,
+            eos_token_ids: vec![0],
+            rejected_tokens: vec![],
+        }),
+        sampling_defaults: Some(DefaultSamplingParameters {
+            seed: Some(42),
+            temperature: 0.7,
+            top_k: 40,
+            top_p: 0.95,
+            min_p: 0.0,
+            repetition_penalty: 1.0,
+            presence_penalty: 0.0,
+            frequency_penalty: 0.0,
+            ranges: None,
+        }),
+        vision: Some(VisionCapacity::text_only()),
+        frontend: None,
+        cache_geometry: Some(CacheGeometry {
+            page_tokens: 16,
+            planes: vec![PagePlane {
+                name: "kv.layer0.k".to_string(),
+                unit_bytes: 4096,
+            }],
+            row_plane_name: "continuation.rows".to_string(),
+            row_bytes: 1024,
+        }),
+        continuation: Some(ContinuationLayout {
+            row_bytes: 1024,
+            regions: vec![StateRegion {
+                name: "final_hidden".to_string(),
+                offset_bytes: 0,
+                size_bytes: 1024,
+            }],
+            state_rows_per_request: 1,
+        }),
+        max_active: 1,
+        max_sequence_tokens: 128,
+        prefill_chunk_size: 16,
+        page_tokens: 16,
+        completion_token_capacity: 1,
+        reserve_bytes: Some(32 * 1024 * 1024),
+        embedding_tables: vec![],
+        graphs: vec![GraphContract {
+            name: "tp2_step".to_string(),
+            kind: ProgramKind::Decode as i32,
+            batch_capacity: 1,
+            token_capacity: 1,
+            packed_token_capacity: 1,
+            state_rows_per_request: 1,
+            ..GraphContract::default()
+        }],
+        startup_tuning: vec![],
+        tensors: vec![],
+        core_parameters: vec![],
+        speculative: None,
+    };
+
+    let alloc = |id: u32, name: &str| Allocation {
+        id,
+        name: name.to_string(),
+        storage_class: StorageClass::RetainedStorage as i32,
+        nbytes: 4096,
+        alignment: 256,
+        sizing: None,
+        relocations: vec![],
+    };
+    let make_rank = |rank: u32, shard_id: [u8; 32]| RankBody {
+        rank,
+        deployment_id: "apple10-tp2".to_string(),
+        allocations: vec![
+            alloc(1, ALLOC_COMPLETION_RECORDS),
+            alloc(2, "coll_src"),
+            alloc(3, "coll_dst"),
+            alloc(7, "w_shared"),
+            alloc(8, "w_shard"),
+            Allocation {
+                id: 5,
+                name: "continuation.rows".to_string(),
+                storage_class: StorageClass::RetainedStorage as i32,
+                nbytes: 0,
+                alignment: 256,
+                sizing: Some(DynamicSizing {
+                    group: DynamicCapacityGroup::StateRows as i32,
+                    unit_bytes: 1024,
+                    maximum: 16,
+                }),
+                relocations: vec![],
+            },
+            Allocation {
+                id: 6,
+                name: "kv.layer0.k".to_string(),
+                storage_class: StorageClass::RetainedStorage as i32,
+                nbytes: 0,
+                alignment: 16_384,
+                sizing: Some(DynamicSizing {
+                    group: DynamicCapacityGroup::KvPages as i32,
+                    unit_bytes: 4096,
+                    maximum: 64,
+                }),
+                relocations: vec![],
+            },
+        ],
+        initializers: vec![
+            Initializer {
+                allocation_id: 7,
+                destination_offset: 0,
+                source: Some(PayloadUse {
+                    slice: Some(PayloadSlice {
+                        payload_id: shared_id.to_vec(),
+                        offset: 0,
+                        nbytes: 4096,
+                    }),
+                    role: PayloadRole::Weights as i32,
+                }),
+            },
+            Initializer {
+                allocation_id: 8,
+                destination_offset: 0,
+                source: Some(PayloadUse {
+                    slice: Some(PayloadSlice {
+                        payload_id: shard_id.to_vec(),
+                        offset: 0,
+                        nbytes: 4096,
+                    }),
+                    role: PayloadRole::Weights as i32,
+                }),
+            },
+        ],
+        payloads: vec![
+            PayloadDescriptor {
+                id: enc_prog.payload_id.to_vec(),
+                nbytes: enc_prog.compressed_bytes.len() as u64,
+            },
+            PayloadDescriptor {
+                id: shared_id.to_vec(),
+                nbytes: shared_bytes.len() as u64,
+            },
+            PayloadDescriptor {
+                id: shard_id.to_vec(),
+                nbytes: 4096,
+            },
+        ],
+        resources: vec![enc_prog.resource.clone()],
+    };
+
+    let dep_body = DeploymentBody {
+        deployment_id: "apple10-tp2".to_string(),
+        tensor_parallel: 2,
+        contract: Some(serving),
+        payloads: vec![],
+        ranks: vec![],
+    };
+    let core_body = CoreBody {
+        format_version: SUPPORTED_PAYLOAD_FORMAT_VERSION,
+        core_id: vec![0x77u8; 32],
+        model_identity: "tp2-dir-v1".to_string(),
+        hardware_identity: "apple10".to_string(),
+        publisher: Some(PublisherMetadata {
+            namespace: "test".to_string(),
+            official_source: "https://example.invalid/test/tp2-dir".to_string(),
+            development: true,
+            license_name: "Apache-2.0".to_string(),
+            license_link: "https://www.apache.org/licenses/LICENSE-2.0".to_string(),
+            ranks: 2,
+        }),
+        payloads: vec![],
+        assets: vec![],
+        deployments: vec![],
+    };
+    let protected = sign_protected_core(
+        &key,
+        core_body,
+        vec![(dep_body, vec![make_rank(0, shard0_id), make_rank(1, shard1_id)])],
+    )
+    .unwrap();
+
+    let tmp = std::env::temp_dir().join(format!("superalloy-tp2-dir-load-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    write_directory_ingot(
+        &tmp,
+        &protected,
+        vec!["apple10-tp2".to_string()],
+        &[
+            NamedPayload {
+                payload_id: enc_prog.payload_id,
+                directory_rel_path: String::new(),
+                packed_tensor_name: "exec.program_bundle".to_string(),
+                bytes: &enc_prog.compressed_bytes,
+            },
+            NamedPayload {
+                payload_id: shared_id,
+                directory_rel_path: "weights/w_shared.safetensors".to_string(),
+                packed_tensor_name: "w_shared".to_string(),
+                bytes: &shared_bytes,
+            },
+            NamedPayload {
+                payload_id: shard0_id,
+                directory_rel_path: "weights/rank-0/w_shard.safetensors".to_string(),
+                packed_tensor_name: "rank0.w_shard".to_string(),
+                bytes: &shard0_bytes,
+            },
+            NamedPayload {
+                payload_id: shard1_id,
+                directory_rel_path: "weights/rank-1/w_shard.safetensors".to_string(),
+                packed_tensor_name: "rank1.w_shard".to_string(),
+                bytes: &shard1_bytes,
+            },
+        ],
+    )
+    .expect("write tp2 directory ingot");
+
+    let auth = VerifiedCore::open(&tmp, &trust)
+        .unwrap()
+        .authorize("test", false)
+        .unwrap();
+
+    let mut cfg0 = ModelLoadConfig::default();
+    cfg0.rank = 0;
+    let m0 = NativeModel::load(&auth, cfg0).expect("NativeModel::load rank 0");
+    assert_eq!(m0.programs()[0].collective_stages.len(), 1);
+    assert_eq!(m0.read_allocation_bytes(7, 0, 4096).unwrap(), shared_bytes);
+    assert_eq!(m0.read_allocation_bytes(8, 0, 4096).unwrap(), shard0_bytes);
+
+    let mut cfg1 = ModelLoadConfig::default();
+    cfg1.rank = 1;
+    let m1 = NativeModel::load(&auth, cfg1).expect("NativeModel::load rank 1");
+    assert_eq!(m1.programs()[0].collective_stages.len(), 1);
+    assert_eq!(m1.read_allocation_bytes(7, 0, 4096).unwrap(), shared_bytes);
+    assert_eq!(m1.read_allocation_bytes(8, 0, 4096).unwrap(), shard1_bytes);
+
+    let mut cfg_bad = ModelLoadConfig::default();
+    cfg_bad.rank = 2;
+    let err = match NativeModel::load(&auth, cfg_bad) {
+        Ok(_) => panic!("rank 2 must fail closed"),
+        Err(e) => e,
+    };
+    assert!(err.to_string().contains("rank 2 not found"));
+
     let _ = fs::remove_dir_all(&tmp);
 }

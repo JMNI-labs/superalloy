@@ -16,12 +16,12 @@ pub mod signing;
 pub use cache::{CachedIngotEntry, VerifiedBlobCache, VERIFIED_MARKER_FILENAME};
 pub use contract::{
     cache_geometry_fingerprint, cache_geometry_fingerprint_for_ranks,
-    resolve_completion_token_capacity, validate_core_parameters, validate_embedding_tables,
-    validate_frontend_contract, validate_sampling_defaults, validate_speculative_contract,
-    validate_vision_capacity, PreparedContract, ResolvedSamplingRequest,
-    DEFAULT_COMPLETION_TOKEN_CAPACITY, MAX_MODEL_CONTRACT_VERSION, METAL_ARG_TABLE_MAX_SLOT,
-    MIN_MODEL_CONTRACT_VERSION, STATE_ALIGNMENT_BYTES, SUPPORTED_PAYLOAD_FORMAT_VERSION,
-    TENSOR_STRIDE_ALIGN_BYTES,
+    collective_dtype_element_bytes, resolve_completion_token_capacity, validate_core_parameters,
+    validate_embedding_tables, validate_frontend_contract, validate_sampling_defaults,
+    validate_speculative_contract, validate_vision_capacity, PreparedContract,
+    ResolvedSamplingRequest, COLLECTIVE_OP_KINDS, DEFAULT_COMPLETION_TOKEN_CAPACITY,
+    MAX_MODEL_CONTRACT_VERSION, METAL_ARG_TABLE_MAX_SLOT, MIN_MODEL_CONTRACT_VERSION,
+    STATE_ALIGNMENT_BYTES, SUPPORTED_PAYLOAD_FORMAT_VERSION, TENSOR_STRIDE_ALIGN_BYTES,
 };
 pub use error::IngotError;
 pub use executable::{

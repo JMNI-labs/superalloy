@@ -2219,5 +2219,105 @@ mod tests {
         assert_eq!(dep["ranks"].as_array().unwrap().len(), 2);
         assert_eq!(dep["ranks"][0]["rank"].as_u64(), Some(0));
         assert_eq!(dep["ranks"][1]["rank"].as_u64(), Some(1));
+
+        // R1-SF3: non-zero collective barrier_before must be rejected at export time (matching forge).
+        let bad_bundle = serde_json::json!({
+            "version": 1,
+            "pipelines": [],
+            "programs": [{
+                "name": "decode_b1",
+                "ops": [{
+                    "op": "collective",
+                    "kind": "all_reduce_sum",
+                    "dtype": "bf16",
+                    "src_allocation_id": 1,
+                    "src_offset": 0,
+                    "dst_allocation_id": 2,
+                    "dst_offset": 0,
+                    "byte_len": 4096,
+                    "dst_byte_len": 4096,
+                    "barrier_before": 2
+                }]
+            }]
+        })
+        .to_string();
+        let bad_ranks = [
+            RankExportInput {
+                rank: 0,
+                contract_json: None,
+                payloads: rank_inputs[0].payloads.clone(),
+                archive_path: None,
+                program_bundle_json: Some(&bad_bundle),
+            },
+            RankExportInput {
+                rank: 1,
+                contract_json: None,
+                payloads: rank_inputs[1].payloads.clone(),
+                archive_path: None,
+                program_bundle_json: Some(&bad_bundle),
+            },
+        ];
+        let err_b = export_multi_rank_ingot_native_slices(
+            &val.to_string(),
+            &bad_ranks,
+            &dir.join("bad_barrier"),
+            "directory",
+            Some(&sk_hex),
+            Some("superalloy-test"),
+            None,
+            None,
+        )
+        .unwrap_err();
+        assert!(err_b.to_string().contains("barrier_before=0"), "unexpected error: {err_b}");
+
+        // R1-SF2: explicit deployment_id ending in `-tp1` must NOT be silently rewritten.
+        let mut custom_dep_val = val.clone();
+        custom_dep_val["deployment_id"] = serde_json::json!("CustomName-tp1");
+        custom_dep_val.as_object_mut().unwrap().remove("tensor_parallel");
+        let rep_custom = export_multi_rank_ingot_native_slices(
+            &custom_dep_val.to_string(),
+            &rank_inputs,
+            &dir.join("custom_dep"),
+            "directory",
+            Some(&sk_hex),
+            Some("superalloy-test"),
+            None,
+            None,
+        )
+        .expect("explicit deployment_id preserved");
+        assert_eq!(rep_custom.deployment_id, "CustomName-tp1");
+
+        // R1-SF1: divergent ServingContract on rank 1 must be rejected explicitly.
+        let mut div_val = val.clone();
+        div_val["max_active"] = serde_json::json!(64);
+        let div_str = div_val.to_string();
+        let div_ranks = [
+            RankExportInput {
+                rank: 0,
+                contract_json: None,
+                payloads: rank_inputs[0].payloads.clone(),
+                archive_path: None,
+                program_bundle_json: Some(&bundle_json),
+            },
+            RankExportInput {
+                rank: 1,
+                contract_json: Some(&div_str),
+                payloads: rank_inputs[1].payloads.clone(),
+                archive_path: None,
+                program_bundle_json: Some(&bundle_json),
+            },
+        ];
+        let err_div = export_multi_rank_ingot_native_slices(
+            &val.to_string(),
+            &div_ranks,
+            &dir.join("divergent_rank"),
+            "directory",
+            Some(&sk_hex),
+            Some("superalloy-test"),
+            None,
+            None,
+        )
+        .unwrap_err();
+        assert!(err_div.to_string().contains("diverges from rank 0"), "unexpected error: {err_div}");
     }
 }
