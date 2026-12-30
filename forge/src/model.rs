@@ -84,6 +84,10 @@ pub struct ModelLoadConfig {
     /// Optional directory containing `.ple` / `.safetensors` embedding table sidecar shards
     /// (defaults to the ingot container's root directory when omitted).
     pub embedding_shard_dir: Option<PathBuf>,
+    /// Skip opening `EmbeddingTableStore` on distributed follower ranks (`rank > 0`) that receive
+    /// gathered auxiliary embedding rows via data-plane broadcast from rank 0 instead of reading
+    /// local embedding shards.
+    pub skip_embedding_store: bool,
 }
 
 impl Default for ModelLoadConfig {
@@ -107,6 +111,7 @@ impl Default for ModelLoadConfig {
             poison_scratch: false,
             embedding_table_config: EmbeddingTableRuntimeConfig::default(),
             embedding_shard_dir: None,
+            skip_embedding_store: false,
         }
     }
 }
@@ -417,12 +422,18 @@ impl NativeModel {
         // 4b. Open auxiliary EmbeddingTableStore (PLE / n-gram tables) BEFORE dynamic KV sizing so
         //     its exact committed host RAM (row_cache + resident_scales + staging + Ram tables) is
         //     subtracted inside `plan_dynamic_sizing()` and KV cache never over-commits UMA!
-        let embedding_store = open_embedding_store_if_configured(
-            &serving,
-            &allocations,
-            authorized,
-            &config,
-        )?;
+        //     Distributed follower ranks (`skip_embedding_store == true`) receive gathered rows via
+        //     data-plane broadcast from rank 0 and skip opening local shards (`0 B` embedding RAM).
+        let embedding_store = if config.skip_embedding_store {
+            None
+        } else {
+            open_embedding_store_if_configured(
+                &serving,
+                &allocations,
+                authorized,
+                &config,
+            )?
+        };
         let embedding_host_ram_bytes = embedding_store
             .as_ref()
             .map(EmbeddingTableStore::host_ram_bytes)

@@ -362,15 +362,45 @@ impl ServingSession {
         // `cfg.verify_weights == true` (even if `.verified` cache already exists).
         let authorized = verified.authorize(&claimed_ns, false)?;
 
+        let is_distributed_follower = multi_rank_launch
+            .as_ref()
+            .is_some_and(|&(world_size, local_rank, _)| world_size > 1 && local_rank > 0);
         let mut distributed_runtime: Option<(
             Box<dyn RankCoordinator>,
             Arc<dyn CollectiveTransport>,
             u64,
         )> = None;
+        let mut distributed_capacity: Option<(u64, u64)> = None;
         let mut follower_guard: Option<FollowerProcessGuard> = None;
         if let Some((world_size, local_rank, launch_mode)) = multi_rank_launch {
-            let proposed_cap =
+            // Only rank 0 hosts auxiliary embedding tables locally; followers skip opening
+            // `EmbeddingTableStore` (`0 B`) and receive gathered rows via data-plane broadcast.
+            // Subtract local embedding host RAM before rendezvous so heterogeneous hosts (e.g.,
+            // 256 GB leader hosting RAM embeddings + 96 GB follower) converge on the shared
+            // post-embedding budget (`fixed_bytes + KV + state + headroom`).
+            let local_embed_ram = if local_rank == 0 {
+                authorized
+                    .deployments()
+                    .first()
+                    .and_then(|dep| {
+                        let serving = dep.deployment.contract.as_ref()?;
+                        let rank_body = dep.ranks.iter().find(|r| r.rank == local_rank)?;
+                        Some(superalloy_forge::estimate_embedding_host_ram_bytes_with_assets(
+                            serving,
+                            &rank_body.allocations,
+                            &authorized.core_body().assets,
+                            &embedding_cfg,
+                        ))
+                    })
+                    .unwrap_or(0)
+            } else {
+                0
+            };
+            let base_proposed_cap =
                 resolve_proposed_capacity_bytes(cfg.device_ordinal, cfg.memory_limit)?;
+            let proposed_cap =
+                compute_non_embedding_proposal_bytes(base_proposed_cap, local_embed_ram)?;
+            distributed_capacity = Some((base_proposed_cap, local_embed_ram));
             match launch_mode {
                 MultiRankLaunchMode::Turnkey {
                     explicit_rendezvous,
@@ -468,14 +498,19 @@ impl ServingSession {
         } else {
             cfg.ingot_path.parent().map(Path::to_path_buf)
         };
-        // Distributed sessions always converge across asymmetric hosts as `MemoryLimit::Bytes`
-        // (the strictest rank's UMA-headroom-adjusted ceiling).
-        let effective_memory_limit = match (cfg.memory_limit, distributed_runtime.as_ref()) {
-            (local_lim, Some((_, _, agreed))) if *agreed > 0 => match local_lim {
-                Some(MemoryLimit::Bytes(b)) => Some(MemoryLimit::Bytes(b.min(*agreed))),
-                _ => Some(MemoryLimit::Bytes(*agreed)),
-            },
-            (local_lim, _) => local_lim,
+        // Distributed sessions converge across asymmetric hosts on the shared post-embedding
+        // budget (`agreed_non_embed_cap`), then re-add each rank's local embedding host RAM
+        // (clamped to its own `base_proposed_cap`) so `plan_dynamic_sizing` subtracts local
+        // embedding RAM and leaves bit-identical KV/state capacity on every rank.
+        let effective_memory_limit = match (
+            cfg.memory_limit,
+            distributed_runtime.as_ref(),
+            distributed_capacity,
+        ) {
+            (_, Some((_, _, agreed)), Some((base_cap, local_embed_ram))) if *agreed > 0 => Some(
+                resolve_distributed_effective_memory_limit(base_cap, *agreed, local_embed_ram),
+            ),
+            (local_lim, _, _) => local_lim,
         };
         let load_cfg = ModelLoadConfig {
             device_ordinal: cfg.device_ordinal,
@@ -496,6 +531,7 @@ impl ServingSession {
             poison_scratch: cfg.poison_scratch,
             embedding_table_config: embedding_cfg,
             embedding_shard_dir,
+            skip_embedding_store: is_distributed_follower,
         };
         let (model, tokenizer, chat_template) = match (|| -> Result<_, SuperalloyError> {
             let model = NativeModel::load(&authorized, load_cfg)?;
@@ -1453,6 +1489,40 @@ fn resolve_proposed_capacity_bytes(
     Ok(compute_proposed_capacity_bytes(rec, memory_limit))
 }
 
+/// Subtract local auxiliary embedding host RAM from this rank's gross working-set budget before
+/// rendezvous downward convergence. Fails fast locally if local embedding host RAM consumes or
+/// exceeds the rank's entire serving budget.
+fn compute_non_embedding_proposal_bytes(
+    base_proposed_cap: u64,
+    local_embedding_ram_bytes: u64,
+) -> Result<u64, SuperalloyError> {
+    if local_embedding_ram_bytes > 0 && base_proposed_cap <= local_embedding_ram_bytes {
+        return Err(SuperalloyError::Forge(
+            superalloy_forge::ForgeError::Capacity(format!(
+                "local serving memory budget ({base_proposed_cap} B) is insufficient to host \
+                 auxiliary embedding tables in host RAM ({local_embedding_ram_bytes} B); \
+                 use --embedding-table-storage disk or a larger host for rank 0"
+            )),
+        ));
+    }
+    Ok(base_proposed_cap.saturating_sub(local_embedding_ram_bytes))
+}
+
+/// Reconstruct this rank's effective `MemoryLimit::Bytes` from the converged post-embedding
+/// ceiling (`agreed_non_embedding_cap`) plus its own local embedding host RAM, clamped to
+/// `base_proposed_cap` so `plan_dynamic_sizing` yields identical KV/state sizing on every rank.
+fn resolve_distributed_effective_memory_limit(
+    base_proposed_cap: u64,
+    agreed_non_embedding_cap: u64,
+    local_embedding_ram_bytes: u64,
+) -> MemoryLimit {
+    MemoryLimit::Bytes(
+        agreed_non_embedding_cap
+            .saturating_add(local_embedding_ram_bytes)
+            .min(base_proposed_cap),
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 fn bootstrap_distributed_session(
     world_size: u32,
@@ -1833,5 +1903,205 @@ mod tests {
                 handle.join().unwrap();
             }
         });
+    }
+
+    #[test]
+    fn heterogeneous_ram_embedding_capacity_convergence_and_rejection() {
+        use superalloy_forge::limits::DeviceMemoryTopology;
+        use superalloy_forge::model::plan_serving_capacity;
+        use superalloy_ingot::proto::{
+            Allocation, ContinuationLayout, DynamicCapacityGroup, DynamicSizing, ServingContract,
+            StorageClass,
+        };
+        use superalloy_quench::DeviceInfo;
+
+        let gib = 1024u64 * 1024 * 1024;
+        // 94.4 GiB auxiliary RAM embedding table hosted solely on Rank 0 (256 GB host).
+        let embed_ram_r0 = (944 * gib) / 10;
+        let base_r0 = 248 * gib;
+        let base_r1 = 88 * gib;
+
+        // 1. Proposals subtract local embedding RAM before rendezvous `min`.
+        let prop_r0 = compute_non_embedding_proposal_bytes(base_r0, embed_ram_r0).unwrap();
+        let prop_r1 = compute_non_embedding_proposal_bytes(base_r1, 0).unwrap();
+        assert_eq!(prop_r0, base_r0 - embed_ram_r0);
+        assert_eq!(prop_r1, base_r1);
+
+        let agreed = prop_r0.min(prop_r1);
+        assert_eq!(agreed, base_r1);
+
+        let eff_r0 = resolve_distributed_effective_memory_limit(base_r0, agreed, embed_ram_r0);
+        let eff_r1 = resolve_distributed_effective_memory_limit(base_r1, agreed, 0);
+        assert_eq!(eff_r0, MemoryLimit::Bytes(base_r1 + embed_ram_r0));
+        assert_eq!(eff_r1, MemoryLimit::Bytes(base_r1));
+
+        // 2. Feed both effective limits into `plan_serving_capacity` and verify both heterogeneous
+        //    hosts converge to bit-identical `total_kv_pages`, `total_state_rows`, and concurrency.
+        let serving = ServingContract {
+            max_active: 8,
+            max_sequence_tokens: 131_072,
+            page_tokens: 64,
+            continuation: Some(ContinuationLayout {
+                row_bytes: 16 * 1024 * 1024,
+                state_rows_per_request: 1,
+                ..ContinuationLayout::default()
+            }),
+            ..ServingContract::default()
+        };
+        let state_alloc = Allocation {
+            id: 1,
+            name: "state.rows".to_string(),
+            storage_class: StorageClass::RetainedStorage as i32,
+            sizing: Some(DynamicSizing {
+                group: DynamicCapacityGroup::StateRows as i32,
+                unit_bytes: 16 * 1024 * 1024,
+                maximum: 0,
+            }),
+            ..Allocation::default()
+        };
+        let kv_alloc = Allocation {
+            id: 2,
+            name: "kv.pages".to_string(),
+            storage_class: StorageClass::RetainedStorage as i32,
+            sizing: Some(DynamicSizing {
+                group: DynamicCapacityGroup::KvPages as i32,
+                unit_bytes: 4 * 1024 * 1024,
+                maximum: 0,
+            }),
+            ..Allocation::default()
+        };
+        let dyn_specs = vec![&state_alloc, &kv_alloc];
+        let fixed_bytes = 40 * gib;
+
+        let make_dev = |uma_bytes: u64| DeviceInfo {
+            name: "Apple M5 Ultra".to_string(),
+            recommended_max_working_set_bytes: uma_bytes,
+            max_buffer_length: uma_bytes,
+            current_allocated_bytes: 0,
+            supports_metal4: true,
+            supports_apple10_nax: true,
+            supports_placement_sparse: true,
+            timestamp_frequency_hz: 24_000_000,
+        };
+        let cfg_r0 = ModelLoadConfig {
+            memory_limit: Some(eff_r0),
+            ..ModelLoadConfig::default()
+        };
+        let cfg_r1 = ModelLoadConfig {
+            memory_limit: Some(eff_r1),
+            skip_embedding_store: true,
+            ..ModelLoadConfig::default()
+        };
+        let plan_r0 = plan_serving_capacity(
+            &serving,
+            &dyn_specs,
+            &make_dev(base_r0),
+            fixed_bytes,
+            embed_ram_r0,
+            &cfg_r0,
+            DeviceMemoryTopology::DedicatedUnified,
+        )
+        .expect("rank 0 with 94.4 GiB RAM embedding table must succeed on 256 GB host");
+        let plan_r1 = plan_serving_capacity(
+            &serving,
+            &dyn_specs,
+            &make_dev(base_r1),
+            fixed_bytes,
+            0,
+            &cfg_r1,
+            DeviceMemoryTopology::DedicatedUnified,
+        )
+        .expect("rank 1 follower with 0 B embedding RAM must succeed on 96 GB host");
+
+        assert_eq!(plan_r0.available_memory_bytes, plan_r1.available_memory_bytes);
+        assert_eq!(plan_r0.sizing.total_kv_pages, plan_r1.sizing.total_kv_pages);
+        assert_eq!(
+            plan_r0.sizing.total_state_rows,
+            plan_r1.sizing.total_state_rows
+        );
+        assert_eq!(
+            plan_r0.sizing.effective_max_active,
+            plan_r1.sizing.effective_max_active
+        );
+
+        // 3. When Rank 0 is tighter post-embedding (e.g., 128 GB leader + 96 GB follower),
+        //    follower shrinks cleanly to Rank 0's post-embedding ceiling.
+        let base_r0_tight = 120 * gib;
+        let prop_r0_tight =
+            compute_non_embedding_proposal_bytes(base_r0_tight, embed_ram_r0).unwrap();
+        let agreed_tight = prop_r0_tight.min(base_r1);
+        assert_eq!(agreed_tight, base_r0_tight - embed_ram_r0);
+        assert_eq!(
+            resolve_distributed_effective_memory_limit(base_r0_tight, agreed_tight, embed_ram_r0),
+            MemoryLimit::Bytes(base_r0_tight)
+        );
+        assert_eq!(
+            resolve_distributed_effective_memory_limit(base_r1, agreed_tight, 0),
+            MemoryLimit::Bytes(agreed_tight)
+        );
+
+        // 4. Impossible RAM embedding budgets on Rank 0 fail fast locally BEFORE rendezvous.
+        let err_small = compute_non_embedding_proposal_bytes(base_r1, embed_ram_r0)
+            .expect_err("88 GiB host cannot host 94.4 GiB RAM embedding table");
+        assert!(
+            matches!(err_small, SuperalloyError::Forge(superalloy_forge::ForgeError::Capacity(_))),
+            "expected ForgeError::Capacity, got {err_small:?}"
+        );
+        let err_exact = compute_non_embedding_proposal_bytes(embed_ram_r0, embed_ram_r0)
+            .expect_err("zero post-embedding headroom must fail fast locally");
+        assert!(
+            matches!(err_exact, SuperalloyError::Forge(superalloy_forge::ForgeError::Capacity(_))),
+            "expected ForgeError::Capacity, got {err_exact:?}"
+        );
+
+        // 5. Verify exact canonical-LUT asset length accounting matches `host_ram_bytes()` when
+        //    the signed FrontendAsset length differs from `vocab_size * 4`.
+        use superalloy_ingot::proto::{
+            EmbeddingTableDesc, FrontendAsset, PayloadSlice, PayloadUse, VocabContract,
+        };
+        let serving_with_lut = ServingContract {
+            vocab: Some(VocabContract {
+                vocabulary: 16,
+                input_vocabulary: 16,
+                eos_token_ids: vec![],
+                rejected_tokens: vec![],
+            }),
+            embedding_tables: vec![EmbeddingTableDesc {
+                id: 0,
+                name: "aux.emb".to_string(),
+                rows: 64,
+                row_bytes: 160,
+                canonical_map_asset: "canonical.i32".to_string(),
+                ..EmbeddingTableDesc::default()
+            }],
+            ..ServingContract::default()
+        };
+        let exact_lut_bytes = 4096u64; // 1,024 i32 entries != 16 * 4 = 64 B vocab heuristic
+        let assets = vec![FrontendAsset {
+            name: "canonical.i32".to_string(),
+            payload: Some(PayloadUse {
+                slice: Some(PayloadSlice {
+                    payload_id: vec![0u8; 32],
+                    offset: 0,
+                    nbytes: exact_lut_bytes,
+                }),
+                ..PayloadUse::default()
+            }),
+            sha256: vec![0u8; 32],
+        }];
+        let ram_cfg = EmbeddingTableRuntimeConfig {
+            storage: EmbeddingTableStorage::Ram,
+            cache_size_bytes: 0,
+            resident_scales: false,
+            worker_threads: 1,
+        };
+        let est_exact = superalloy_forge::estimate_embedding_host_ram_bytes_with_assets(
+            &serving_with_lut,
+            &[],
+            &assets,
+            &ram_cfg,
+        );
+        // 64 KiB min staging + 64 * 160 B Ram table + 4,096 B exact canonical LUT asset.
+        assert_eq!(est_exact, 64 * 1024 + 64 * 160 + exact_lut_bytes);
     }
 }

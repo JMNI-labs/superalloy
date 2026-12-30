@@ -40,10 +40,10 @@ pub use limits::{
 };
 pub use metrics::{AtomicHistogram, ForgeMetrics};
 pub use ple_store::{
-    estimate_embedding_host_ram_bytes, fast_range_index, write_ple_shard,
-    EmbeddingTableRuntimeConfig, EmbeddingTableShard, EmbeddingTableStore, PleHeader,
-    PleShardWriter, RowCache, StoreTables, MAX_PLE_STAGING_BYTES, PLE_ALIGNMENT_BYTES,
-    PLE_FORMAT_VERSION, PLE_MAGIC, ROW_CACHE_SET_WAYS,
+    estimate_embedding_host_ram_bytes, estimate_embedding_host_ram_bytes_with_assets,
+    fast_range_index, write_ple_shard, EmbeddingTableRuntimeConfig, EmbeddingTableShard,
+    EmbeddingTableStore, PleHeader, PleShardWriter, RowCache, StoreTables, MAX_PLE_STAGING_BYTES,
+    PLE_ALIGNMENT_BYTES, PLE_FORMAT_VERSION, PLE_MAGIC, ROW_CACHE_SET_WAYS,
 };
 pub use model::{
     plan_dynamic_sizing, CollectiveStage, DynamicCacheSizing, EmbeddingTableStage, LiveAllocation,

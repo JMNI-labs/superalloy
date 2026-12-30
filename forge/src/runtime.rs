@@ -972,6 +972,13 @@ enum FollowerControlOp {
         reset: bool,
         commit: bool,
     },
+    /// Lockstep data-plane `CollectiveTransport::broadcast` of `[byte_offset .. byte_offset + byte_len)`
+    /// inside a shared UMA Metal allocation from rank 0 to all follower ranks (21-byte control frame).
+    BroadcastAllocation {
+        allocation_id: u32,
+        byte_offset: u64,
+        byte_len: u64,
+    },
 }
 
 /// Borrowed encoding view of [`FollowerControlOp`] avoiding redundant payload clones on
@@ -1001,6 +1008,11 @@ enum FollowerControlOpRef<'a> {
         num_features: u32,
         reset: bool,
         commit: bool,
+    },
+    BroadcastAllocation {
+        allocation_id: u32,
+        byte_offset: u64,
+        byte_len: u64,
     },
 }
 
@@ -1059,6 +1071,17 @@ impl FollowerControlOpRef<'_> {
                 out.extend_from_slice(&num_features.to_le_bytes());
                 out.push((u8::from(reset) << 1) | u8::from(commit));
             }
+            Self::BroadcastAllocation {
+                allocation_id,
+                byte_offset,
+                byte_len,
+            } => {
+                out.reserve(21);
+                out.push(7);
+                out.extend_from_slice(&allocation_id.to_le_bytes());
+                out.extend_from_slice(&byte_offset.to_le_bytes());
+                out.extend_from_slice(&byte_len.to_le_bytes());
+            }
         }
         out
     }
@@ -1107,6 +1130,16 @@ impl FollowerControlOp {
                 num_features: *num_features,
                 reset: *reset,
                 commit: *commit,
+            }
+            .encode(),
+            Self::BroadcastAllocation {
+                allocation_id,
+                byte_offset,
+                byte_len,
+            } => FollowerControlOpRef::BroadcastAllocation {
+                allocation_id: *allocation_id,
+                byte_offset: *byte_offset,
+                byte_len: *byte_len,
             }
             .encode(),
         }
@@ -1209,6 +1242,16 @@ impl FollowerControlOp {
                     commit: (flags & 0b01) != 0,
                 }
             }
+            7 => {
+                let allocation_id = read_u32(&mut cursor)?;
+                let byte_offset = read_u64(&mut cursor)?;
+                let byte_len = read_u64(&mut cursor)?;
+                Self::BroadcastAllocation {
+                    allocation_id,
+                    byte_offset,
+                    byte_len,
+                }
+            }
             other => {
                 return Err(format!("unknown follower control op tag {other}"));
             }
@@ -1242,6 +1285,37 @@ fn broadcast_follower_op(
         LatticeError::ShutDown => BroadcastError::PeerShutDown,
         other => BroadcastError::Fault(format!("follower control broadcast failed: {other}")),
     })
+}
+
+fn broadcast_uma_allocations(
+    coordinator: &dyn RankCoordinator,
+    executor: &mut ProgramExecutor,
+    spans: &[(u32, u64, usize)],
+) -> Result<(), BroadcastError> {
+    if coordinator.world_size() <= 1 || spans.is_empty() {
+        return Ok(());
+    }
+    for &(allocation_id, byte_offset, byte_len) in spans {
+        broadcast_follower_op(
+            coordinator,
+            FollowerControlOpRef::BroadcastAllocation {
+                allocation_id,
+                byte_offset,
+                byte_len: byte_len as u64,
+            },
+        )?;
+        let offset = usize::try_from(byte_offset).map_err(|_| {
+            BroadcastError::Fault(format!(
+                "broadcast allocation byte_offset {byte_offset} overflow"
+            ))
+        })?;
+        executor
+            .broadcast_allocation_slice(allocation_id, offset, byte_len)
+            .map_err(|e| {
+                BroadcastError::Fault(format!("rank 0 broadcast_allocation_slice failed: {e}"))
+            })?;
+    }
+    Ok(())
 }
 
 fn broadcast_staged_program(
@@ -1401,6 +1475,20 @@ fn run_follower_loop(
                     res?;
                 }
                 Ok(())
+            })(),
+            FollowerControlOp::BroadcastAllocation {
+                allocation_id,
+                byte_offset,
+                byte_len,
+            } => (|| {
+                let offset = usize::try_from(byte_offset).map_err(|_| {
+                    format!("follower broadcast byte_offset {byte_offset} overflow")
+                })?;
+                let len = usize::try_from(byte_len)
+                    .map_err(|_| format!("follower broadcast byte_len {byte_len} overflow"))?;
+                executor
+                    .broadcast_allocation_slice(allocation_id, offset, len)
+                    .map_err(|e| format!("follower broadcast_allocation_slice failed: {e}"))
             })(),
         };
 
@@ -1806,6 +1894,13 @@ fn run_worker_loop(
                 // Join any overlapped Chunk `c + 1` SSD embedding prefetch BEFORE Phase 1 of
                 // `upload_plan_inputs` probes `RowCache`, guaranteeing zero duplicate NVMe reads.
                 inflight_embed_prefetch.join_if_active();
+                let embed_upload_mode = if !is_distributed {
+                    EmbedUploadMode::DirectUma
+                } else if executor.collective_transport().is_some() {
+                    EmbedUploadMode::BroadcastRdma
+                } else {
+                    EmbedUploadMode::Staged
+                };
                 // Auxiliary `ProgramKind::Vision` execution: for any multimodal lane entering its
                 // first Prefill / TerminalPrefill / ScoredPrefill / Mixed step, partition its
                 // images into greedy micro-batches fitting the declared ViT buffer capacity and
@@ -1922,7 +2017,7 @@ fn run_worker_loop(
                                         .map(|g| &g[batch.grid_start..batch.grid_end])
                                         .unwrap_or(&[]),
                                 });
-                                if let Err(e) = upload_plan_inputs_with_vision_override(
+                                let vision_upload = match upload_plan_inputs_with_vision_override(
                                     &mut executor,
                                     vision_prog_idx,
                                     &vision_plan,
@@ -1937,9 +2032,26 @@ fn run_worker_loop(
                                     None,
                                     vision_override,
                                     false,
-                                    !is_distributed,
+                                    embed_upload_mode,
                                 ) {
-                                    executor.inject_fault(format!("vision input upload failed: {e}"));
+                                    Ok(u) => u,
+                                    Err(e) => {
+                                        executor.inject_fault(format!("vision input upload failed: {e}"));
+                                        vision_failed = true;
+                                        break;
+                                    }
+                                };
+                                if let Err(e) = broadcast_uma_allocations(
+                                    coordinator.as_ref(),
+                                    &mut executor,
+                                    &vision_upload.broadcast_allocations,
+                                ) {
+                                    record_broadcast_error(
+                                        e,
+                                        &executor,
+                                        &mut shutting_down,
+                                        &mut peer_shut_down,
+                                    );
                                     vision_failed = true;
                                     break;
                                 }
@@ -2039,7 +2151,7 @@ fn run_worker_loop(
                 // read `[batch_capacity, draft_k]` i32 drafted token IDs from UMA, gather Phase 1.5
                 // host SSD embeddings for all `K + 1` tokens in parallel, and attach combined timing
                 // to the Phase 2 verification submission.
-                let (deferred_pipelined_embed, fused_mailbox) = if let Some(draft_prog_idx) =
+                let (deferred_pipelined_embed, broadcast_allocations, fused_mailbox) = if let Some(draft_prog_idx) =
                     executor.model().speculative_draft_program(plan.program_index)
                 {
                     let t0 = Instant::now();
@@ -2068,7 +2180,7 @@ fn run_worker_loop(
                         (dt_binding.allocation_id, dt_binding.byte_offset, bcap, dk)
                     };
 
-                    if let Err(e) = upload_plan_inputs(
+                    let draft_upload = match upload_plan_inputs(
                         &mut executor,
                         draft_prog_idx,
                         &plan,
@@ -2082,9 +2194,25 @@ fn run_worker_loop(
                         None,
                         None,
                         false,
-                        !is_distributed,
+                        embed_upload_mode,
                     ) {
-                        executor.inject_fault(format!("draft input upload failed: {e}"));
+                        Ok(u) => u,
+                        Err(e) => {
+                            executor.inject_fault(format!("draft input upload failed: {e}"));
+                            break;
+                        }
+                    };
+                    if let Err(e) = broadcast_uma_allocations(
+                        coordinator.as_ref(),
+                        &mut executor,
+                        &draft_upload.broadcast_allocations,
+                    ) {
+                        record_broadcast_error(
+                            e,
+                            &executor,
+                            &mut shutting_down,
+                            &mut peer_shut_down,
+                        );
                         break;
                     }
                     if let Err(e) = broadcast_staged_program(
@@ -2179,7 +2307,7 @@ fn run_worker_loop(
                     }
 
                     let allow_defer = executor.is_strictly_idle() && !is_distributed;
-                    let deferred = match upload_plan_inputs(
+                    let upload = match upload_plan_inputs(
                         &mut executor,
                         plan.program_index,
                         &plan,
@@ -2193,9 +2321,9 @@ fn run_worker_loop(
                         Some((draft_ids, draft_k)),
                         None,
                         allow_defer,
-                        !is_distributed,
+                        embed_upload_mode,
                     ) {
-                        Ok(d) => d,
+                        Ok(u) => u,
                         Err(e) => {
                             executor.inject_fault(format!("verify input upload failed: {e}"));
                             break;
@@ -2203,7 +2331,7 @@ fn run_worker_loop(
                     };
                     let extra_wall_ns = t0.elapsed().as_nanos() as u64;
                     executor.add_pending_auxiliary_timing(draft_gpu_ns, extra_wall_ns);
-                    (deferred, None)
+                    (upload.deferred, upload.broadcast_allocations, None)
                 } else if let Some((draft_ready_op, (draft_alloc_id, draft_byte_offset))) =
                     (plan.kind == ProgramKind::Speculative).then(|| {
                         let prog = &executor.model().programs()[plan.program_index];
@@ -2226,7 +2354,7 @@ fn run_worker_loop(
                         (dk, sl)
                     };
                     let allow_defer = executor.is_strictly_idle() && !is_distributed;
-                    let deferred = match upload_plan_inputs(
+                    let upload = match upload_plan_inputs(
                         &mut executor,
                         plan.program_index,
                         &plan,
@@ -2240,16 +2368,17 @@ fn run_worker_loop(
                         None,
                         Some((spec_lanes, draft_k)),
                         allow_defer,
-                        !is_distributed,
+                        embed_upload_mode,
                     ) {
-                        Ok(d) => d,
+                        Ok(u) => u,
                         Err(e) => {
                             executor.inject_fault(format!("fused speculative input upload failed: {e}"));
                             break;
                         }
                     };
                     (
-                        deferred,
+                        upload.deferred,
+                        upload.broadcast_allocations,
                         Some((
                             draft_ready_op,
                             draft_alloc_id,
@@ -2260,7 +2389,7 @@ fn run_worker_loop(
                     )
                 } else {
                     let allow_defer = executor.is_strictly_idle() && !is_distributed;
-                    let deferred = match upload_plan_inputs(
+                    let upload = match upload_plan_inputs(
                         &mut executor,
                         plan.program_index,
                         &plan,
@@ -2274,15 +2403,15 @@ fn run_worker_loop(
                         None,
                         None,
                         allow_defer,
-                        !is_distributed,
+                        embed_upload_mode,
                     ) {
-                        Ok(d) => d,
+                        Ok(u) => u,
                         Err(e) => {
                             executor.inject_fault(format!("input upload failed: {e}"));
                             break;
                         }
                     };
-                    (deferred, None)
+                    (upload.deferred, upload.broadcast_allocations, None)
                 };
 
                 let cost_unknown_or_stale = plan.estimated_duration_ns == 0
@@ -2408,6 +2537,19 @@ fn run_worker_loop(
                         },
                     )
                 } else {
+                    if let Err(e) = broadcast_uma_allocations(
+                        coordinator.as_ref(),
+                        &mut executor,
+                        &broadcast_allocations,
+                    ) {
+                        record_broadcast_error(
+                            e,
+                            &executor,
+                            &mut shutting_down,
+                            &mut peer_shut_down,
+                        );
+                        break;
+                    }
                     if let Err(e) = broadcast_staged_program(
                         coordinator.as_ref(),
                         &executor,
@@ -4860,6 +5002,27 @@ fn encode_speculative_packed_positions_into(
     !out.is_empty()
 }
 
+/// Strategy controlling how gathered `EmbeddingRows` / `EmbeddingScales` payloads are
+/// delivered to the GPU allocation(s) on the current step.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EmbedUploadMode {
+    /// Single-rank execution: write directly into shared UMA Metal buffers when idle.
+    DirectUma,
+    /// Multi-rank execution with an attached data-plane [`CollectiveTransport`]: gather directly
+    /// into Rank 0's shared UMA Metal buffers and broadcast each span to followers over the data
+    /// plane (`BroadcastAllocation` + zero-copy RDMA) instead of serializing over TCP control.
+    BroadcastRdma,
+    /// Multi-rank execution without a data-plane transport: stage into `ExecuteProgram` writes.
+    Staged,
+}
+
+/// Outcome of [`upload_plan_inputs`].
+#[derive(Default)]
+struct UploadPlanOutcome {
+    deferred: Option<DeferredPipelinedEmbeddings>,
+    broadcast_allocations: Vec<(u32, u64, usize)>,
+}
+
 /// Stage per-lane host input bindings (`RequestSlot`, `RequestGeneration`, `QueryLength`,
 /// `PromptToken`, `PendingToken`, `PromptPosition`, `PageTable`, `ConsumedTokens`, `PrefillRow`,
 /// `SamplingSeed`, `SamplingParameters`, `GrammarMask`, `CoreParameter`, `EmbeddingRows`,
@@ -4870,8 +5033,8 @@ fn encode_speculative_packed_positions_into(
 /// `ProgramKind::Speculative` graphs are skipped cleanly (the GPU writes drafted token IDs into
 /// that buffer for host readback).
 ///
-/// Returns `Ok(Some(DeferredPipelinedEmbeddings))` when `allow_pipelined_defer` is true and the
-/// step qualifies for recipe-free layer-pipelined `MTLSharedEvent` multi-table gather.
+/// Returns deferred pipelined stages (single-rank) or direct-UMA `(allocation_id, offset, len)`
+/// spans to broadcast over the data-plane `CollectiveTransport` (multi-rank).
 #[allow(clippy::too_many_arguments)]
 fn upload_plan_inputs(
     executor: &mut ProgramExecutor,
@@ -4887,8 +5050,8 @@ fn upload_plan_inputs(
     spec_draft_tokens: Option<(&[i32], usize)>,
     fused_spec_draft_shape: Option<(usize, usize)>,
     allow_pipelined_defer: bool,
-    allow_direct_uma_embed: bool,
-) -> Result<Option<DeferredPipelinedEmbeddings>, ForgeError> {
+    embed_upload_mode: EmbedUploadMode,
+) -> Result<UploadPlanOutcome, ForgeError> {
     upload_plan_inputs_with_vision_override(
         executor,
         program_index,
@@ -4904,7 +5067,7 @@ fn upload_plan_inputs(
         fused_spec_draft_shape,
         None,
         allow_pipelined_defer,
-        allow_direct_uma_embed,
+        embed_upload_mode,
     )
 }
 
@@ -4924,8 +5087,8 @@ fn upload_plan_inputs_with_vision_override(
     fused_spec_draft_shape: Option<(usize, usize)>,
     vision_override: Option<VisionBatchOverride<'_>>,
     allow_pipelined_defer: bool,
-    allow_direct_uma_embed: bool,
-) -> Result<Option<DeferredPipelinedEmbeddings>, ForgeError> {
+    embed_upload_mode: EmbedUploadMode,
+) -> Result<UploadPlanOutcome, ForgeError> {
     let (num_inputs, contract_verify_tokens, contract_batch_cap) = {
         let contract = &executor.model().programs()[program_index].contract;
         (
@@ -5121,8 +5284,14 @@ fn upload_plan_inputs_with_vision_override(
         };
 
         if resolved.total_bytes > 0 {
-            let direct_uma = allow_direct_uma_embed
-                && embedding_tasks_can_direct_uma(executor, &embedding_tasks, &resolved.spans);
+            let direct_uma = matches!(
+                embed_upload_mode,
+                EmbedUploadMode::DirectUma | EmbedUploadMode::BroadcastRdma
+            ) && embedding_tasks_can_direct_uma(
+                executor,
+                &embedding_tasks,
+                &resolved.spans,
+            );
 
             // Recipe-free Layer-Pipelined `MTLSharedEvent` Gather:
             // - For small fused Draft<->Verify (`total_rows < LAYER_PIPELINED_MIN_TOTAL_ROWS`),
@@ -5137,7 +5306,7 @@ fn upload_plan_inputs_with_vision_override(
             let is_fused_spec_draft = fused_spec_draft_shape.is_some();
             let wants_pipelined_defer = should_defer_pipelined_embeddings(
                 allow_pipelined_defer,
-                direct_uma,
+                direct_uma && embed_upload_mode == EmbedUploadMode::DirectUma,
                 resolved.total_rows,
                 is_fused_spec_draft,
             );
@@ -5153,14 +5322,17 @@ fn upload_plan_inputs_with_vision_override(
                                 .map(|(&t, &s)| (t, s))
                                 .collect();
                         if !all_active_tasks.is_empty() {
-                            return Ok(Some(DeferredPipelinedEmbeddings {
-                                stages: vec![DeferredPipelinedStage {
-                                    tasks: all_active_tasks,
-                                }],
-                                split_ops: vec![prog.embedding_pipeline_stages[0].first_use_op],
-                                prefill_idx: resolved.prefill_idx,
-                                spec_draft: None,
-                            }));
+                            return Ok(UploadPlanOutcome {
+                                deferred: Some(DeferredPipelinedEmbeddings {
+                                    stages: vec![DeferredPipelinedStage {
+                                        tasks: all_active_tasks,
+                                    }],
+                                    split_ops: vec![prog.embedding_pipeline_stages[0].first_use_op],
+                                    prefill_idx: resolved.prefill_idx,
+                                    spec_draft: None,
+                                }),
+                                broadcast_allocations: Vec::new(),
+                            });
                         }
                     } else if prog.embedding_pipeline_stages.len() >= 2 {
                         let mut stage_buckets: Vec<DeferredPipelinedStage> =
@@ -5187,14 +5359,17 @@ fn upload_plan_inputs_with_vision_override(
                         }
 
                         if matched_tasks == active_task_count && stage_buckets.len() >= 2 {
-                            return Ok(Some(DeferredPipelinedEmbeddings {
-                                stages: stage_buckets,
-                                split_ops,
-                                prefill_idx: resolved.prefill_idx,
-                                spec_draft: resolved
-                                    .resolved_spec_draft
-                                    .map(|(ids, k, lanes)| (ids.to_vec(), k, lanes)),
-                            }));
+                            return Ok(UploadPlanOutcome {
+                                deferred: Some(DeferredPipelinedEmbeddings {
+                                    stages: stage_buckets,
+                                    split_ops,
+                                    prefill_idx: resolved.prefill_idx,
+                                    spec_draft: resolved
+                                        .resolved_spec_draft
+                                        .map(|(ids, k, lanes)| (ids.to_vec(), k, lanes)),
+                                }),
+                                broadcast_allocations: Vec::new(),
+                            });
                         }
                     }
                 }
@@ -5209,7 +5384,7 @@ fn upload_plan_inputs_with_vision_override(
 
             if direct_uma {
                 // Zero-copy Direct-to-UMA gather: writes straight into shared UMA `MTLBuffer`
-                // slices with zero `staging_scratch` growth and zero 48 MiB double-copy!
+                // slices with zero `staging_scratch` growth and zero 48 MiB+ double-copy!
                 gather_embedding_tasks_direct_uma(
                     executor.model_mut(),
                     &embedding_tasks,
@@ -5218,9 +5393,21 @@ fn upload_plan_inputs_with_vision_override(
                     &lane_views,
                     lane_cap,
                 )?;
+                if embed_upload_mode == EmbedUploadMode::BroadcastRdma {
+                    let broadcast_allocations = embedding_tasks
+                        .iter()
+                        .zip(resolved.spans.iter())
+                        .filter(|(_, span)| span.len > 0)
+                        .map(|(task, span)| (task.allocation_id, task.byte_offset, span.len))
+                        .collect();
+                    return Ok(UploadPlanOutcome {
+                        deferred: None,
+                        broadcast_allocations,
+                    });
+                }
             } else {
-                // Fallback staged path when GPU has in-flight frames or `--poison-scratch`
-                // targets a `ScratchArena` allocation.
+                // Fallback staged path when GPU has in-flight frames, `--poison-scratch`
+                // targets a `ScratchArena` allocation, or no data-plane transport is attached.
                 let spans = {
                     let model = executor.model();
                     let store = model.embedding_store().unwrap();
@@ -5249,7 +5436,7 @@ fn upload_plan_inputs_with_vision_override(
             }
         }
     }
-    Ok(None)
+    Ok(UploadPlanOutcome::default())
 }
 
 fn unix_timestamp_ms() -> u64 {
@@ -8690,9 +8877,21 @@ mod tests {
                 reset: true,
                 commit: true,
             },
+            FollowerControlOp::BroadcastAllocation {
+                allocation_id: 17,
+                byte_offset: 4096,
+                byte_len: 96 * 1024 * 1024,
+            },
         ];
         for op in cases {
             let encoded = op.encode();
+            if matches!(op, FollowerControlOp::BroadcastAllocation { .. }) {
+                assert_eq!(
+                    encoded.len(),
+                    21,
+                    "BroadcastAllocation must stay a compact 21-byte control frame"
+                );
+            }
             let decoded = FollowerControlOp::decode(&encoded).expect("decode follower op");
             assert_eq!(decoded, op);
             // Truncation fails cleanly.

@@ -18,7 +18,9 @@ use std::thread;
 
 use sha2::{Digest, Sha256};
 use superalloy_flux::{align_up, set_current_thread_qos, DirectFile, ThreadQosClass, PAGE_SIZE_BYTES};
-use superalloy_ingot::proto::{Allocation, EmbeddingTableDesc, ServingContract, ValueSource};
+use superalloy_ingot::proto::{
+    Allocation, EmbeddingTableDesc, FrontendAsset, ServingContract, ValueSource,
+};
 use superalloy_ingot::SafetensorsFile;
 
 /// Fast non-cryptographic 64-bit hasher for `u64` row-ID deduplication (zero extra crate deps).
@@ -2912,17 +2914,19 @@ impl StoreTables {
 }
 
 /// Estimate committed UMA host RAM bytes for declared embedding tables without opening shards:
-/// staging buffer + estimated `canonical_luts` + [`RowCache`] (set metadata + payload) or `Ram`
+/// staging buffer + `canonical_luts` + [`RowCache`] (set metadata + payload) or `Ram`
 /// table residency + `resident_scales`, matching [`EmbeddingTableStore::host_ram_bytes`].
 ///
-/// The signed `canonical_map_asset` payload is not read during planning, so canonical LUT bytes
-/// are estimated as `vocab_entries * size_of::<i32>()` per table declaring an asset, using
-/// `vocab.input_vocabulary` when non-zero and otherwise `vocab.vocabulary`. That estimate stays
-/// within a few hundred KB of the signed asset length when the map covers the serving
-/// vocabulary; it is an approximation, not exact asset-byte parity by construction.
-pub fn estimate_embedding_host_ram_bytes(
+/// When `assets` contains the signed [`FrontendAsset`] referenced by a table's
+/// `canonical_map_asset`, its exact payload byte length (`slice.nbytes`) is used so the total
+/// matches [`EmbeddingTableStore::host_ram_bytes`] byte-for-byte. When `assets` is empty or does
+/// not contain the named asset (e.g. offline previews without `CoreBody.assets`), canonical LUT
+/// bytes fall back to `vocab_entries * size_of::<i32>()` using `vocab.input_vocabulary` when
+/// non-zero and otherwise `vocab.vocabulary`.
+pub fn estimate_embedding_host_ram_bytes_with_assets(
     serving: &ServingContract,
     allocations: &[Allocation],
+    assets: &[FrontendAsset],
     cfg: &EmbeddingTableRuntimeConfig,
 ) -> u64 {
     if serving.embedding_tables.is_empty() {
@@ -2953,7 +2957,8 @@ pub fn estimate_embedding_host_ram_bytes(
     let tables = &serving.embedding_tables;
 
     // Signed canonical token LUTs (`Vec<i32>`) loaded for tables declaring a canonical map asset.
-    // The raw->canonical map is sized by the tokenizer's input vocabulary when declared.
+    // Prefer exact signed `FrontendAsset.payload.slice.nbytes` when available; fall back to
+    // `vocab_entries * size_of::<i32>()` when called without asset metadata.
     let canonical_entries = serving
         .vocab
         .as_ref()
@@ -2965,10 +2970,17 @@ pub fn estimate_embedding_host_ram_bytes(
             }
         })
         .unwrap_or(0);
-    let lut_bytes_per_table = canonical_entries.saturating_mul(std::mem::size_of::<i32>()) as u64;
+    let fallback_lut_bytes_per_table =
+        canonical_entries.saturating_mul(std::mem::size_of::<i32>()) as u64;
     for table in tables {
         if !table.canonical_map_asset.is_empty() {
-            host = host.saturating_add(lut_bytes_per_table);
+            let exact_asset_bytes = assets
+                .iter()
+                .find(|a| a.name == table.canonical_map_asset)
+                .and_then(|a| a.payload.as_ref())
+                .and_then(|p| p.slice.as_ref())
+                .map(|s| s.nbytes);
+            host = host.saturating_add(exact_asset_bytes.unwrap_or(fallback_lut_bytes_per_table));
         }
     }
 
@@ -3015,6 +3027,16 @@ pub fn estimate_embedding_host_ram_bytes(
         }
     }
     host
+}
+
+/// Offline convenience wrapper around [`estimate_embedding_host_ram_bytes_with_assets`] without
+/// `CoreBody.assets` metadata (approximates canonical LUT lengths via `vocab` size).
+pub fn estimate_embedding_host_ram_bytes(
+    serving: &ServingContract,
+    allocations: &[Allocation],
+    cfg: &EmbeddingTableRuntimeConfig,
+) -> u64 {
+    estimate_embedding_host_ram_bytes_with_assets(serving, allocations, &[], cfg)
 }
 
 /// Zero-UMA-growth `F_NOCACHE` NVMe embedding table store with bounded pre-allocated staging
@@ -4020,7 +4042,7 @@ mod tests {
             worker_threads: 2,
         };
         let mut store_ram =
-            EmbeddingTableStore::open_explicit(vec![(desc, ple_path)], staging_bytes, true)
+            EmbeddingTableStore::open_explicit(vec![(desc.clone(), ple_path.clone())], staging_bytes, true)
                 .unwrap()
                 .with_runtime_config(cfg_ram)
                 .unwrap();
@@ -4030,6 +4052,67 @@ mod tests {
         assert_eq!(
             estimate_embedding_host_ram_bytes(&serving, &allocations, &cfg_ram),
             store_ram.host_ram_bytes()
+        );
+
+        // 3. Exact FrontendAsset length parity when canonical LUT asset length differs from the
+        //    `vocab_tokens * 4` heuristic (e.g., 1,024 entries = 4,096 B vs 16 * 4 = 64 B).
+        use superalloy_ingot::proto::{PayloadSlice, PayloadUse};
+        let non_vocab_lut_bytes = vec![0u8; 1024 * std::mem::size_of::<i32>()];
+        let assets = vec![FrontendAsset {
+            name: "canonical.i32".to_string(),
+            payload: Some(PayloadUse {
+                slice: Some(PayloadSlice {
+                    payload_id: vec![0u8; 32],
+                    offset: 0,
+                    nbytes: non_vocab_lut_bytes.len() as u64,
+                }),
+                ..PayloadUse::default()
+            }),
+            sha256: vec![0u8; 32],
+        }];
+
+        let mut store_disk_exact = EmbeddingTableStore::open_explicit(
+            vec![(desc.clone(), ple_path.clone())],
+            staging_bytes,
+            true,
+        )
+        .unwrap()
+        .with_runtime_config(cfg_disk)
+        .unwrap();
+        store_disk_exact
+            .set_canonical_lut_from_bytes(0, &non_vocab_lut_bytes)
+            .unwrap();
+        assert_ne!(
+            estimate_embedding_host_ram_bytes(&serving, &allocations, &cfg_disk),
+            store_disk_exact.host_ram_bytes(),
+            "vocab heuristic alone diverges when asset length differs from vocab_size"
+        );
+        assert_eq!(
+            estimate_embedding_host_ram_bytes_with_assets(
+                &serving,
+                &allocations,
+                &assets,
+                &cfg_disk
+            ),
+            store_disk_exact.host_ram_bytes()
+        );
+
+        let mut store_ram_exact =
+            EmbeddingTableStore::open_explicit(vec![(desc, ple_path)], staging_bytes, true)
+                .unwrap()
+                .with_runtime_config(cfg_ram)
+                .unwrap();
+        store_ram_exact
+            .set_canonical_lut_from_bytes(0, &non_vocab_lut_bytes)
+            .unwrap();
+        assert_eq!(
+            estimate_embedding_host_ram_bytes_with_assets(
+                &serving,
+                &allocations,
+                &assets,
+                &cfg_ram
+            ),
+            store_ram_exact.host_ram_bytes()
         );
     }
 
