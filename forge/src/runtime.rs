@@ -1893,7 +1893,9 @@ fn run_worker_loop(
                 }
                 // Join any overlapped Chunk `c + 1` SSD embedding prefetch BEFORE Phase 1 of
                 // `upload_plan_inputs` probes `RowCache`, guaranteeing zero duplicate NVMe reads.
-                inflight_embed_prefetch.join_if_active();
+                // Only join when this plan runs the prefetched request (or the handle already
+                // finished); Decode / other-request steps proceed without stalling on background I/O.
+                inflight_embed_prefetch.join_if_needed_for_plan(&plan);
                 let embed_upload_mode = if !is_distributed {
                     EmbedUploadMode::DirectUma
                 } else if executor.collective_transport().is_some() {
@@ -2598,7 +2600,7 @@ fn run_worker_loop(
                                                 shared_tables,
                                                 job,
                                             ) {
-                                                inflight_embed_prefetch.set(handle);
+                                                inflight_embed_prefetch.set(lane.request_id, handle);
                                             }
                                         }
                                     }
@@ -2911,9 +2913,11 @@ fn run_worker_loop(
 }
 
 /// RAII guard for at most one active background next-chunk SSD embedding prefetch thread.
-/// Guarantees clean thread join before next input upload, on poison, on shutdown, and on unwind.
+/// Guarantees clean thread join before the prefetched request's next input upload, on poison,
+/// on shutdown, and on unwind, while allowing unrelated Decode / other-request steps to execute
+/// on the GPU without waiting for background I/O to finish.
 #[derive(Default)]
-struct InflightEmbedPrefetch(Option<JoinHandle<()>>);
+struct InflightEmbedPrefetch(Option<(u64, JoinHandle<()>)>);
 
 impl InflightEmbedPrefetch {
     #[inline]
@@ -2922,16 +2926,38 @@ impl InflightEmbedPrefetch {
     }
 
     #[inline]
+    fn active_request_id(&self) -> Option<u64> {
+        self.0.as_ref().map(|(request_id, _)| *request_id)
+    }
+
+    #[inline]
     fn join_if_active(&mut self) {
-        if let Some(handle) = self.0.take() {
+        if let Some((_, handle)) = self.0.take() {
             let _ = handle.join();
         }
     }
 
+    /// Reap a finished prefetch immediately; otherwise join only when `plan` actually runs the
+    /// request whose next chunk is being prefetched. Decode / Speculative / other-request plans
+    /// return without blocking so the GPU keeps streaming while `ple-prefetch` completes.
     #[inline]
-    fn set(&mut self, handle: JoinHandle<()>) {
+    fn join_if_needed_for_plan(&mut self, plan: &ScheduledPlan) {
+        let Some(req_id) = self.active_request_id() else {
+            return;
+        };
+        let finished = self
+            .0
+            .as_ref()
+            .is_some_and(|(_, handle)| handle.is_finished());
+        if finished || plan.lanes.iter().any(|l| l.request_id == req_id) {
+            self.join_if_active();
+        }
+    }
+
+    #[inline]
+    fn set(&mut self, request_id: u64, handle: JoinHandle<()>) {
         self.join_if_active();
-        self.0 = Some(handle);
+        self.0 = Some((request_id, handle));
     }
 }
 
@@ -9241,5 +9267,91 @@ mod tests {
             .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
             .collect();
         assert_eq!(dst_live_rows, vec![req2_slot, 0, 0, 0]);
+    }
+
+    #[test]
+    fn inflight_embed_prefetch_does_not_block_unrelated_plan_and_joins_for_own_request() {
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let handle = thread::spawn(move || {
+            let _ = started_tx.send(());
+            let _ = release_rx.recv();
+        });
+        started_rx.recv().expect("prefetch worker started");
+
+        let mut prefetch = InflightEmbedPrefetch::default();
+        prefetch.set(1, handle);
+        assert_eq!(prefetch.active_request_id(), Some(1));
+
+        // Background worker stays blocked until `release_tx` fires.
+        let release_thread = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(150));
+            let _ = release_tx.send(());
+        });
+
+        // A Decode plan for a different request must NOT wait on the prefetch thread.
+        let decode_plan = ScheduledPlan::test_stub(
+            ProgramKind::Decode,
+            -1,
+            vec![PlannedLane {
+                request_id: 2,
+                slot: 2,
+                generation: 1,
+                phase: PlannedPhase::Decode { width: 1 },
+                expected_tokens: 1,
+            }],
+        );
+        let t0 = Instant::now();
+        prefetch.join_if_needed_for_plan(&decode_plan);
+        assert!(
+            t0.elapsed() < Duration::from_millis(50),
+            "join_if_needed_for_plan blocked on an unrelated Decode plan ({:?})",
+            t0.elapsed()
+        );
+        assert_eq!(
+            prefetch.active_request_id(),
+            Some(1),
+            "prefetch must remain active across other-request plans"
+        );
+        release_thread.join().expect("release thread");
+
+        // A plan that actually runs request 1 MUST join the prefetched chunk first.
+        let prefill_plan = ScheduledPlan::test_stub(
+            ProgramKind::Prefill,
+            0,
+            vec![PlannedLane {
+                request_id: 1,
+                slot: 1,
+                generation: 1,
+                phase: PlannedPhase::Prefill {
+                    tokens: 128,
+                    terminal: false,
+                },
+                expected_tokens: 128,
+            }],
+        );
+        prefetch.join_if_needed_for_plan(&prefill_plan);
+        assert!(!prefetch.is_active());
+        assert_eq!(prefetch.active_request_id(), None);
+
+        // Drop must also join an active prefetch thread.
+        let finished = Arc::new(AtomicBool::new(false));
+        let finished_clone = Arc::clone(&finished);
+        let (release2_tx, release2_rx) = mpsc::channel::<()>();
+        let handle2 = thread::spawn(move || {
+            let _ = release2_rx.recv();
+            finished_clone.store(true, Ordering::Release);
+        });
+        prefetch.set(7, handle2);
+        let releaser = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(20));
+            let _ = release2_tx.send(());
+        });
+        drop(prefetch);
+        releaser.join().expect("releaser thread");
+        assert!(
+            finished.load(Ordering::Acquire),
+            "drop must join the background prefetch thread"
+        );
     }
 }
