@@ -125,11 +125,19 @@ impl Visit for FieldCollector {
     }
 
     fn record_i128(&mut self, field: &Field, value: i128) {
-        self.record_value(field, Value::String(value.to_string()));
+        let value = match i64::try_from(value) {
+            Ok(n) => Value::from(n),
+            Err(_) => Value::String(value.to_string()),
+        };
+        self.record_value(field, value);
     }
 
     fn record_u128(&mut self, field: &Field, value: u128) {
-        self.record_value(field, Value::String(value.to_string()));
+        let value = match u64::try_from(value) {
+            Ok(n) => Value::from(n),
+            Err(_) => Value::String(value.to_string()),
+        };
+        self.record_value(field, value);
     }
 
     fn record_bool(&mut self, field: &Field, value: bool) {
@@ -476,6 +484,37 @@ mod tests {
                 "{format:?}: info event must be filtered out at Error level, got: {error_lines:?}"
             );
         }
+    }
+
+    #[test]
+    fn u128_and_i128_fields_record_numerically_within_range_and_fall_back_to_string() {
+        let lines = Arc::new(Mutex::new(Vec::new()));
+        let subscriber = SuperalloySubscriber::with_sink(
+            LogLevel::Info,
+            LogFormat::Json,
+            Box::new(BufferSink(Arc::clone(&lines))),
+        );
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::info!(
+                target: "superalloy::http",
+                latency_ms = 42u128,
+                small_signed = -7i128,
+                huge = u128::MAX,
+                "http_request"
+            );
+        });
+        let captured = lines.lock().expect("sink lock").clone();
+        assert_eq!(captured.len(), 1);
+        let line = &captured[0];
+        assert!(
+            line.contains("\"latency_ms\":42"),
+            "u128 in range must serialize as JSON number: {line}"
+        );
+        let parsed: Value = serde_json::from_str(line).expect("valid JSON log line");
+        assert!(parsed["latency_ms"].is_u64(), "latency_ms must be numeric JSON");
+        assert_eq!(parsed["latency_ms"], json!(42));
+        assert_eq!(parsed["small_signed"], json!(-7));
+        assert_eq!(parsed["huge"], json!(u128::MAX.to_string()));
     }
 
     fn sample_fields() -> Vec<(String, Value)> {

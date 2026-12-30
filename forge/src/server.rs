@@ -165,7 +165,7 @@ async fn request_id_and_access_log_middleware(mut request: Request, next: Next) 
     }
     let status = response.status();
     let status_code = status.as_u16();
-    let latency_ms = started.elapsed().as_millis();
+    let latency_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
     if status_code >= 500 {
         tracing::error!(
             target: "superalloy::http",
@@ -485,7 +485,7 @@ impl StreamLogGuard {
 
 impl Drop for StreamLogGuard {
     fn drop(&mut self) {
-        let latency_ms = self.started.elapsed().as_millis();
+        let latency_ms = u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX);
         if self.outcome == "completed" {
             tracing::info!(
                 target: "superalloy::http",
@@ -560,6 +560,20 @@ fn timeout_sse_error_event(kind: TimeoutKind) -> Event {
                 "message": kind.message(),
                 "type": "timeout_error",
                 "code": kind.code(),
+            }
+        })
+        .to_string(),
+    )
+}
+
+/// Anthropic-shaped terminal SSE error event emitted when `/v1/messages` exceeds `request_timeout`.
+fn anthropic_timeout_sse_error_event(kind: TimeoutKind) -> Event {
+    Event::default().event("error").data(
+        json!({
+            "type": "error",
+            "error": {
+                "type": "timeout_error",
+                "message": kind.message(),
             }
         })
         .to_string(),
@@ -4992,7 +5006,7 @@ async fn messages_handler(
                                     stream_log.set_outcome("timeout");
                                     done = true;
                                     return Some((
-                                        Ok(timeout_sse_error_event(kind)),
+                                        Ok(anthropic_timeout_sse_error_event(kind)),
                                         (
                                             rx,
                                             started,
@@ -7289,6 +7303,31 @@ mod tests {
             let value: Value = serde_json::from_slice(&body).unwrap();
             assert_eq!(value["error"]["type"], json!("timeout_error"));
             assert_eq!(value["error"]["code"], json!(code));
+        }
+    }
+
+    #[tokio::test]
+    async fn anthropic_timeout_sse_error_event_is_anthropic_shaped() {
+        for kind in [TimeoutKind::Queue, TimeoutKind::Request] {
+            let resp = Sse::new(futures_util::stream::iter(vec![Ok::<_, Infallible>(
+                anthropic_timeout_sse_error_event(kind),
+            )]))
+            .into_response();
+            let body = http_body_util::BodyExt::collect(resp.into_body())
+                .await
+                .unwrap()
+                .to_bytes();
+            let text = String::from_utf8(body.to_vec()).unwrap();
+            assert!(text.contains("event: error"), "unexpected SSE body: {text}");
+            let data = text
+                .lines()
+                .find_map(|line| line.strip_prefix("data: "))
+                .expect("SSE data line present");
+            let value: Value = serde_json::from_str(data).expect("valid JSON error payload");
+            assert_eq!(value["type"], json!("error"));
+            assert_eq!(value["error"]["type"], json!("timeout_error"));
+            let message = value["error"]["message"].as_str().unwrap_or_default();
+            assert!(!message.is_empty(), "error message must be non-empty");
         }
     }
 
