@@ -5,6 +5,9 @@
 //! CLI arguments or on-disk config/trust files (`~/.config/superalloy/config.toml`).
 
 mod lattice_cmd;
+mod logging;
+
+use logging::{init_logging, LogFormat, LogLevel};
 
 use std::fs;
 use std::io::IsTerminal;
@@ -125,13 +128,33 @@ fn parse_core_parameter_arg(raw: &str) -> Result<(String, f32), String> {
 #[derive(Debug, Parser)]
 #[command(
     name = "superalloy",
-    version,
+    version = env!("SUPERALLOY_FULL_VERSION"),
     about = "Native Metal 4 inference engine for Apple Silicon (zero-Python runtime)"
 )]
 struct Cli {
     /// Path to TOML configuration file [default: ~/.config/superalloy/config.toml if present].
     #[arg(long, global = true, value_name = "PATH")]
     config: Option<PathBuf>,
+
+    /// Maximum verbosity of structured log events written to stderr (`error`, `warn`, `info`, `debug`).
+    #[arg(
+        long,
+        global = true,
+        value_enum,
+        value_name = "LEVEL",
+        default_value = "info"
+    )]
+    log_level: LogLevel,
+
+    /// Encoding for structured log lines written to stderr (`text`, `json`).
+    #[arg(
+        long,
+        global = true,
+        value_enum,
+        value_name = "FORMAT",
+        default_value = "text"
+    )]
+    log_format: LogFormat,
 
     #[command(subcommand)]
     command: Command,
@@ -342,6 +365,24 @@ struct RunArgs {
         help_heading = "Serving options"
     )]
     core_parameter: Vec<(String, f32)>,
+
+    /// Maximum wall-clock duration for a single HTTP request (e.g. `10m`, `300s`).
+    #[arg(
+        long,
+        value_name = "DURATION",
+        value_parser = parse_cli_duration,
+        help_heading = "Serving options"
+    )]
+    request_timeout: Option<CliOptionalDuration>,
+
+    /// Maximum time a request may wait in queue / for first token before returning HTTP 504 (e.g. `60s`).
+    #[arg(
+        long,
+        value_name = "DURATION",
+        value_parser = parse_cli_duration,
+        help_heading = "Serving options"
+    )]
+    queue_timeout: Option<CliOptionalDuration>,
 
     /// Favor token throughput or balance it with output cadence [default: balanced].
     #[arg(long, value_enum, help_heading = "Scheduler options")]
@@ -865,6 +906,8 @@ fn resolve_run_config(
     cfg.max_context_override = args.max_context.or(file_cfg.max_context);
     cfg.min_cached_tokens_per_active = args.min_cached_tokens_per_active;
     cfg.dedicated_host = args.dedicated_host;
+    cfg.request_timeout = args.request_timeout.and_then(|d| d.0);
+    cfg.queue_timeout = args.queue_timeout.and_then(|d| d.0);
 
     cfg.scheduler_policy = args
         .scheduler_policy
@@ -1559,6 +1602,15 @@ async fn main() -> ExitCode {
     // 1,500+ companion safetensors files open cleanly even when launched via llama-swap.
     let _ = superalloy::raise_nofile_limit(65_536);
     let cli = Cli::parse();
+    // Interactive Pyro TUI owns the full screen; skip stderr logging so log
+    // lines never corrupt the Ratatui terminal.
+    let is_interactive_pyro = match &cli.command {
+        Command::Pyro(args) => !args.once && !args.json,
+        _ => false,
+    };
+    if !is_interactive_pyro {
+        init_logging(cli.log_level, cli.log_format);
+    }
     match dispatch(cli).await {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
@@ -3493,5 +3545,75 @@ mKWh3zQg9EjZZ4j+WC61fNr/h7UEeA==
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn logging_flags_parse_on_run() {
+        let cli = Cli::try_parse_from([
+            "superalloy",
+            "run",
+            "/tmp/core.safetensors",
+            "--log-level",
+            "debug",
+            "--log-format",
+            "json",
+        ])
+        .expect("parse logging flags");
+        assert_eq!(cli.log_level, LogLevel::Debug);
+        assert_eq!(cli.log_format, LogFormat::Json);
+        assert!(matches!(cli.command, Command::Run(_)));
+
+        let default_cli = Cli::try_parse_from(["superalloy", "run", "/tmp/core.safetensors"])
+            .expect("parse defaults");
+        assert_eq!(default_cli.log_level, LogLevel::Info);
+        assert_eq!(default_cli.log_format, LogFormat::Text);
+    }
+
+    #[test]
+    fn timeout_flags_populate_session_config() {
+        let cli = Cli::try_parse_from([
+            "superalloy",
+            "run",
+            "/tmp/core.safetensors",
+            "--request-timeout",
+            "10m",
+            "--queue-timeout",
+            "45s",
+        ])
+        .expect("parse timeout flags");
+        let Command::Run(args) = cli.command else {
+            panic!("expected Run");
+        };
+        let (cfg, _) = resolve_run_config(
+            &args,
+            &SuperalloyConfig::default(),
+            PublisherTrustStore::new(),
+        )
+        .expect("resolve timeout config");
+        assert_eq!(cfg.request_timeout, Some(Duration::from_secs(600)));
+        assert_eq!(cfg.queue_timeout, Some(Duration::from_secs(45)));
+    }
+
+    #[test]
+    fn full_version_embeds_package_version_and_short_sha() {
+        let version = env!("SUPERALLOY_FULL_VERSION");
+        assert!(
+            version.contains(env!("CARGO_PKG_VERSION")),
+            "SUPERALLOY_FULL_VERSION `{version}` must contain package version"
+        );
+        let open = version.find('(').expect("version must contain `(`");
+        let close = version.find(')').expect("version must contain `)`");
+        assert!(open < close, "malformed SUPERALLOY_FULL_VERSION `{version}`");
+        let sha = &version[open + 1..close];
+        assert!(
+            sha == "unknown" || (sha.len() == 7 && sha.bytes().all(|b| b.is_ascii_hexdigit())),
+            "expected 7-char git SHA in `{version}`, got `{sha}`"
+        );
+        assert_eq!(
+            <Cli as clap::CommandFactory>::command()
+                .get_version()
+                .map(str::to_owned),
+            Some(version.to_string())
+        );
     }
 }

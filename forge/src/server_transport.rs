@@ -45,6 +45,12 @@ pub struct ServerTransportConfig {
     pub shutdown_grace: Duration,
     /// Explicit browser-origin allowlist (in addition to loopback origins).
     pub allowed_origins: Vec<String>,
+    /// Maximum time a generation request may wait for admission / first token before it is
+    /// cancelled and rejected with `504 Gateway Timeout` (`queue_timeout`).
+    pub queue_timeout: Option<Duration>,
+    /// Maximum wall-clock duration for a single HTTP generation request before it is
+    /// cancelled and rejected with `504 Gateway Timeout` (`request_timeout`).
+    pub request_timeout: Option<Duration>,
 }
 
 impl Default for ServerTransportConfig {
@@ -59,6 +65,8 @@ impl Default for ServerTransportConfig {
             ws_idle_timeout: Duration::from_secs(300),
             shutdown_grace: Duration::from_secs(15),
             allowed_origins: Vec::new(),
+            queue_timeout: None,
+            request_timeout: None,
         }
     }
 }
@@ -420,6 +428,11 @@ pub fn generated_id(prefix: &str) -> String {
     format!("{prefix}{}", random_hex(16))
 }
 
+/// Generate a hyphen-delimited CSPRNG ID (e.g. `"req-..."` for HTTP `x-request-id`).
+pub fn generate_csprng_id(prefix: &str) -> String {
+    format!("{prefix}-{}", random_hex(16))
+}
+
 /// CSPRNG-derived 64-bit seed for requests that omit `seed`.
 pub fn random_u64() -> u64 {
     let mut buf = [0u8; 8];
@@ -445,6 +458,8 @@ mod tests {
         assert_eq!(cfg.ws_idle_timeout, Duration::from_secs(300));
         assert_eq!(cfg.shutdown_grace, Duration::from_secs(15));
         assert!(cfg.allowed_origins.is_empty());
+        assert_eq!(cfg.queue_timeout, None);
+        assert_eq!(cfg.request_timeout, None);
     }
 
     #[test]

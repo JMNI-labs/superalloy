@@ -352,6 +352,9 @@ impl ForgeMetrics {
              # HELP superalloy_temper_spills_total Total NVMe temper prefix spills committed\n\
              # TYPE superalloy_temper_spills_total counter\n\
              superalloy_temper_spills_total {}\n\
+             # HELP superalloy_preemptions_total Total scheduler request preemptions\n\
+             # TYPE superalloy_preemptions_total counter\n\
+             superalloy_preemptions_total {}\n\
              # HELP superalloy_executor_poisoned 1 if the GPU executor is permanently poisoned\n\
              # TYPE superalloy_executor_poisoned gauge\n\
              superalloy_executor_poisoned {}\n\
@@ -417,6 +420,7 @@ impl ForgeMetrics {
             self.prefix_cache_reused_tokens_total.load(Ordering::Relaxed),
             self.temper_restores_total.load(Ordering::Relaxed),
             self.temper_spills_total.load(Ordering::Relaxed),
+            self.preemptions_total.load(Ordering::Relaxed),
             poisoned_val,
             active_reqs,
             active_reqs,
@@ -538,6 +542,7 @@ mod tests {
         let poison = PoisonState::new();
         let body = metrics.render_prometheus(&poison);
         assert!(body.contains("superalloy_kv_pages_total 64"));
+        assert!(body.contains("superalloy_preemptions_total 0\n"));
         assert!(!body.contains("superalloy_lattice_"));
     }
 

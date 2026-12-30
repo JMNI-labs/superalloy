@@ -17,11 +17,11 @@ use std::convert::Infallible;
 use std::future::IntoFuture;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use axum::extract::ws::{Message as WsMessage, WebSocket, WebSocketUpgrade};
 use axum::extract::{DefaultBodyLimit, Extension, Path, Request, State};
-use axum::http::{header, HeaderMap, StatusCode};
+use axum::http::{header, HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
@@ -38,7 +38,7 @@ use blake2::{Blake2b, Digest};
 pub use crate::server_transport::ServerTransportConfig;
 
 use crate::server_transport as transport;
-use crate::server_transport::{ServerState, TrackedListener, generated_id};
+use crate::server_transport::{ServerState, TrackedListener, generate_csprng_id, generated_id};
 
 use crate::error::ForgeError;
 use crate::frontend::{
@@ -106,7 +106,153 @@ fn build_router_with_state(engine: EngineHandle, state: Arc<ServerState>) -> Rou
         .layer(DefaultBodyLimit::max(body_limit))
         .layer(Extension(Arc::clone(&state)))
         .layer(middleware::from_fn_with_state(state, browser_origin_guard))
+        .layer(middleware::from_fn(request_id_and_access_log_middleware))
         .with_state(engine)
+}
+
+// ============================================================================
+// `x-request-id` correlation + structured HTTP access log
+// ============================================================================
+
+const REQUEST_ID_HEADER: &str = "x-request-id";
+const MAX_REQUEST_ID_LEN: usize = 128;
+
+/// Minimal structured-event shim with `tracing`-compatible macro call syntax.
+///
+/// `forge` intentionally carries no direct `tracing` dependency (zero new Cargo
+/// dependencies), so HTTP access events are rendered as one JSON object per line on
+/// `stderr`, matching the `target: "superalloy::http"` schema used by host logging.
+mod tracing {
+    macro_rules! info {
+        (
+            target: $target:expr,
+            request_id = %$request_id:expr,
+            method = %$method:expr,
+            path = %$path:expr,
+            status = $status:expr,
+            latency_ms = $latency_ms:expr,
+            $msg:literal
+        ) => {
+            $crate::server::emit_http_access_log(
+                "info",
+                $target,
+                &$request_id,
+                &$method,
+                &$path,
+                $status,
+                $latency_ms,
+                $msg,
+            )
+        };
+    }
+
+    macro_rules! warn_event {
+        (
+            target: $target:expr,
+            request_id = %$request_id:expr,
+            method = %$method:expr,
+            path = %$path:expr,
+            status = $status:expr,
+            latency_ms = $latency_ms:expr,
+            $msg:literal
+        ) => {
+            $crate::server::emit_http_access_log(
+                "warn",
+                $target,
+                &$request_id,
+                &$method,
+                &$path,
+                $status,
+                $latency_ms,
+                $msg,
+            )
+        };
+    }
+
+    pub(crate) use info;
+    pub(crate) use warn_event as warn;
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn emit_http_access_log(
+    level: &str,
+    target: &str,
+    request_id: &str,
+    method: &str,
+    path: &str,
+    status: u16,
+    latency_ms: u128,
+    message: &str,
+) {
+    let event = json!({
+        "level": level,
+        "target": target,
+        "request_id": request_id,
+        "method": method,
+        "path": path,
+        "status": status,
+        "latency_ms": latency_ms,
+        "message": message,
+    });
+    eprintln!("{event}");
+}
+
+/// True when a caller-supplied `x-request-id` is a bounded ASCII token safe to echo/log.
+fn valid_request_id(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= MAX_REQUEST_ID_LEN
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
+}
+
+/// Reuse a valid caller `x-request-id`, otherwise mint a fresh CSPRNG `req-...` ID.
+fn resolve_request_id(headers: &HeaderMap) -> String {
+    headers
+        .get(REQUEST_ID_HEADER)
+        .and_then(|value| value.to_str().ok())
+        .filter(|value| valid_request_id(value))
+        .map(str::to_string)
+        .unwrap_or_else(|| generate_csprng_id("req"))
+}
+
+/// Attach `x-request-id` to every response and emit a structured HTTP access log event.
+async fn request_id_and_access_log_middleware(request: Request, next: Next) -> Response {
+    let request_id = resolve_request_id(request.headers());
+    let method = request.method().as_str().to_string();
+    let path = request.uri().path().to_string();
+    let started = Instant::now();
+    let mut response = next.run(request).await;
+    if let Ok(header_value) = HeaderValue::from_str(&request_id) {
+        response
+            .headers_mut()
+            .insert(HeaderName::from_static(REQUEST_ID_HEADER), header_value);
+    }
+    let status = response.status();
+    let status_code = status.as_u16();
+    let latency_ms = started.elapsed().as_millis();
+    if status_code >= 400 {
+        tracing::warn!(
+            target: "superalloy::http",
+            request_id = %request_id,
+            method = %method,
+            path = %path,
+            status = status_code,
+            latency_ms = latency_ms,
+            "http request"
+        );
+    } else {
+        tracing::info!(
+            target: "superalloy::http",
+            request_id = %request_id,
+            method = %method,
+            path = %path,
+            status = status_code,
+            latency_ms = latency_ms,
+            "http request"
+        );
+    }
+    response
 }
 
 /// Bind and serve the Axum HTTP/SSE/WS server until `SIGTERM` or `SIGINT`, draining active
@@ -342,6 +488,14 @@ impl CancelGuard {
     fn disarm(&mut self) {
         self.completed = true;
     }
+
+    /// Cancel the in-flight engine request immediately (idempotent with `Drop`).
+    fn cancel_now(&mut self) {
+        if !self.completed {
+            self.completed = true;
+            self.engine.cancel(self.req_id);
+        }
+    }
 }
 
 impl Drop for CancelGuard {
@@ -349,6 +503,152 @@ impl Drop for CancelGuard {
         if !self.completed {
             self.engine.cancel(self.req_id);
         }
+    }
+}
+
+// ============================================================================
+// Queue / request timeouts (`queue_timeout`, `request_timeout`)
+// ============================================================================
+
+/// Which deadline expired for a timed-out generation request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TimeoutKind {
+    Queue,
+    Request,
+}
+
+impl TimeoutKind {
+    fn code(self) -> &'static str {
+        match self {
+            TimeoutKind::Queue => "queue_timeout",
+            TimeoutKind::Request => "request_timeout",
+        }
+    }
+
+    fn message(self) -> &'static str {
+        match self {
+            TimeoutKind::Queue => "request timed out waiting for admission / first token",
+            TimeoutKind::Request => "request timed out before completion",
+        }
+    }
+}
+
+/// OpenAI-style `504 Gateway Timeout` response for an expired queue/request deadline.
+fn timeout_error_response(kind: TimeoutKind) -> Response {
+    (
+        StatusCode::GATEWAY_TIMEOUT,
+        Json(json!({
+            "error": {
+                "message": kind.message(),
+                "type": "timeout_error",
+                "code": kind.code(),
+            }
+        })),
+    )
+        .into_response()
+}
+
+/// Terminal SSE error event emitted when a streaming response exceeds `request_timeout`.
+fn timeout_sse_error_event(kind: TimeoutKind) -> Event {
+    Event::default().event("error").data(
+        json!({
+            "error": {
+                "message": kind.message(),
+                "type": "timeout_error",
+                "code": kind.code(),
+            }
+        })
+        .to_string(),
+    )
+}
+
+/// Per-request timeout deadlines derived from [`ServerTransportConfig`].
+#[derive(Debug, Clone, Copy)]
+struct RequestDeadlines {
+    queue_deadline: Option<Instant>,
+    request_deadline: Option<Instant>,
+    first_token_seen: bool,
+}
+
+impl RequestDeadlines {
+    fn new(started: Instant, config: &ServerTransportConfig) -> Self {
+        Self {
+            queue_deadline: config.queue_timeout.map(|d| started + d),
+            request_deadline: config.request_timeout.map(|d| started + d),
+            first_token_seen: false,
+        }
+    }
+
+    /// The first token delta ends the queue-wait phase.
+    fn note_event(&mut self, event: &StreamEvent) {
+        if matches!(event, StreamEvent::Delta { .. }) {
+            self.first_token_seen = true;
+        }
+    }
+
+    /// Earliest active deadline, with `queue_timeout` winning ties.
+    fn active_deadline(&self) -> Option<(Instant, TimeoutKind)> {
+        let queue = if self.first_token_seen {
+            None
+        } else {
+            self.queue_deadline
+        };
+        match (queue, self.request_deadline) {
+            (Some(q), Some(r)) => {
+                if q <= r {
+                    Some((q, TimeoutKind::Queue))
+                } else {
+                    Some((r, TimeoutKind::Request))
+                }
+            }
+            (Some(q), None) => Some((q, TimeoutKind::Queue)),
+            (None, Some(r)) => Some((r, TimeoutKind::Request)),
+            (None, None) => None,
+        }
+    }
+}
+
+/// Outcome of awaiting the next engine event under active request deadlines.
+enum StreamRecv {
+    Event(StreamEvent),
+    Timeout(TimeoutKind),
+    Closed,
+}
+
+async fn recv_stream_event(
+    rx: &mut tokio::sync::mpsc::UnboundedReceiver<StreamEvent>,
+    deadlines: &mut RequestDeadlines,
+) -> StreamRecv {
+    let outcome = match deadlines.active_deadline() {
+        Some((deadline, kind)) => {
+            match tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), rx.recv()).await
+            {
+                Ok(Some(event)) => StreamRecv::Event(event),
+                Ok(None) => StreamRecv::Closed,
+                Err(_) => StreamRecv::Timeout(kind),
+            }
+        }
+        None => match rx.recv().await {
+            Some(event) => StreamRecv::Event(event),
+            None => StreamRecv::Closed,
+        },
+    };
+    if let StreamRecv::Event(event) = &outcome {
+        deadlines.note_event(event);
+    }
+    outcome
+}
+
+/// Await the first engine event before committing to an SSE response so an expired
+/// `queue_timeout` / `request_timeout` can still return `504 Gateway Timeout`.
+async fn await_first_stream_event(
+    rx: &mut tokio::sync::mpsc::UnboundedReceiver<StreamEvent>,
+    deadlines: &mut RequestDeadlines,
+) -> Result<Option<StreamEvent>, TimeoutKind> {
+    match recv_stream_event(rx, deadlines).await {
+        StreamRecv::Event(event) => Ok(Some(event)),
+        StreamRecv::Closed => Ok(None),
+        StreamRecv::Timeout(kind) => Err(kind),
     }
 }
 
@@ -1467,9 +1767,11 @@ async fn tokenize_handler(
 
 async fn chat_completions_handler(
     State(engine): State<EngineHandle>,
+    Extension(state): Extension<Arc<ServerState>>,
     headers: HeaderMap,
     Json(req): Json<ChatCompletionsRequest>,
 ) -> Response {
+    let request_started = Instant::now();
     if let Err(e) = check_auth(&engine, &headers) {
         return error_response(e);
     }
@@ -1659,13 +1961,18 @@ async fn chat_completions_handler(
         Ok(pair) => pair,
         Err(e) => return error_response(e),
     };
+    let mut deadlines = RequestDeadlines::new(request_started, &state.config);
     let id = generated_id("chatcmpl-");
     let created = unix_timestamp_s();
     let return_ids = req.return_token_ids;
     let return_ts = req.return_token_timestamps;
 
     if req.stream {
-        let cancel_engine = engine.clone();
+        let guard = CancelGuard::new(req_id, engine.clone());
+        let first_event = match await_first_stream_event(&mut rx, &mut deadlines).await {
+            Ok(event) => event,
+            Err(kind) => return timeout_error_response(kind),
+        };
         let stream = build_chat_sse_stream(
             id,
             created,
@@ -1674,9 +1981,10 @@ async fn chat_completions_handler(
             return_ts,
             continuous_usage_stats,
             prompt_token_count,
-            req_id,
             rx,
-            cancel_engine,
+            guard,
+            deadlines,
+            first_event,
         );
         return Sse::new(stream)
             .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)).text("keepalive"))
@@ -1695,7 +2003,12 @@ async fn chat_completions_handler(
     let mut cached_prompt_tokens = 0usize;
     let mut completion_tokens = 0usize;
 
-    while let Some(ev) = rx.recv().await {
+    loop {
+        let ev = match recv_stream_event(&mut rx, &mut deadlines).await {
+            StreamRecv::Event(ev) => ev,
+            StreamRecv::Timeout(kind) => return timeout_error_response(kind),
+            StreamRecv::Closed => break,
+        };
         match ev {
             StreamEvent::Delta {
                 content,
@@ -1838,6 +2151,8 @@ struct ChatSseState {
     cum_completion_tokens: usize,
     done_stage: u8,
     guard: CancelGuard,
+    deadlines: RequestDeadlines,
+    pending: Option<StreamEvent>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1849,9 +2164,10 @@ fn build_chat_sse_stream(
     return_ts: bool,
     continuous_usage_stats: bool,
     prompt_tokens: usize,
-    req_id: u64,
     rx: tokio::sync::mpsc::UnboundedReceiver<StreamEvent>,
-    cancel_engine: EngineHandle,
+    guard: CancelGuard,
+    deadlines: RequestDeadlines,
+    first_event: Option<StreamEvent>,
 ) -> impl Stream<Item = Result<Event, Infallible>> {
     let state = ChatSseState {
         id,
@@ -1861,7 +2177,9 @@ fn build_chat_sse_stream(
         had_tool_calls: false,
         cum_completion_tokens: 0,
         done_stage: 0,
-        guard: CancelGuard::new(req_id, cancel_engine),
+        guard,
+        deadlines,
+        pending: first_event,
     };
 
     futures_util::stream::unfold(state, move |mut st| async move {
@@ -1872,14 +2190,27 @@ fn build_chat_sse_stream(
             st.done_stage = 2;
             return Some((Ok(Event::default().data("[DONE]")), st));
         }
-        match st.rx.recv().await {
-            Some(StreamEvent::Delta {
+        let ev = if let Some(ev) = st.pending.take() {
+            ev
+        } else {
+            match recv_stream_event(&mut st.rx, &mut st.deadlines).await {
+                StreamRecv::Event(ev) => ev,
+                StreamRecv::Timeout(kind) => {
+                    st.guard.cancel_now();
+                    st.done_stage = 2;
+                    return Some((Ok(timeout_sse_error_event(kind)), st));
+                }
+                StreamRecv::Closed => return None,
+            }
+        };
+        match ev {
+            StreamEvent::Delta {
                 content,
                 reasoning,
                 tool_calls,
                 token_ids,
                 token_timestamps_ms,
-            }) => {
+            } => {
                 st.cum_completion_tokens += token_ids.len();
                 // Delayed role delta: attach `"role": "assistant"` only on the FIRST
                 // resolved visible token chunk!
@@ -1955,12 +2286,12 @@ fn build_chat_sse_stream(
                 let data = serde_json::to_string(&chunk).unwrap_or_else(|_| "{}".to_string());
                 Some((Ok(Event::default().data(data)), st))
             }
-            Some(StreamEvent::Done {
+            StreamEvent::Done {
                 finish_reason,
                 prompt_tokens,
                 cached_prompt_tokens,
                 completion_tokens,
-            }) => {
+            } => {
                 st.guard.completed = true;
                 st.done_stage = 1;
                 let chunk = SseChatChunk {
@@ -1992,7 +2323,7 @@ fn build_chat_sse_stream(
                 let data = serde_json::to_string(&chunk).unwrap_or_else(|_| "{}".to_string());
                 Some((Ok(Event::default().data(data)), st))
             }
-            Some(StreamEvent::Error { message, poisoned }) => {
+            StreamEvent::Error { message, poisoned } => {
                 // Gate G7: terminal SSE `error` event WITHOUT `[DONE]`!
                 st.guard.completed = true;
                 st.done_stage = 2;
@@ -2005,7 +2336,6 @@ fn build_chat_sse_stream(
                 let ev = Event::default().event("error").data(payload.to_string());
                 Some((Ok(ev), st))
             }
-            None => None,
         }
     })
 }
@@ -2047,9 +2377,11 @@ struct CompletionsRequest {
 
 async fn completions_handler(
     State(engine): State<EngineHandle>,
+    Extension(state): Extension<Arc<ServerState>>,
     headers: HeaderMap,
     Json(req): Json<CompletionsRequest>,
 ) -> Response {
+    let request_started = Instant::now();
     if let Err(e) = check_auth(&engine, &headers) {
         return error_response(e);
     }
@@ -2107,6 +2439,7 @@ async fn completions_handler(
         Ok(pair) => pair,
         Err(e) => return error_response(e),
     };
+    let mut deadlines = RequestDeadlines::new(request_started, &state.config);
     let id = generated_id("cmpl-");
     let created = unix_timestamp_s();
 
@@ -2126,9 +2459,21 @@ async fn completions_handler(
             choices: [SseTextChoice<'a>; 1],
         }
         let guard = CancelGuard::new(req_id, engine.clone());
+        let first_event = match await_first_stream_event(&mut rx, &mut deadlines).await {
+            Ok(event) => event,
+            Err(kind) => return timeout_error_response(kind),
+        };
         let stream = futures_util::stream::unfold(
-            (id, model_name, rx, 0u8, guard),
-            move |(id, model_name, mut rx, mut done_stage, mut guard)| async move {
+            (id, model_name, rx, 0u8, guard, deadlines, first_event),
+            move |(
+                id,
+                model_name,
+                mut rx,
+                mut done_stage,
+                mut guard,
+                mut deadlines,
+                mut pending,
+            )| async move {
                 if done_stage == 2 {
                     return None;
                 }
@@ -2136,11 +2481,27 @@ async fn completions_handler(
                     done_stage = 2;
                     return Some((
                         Ok::<Event, Infallible>(Event::default().data("[DONE]")),
-                        (id, model_name, rx, done_stage, guard),
+                        (id, model_name, rx, done_stage, guard, deadlines, pending),
                     ));
                 }
-                match rx.recv().await {
-                    Some(StreamEvent::Delta { content, .. }) => {
+                let ev = if let Some(ev) = pending.take() {
+                    ev
+                } else {
+                    match recv_stream_event(&mut rx, &mut deadlines).await {
+                        StreamRecv::Event(ev) => ev,
+                        StreamRecv::Timeout(kind) => {
+                            guard.cancel_now();
+                            done_stage = 2;
+                            return Some((
+                                Ok(timeout_sse_error_event(kind)),
+                                (id, model_name, rx, done_stage, guard, deadlines, pending),
+                            ));
+                        }
+                        StreamRecv::Closed => return None,
+                    }
+                };
+                match ev {
+                    StreamEvent::Delta { content, .. } => {
                         let chunk = SseTextChunk {
                             id: &id,
                             object: "text_completion",
@@ -2156,10 +2517,10 @@ async fn completions_handler(
                             serde_json::to_string(&chunk).unwrap_or_else(|_| "{}".to_string());
                         Some((
                             Ok(Event::default().data(data)),
-                            (id, model_name, rx, done_stage, guard),
+                            (id, model_name, rx, done_stage, guard, deadlines, pending),
                         ))
                     }
-                    Some(StreamEvent::Done { finish_reason, .. }) => {
+                    StreamEvent::Done { finish_reason, .. } => {
                         guard.disarm();
                         done_stage = 1;
                         let chunk = SseTextChunk {
@@ -2177,20 +2538,19 @@ async fn completions_handler(
                             serde_json::to_string(&chunk).unwrap_or_else(|_| "{}".to_string());
                         Some((
                             Ok(Event::default().data(data)),
-                            (id, model_name, rx, done_stage, guard),
+                            (id, model_name, rx, done_stage, guard, deadlines, pending),
                         ))
                     }
-                    Some(StreamEvent::Error { message, .. }) => {
+                    StreamEvent::Error { message, .. } => {
                         guard.disarm();
                         done_stage = 2;
                         Some((
                             Ok(Event::default()
                                 .event("error")
                                 .data(json!({"error": {"message": message}}).to_string())),
-                            (id, model_name, rx, done_stage, guard),
+                            (id, model_name, rx, done_stage, guard, deadlines, pending),
                         ))
                     }
-                    None => None,
                 }
             },
         );
@@ -2206,7 +2566,12 @@ async fn completions_handler(
     let mut pt = 0;
     let mut cached_pt = 0;
     let mut ct = 0;
-    while let Some(ev) = rx.recv().await {
+    loop {
+        let ev = match recv_stream_event(&mut rx, &mut deadlines).await {
+            StreamRecv::Event(ev) => ev,
+            StreamRecv::Timeout(kind) => return timeout_error_response(kind),
+            StreamRecv::Closed => break,
+        };
         match ev {
             StreamEvent::Delta {
                 content,
@@ -2805,9 +3170,11 @@ fn input_value_to_messages(input: &Value) -> Vec<ChatMessage> {
 
 async fn responses_http_handler(
     State(engine): State<EngineHandle>,
+    Extension(state): Extension<Arc<ServerState>>,
     headers: HeaderMap,
     Json(req): Json<ResponsesRequest>,
 ) -> Response {
+    let request_started = Instant::now();
     if let Err(e) = check_auth(&engine, &headers) {
         return error_response(e);
     }
@@ -2974,20 +3341,52 @@ async fn responses_http_handler(
         Ok(pair) => pair,
         Err(e) => return error_response(e),
     };
+    let mut deadlines = RequestDeadlines::new(request_started, &state.config);
     let resp_id = generated_id("resp_");
 
     if req.stream {
         let guard = CancelGuard::new(req_id, engine.clone());
+        let first_event = match await_first_stream_event(&mut rx, &mut deadlines).await {
+            Ok(event) => event,
+            Err(kind) => return timeout_error_response(kind),
+        };
         let stream = futures_util::stream::unfold(
-            (rx, false, false, String::new(), VecDeque::<Event>::new(), guard),
-            move |(mut rx, mut created_sent, mut done, mut acc, mut pending, mut guard)| {
+            (
+                rx,
+                false,
+                false,
+                String::new(),
+                VecDeque::<Event>::new(),
+                guard,
+                deadlines,
+                first_event,
+            ),
+            move |(
+                mut rx,
+                mut created_sent,
+                mut done,
+                mut acc,
+                mut pending,
+                mut guard,
+                mut deadlines,
+                mut prefetched,
+            )| {
                 let resp_id = resp_id.clone();
                 let model_name = model_name.clone();
                 async move {
                     if let Some(ev) = pending.pop_front() {
                         return Some((
                             Ok::<Event, Infallible>(ev),
-                            (rx, created_sent, done, acc, pending, guard),
+                            (
+                                rx,
+                                created_sent,
+                                done,
+                                acc,
+                                pending,
+                                guard,
+                                deadlines,
+                                prefetched,
+                            ),
                         ));
                     }
                     if done {
@@ -3006,17 +3405,51 @@ async fn responses_http_handler(
                             );
                         return Some((
                             Ok::<Event, Infallible>(ev),
-                            (rx, created_sent, done, acc, pending, guard),
+                            (
+                                rx,
+                                created_sent,
+                                done,
+                                acc,
+                                pending,
+                                guard,
+                                deadlines,
+                                prefetched,
+                            ),
                         ));
                     }
                     loop {
-                        match rx.recv().await {
-                            Some(StreamEvent::Delta {
+                        let ev = if let Some(ev) = prefetched.take() {
+                            ev
+                        } else {
+                            match recv_stream_event(&mut rx, &mut deadlines).await {
+                                StreamRecv::Event(ev) => ev,
+                                StreamRecv::Timeout(kind) => {
+                                    guard.cancel_now();
+                                    done = true;
+                                    return Some((
+                                        Ok(timeout_sse_error_event(kind)),
+                                        (
+                                            rx,
+                                            created_sent,
+                                            done,
+                                            acc,
+                                            pending,
+                                            guard,
+                                            deadlines,
+                                            prefetched,
+                                        ),
+                                    ));
+                                }
+                                StreamRecv::Closed => return None,
+                            }
+                        };
+                        match ev {
+                            StreamEvent::Delta {
                                 content,
                                 reasoning,
                                 tool_calls,
                                 ..
-                            }) => {
+                            } => {
                                 if !reasoning.is_empty() {
                                     pending.push_back(
                                         Event::default()
@@ -3068,16 +3501,25 @@ async fn responses_http_handler(
                                 if let Some(ev) = pending.pop_front() {
                                     return Some((
                                         Ok(ev),
-                                        (rx, created_sent, done, acc, pending, guard),
+                                        (
+                                            rx,
+                                            created_sent,
+                                            done,
+                                            acc,
+                                            pending,
+                                            guard,
+                                            deadlines,
+                                            prefetched,
+                                        ),
                                     ));
                                 }
                             }
-                            Some(StreamEvent::Done {
+                            StreamEvent::Done {
                                 prompt_tokens,
                                 cached_prompt_tokens,
                                 completion_tokens,
                                 ..
-                            }) => {
+                            } => {
                                 guard.disarm();
                                 done = true;
                                 let ev = Event::default()
@@ -3103,10 +3545,19 @@ async fn responses_http_handler(
                                     );
                                 return Some((
                                     Ok(ev),
-                                    (rx, created_sent, done, acc, pending, guard),
+                                    (
+                                        rx,
+                                        created_sent,
+                                        done,
+                                        acc,
+                                        pending,
+                                        guard,
+                                        deadlines,
+                                        prefetched,
+                                    ),
                                 ));
                             }
-                            Some(StreamEvent::Error { message, .. }) => {
+                            StreamEvent::Error { message, .. } => {
                                 guard.disarm();
                                 done = true;
                                 let ev = Event::default()
@@ -3114,10 +3565,18 @@ async fn responses_http_handler(
                                     .data(json!({"type": "error", "message": message}).to_string());
                                 return Some((
                                     Ok(ev),
-                                    (rx, created_sent, done, acc, pending, guard),
+                                    (
+                                        rx,
+                                        created_sent,
+                                        done,
+                                        acc,
+                                        pending,
+                                        guard,
+                                        deadlines,
+                                        prefetched,
+                                    ),
                                 ));
                             }
-                            None => return None,
                         }
                     }
                 }
@@ -3135,7 +3594,12 @@ async fn responses_http_handler(
     let mut pt = 0;
     let mut cached_pt = 0;
     let mut ct = 0;
-    while let Some(ev) = rx.recv().await {
+    loop {
+        let ev = match recv_stream_event(&mut rx, &mut deadlines).await {
+            StreamRecv::Event(ev) => ev,
+            StreamRecv::Timeout(kind) => return timeout_error_response(kind),
+            StreamRecv::Closed => break,
+        };
         match ev {
             StreamEvent::Delta {
                 content,
@@ -4169,9 +4633,11 @@ enum AnthropicOpenBlock {
 
 async fn messages_handler(
     State(engine): State<EngineHandle>,
+    Extension(state): Extension<Arc<ServerState>>,
     headers: HeaderMap,
     Json(req): Json<AnthropicMessagesRequest>,
 ) -> Response {
+    let request_started = Instant::now();
     if let Err(e) = check_auth(&engine, &headers) {
         return error_response(e);
     }
@@ -4279,10 +4745,15 @@ async fn messages_handler(
         Ok(p) => p,
         Err(e) => return error_response(e),
     };
+    let mut deadlines = RequestDeadlines::new(request_started, &state.config);
     let msg_id = generated_id("msg_");
 
     if req.stream {
         let guard = CancelGuard::new(req_id, engine.clone());
+        let first_event = match await_first_stream_event(&mut rx, &mut deadlines).await {
+            Ok(event) => event,
+            Err(kind) => return timeout_error_response(kind),
+        };
         let stream = futures_util::stream::unfold(
             (
                 rx,
@@ -4293,6 +4764,8 @@ async fn messages_handler(
                 false,
                 VecDeque::<Event>::new(),
                 guard,
+                deadlines,
+                first_event,
             ),
             move |(
                 mut rx,
@@ -4303,6 +4776,8 @@ async fn messages_handler(
                 mut done,
                 mut pending,
                 mut guard,
+                mut deadlines,
+                mut prefetched,
             )| {
                 let msg_id = msg_id.clone();
                 let model_name = model_name.clone();
@@ -4310,7 +4785,18 @@ async fn messages_handler(
                     if let Some(ev) = pending.pop_front() {
                         return Some((
                             Ok::<Event, Infallible>(ev),
-                            (rx, started, open_block, next_idx, had_tools, done, pending, guard),
+                            (
+                                rx,
+                                started,
+                                open_block,
+                                next_idx,
+                                had_tools,
+                                done,
+                                pending,
+                                guard,
+                                deadlines,
+                                prefetched,
+                            ),
                         ));
                     }
                     if done {
@@ -4338,17 +4824,55 @@ async fn messages_handler(
                         );
                         return Some((
                             Ok::<Event, Infallible>(ev),
-                            (rx, started, open_block, next_idx, had_tools, done, pending, guard),
+                            (
+                                rx,
+                                started,
+                                open_block,
+                                next_idx,
+                                had_tools,
+                                done,
+                                pending,
+                                guard,
+                                deadlines,
+                                prefetched,
+                            ),
                         ));
                     }
                     loop {
-                        match rx.recv().await {
-                            Some(StreamEvent::Delta {
+                        let ev = if let Some(ev) = prefetched.take() {
+                            ev
+                        } else {
+                            match recv_stream_event(&mut rx, &mut deadlines).await {
+                                StreamRecv::Event(ev) => ev,
+                                StreamRecv::Timeout(kind) => {
+                                    guard.cancel_now();
+                                    done = true;
+                                    return Some((
+                                        Ok(timeout_sse_error_event(kind)),
+                                        (
+                                            rx,
+                                            started,
+                                            open_block,
+                                            next_idx,
+                                            had_tools,
+                                            done,
+                                            pending,
+                                            guard,
+                                            deadlines,
+                                            prefetched,
+                                        ),
+                                    ));
+                                }
+                                StreamRecv::Closed => return None,
+                            }
+                        };
+                        match ev {
+                            StreamEvent::Delta {
                                 content,
                                 reasoning,
                                 tool_calls,
                                 ..
-                            }) => {
+                            } => {
                                 if !reasoning.is_empty() {
                                     let idx = match open_block {
                                         AnthropicOpenBlock::Thinking(i) => i,
@@ -4505,18 +5029,26 @@ async fn messages_handler(
                                     return Some((
                                         Ok(ev),
                                         (
-                                            rx, started, open_block, next_idx, had_tools, done,
-                                            pending, guard,
+                                            rx,
+                                            started,
+                                            open_block,
+                                            next_idx,
+                                            had_tools,
+                                            done,
+                                            pending,
+                                            guard,
+                                            deadlines,
+                                            prefetched,
                                         ),
                                     ));
                                 }
                             }
-                            Some(StreamEvent::Done {
+                            StreamEvent::Done {
                                 cached_prompt_tokens,
                                 completion_tokens,
                                 finish_reason,
                                 ..
-                            }) => {
+                            } => {
                                 guard.disarm();
                                 done = true;
                                 match open_block {
@@ -4563,12 +5095,20 @@ async fn messages_handler(
                                 return Some((
                                     Ok(ev),
                                     (
-                                        rx, started, open_block, next_idx, had_tools, done,
-                                        pending, guard,
+                                        rx,
+                                        started,
+                                        open_block,
+                                        next_idx,
+                                        had_tools,
+                                        done,
+                                        pending,
+                                        guard,
+                                        deadlines,
+                                        prefetched,
                                     ),
                                 ));
                             }
-                            Some(StreamEvent::Error { message, .. }) => {
+                            StreamEvent::Error { message, .. } => {
                                 guard.disarm();
                                 done = true;
                                 let ev = Event::default().event("error").data(
@@ -4578,12 +5118,19 @@ async fn messages_handler(
                                 return Some((
                                     Ok(ev),
                                     (
-                                        rx, started, open_block, next_idx, had_tools, done,
-                                        pending, guard,
+                                        rx,
+                                        started,
+                                        open_block,
+                                        next_idx,
+                                        had_tools,
+                                        done,
+                                        pending,
+                                        guard,
+                                        deadlines,
+                                        prefetched,
                                     ),
                                 ));
                             }
-                            None => return None,
                         }
                     }
                 }
@@ -4602,7 +5149,12 @@ async fn messages_handler(
     let mut cached_pt = 0;
     let mut ct = 0;
     let mut fr = FinishReason::Stop;
-    while let Some(ev) = rx.recv().await {
+    loop {
+        let ev = match recv_stream_event(&mut rx, &mut deadlines).await {
+            StreamRecv::Event(ev) => ev,
+            StreamRecv::Timeout(kind) => return timeout_error_response(kind),
+            StreamRecv::Closed => break,
+        };
         match ev {
             StreamEvent::Delta {
                 content: c,
@@ -6095,6 +6647,202 @@ mod tests {
             }),
             MAX_VISION_HTTP_BODY_BYTES
         );
+    }
+
+    #[test]
+    fn server_transport_config_defaults_timeouts_to_none() {
+        let cfg = ServerTransportConfig::default();
+        assert_eq!(cfg.queue_timeout, None);
+        assert_eq!(cfg.request_timeout, None);
+    }
+
+    #[test]
+    fn request_id_validation_accepts_safe_tokens_and_rejects_unsafe_values() {
+        assert!(valid_request_id("client-trace-42"));
+        assert!(valid_request_id("abc_DEF.123:xyz"));
+        assert!(!valid_request_id(""));
+        assert!(!valid_request_id("has space"));
+        assert!(!valid_request_id("bad/value"));
+        assert!(!valid_request_id("nön-ascii"));
+        assert!(!valid_request_id(&"a".repeat(MAX_REQUEST_ID_LEN + 1)));
+        assert!(valid_request_id(&"a".repeat(MAX_REQUEST_ID_LEN)));
+    }
+
+    #[tokio::test]
+    async fn request_id_middleware_mints_echoes_and_replaces_unsafe_ids() {
+        async fn response_id(value: Option<String>) -> (StatusCode, String) {
+            let app = Router::new()
+                .route("/", get(|| async { "ok" }))
+                .layer(middleware::from_fn(request_id_and_access_log_middleware));
+            let mut builder = axum::http::Request::builder().uri("/");
+            if let Some(v) = value {
+                builder = builder.header("x-request-id", v);
+            }
+            let req = builder.body(axum::body::Body::empty()).unwrap();
+            let resp = app.oneshot(req).await.unwrap();
+            let status = resp.status();
+            let id = resp
+                .headers()
+                .get("x-request-id")
+                .expect("x-request-id response header")
+                .to_str()
+                .unwrap()
+                .to_string();
+            (status, id)
+        }
+
+        // Missing header: mint a fresh CSPRNG `req-...` ID.
+        let (status, minted) = response_id(None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(minted.starts_with("req-"), "unexpected id: {minted}");
+        let suffix = &minted["req-".len()..];
+        assert_eq!(suffix.len(), 32);
+        assert!(suffix.chars().all(|c| c.is_ascii_hexdigit()));
+        let (_, minted_again) = response_id(None).await;
+        assert_ne!(minted, minted_again);
+
+        // Valid caller header is echoed verbatim.
+        let (_, echoed) = response_id(Some("client-trace-42".to_string())).await;
+        assert_eq!(echoed, "client-trace-42");
+
+        // Unsafe headers (spaces, disallowed punctuation, or >128 chars) are replaced.
+        for unsafe_id in [
+            "bad value".to_string(),
+            "bad\"quote".to_string(),
+            "a".repeat(MAX_REQUEST_ID_LEN + 1),
+        ] {
+            let (_, replaced) = response_id(Some(unsafe_id.clone())).await;
+            assert_ne!(replaced, unsafe_id);
+            assert!(replaced.starts_with("req-"), "unexpected id: {replaced}");
+            let suffix = &replaced["req-".len()..];
+            assert_eq!(suffix.len(), 32);
+            assert!(suffix.chars().all(|c| c.is_ascii_hexdigit()));
+        }
+    }
+
+    #[test]
+    fn request_deadlines_select_earliest_active_timeout() {
+        let started = Instant::now();
+        let none = RequestDeadlines::new(started, &ServerTransportConfig::default());
+        assert_eq!(none.active_deadline(), None);
+
+        let mut queue_only = RequestDeadlines::new(
+            started,
+            &ServerTransportConfig {
+                queue_timeout: Some(Duration::from_millis(10)),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            queue_only.active_deadline(),
+            Some((started + Duration::from_millis(10), TimeoutKind::Queue))
+        );
+        queue_only.note_event(&StreamEvent::Delta {
+            content: "tok".to_string(),
+            reasoning: String::new(),
+            tool_calls: Vec::new(),
+            token_ids: Vec::new(),
+            token_timestamps_ms: Vec::new(),
+        });
+        assert_eq!(queue_only.active_deadline(), None);
+
+        let both = RequestDeadlines::new(
+            started,
+            &ServerTransportConfig {
+                queue_timeout: Some(Duration::from_millis(10)),
+                request_timeout: Some(Duration::from_millis(50)),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            both.active_deadline(),
+            Some((started + Duration::from_millis(10), TimeoutKind::Queue))
+        );
+
+        let mut request_first = RequestDeadlines::new(
+            started,
+            &ServerTransportConfig {
+                queue_timeout: Some(Duration::from_millis(50)),
+                request_timeout: Some(Duration::from_millis(10)),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            request_first.active_deadline(),
+            Some((started + Duration::from_millis(10), TimeoutKind::Request))
+        );
+        request_first.note_event(&StreamEvent::Delta {
+            content: "tok".to_string(),
+            reasoning: String::new(),
+            tool_calls: Vec::new(),
+            token_ids: Vec::new(),
+            token_timestamps_ms: Vec::new(),
+        });
+        assert_eq!(
+            request_first.active_deadline(),
+            Some((started + Duration::from_millis(10), TimeoutKind::Request))
+        );
+    }
+
+    #[tokio::test]
+    async fn stream_recv_enforces_queue_and_request_timeouts() {
+        // Queue timeout before first token.
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<StreamEvent>();
+        let mut deadlines = RequestDeadlines::new(
+            Instant::now(),
+            &ServerTransportConfig {
+                queue_timeout: Some(Duration::from_millis(20)),
+                ..Default::default()
+            },
+        );
+        let outcome = recv_stream_event(&mut rx, &mut deadlines).await;
+        assert!(matches!(outcome, StreamRecv::Timeout(TimeoutKind::Queue)));
+        // Keep sender alive until after the timeout assertion.
+        drop(tx);
+
+        // First token clears queue_timeout but request_timeout still applies.
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<StreamEvent>();
+        let mut deadlines = RequestDeadlines::new(
+            Instant::now(),
+            &ServerTransportConfig {
+                queue_timeout: Some(Duration::from_millis(25)),
+                request_timeout: Some(Duration::from_millis(40)),
+                ..Default::default()
+            },
+        );
+        tx.send(StreamEvent::Delta {
+            content: "hi".to_string(),
+            reasoning: String::new(),
+            tool_calls: Vec::new(),
+            token_ids: Vec::new(),
+            token_timestamps_ms: Vec::new(),
+        })
+        .unwrap();
+        assert!(matches!(
+            await_first_stream_event(&mut rx, &mut deadlines).await,
+            Ok(Some(StreamEvent::Delta { .. }))
+        ));
+        let outcome = recv_stream_event(&mut rx, &mut deadlines).await;
+        assert!(matches!(outcome, StreamRecv::Timeout(TimeoutKind::Request)));
+        drop(tx);
+    }
+
+    #[tokio::test]
+    async fn timeout_responses_are_openai_style_504_errors() {
+        for (kind, code) in [
+            (TimeoutKind::Queue, "queue_timeout"),
+            (TimeoutKind::Request, "request_timeout"),
+        ] {
+            let resp = timeout_error_response(kind);
+            assert_eq!(resp.status(), StatusCode::GATEWAY_TIMEOUT);
+            let body = http_body_util::BodyExt::collect(resp.into_body())
+                .await
+                .unwrap()
+                .to_bytes();
+            let value: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(value["error"]["type"], json!("timeout_error"));
+            assert_eq!(value["error"]["code"], json!(code));
+        }
     }
 
 }
