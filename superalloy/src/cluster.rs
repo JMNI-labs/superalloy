@@ -645,19 +645,53 @@ fn local_home_dir() -> Option<PathBuf> {
     std::env::var_os("HOME").map(PathBuf::from)
 }
 
-fn probe_remote_home(peer: &ResolvedPeerAddress) -> Option<String> {
-    if peer.spec.is_local() {
-        return local_home_dir().and_then(|p| p.to_str().map(ToOwned::to_owned));
+/// Parse `HOME=<path>\nBIN=<path>` output from a single combined remote SSH probe.
+fn parse_remote_env_probe(stdout: &str) -> (Option<String>, Option<String>) {
+    let mut home = None;
+    let mut bin = None;
+    for line in stdout.lines() {
+        if let Some(rest) = line.strip_prefix("HOME=") {
+            let trimmed = rest.trim();
+            if !trimmed.is_empty() && validate_safe_path(Path::new(trimmed)).is_ok() {
+                home = Some(trimmed.to_string());
+            }
+        } else if let Some(rest) = line.strip_prefix("BIN=") {
+            let trimmed = rest.trim();
+            if !trimmed.is_empty() && validate_safe_path(Path::new(trimmed)).is_ok() {
+                bin = Some(trimmed.to_string());
+            }
+        }
     }
-    ssh_capture_stdout(
+    (home, bin)
+}
+
+/// Probe remote `$HOME` and `superalloy` binary path in a single SSH round-trip so staging
+/// and follower launch never re-probe the same peer.
+fn probe_remote_env(peer: &ResolvedPeerAddress) -> (Option<String>, Option<String>) {
+    if peer.spec.is_local() {
+        let home = local_home_dir().and_then(|p| p.to_str().map(ToOwned::to_owned));
+        let bin = detect_local_binary()
+            .ok()
+            .and_then(|p| validate_safe_path(&p).ok());
+        return (home, bin);
+    }
+    let script = format!(
+        "printf 'HOME=%s\\n' \"$HOME\"; \
+         if [ -x \"$HOME/{DEFAULT_REMOTE_BIN_REL}\" ]; then \
+            printf 'BIN=%s\\n' \"$HOME/{DEFAULT_REMOTE_BIN_REL}\"; \
+         elif command -v superalloy >/dev/null 2>&1; then \
+            printf 'BIN=%s\\n' \"$(command -v superalloy)\"; \
+         fi"
+    );
+    match ssh_capture_stdout(
         &peer.spec,
         peer.staging_ip_override,
-        "printf '%s' \"$HOME\"",
+        &script,
         SSH_CONNECT_TIMEOUT_SECS,
-    )
-    .ok()
-    .map(|s| s.trim().to_string())
-    .filter(|s| !s.is_empty())
+    ) {
+        Ok(stdout) => parse_remote_env_probe(&stdout),
+        Err(_) => (None, None),
+    }
 }
 
 // ============================================================================
@@ -745,6 +779,10 @@ pub struct PeerStagingReport {
     pub staging_addr: String,
     pub remote_ingot_path: String,
     pub remote_trust_file: Option<String>,
+    /// Cached remote `$HOME` discovered during staging (reused during follower spawn).
+    pub remote_home: Option<String>,
+    /// Cached remote `superalloy` binary path discovered during staging (reused during launch).
+    pub remote_bin: Option<String>,
     pub status: PeerStagingStatus,
 }
 
@@ -951,11 +989,11 @@ fn rsync_path_to_peer(
             .to_string()
     };
     let mkdir_cmd = if private_file_mode {
-        format!(
-            "umask 077 && mkdir -p {} && chmod 700 {}",
-            shell_quote(&mkdir_target),
-            shell_quote(&mkdir_target)
-        )
+        // Only apply restrictive `umask 077` when creating a new directory; never `chmod 700` an
+        // already-existing directory such as `~/.config/superalloy`. File privacy is enforced via
+        // `rsync --chmod=F600`.
+        let q = shell_quote(&mkdir_target);
+        format!("if [ ! -d {q} ]; then umask 077 && mkdir -p {q}; fi")
     } else {
         format!("mkdir -p {}", shell_quote(&mkdir_target))
     };
@@ -1053,6 +1091,7 @@ pub fn stage_ingot_to_peers(
     for (rank_idx, peer) in peers.iter().enumerate().skip(1) {
         let rank = rank_idx as u32;
         if peer.spec.is_local() {
+            let (r_home, r_bin) = probe_remote_env(peer);
             reports.push(PeerStagingReport {
                 rank,
                 host: peer.spec.ssh_target(),
@@ -1061,12 +1100,14 @@ pub fn stage_ingot_to_peers(
                 remote_trust_file: trust_path_buf
                     .as_ref()
                     .and_then(|p| p.to_str().map(ToOwned::to_owned)),
+                remote_home: r_home,
+                remote_bin: r_bin,
                 status: PeerStagingStatus::LocalSkipped,
             });
             continue;
         }
 
-        let r_home = probe_remote_home(peer);
+        let (r_home, r_bin) = probe_remote_env(peer);
         let remote_ingot_path =
             compute_remote_path(&canonical_ingot, l_home.as_deref(), r_home.as_deref())?;
         let remote_trust_path = match &trust_path_buf {
@@ -1109,6 +1150,8 @@ pub fn stage_ingot_to_peers(
             staging_addr: peer.display_staging_addr(),
             remote_ingot_path,
             remote_trust_file: remote_trust_path,
+            remote_home: r_home,
+            remote_bin: r_bin,
             status,
         });
     }
@@ -1303,6 +1346,8 @@ pub struct FollowerForwardOptions {
     pub ops_per_cb_split: u32,
     pub poison_scratch: bool,
     pub device_ordinal: u32,
+    /// Contract core parameter overrides forwarded in deterministic sorted key order.
+    pub core_parameters: BTreeMap<String, f32>,
 }
 
 impl Default for FollowerForwardOptions {
@@ -1318,6 +1363,7 @@ impl Default for FollowerForwardOptions {
             ops_per_cb_split: DEFAULT_OPS_PER_CB_SPLIT,
             poison_scratch: false,
             device_ordinal: 0,
+            core_parameters: BTreeMap::new(),
         }
     }
 }
@@ -1397,6 +1443,21 @@ pub fn build_remote_follower_args(
     if opts.device_ordinal != 0 {
         argv.push("--device".to_string());
         argv.push(opts.device_ordinal.to_string());
+    }
+    for (key, val) in &opts.core_parameters {
+        if key.is_empty() || key.contains('=') {
+            return Err(SuperalloyError::Config(format!(
+                "invalid core parameter name `{key}` for follower forwarding"
+            )));
+        }
+        reject_unsafe_chars(key, "core parameter name", true)?;
+        if !val.is_finite() {
+            return Err(SuperalloyError::Config(format!(
+                "core parameter `{key}` value must be finite"
+            )));
+        }
+        argv.push("--core-parameter".to_string());
+        argv.push(format!("{key}={val}"));
     }
 
     Ok(argv)
@@ -1517,14 +1578,33 @@ impl FollowerProcessGuard {
         Ok(())
     }
 
+    /// Briefly poll spawned followers over `window` (e.g. 80 ms) to catch immediate spawn,
+    /// bad-host, or SSH-invocation failures before entering rendezvous; slower remote startup
+    /// failures surface via rendezvous timeout.
+    pub fn check_followers_alive_within(&mut self, window: Duration) -> Result<(), SuperalloyError> {
+        let deadline = Instant::now() + window;
+        loop {
+            self.check_followers_alive()?;
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Ok(());
+            }
+            std::thread::sleep(remaining.min(Duration::from_millis(10)));
+        }
+    }
+
     /// Spawn a follower process (either locally for loopback/local hosts or via SSH) and pipe its
     /// [`SignedGrant`] JSON over stdin (never via CLI arg or env var).
+    ///
+    /// Pass `cached_remote_home` from [`PeerStagingReport::remote_home`] to avoid a redundant SSH
+    /// round-trip when constructing the remote PID file path.
     pub fn spawn_follower(
         &mut self,
         rank: u32,
         peer: &ResolvedPeerAddress,
         argv: &[String],
         grant: &SignedGrant,
+        cached_remote_home: Option<&str>,
     ) -> Result<(), SuperalloyError> {
         let grant_json = serde_json::to_string(grant)?;
         if peer.spec.is_local() {
@@ -1564,7 +1644,10 @@ impl FollowerProcessGuard {
         let mut tag = [0u8; 8];
         getrandom::getrandom(&mut tag)
             .map_err(|e| SuperalloyError::SigningKey(format!("CSPRNG failed: {e}")))?;
-        let r_home = probe_remote_home(peer).unwrap_or_else(|| "/tmp".to_string());
+        let r_home = match cached_remote_home {
+            Some(h) if !h.is_empty() => h.to_string(),
+            _ => probe_remote_env(peer).0.unwrap_or_else(|| "/tmp".to_string()),
+        };
         let pid_file = format!(
             "{}/.superalloy/run/follower-r{rank}-{}.pid",
             r_home.trim_end_matches('/'),
@@ -1793,7 +1876,10 @@ pub fn prepare_turnkey_cluster_launch(
     for peer_rep in &staging_report.peers {
         let rank = peer_rep.rank;
         let peer = &resolved_peers[rank as usize];
-        let remote_bin = resolve_remote_binary(peer)?;
+        let remote_bin = match peer_rep.remote_bin.as_deref() {
+            Some(b) => b.to_string(),
+            None => resolve_remote_binary(peer)?,
+        };
         let mut opts = base_forward_opts.clone();
         opts.trust_file = peer_rep.remote_trust_file.clone();
         let argv = build_remote_follower_args(
@@ -1804,11 +1890,17 @@ pub fn prepare_turnkey_cluster_launch(
             &rdv_str,
             &opts,
         )?;
-        guard.spawn_follower(rank, peer, &argv, &grants[rank as usize])?;
+        guard.spawn_follower(
+            rank,
+            peer,
+            &argv,
+            &grants[rank as usize],
+            peer_rep.remote_home.as_deref(),
+        )?;
     }
 
     let rank0_grant = grants.swap_remove(0);
-    guard.check_followers_alive()?;
+    guard.check_followers_alive_within(Duration::from_millis(80))?;
 
     Ok(TurnkeyLaunchContext {
         rendezvous_addr,
@@ -1957,6 +2049,9 @@ en2: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 1500
 
     #[test]
     fn deterministic_remote_follower_command_construction_and_path_mapping() {
+        let mut core_parameters = BTreeMap::new();
+        core_parameters.insert("steering_scale".to_string(), 1.0);
+        core_parameters.insert("alpha".to_string(), -0.5);
         let opts = FollowerForwardOptions {
             memory_limit: Some(MemoryLimit::Reserve(12 << 30)),
             kv_cache_limit: KvCacheLimit::Context,
@@ -1968,6 +2063,7 @@ en2: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 1500
             ops_per_cb_split: 128,
             poison_scratch: true,
             device_ordinal: 1,
+            core_parameters,
         };
         let hosts = vec!["localhost".to_string(), "ops@studio-1.local".to_string()];
         let argv = build_remote_follower_args(
@@ -2011,8 +2107,44 @@ en2: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 1500
                 "--poison-scratch",
                 "--device",
                 "1",
+                "--core-parameter",
+                "alpha=-0.5",
+                "--core-parameter",
+                "steering_scale=1",
             ]
         );
+
+        // Reject unsafe or non-finite core parameters before spawning remote followers.
+        let mut bad_opts = FollowerForwardOptions::default();
+        bad_opts.core_parameters.insert("bad;cmd".to_string(), 1.0);
+        assert!(build_remote_follower_args(
+            "/Users/studio/.local/bin/superalloy",
+            "/Users/studio/models/tp2-core",
+            1,
+            &hosts,
+            "10.200.1.1:29500",
+            &bad_opts,
+        )
+        .is_err());
+
+        let mut nan_opts = FollowerForwardOptions::default();
+        nan_opts.core_parameters.insert("alpha".to_string(), f32::NAN);
+        assert!(build_remote_follower_args(
+            "/Users/studio/.local/bin/superalloy",
+            "/Users/studio/models/tp2-core",
+            1,
+            &hosts,
+            "10.200.1.1:29500",
+            &nan_opts,
+        )
+        .is_err());
+
+        // Single-shot combined remote HOME + binary probe parser.
+        let (parsed_home, parsed_bin) = parse_remote_env_probe(
+            "HOME=/Users/studio\nBIN=/Users/studio/.local/bin/superalloy\n",
+        );
+        assert_eq!(parsed_home.as_deref(), Some("/Users/studio"));
+        assert_eq!(parsed_bin.as_deref(), Some("/Users/studio/.local/bin/superalloy"));
 
         let shell_cmd = build_remote_follower_shell_command(
             &argv,
@@ -2314,5 +2446,19 @@ en2: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 1500
                 "expected ESRCH after child reap, got {err}"
             );
         }
+
+        // Verify `check_followers_alive_within` catches an immediately-failing child fast.
+        let failing = Command::new("false")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn benign `false` child");
+        let mut fail_guard = FollowerProcessGuard::with_grace_period(Duration::from_millis(100));
+        fail_guard.add_local_child(1, "localhost", failing);
+        let err = fail_guard
+            .check_followers_alive_within(Duration::from_millis(200))
+            .expect_err("immediately exiting follower must be caught within bounded check");
+        assert!(err.to_string().contains("exited prematurely"), "got: {err}");
     }
 }

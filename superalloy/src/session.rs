@@ -386,6 +386,7 @@ impl ServingSession {
                         ops_per_cb_split: cfg.ops_per_cb_split,
                         poison_scratch: cfg.poison_scratch,
                         device_ordinal: cfg.device_ordinal,
+                        core_parameters: cfg.core_parameters.clone(),
                     };
                     let launch_ctx = prepare_turnkey_cluster_launch(
                         &cfg.ingot_path,
