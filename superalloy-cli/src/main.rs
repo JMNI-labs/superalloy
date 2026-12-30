@@ -781,6 +781,29 @@ enum ModelsAction {
     /// Search the Hub for published `superalloy`-tagged cores.
     #[command(visible_alias = "discover")]
     Search(ModelsSearchArgs),
+    /// Download a published Superalloy ingot from Hugging Face (reuses local HF cache via APFS clonefile).
+    Pull {
+        /// Repository ID in `namespace/name` format (e.g. `JMNI-Labs/Model-Superalloy`).
+        repo_id: String,
+        /// Git revision, tag, or commit SHA.
+        #[arg(long, default_value = "main", value_name = "REV")]
+        revision: String,
+        /// Destination directory [default: ~/.cache/superalloy/ingots/<namespace>--<name>].
+        #[arg(long, short = 'o', value_name = "DIR")]
+        output_dir: Option<PathBuf>,
+        /// Optional Hugging Face cache root to scan for APFS CoW blob reuse [default: ~/.cache/huggingface].
+        #[arg(long, value_name = "DIR")]
+        hf_cache: Option<PathBuf>,
+        /// Hub base URL [default: https://huggingface.co].
+        #[arg(long, value_name = "URL")]
+        hub_url: Option<String>,
+        /// Path to a file containing a Hugging Face bearer token for private/gated repositories (never passed on curl argv)
+        #[arg(long, value_name = "PATH")]
+        token_file: Option<PathBuf>,
+        /// Emit machine-readable JSON pull summary.
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
 }
 
 #[derive(Debug, Args)]
@@ -1498,6 +1521,24 @@ fn plan_to_json(preview: &PlanPreview) -> serde_json::Value {
     })
 }
 
+fn home_dir() -> PathBuf {
+    std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+fn default_ingot_output_dir(repo_id: &str) -> PathBuf {
+    home_dir()
+        .join(".cache")
+        .join("superalloy")
+        .join("ingots")
+        .join(repo_id.replace('/', "--"))
+}
+
+fn default_hf_cache_root() -> PathBuf {
+    home_dir().join(".cache").join("huggingface")
+}
+
 fn format_models_search_table(entries: &[PublishedCoreEntry]) -> String {
     let headers = ["REPO ID", "PLATFORMS", "TP", "DOWNLOADS", "LIKES"];
     let rows: Vec<[String; 5]> = entries
@@ -2165,6 +2206,62 @@ async fn dispatch(cli: Cli) -> Result<(), SuperalloyError> {
                     println!("No published cores matched.");
                 } else {
                     print!("{}", format_models_search_table(&entries));
+                }
+                Ok(())
+            }
+            ModelsAction::Pull {
+                repo_id,
+                revision,
+                output_dir,
+                hf_cache,
+                hub_url,
+                token_file,
+                json,
+            } => {
+                let mut hub_cfg = HubConfig::default();
+                if let Some(url) = hub_url {
+                    hub_cfg.base_url = url;
+                }
+                if let Some(path) = token_file {
+                    let raw = std::fs::read_to_string(&path).map_err(|e| {
+                        SuperalloyError::Config(format!(
+                            "failed to read token file {}: {e}",
+                            path.display()
+                        ))
+                    })?;
+                    let token = raw.trim();
+                    if token.is_empty() {
+                        return Err(SuperalloyError::Config(format!(
+                            "token file {} is empty or whitespace-only",
+                            path.display()
+                        )));
+                    }
+                    hub_cfg.auth_token = Some(token.to_string());
+                }
+                let client = HubClient::new(hub_cfg);
+                let output_dir =
+                    output_dir.unwrap_or_else(|| default_ingot_output_dir(&repo_id));
+                let hf_cache_root = hf_cache.unwrap_or_else(default_hf_cache_root);
+                let report = client.pull_core(
+                    &repo_id,
+                    &revision,
+                    &output_dir,
+                    Some(hf_cache_root.as_path()),
+                )?;
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&report)?);
+                } else {
+                    println!(
+                        "Pulled {}@{} -> {} ({} reused from cache ({} CoW, {} copied), {} downloaded; {})",
+                        report.repo_id,
+                        report.revision,
+                        report.output_dir.display(),
+                        report.files_reused,
+                        report.progress.cloned_files,
+                        report.progress.copied_files,
+                        report.files_downloaded,
+                        report.progress
+                    );
                 }
                 Ok(())
             }
@@ -3615,5 +3712,75 @@ mKWh3zQg9EjZZ4j+WC61fNr/h7UEeA==
                 .map(str::to_owned),
             Some(version.to_string())
         );
+    }
+
+    #[test]
+    fn cli_parses_models_pull_flags() {
+        let cli = Cli::try_parse_from([
+            "superalloy",
+            "models",
+            "pull",
+            "JMNI-Labs/Model-Superalloy",
+            "--revision",
+            "main",
+            "--output-dir",
+            "/tmp/out",
+            "--token-file",
+            "/tmp/token.txt",
+            "--json",
+        ])
+        .expect("parse models pull");
+        let Command::Models(models) = cli.command else {
+            panic!("expected Models");
+        };
+        let ModelsAction::Pull {
+            repo_id,
+            revision,
+            output_dir,
+            hf_cache,
+            hub_url,
+            token_file,
+            json,
+        } = models.action
+        else {
+            panic!("expected Pull");
+        };
+        assert_eq!(repo_id, "JMNI-Labs/Model-Superalloy");
+        assert_eq!(revision, "main");
+        assert_eq!(output_dir, Some(PathBuf::from("/tmp/out")));
+        assert!(hf_cache.is_none());
+        assert!(hub_url.is_none());
+        assert_eq!(token_file, Some(PathBuf::from("/tmp/token.txt")));
+        assert!(json);
+
+        // Defaults parse cleanly: revision=main, optional dirs/url omitted, json=false.
+        let defaults = Cli::try_parse_from([
+            "superalloy",
+            "models",
+            "pull",
+            "JMNI-Labs/Model-Superalloy",
+        ])
+        .expect("parse models pull defaults");
+        let Command::Models(models) = defaults.command else {
+            panic!("expected Models");
+        };
+        let ModelsAction::Pull {
+            revision,
+            output_dir,
+            hf_cache,
+            hub_url,
+            token_file,
+            json,
+            ..
+        } = models.action
+        else {
+            panic!("expected Pull");
+        };
+        assert_eq!(revision, "main");
+        assert!(output_dir.is_none());
+        assert!(hf_cache.is_none());
+        assert!(hub_url.is_none());
+        assert!(token_file.is_none());
+        assert!(!json);
     }
 }
