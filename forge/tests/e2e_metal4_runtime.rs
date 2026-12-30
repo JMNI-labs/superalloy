@@ -10004,3 +10004,211 @@ fn e2e_metal4_single_tp2_directory_ingot_loads_rank0_and_rank1() {
 
     let _ = fs::remove_dir_all(&tmp);
 }
+
+#[tokio::test]
+async fn e2e_metal4_leader_follower_step_broadcast_and_clean_shutdown() {
+    use std::net::SocketAddr;
+    use superalloy_forge::{InferenceRequest, StreamEvent};
+    use superalloy_lattice::{
+        RankEndpoint, RankId, RendezvousConfig, RendezvousHello, TcpRankCoordinator, WorldTopology,
+    };
+
+    let tmp = std::env::temp_dir().join(format!(
+        "superalloy-leader-follower-e2e-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).unwrap();
+
+    let script = b"hello distributed";
+    let (ingot_path, trust, ns) = build_real_metal4_ingot(&tmp, script);
+
+    let start_pair = |tag: &str| -> (EngineHandle, EngineHandle) {
+        let port = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+        let addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+        let endpoints = vec![
+            RankEndpoint {
+                rank: RankId(0),
+                host: "127.0.0.1".to_string(),
+                port,
+                device_ordinal: 0,
+            },
+            RankEndpoint {
+                rank: RankId(1),
+                host: "127.0.0.1".to_string(),
+                port,
+                device_ordinal: 0,
+            },
+        ];
+        let topo0 = WorldTopology::new(2, RankId(0), endpoints.clone()).unwrap();
+        let topo1 = WorldTopology::new(2, RankId(1), endpoints).unwrap();
+        let fp = topo0.fingerprint();
+        let rdv_cfg = RendezvousConfig::new(addr);
+        let h0 = RendezvousHello {
+            rank: 0,
+            world_size: 2,
+            topology_fingerprint: fp,
+            proposed_capacity_bytes: 16 * 1024 * 1024 * 1024,
+            grant: None,
+            rail_addrs: vec![],
+            rdma_destinations: vec![],
+        };
+        let h1 = RendezvousHello {
+            rank: 1,
+            world_size: 2,
+            topology_fingerprint: fp,
+            proposed_capacity_bytes: 16 * 1024 * 1024 * 1024,
+            grant: None,
+            rail_addrs: vec![],
+            rdma_destinations: vec![],
+        };
+        let (coord0, coord1) = std::thread::scope(|s| {
+            let t0 = s.spawn(|| TcpRankCoordinator::bootstrap(topo0, &rdv_cfg, h0).unwrap());
+            std::thread::sleep(Duration::from_millis(20));
+            let t1 = s.spawn(|| TcpRankCoordinator::bootstrap(topo1, &rdv_cfg, h1).unwrap());
+            (t0.join().unwrap(), t1.join().unwrap())
+        });
+
+        let load_engine = |rank_tag: &str, coord: TcpRankCoordinator| -> EngineHandle {
+            let verified = VerifiedCore::open(&ingot_path, &trust).unwrap();
+            let authorized = verified.authorize(&ns, true).unwrap();
+            let model = NativeModel::load(
+                &authorized,
+                ModelLoadConfig {
+                    cache_dir: tmp.join(format!("cache_{tag}_{rank_tag}")),
+                    ..ModelLoadConfig::default()
+                },
+            )
+            .unwrap();
+            let tok = NativeTokenizer::from_authorized_core(&authorized, 512, vec![256]).unwrap();
+            let tmpl = ChatTemplate::from_authorized_core(&authorized).unwrap();
+            EngineHandle::start_with_distributed(
+                model,
+                tok,
+                tmpl,
+                None,
+                EngineConfig {
+                    drain_timeout: Duration::from_secs(5),
+                    ..EngineConfig::default()
+                },
+                Some(Box::new(coord)),
+                None,
+            )
+            .unwrap()
+        };
+
+        (load_engine("r0", coord0), load_engine("r1", coord1))
+    };
+
+    // 1. Live leader->follower step broadcast, Metal 4 execution, ABI 6 SHA-256 consensus,
+    //    and clean leader shutdown propagation.
+    let (leader, follower) = start_pair("run");
+    assert!(!leader.is_follower());
+    assert!(follower.is_follower());
+    assert_eq!(leader.world_size(), 2);
+    assert_eq!(follower.local_rank(), 1);
+
+    let sampling = leader
+        .resolve_sampling(Some(0.0), None, None, None, None, None, None)
+        .unwrap();
+    let (_req_id, mut rx) = leader
+        .submit(InferenceRequest {
+            prompt_tokens: vec![1, 2, 3, 4],
+            message_cuts: vec![],
+            initial_start: OutputStart::Content,
+            max_output_tokens: 32,
+            sampling,
+            core_parameters: vec![],
+            cache_salt: None,
+            skip_prefix_cache_write: false,
+            thinking_token_budget: None,
+            disable_tool_parsing: true,
+            registered_tool_names: vec![],
+            initial_recipient: None,
+            seed: 42,
+            verbatim: true,
+            stops: StopConfig::default(),
+            grammar: None,
+            image_tensor_bytes: None,
+            vision_grid_thw: None,
+        })
+        .unwrap();
+
+    let mut out_text = String::new();
+    let mut got_done = false;
+    while let Some(ev) = rx.recv().await {
+        match ev {
+            StreamEvent::Delta { content, .. } => out_text.push_str(&content),
+            StreamEvent::Done { .. } => {
+                got_done = true;
+                break;
+            }
+            StreamEvent::Error { message, .. } => panic!("unexpected stream error: {message}"),
+        }
+    }
+    assert!(got_done, "leader->follower stream must complete cleanly");
+    assert_eq!(out_text, "hello distributed");
+    assert!(!leader.is_poisoned());
+    assert!(!follower.is_poisoned());
+
+    // Clean leader shutdown must stop follower cleanly without poisoning either rank.
+    leader.shutdown_drain();
+    follower.wait_worker_exit();
+    assert!(!leader.is_poisoned());
+    assert!(!follower.is_poisoned());
+
+    // 2. Graceful follower shutdown (`SIGINT`/`SIGTERM` path) must stop follower cleanly
+    //    WITHOUT permanently poisoning rank 0!
+    let (leader2, follower2) = start_pair("graceful_follower_stop");
+    follower2.shutdown_drain();
+    assert!(
+        !follower2.is_poisoned(),
+        "graceful follower shutdown must not poison follower"
+    );
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    let sampling2 = leader2
+        .resolve_sampling(Some(0.0), None, None, None, None, None, None)
+        .unwrap();
+    let (_req2, mut rx2) = leader2
+        .submit(InferenceRequest {
+            prompt_tokens: vec![1, 2, 3],
+            message_cuts: vec![],
+            initial_start: OutputStart::Content,
+            max_output_tokens: 8,
+            sampling: sampling2,
+            core_parameters: vec![],
+            cache_salt: None,
+            skip_prefix_cache_write: false,
+            thinking_token_budget: None,
+            disable_tool_parsing: true,
+            registered_tool_names: vec![],
+            initial_recipient: None,
+            seed: 42,
+            verbatim: true,
+            stops: StopConfig::default(),
+            grammar: None,
+            image_tensor_bytes: None,
+            vision_grid_thw: None,
+        })
+        .unwrap();
+    let ev2 = rx2.recv().await.expect("expected clean shutdown error event");
+    match ev2 {
+        StreamEvent::Error { poisoned, .. } => {
+            assert!(
+                !poisoned,
+                "graceful follower shutdown must fail stream cleanly with poisoned=false"
+            );
+        }
+        other => panic!("expected clean StreamEvent::Error(poisoned=false), got {other:?}"),
+    }
+    leader2.shutdown_drain();
+    assert!(
+        !leader2.is_poisoned(),
+        "graceful follower shutdown MUST NOT permanently poison rank 0"
+    );
+
+    let _ = fs::remove_dir_all(&tmp);
+}

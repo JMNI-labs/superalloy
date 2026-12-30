@@ -829,22 +829,31 @@ impl ProgramExecutor {
     /// Snapshot all currently staged `(dst_alloc_id, dst_offset, bytes)` input writes from the
     /// upcoming frame's staging buffer (used by rank 0 in multi-rank deployments to replicate
     /// exact step inputs to follower ranks before calling `submit`).
-    pub fn snapshot_pending_writes(&self) -> Vec<(u32, u64, Vec<u8>)> {
+    pub fn snapshot_pending_writes(&self) -> Result<Vec<(u32, u64, Vec<u8>)>, ForgeError> {
         if self.pending_copies.is_empty() {
-            return Vec::new();
+            return Ok(Vec::new());
         }
         let staging_bytes = self.staging_bufs[self.next_frame].as_bytes();
         let mut out = Vec::with_capacity(self.pending_copies.len());
         for c in &self.pending_copies {
-            let start = c.src_offset as usize;
-            let len = c.size as usize;
-            if let Some(end) = start.checked_add(len) {
-                if end <= staging_bytes.len() {
-                    out.push((c.dst_alloc_id, c.dst_offset, staging_bytes[start..end].to_vec()));
-                }
+            let start = usize::try_from(c.src_offset).map_err(|_| {
+                ForgeError::Capacity(format!("staged copy src_offset {} overflow", c.src_offset))
+            })?;
+            let len = usize::try_from(c.size).map_err(|_| {
+                ForgeError::Capacity(format!("staged copy size {} overflow", c.size))
+            })?;
+            let end = start.checked_add(len).ok_or_else(|| {
+                ForgeError::Capacity("staged copy src offset overflow".to_string())
+            })?;
+            if end > staging_bytes.len() {
+                return Err(ForgeError::Capacity(format!(
+                    "staged copy src [{start}..{end}) exceeds staging buffer len {}",
+                    staging_bytes.len()
+                )));
             }
+            out.push((c.dst_alloc_id, c.dst_offset, staging_bytes[start..end].to_vec()));
         }
-        out
+        Ok(out)
     }
 
     /// Stage a host-to-GPU input write into the upcoming frame's disjoint staging buffer.

@@ -15,7 +15,7 @@ use superalloy_ingot::proto::{
 };
 use superalloy_ingot::ResolvedSamplingRequest;
 use superalloy_lattice::{
-    CollectiveTransport, RankConsensus, RankCoordinator, SingleRankCoordinator,
+    CollectiveTransport, LatticeError, RankConsensus, RankCoordinator, SingleRankCoordinator,
 };
 use superalloy_temper::HostStore;
 use tokio::sync::mpsc as tokio_mpsc;
@@ -479,6 +479,15 @@ impl EngineHandle {
         let worker_coordinator: Arc<dyn RankCoordinator> = Arc::from(
             coordinator.unwrap_or_else(|| Box::new(SingleRankCoordinator::new(device_ordinal))),
         );
+        if worker_coordinator.world_size() > 1
+            && executor.model().programs().iter().any(|p| {
+                p.fused_draft_ready_op.is_some() && p.fused_draft_tokens_binding.is_some()
+            })
+        {
+            let msg = "multi-rank distributed serving does not yet support fused single-submission draft/embedding-pipelined speculative programs";
+            worker_coordinator.poison(msg);
+            return Err(ForgeError::Contract(msg.to_string()));
+        }
         let is_follower = worker_coordinator.is_follower();
         let thread_coordinator = Arc::clone(&worker_coordinator);
         let panic_coordinator = Arc::clone(&worker_coordinator);
@@ -737,7 +746,7 @@ impl EngineHandle {
     pub fn shutdown_drain(&self) {
         self.draining.store(true, Ordering::Release);
         if self.is_follower {
-            self.coordinator.poison("follower shutdown requested");
+            self.coordinator.shutdown();
         } else {
             let _ = self.cmd_tx.send(WorkerCommand::Shutdown {
                 timeout: self.drain_timeout,
@@ -922,38 +931,60 @@ enum FollowerControlOp {
     },
 }
 
-impl FollowerControlOp {
+/// Borrowed encoding view of [`FollowerControlOp`] avoiding redundant payload clones on
+/// large state-row / KV-page restore broadcasts.
+enum FollowerControlOpRef<'a> {
+    ExecuteProgram {
+        program_index: u32,
+        writes: &'a [(u32, u64, Vec<u8>)],
+    },
+    ExecuteAuxiliary {
+        program_index: u32,
+        writes: &'a [(u32, u64, Vec<u8>)],
+    },
+    CopyStateRow {
+        dst_row: u32,
+        src_row: u32,
+    },
+    WriteStateRow {
+        row: u32,
+        bytes: &'a [u8],
+    },
+    WriteKvPage {
+        page_id: u32,
+        bytes: &'a [u8],
+    },
+}
+
+fn encode_program_op(
+    out: &mut Vec<u8>,
+    tag: u8,
+    program_index: u32,
+    writes: &[(u32, u64, Vec<u8>)],
+) {
+    out.push(tag);
+    out.extend_from_slice(&program_index.to_le_bytes());
+    out.extend_from_slice(&(writes.len() as u32).to_le_bytes());
+    for (alloc_id, offset, data) in writes {
+        out.extend_from_slice(&alloc_id.to_le_bytes());
+        out.extend_from_slice(&offset.to_le_bytes());
+        out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        out.extend_from_slice(data);
+    }
+}
+
+impl FollowerControlOpRef<'_> {
     fn encode(&self) -> Vec<u8> {
         let mut out = Vec::new();
-        match self {
+        match *self {
             Self::ExecuteProgram {
                 program_index,
                 writes,
-            } => {
-                out.push(1);
-                out.extend_from_slice(&program_index.to_le_bytes());
-                out.extend_from_slice(&(writes.len() as u32).to_le_bytes());
-                for (alloc_id, offset, data) in writes {
-                    out.extend_from_slice(&alloc_id.to_le_bytes());
-                    out.extend_from_slice(&offset.to_le_bytes());
-                    out.extend_from_slice(&(data.len() as u32).to_le_bytes());
-                    out.extend_from_slice(data);
-                }
-            }
+            } => encode_program_op(&mut out, 1, program_index, writes),
             Self::ExecuteAuxiliary {
                 program_index,
                 writes,
-            } => {
-                out.push(2);
-                out.extend_from_slice(&program_index.to_le_bytes());
-                out.extend_from_slice(&(writes.len() as u32).to_le_bytes());
-                for (alloc_id, offset, data) in writes {
-                    out.extend_from_slice(&alloc_id.to_le_bytes());
-                    out.extend_from_slice(&offset.to_le_bytes());
-                    out.extend_from_slice(&(data.len() as u32).to_le_bytes());
-                    out.extend_from_slice(data);
-                }
-            }
+            } => encode_program_op(&mut out, 2, program_index, writes),
             Self::CopyStateRow { dst_row, src_row } => {
                 out.push(3);
                 out.extend_from_slice(&dst_row.to_le_bytes());
@@ -973,6 +1004,45 @@ impl FollowerControlOp {
             }
         }
         out
+    }
+}
+
+impl FollowerControlOp {
+    #[cfg(test)]
+    fn encode(&self) -> Vec<u8> {
+        match self {
+            Self::ExecuteProgram {
+                program_index,
+                writes,
+            } => FollowerControlOpRef::ExecuteProgram {
+                program_index: *program_index,
+                writes,
+            }
+            .encode(),
+            Self::ExecuteAuxiliary {
+                program_index,
+                writes,
+            } => FollowerControlOpRef::ExecuteAuxiliary {
+                program_index: *program_index,
+                writes,
+            }
+            .encode(),
+            Self::CopyStateRow { dst_row, src_row } => FollowerControlOpRef::CopyStateRow {
+                dst_row: *dst_row,
+                src_row: *src_row,
+            }
+            .encode(),
+            Self::WriteStateRow { row, bytes } => FollowerControlOpRef::WriteStateRow {
+                row: *row,
+                bytes,
+            }
+            .encode(),
+            Self::WriteKvPage { page_id, bytes } => FollowerControlOpRef::WriteKvPage {
+                page_id: *page_id,
+                bytes,
+            }
+            .encode(),
+        }
     }
 
     fn decode(buf: &[u8]) -> Result<Self, String> {
@@ -1074,17 +1144,68 @@ impl FollowerControlOp {
     }
 }
 
+enum BroadcastError {
+    /// A peer rank initiated a graceful shutdown (`SIGINT`/`SIGTERM`), not a fault.
+    PeerShutDown,
+    /// Transport, protocol, capacity, or peer crash error requiring permanent poison.
+    Fault(String),
+}
+
 fn broadcast_follower_op(
     coordinator: &dyn RankCoordinator,
-    op: &FollowerControlOp,
-) -> Result<(), String> {
+    op: FollowerControlOpRef<'_>,
+) -> Result<(), BroadcastError> {
     if coordinator.world_size() <= 1 {
         return Ok(());
     }
     let encoded = op.encode();
-    coordinator
-        .broadcast_control(&encoded)
-        .map_err(|e| format!("follower control broadcast failed: {e}"))
+    coordinator.broadcast_control(&encoded).map_err(|e| match e {
+        LatticeError::ShutDown => BroadcastError::PeerShutDown,
+        other => BroadcastError::Fault(format!("follower control broadcast failed: {other}")),
+    })
+}
+
+fn broadcast_staged_program(
+    coordinator: &dyn RankCoordinator,
+    executor: &ProgramExecutor,
+    auxiliary: bool,
+    program_index: usize,
+) -> Result<(), BroadcastError> {
+    if coordinator.world_size() <= 1 {
+        return Ok(());
+    }
+    let writes = executor
+        .snapshot_pending_writes()
+        .map_err(|e| BroadcastError::Fault(format!("staged write snapshot failed: {e}")))?;
+    let op = if auxiliary {
+        FollowerControlOpRef::ExecuteAuxiliary {
+            program_index: program_index as u32,
+            writes: &writes,
+        }
+    } else {
+        FollowerControlOpRef::ExecuteProgram {
+            program_index: program_index as u32,
+            writes: &writes,
+        }
+    };
+    broadcast_follower_op(coordinator, op)
+}
+
+fn record_broadcast_error(
+    err: BroadcastError,
+    executor: &ProgramExecutor,
+    shutting_down: &mut bool,
+    peer_shut_down: &mut bool,
+) {
+    match err {
+        BroadcastError::PeerShutDown => {
+            *shutting_down = true;
+            *peer_shut_down = true;
+        }
+        BroadcastError::Fault(msg) => {
+            executor.inject_fault(msg);
+        }
+    }
 }
 
 fn run_follower_loop(
@@ -1143,10 +1264,11 @@ fn run_follower_loop(
                     status_code: 0,
                     completion_digest: compute_completion_digest(frame.fence, &frame.records),
                 };
-                coordinator
-                    .exchange_consensus(vote)
-                    .map_err(|e| format!("follower rank consensus failed: {e}"))?;
-                Ok(())
+                match coordinator.exchange_consensus(vote) {
+                    Ok(_) => Ok(()),
+                    Err(LatticeError::ShutDown) => Ok(()),
+                    Err(e) => Err(format!("follower rank consensus failed: {e}")),
+                }
             })(),
             FollowerControlOp::ExecuteAuxiliary {
                 program_index,
@@ -1203,6 +1325,7 @@ fn run_worker_loop(
     let is_distributed = coordinator.world_size() > 1;
     let max_submit_inflight = if is_distributed { 1 } else { 2 };
     let mut poison_broadcasted = false;
+    let mut peer_shut_down = false;
     let mut streams: HashMap<u64, ActiveStreamState> = HashMap::new();
     let mut staging_scratch: Vec<u8> = Vec::with_capacity(64 * 1024);
     let default_grammar_mask: Vec<u8> = vec![0xFFu8; tokenizer.vocab_size().div_ceil(32) * 4];
@@ -1388,6 +1511,30 @@ fn run_worker_loop(
             continue;
         }
 
+        // 2b. If a peer rank gracefully shut down, cancel active streams cleanly (non-poisoned)
+        //     and exit once GPU drains.
+        if peer_shut_down {
+            inflight_embed_prefetch.join_if_active();
+            for (req_id, st) in streams.drain() {
+                let _ = st.tx.send(StreamEvent::Error {
+                    message: "peer rank shut down cleanly".to_string(),
+                    poisoned: false,
+                });
+                scheduler.cancel_request(req_id);
+                metrics
+                    .requests_failed_total
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+            let released = scheduler.take_released_count();
+            if released > 0 {
+                tracked_ingress.fetch_sub(released, Ordering::AcqRel);
+            }
+            metrics.update_scheduler_snapshot(scheduler.metrics_snapshot());
+            if executor.inflight_count() == 0 {
+                break;
+            }
+        }
+
         // 3. Advance scheduler, write fetched NVMe checkpoints into UMA buffers BEFORE publishing
         //    to `prefix_tree` and admitting waiters (C7), then grow decode pages.
         if let Err(e) = scheduler.advance_to(now_ns) {
@@ -1412,17 +1559,20 @@ fn run_worker_loop(
                                     .is_err()
                                 {
                                     write_ok = false;
-                                } else if is_distributed {
-                                    if let Err(e) = broadcast_follower_op(
-                                        coordinator.as_ref(),
-                                        &FollowerControlOp::WriteStateRow {
-                                            row: restore.snapshot.0,
-                                            bytes: row_bytes.clone(),
-                                        },
-                                    ) {
-                                        executor.inject_fault(e);
-                                        write_ok = false;
-                                    }
+                                } else if let Err(e) = broadcast_follower_op(
+                                    coordinator.as_ref(),
+                                    FollowerControlOpRef::WriteStateRow {
+                                        row: restore.snapshot.0,
+                                        bytes: row_bytes,
+                                    },
+                                ) {
+                                    record_broadcast_error(
+                                        e,
+                                        &executor,
+                                        &mut shutting_down,
+                                        &mut peer_shut_down,
+                                    );
+                                    write_ok = false;
                                 }
                             }
                             None => write_ok = false,
@@ -1437,18 +1587,21 @@ fn run_worker_loop(
                                 write_ok = false;
                                 break;
                             }
-                            if is_distributed {
-                                if let Err(e) = broadcast_follower_op(
-                                    coordinator.as_ref(),
-                                    &FollowerControlOp::WriteKvPage {
-                                        page_id: pid.0,
-                                        bytes: pbytes.clone(),
-                                    },
-                                ) {
-                                    executor.inject_fault(e);
-                                    write_ok = false;
-                                    break;
-                                }
+                            if let Err(e) = broadcast_follower_op(
+                                coordinator.as_ref(),
+                                FollowerControlOpRef::WriteKvPage {
+                                    page_id: pid.0,
+                                    bytes: pbytes,
+                                },
+                            ) {
+                                record_broadcast_error(
+                                    e,
+                                    &executor,
+                                    &mut shutting_down,
+                                    &mut peer_shut_down,
+                                );
+                                write_ok = false;
+                                break;
                             }
                         }
                     }
@@ -1460,17 +1613,20 @@ fn run_worker_loop(
                                 .is_err()
                             {
                                 write_ok = false;
-                            } else if is_distributed {
-                                if let Err(e) = broadcast_follower_op(
-                                    coordinator.as_ref(),
-                                    &FollowerControlOp::WriteStateRow {
-                                        row: restore.snapshot.0,
-                                        bytes: row_bytes.clone(),
-                                    },
-                                ) {
-                                    executor.inject_fault(e);
-                                    write_ok = false;
-                                }
+                            } else if let Err(e) = broadcast_follower_op(
+                                coordinator.as_ref(),
+                                FollowerControlOpRef::WriteStateRow {
+                                    row: restore.snapshot.0,
+                                    bytes: row_bytes,
+                                },
+                            ) {
+                                record_broadcast_error(
+                                    e,
+                                    &executor,
+                                    &mut shutting_down,
+                                    &mut peer_shut_down,
+                                );
+                                write_ok = false;
                             }
                         }
                     }
@@ -1495,18 +1651,21 @@ fn run_worker_loop(
                         restore_failed = true;
                         break;
                     }
-                    if is_distributed {
-                        if let Err(e) = broadcast_follower_op(
-                            coordinator.as_ref(),
-                            &FollowerControlOp::CopyStateRow {
-                                dst_row: slot as u32,
-                                src_row: snap.0,
-                            },
-                        ) {
-                            executor.inject_fault(e);
-                            restore_failed = true;
-                            break;
-                        }
+                    if let Err(e) = broadcast_follower_op(
+                        coordinator.as_ref(),
+                        FollowerControlOpRef::CopyStateRow {
+                            dst_row: slot as u32,
+                            src_row: snap.0,
+                        },
+                    ) {
+                        record_broadcast_error(
+                            e,
+                            &executor,
+                            &mut shutting_down,
+                            &mut peer_shut_down,
+                        );
+                        restore_failed = true;
+                        break;
                     }
                 }
                 if restore_failed {
@@ -1518,8 +1677,11 @@ fn run_worker_loop(
         }
 
         // 4. Plan & submit next GPU step(s) while pipeline slots are open (up to 2-frame overlap).
-        if !waiting_for_uma_restore && (!shutting_down || scheduler.active_count() > 0) {
-            while executor.inflight_count() < max_submit_inflight && !executor.is_poisoned() {
+        if !waiting_for_uma_restore && !peer_shut_down && (!shutting_down || scheduler.active_count() > 0) {
+            while executor.inflight_count() < max_submit_inflight
+                && !executor.is_poisoned()
+                && !peer_shut_down
+            {
                 if executor.inflight_count() > 0 {
                     // Proactively ensure KV pages cover the 2nd pipelined frame before staging!
                     let _ = scheduler.ensure_decode_page_growth();
@@ -1570,19 +1732,20 @@ fn run_worker_loop(
                                 vision_failed = true;
                                 break;
                             }
-                            if is_distributed {
-                                let writes = executor.snapshot_pending_writes();
-                                if let Err(e) = broadcast_follower_op(
-                                    coordinator.as_ref(),
-                                    &FollowerControlOp::ExecuteAuxiliary {
-                                        program_index: vision_prog_idx as u32,
-                                        writes,
-                                    },
-                                ) {
-                                    executor.inject_fault(e);
-                                    vision_failed = true;
-                                    break;
-                                }
+                            if let Err(e) = broadcast_staged_program(
+                                coordinator.as_ref(),
+                                &executor,
+                                true,
+                                vision_prog_idx,
+                            ) {
+                                record_broadcast_error(
+                                    e,
+                                    &executor,
+                                    &mut shutting_down,
+                                    &mut peer_shut_down,
+                                );
+                                vision_failed = true;
+                                break;
                             }
                             let vis_gpu_ns = match executor
                                 .execute_auxiliary_program(vision_prog_idx, gpu_timeout_ms)
@@ -1663,18 +1826,19 @@ fn run_worker_loop(
                         executor.inject_fault(format!("draft input upload failed: {e}"));
                         break;
                     }
-                    if is_distributed {
-                        let writes = executor.snapshot_pending_writes();
-                        if let Err(e) = broadcast_follower_op(
-                            coordinator.as_ref(),
-                            &FollowerControlOp::ExecuteAuxiliary {
-                                program_index: draft_prog_idx as u32,
-                                writes,
-                            },
-                        ) {
-                            executor.inject_fault(e);
-                            break;
-                        }
+                    if let Err(e) = broadcast_staged_program(
+                        coordinator.as_ref(),
+                        &executor,
+                        true,
+                        draft_prog_idx,
+                    ) {
+                        record_broadcast_error(
+                            e,
+                            &executor,
+                            &mut shutting_down,
+                            &mut peer_shut_down,
+                        );
+                        break;
                     }
                     let draft_sub = match executor.submit_auxiliary_program(draft_prog_idx) {
                         Ok(sub) => sub,
@@ -1983,18 +2147,19 @@ fn run_worker_loop(
                         },
                     )
                 } else {
-                    if is_distributed {
-                        let writes = executor.snapshot_pending_writes();
-                        if let Err(e) = broadcast_follower_op(
-                            coordinator.as_ref(),
-                            &FollowerControlOp::ExecuteProgram {
-                                program_index: plan.program_index as u32,
-                                writes,
-                            },
-                        ) {
-                            executor.inject_fault(e);
-                            break;
-                        }
+                    if let Err(e) = broadcast_staged_program(
+                        coordinator.as_ref(),
+                        &executor,
+                        false,
+                        plan.program_index,
+                    ) {
+                        record_broadcast_error(
+                            e,
+                            &executor,
+                            &mut shutting_down,
+                            &mut peer_shut_down,
+                        );
+                        break;
                     }
                     executor.submit(plan.program_index, pipe_ctx)
                 };
@@ -2068,7 +2233,12 @@ fn run_worker_loop(
                     completion_digest: compute_completion_digest(frame.fence, &frame.records),
                 };
                 if let Err(e) = coordinator.exchange_consensus(vote) {
-                    executor.inject_fault(format!("rank consensus failed: {e}"));
+                    if matches!(e, LatticeError::ShutDown) {
+                        shutting_down = true;
+                        peer_shut_down = true;
+                    } else {
+                        executor.inject_fault(format!("rank consensus failed: {e}"));
+                    }
                     continue;
                 }
 
@@ -2091,18 +2261,21 @@ fn run_worker_loop(
                                 snap_failed = true;
                                 break;
                             }
-                            if is_distributed {
-                                if let Err(e) = broadcast_follower_op(
-                                    coordinator.as_ref(),
-                                    &FollowerControlOp::CopyStateRow {
-                                        dst_row: snap_req.dst_snapshot.0,
-                                        src_row: snap_req.src_slot as u32,
-                                    },
-                                ) {
-                                    executor.inject_fault(e);
-                                    snap_failed = true;
-                                    break;
-                                }
+                            if let Err(e) = broadcast_follower_op(
+                                coordinator.as_ref(),
+                                FollowerControlOpRef::CopyStateRow {
+                                    dst_row: snap_req.dst_snapshot.0,
+                                    src_row: snap_req.src_slot as u32,
+                                },
+                            ) {
+                                record_broadcast_error(
+                                    e,
+                                    &executor,
+                                    &mut shutting_down,
+                                    &mut peer_shut_down,
+                                );
+                                snap_failed = true;
+                                break;
                             }
                             if !snap_req.full_pages.is_empty() {
                                 let mut full_page_bytes =

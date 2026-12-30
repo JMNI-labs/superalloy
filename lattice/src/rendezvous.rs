@@ -528,8 +528,9 @@ fn check_peer_alive_nonblocking(
         }
         return Ok(());
     }
-    // Unsolicited message arrived from follower (expected only on Poison).
+    // Unsolicited message arrived from follower (expected on Poison or graceful Shutdown).
     match recv_frame::<ControlMessage>(stream) {
+        Ok(ControlMessage::Shutdown) => Err(LatticeError::ShutDown),
         Ok(ControlMessage::Poison { detail, .. }) => Err(LatticeError::PeerFailed {
             rank: peer_rank,
             detail,
@@ -772,6 +773,10 @@ impl RankCoordinator for TcpRankCoordinator {
                             sequence: s,
                             rank: r,
                         } if s == sequence && r == expected_rank => {}
+                        ControlMessage::Shutdown => {
+                            self.shut_down.store(true, Ordering::Release);
+                            return Err(LatticeError::ShutDown);
+                        }
                         ControlMessage::Poison { detail, .. } => {
                             return Err(self.poison_with(LatticeError::PeerFailed {
                                 rank: expected_rank,
@@ -807,6 +812,10 @@ impl RankCoordinator for TcpRankCoordinator {
                 )?;
                 match recv_frame::<ControlMessage>(&mut stream)? {
                     ControlMessage::BarrierAck { sequence: s } if s == sequence => Ok(()),
+                    ControlMessage::Shutdown => {
+                        self.shut_down.store(true, Ordering::Release);
+                        return Err(LatticeError::ShutDown);
+                    }
                     ControlMessage::Poison { detail, .. } => {
                         Err(LatticeError::PeerFailed { rank: 0, detail })
                     }
@@ -856,6 +865,10 @@ impl RankCoordinator for TcpRankCoordinator {
                                     hex::encode(local.completion_digest),
                                 ));
                             }
+                        }
+                        ControlMessage::Shutdown => {
+                            self.shut_down.store(true, Ordering::Release);
+                            return Err(LatticeError::ShutDown);
                         }
                         ControlMessage::Poison { detail, .. } => {
                             mismatch = Some(format!("rank {expected_rank} poisoned: {detail}"));
@@ -919,6 +932,10 @@ impl RankCoordinator for TcpRankCoordinator {
                         status_code,
                         completion_digest,
                     }),
+                    ControlMessage::Shutdown => {
+                        self.shut_down.store(true, Ordering::Release);
+                        return Err(LatticeError::ShutDown);
+                    }
                     ControlMessage::Poison { sequence, detail } => {
                         Err(LatticeError::ConsensusMismatch { sequence, detail })
                     }
@@ -961,6 +978,10 @@ impl RankCoordinator for TcpRankCoordinator {
                 .lock()
                 .map_err(|_| LatticeError::Transport("peer mutex poisoned".into()))?;
             if let Err(e) = check_peer_alive_nonblocking(&mut stream, peer_rank) {
+                if matches!(e, LatticeError::ShutDown) {
+                    self.shut_down.store(true, Ordering::Release);
+                    return Err(LatticeError::ShutDown);
+                }
                 return Err(self.poison_with(e));
             }
             if let Err(e) = send_frame(&mut stream, &hdr) {
@@ -1062,7 +1083,8 @@ impl RankCoordinator for TcpRankCoordinator {
                     }
                 }
                 CoordinatorRole::Follower { leader } => {
-                    if let Ok(stream) = leader.lock() {
+                    if let Ok(mut stream) = leader.lock() {
+                        let _ = send_frame(&mut stream, &ControlMessage::Shutdown);
                         let _ = stream.shutdown(Shutdown::Both);
                     }
                 }

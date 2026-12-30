@@ -1375,5 +1375,66 @@ Hardware Port: Thunderbolt 3\nDevice: en4\n";
             matches!(bcast_err, Err(LatticeError::PeerFailed { rank: 1, .. })),
             "expected instant PeerFailed when follower dropped, got {bcast_err:?}"
         );
+
+        // Separate session: graceful follower shutdown() notifies leader cleanly with ShutDown
+        // and MUST NOT permanently poison the leader coordinator.
+        let port4 = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+        let addr4: SocketAddr = format!("127.0.0.1:{port4}").parse().unwrap();
+        let endpoints4 = vec![
+            RankEndpoint {
+                rank: RankId(0),
+                host: "127.0.0.1".into(),
+                port: port4,
+                device_ordinal: 0,
+            },
+            RankEndpoint {
+                rank: RankId(1),
+                host: "127.0.0.1".into(),
+                port: port4,
+                device_ordinal: 0,
+            },
+        ];
+        let topo0d = WorldTopology::new(2, RankId(0), endpoints4.clone()).unwrap();
+        let topo1d = WorldTopology::new(2, RankId(1), endpoints4).unwrap();
+        let fp4 = topo0d.fingerprint();
+        let cfg4 = RendezvousConfig::new(addr4);
+        let h0d = RendezvousHello {
+            rank: 0,
+            world_size: 2,
+            topology_fingerprint: fp4,
+            proposed_capacity_bytes: 16 * 1024 * 1024 * 1024,
+            grant: None,
+            rail_addrs: vec![],
+            rdma_destinations: vec![],
+        };
+        let h1d = RendezvousHello {
+            rank: 1,
+            world_size: 2,
+            topology_fingerprint: fp4,
+            proposed_capacity_bytes: 16 * 1024 * 1024 * 1024,
+            grant: None,
+            rail_addrs: vec![],
+            rdma_destinations: vec![],
+        };
+        let (g0, g1) = std::thread::scope(|s| {
+            let t0 = s.spawn(|| TcpRankCoordinator::bootstrap(topo0d, &cfg4, h0d).unwrap());
+            std::thread::sleep(Duration::from_millis(20));
+            let t1 = s.spawn(|| TcpRankCoordinator::bootstrap(topo1d, &cfg4, h1d).unwrap());
+            (t0.join().unwrap(), t1.join().unwrap())
+        });
+        g1.shutdown();
+        std::thread::sleep(Duration::from_millis(20));
+        let clean_err = g0.broadcast_control(b"next-step");
+        assert!(
+            matches!(clean_err, Err(LatticeError::ShutDown)),
+            "graceful follower shutdown must yield ShutDown, got {clean_err:?}"
+        );
+        assert!(
+            !g0.is_poisoned(),
+            "graceful follower shutdown MUST NOT poison leader coordinator"
+        );
     }
 }
