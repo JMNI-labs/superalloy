@@ -385,9 +385,10 @@ impl ServingSession {
                     .and_then(|dep| {
                         let serving = dep.deployment.contract.as_ref()?;
                         let rank_body = dep.ranks.iter().find(|r| r.rank == local_rank)?;
-                        Some(superalloy_forge::estimate_embedding_host_ram_bytes(
+                        Some(superalloy_forge::estimate_embedding_host_ram_bytes_with_assets(
                             serving,
                             &rank_body.allocations,
+                            &authorized.core_body().assets,
                             &embedding_cfg,
                         ))
                     })
@@ -509,10 +510,6 @@ impl ServingSession {
             (_, Some((_, _, agreed)), Some((base_cap, local_embed_ram))) if *agreed > 0 => Some(
                 resolve_distributed_effective_memory_limit(base_cap, *agreed, local_embed_ram),
             ),
-            (local_lim, Some((_, _, agreed)), None) if *agreed > 0 => match local_lim {
-                Some(MemoryLimit::Bytes(b)) => Some(MemoryLimit::Bytes(b.min(*agreed))),
-                _ => Some(MemoryLimit::Bytes(*agreed)),
-            },
             (local_lim, _, _) => local_lim,
         };
         let load_cfg = ModelLoadConfig {
@@ -2056,5 +2053,55 @@ mod tests {
             matches!(err_exact, SuperalloyError::Forge(superalloy_forge::ForgeError::Capacity(_))),
             "expected ForgeError::Capacity, got {err_exact:?}"
         );
+
+        // 5. Verify exact canonical-LUT asset length accounting matches `host_ram_bytes()` when
+        //    the signed FrontendAsset length differs from `vocab_size * 4`.
+        use superalloy_ingot::proto::{
+            EmbeddingTableDesc, FrontendAsset, PayloadSlice, PayloadUse, VocabContract,
+        };
+        let serving_with_lut = ServingContract {
+            vocab: Some(VocabContract {
+                vocabulary: 16,
+                input_vocabulary: 16,
+                eos_token_ids: vec![],
+                rejected_tokens: vec![],
+            }),
+            embedding_tables: vec![EmbeddingTableDesc {
+                id: 0,
+                name: "aux.emb".to_string(),
+                rows: 64,
+                row_bytes: 160,
+                canonical_map_asset: "canonical.i32".to_string(),
+                ..EmbeddingTableDesc::default()
+            }],
+            ..ServingContract::default()
+        };
+        let exact_lut_bytes = 4096u64; // 1,024 i32 entries != 16 * 4 = 64 B vocab heuristic
+        let assets = vec![FrontendAsset {
+            name: "canonical.i32".to_string(),
+            payload: Some(PayloadUse {
+                slice: Some(PayloadSlice {
+                    payload_id: vec![0u8; 32],
+                    offset: 0,
+                    nbytes: exact_lut_bytes,
+                }),
+                ..PayloadUse::default()
+            }),
+            sha256: vec![0u8; 32],
+        }];
+        let ram_cfg = EmbeddingTableRuntimeConfig {
+            storage: EmbeddingTableStorage::Ram,
+            cache_size_bytes: 0,
+            resident_scales: false,
+            worker_threads: 1,
+        };
+        let est_exact = superalloy_forge::estimate_embedding_host_ram_bytes_with_assets(
+            &serving_with_lut,
+            &[],
+            &assets,
+            &ram_cfg,
+        );
+        // 64 KiB min staging + 64 * 160 B Ram table + 4,096 B exact canonical LUT asset.
+        assert_eq!(est_exact, 64 * 1024 + 64 * 160 + exact_lut_bytes);
     }
 }

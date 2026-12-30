@@ -11386,7 +11386,7 @@ async fn e2e_metal4_heterogeneous_embedding_skip_and_zero_copy_rdma_broadcast() 
     let _cleanup = TempCleanup(dir.clone());
 
     // 4-row shard x 8,192 B/row gathered across 512 prompt tokens => 4 MiB EmbeddingRows buffer
-    // (>= 65,536 B auto-pin threshold and multi-rail RDMA threshold).
+    // (above the multi-rail RDMA threshold and auto-pinned for zero-copy broadcast).
     const NUM_TOKENS: usize = 512;
     const ROW_BYTES: usize = 8_192;
     const TOTAL_EMB_BYTES: usize = NUM_TOKENS * ROW_BYTES; // 4 MiB
@@ -11860,12 +11860,12 @@ kernel void verify_4mib_rdma_emb_step(
         std::thread::scope(|s| {
             let h0 = s.spawn(|| {
                 exec0
-                    .broadcast_allocation_slice(5, 0, TOTAL_EMB_BYTES, 0)
+                    .broadcast_allocation_slice(5, 0, TOTAL_EMB_BYTES)
                     .unwrap()
             });
             let h1 = s.spawn(|| {
                 exec1
-                    .broadcast_allocation_slice(5, 0, TOTAL_EMB_BYTES, 0)
+                    .broadcast_allocation_slice(5, 0, TOTAL_EMB_BYTES)
                     .unwrap()
             });
             h0.join().unwrap();

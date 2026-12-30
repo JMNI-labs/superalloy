@@ -1296,9 +1296,6 @@ fn broadcast_uma_allocations(
         return Ok(());
     }
     for &(allocation_id, byte_offset, byte_len) in spans {
-        if byte_len == 0 {
-            continue;
-        }
         broadcast_follower_op(
             coordinator,
             FollowerControlOpRef::BroadcastAllocation {
@@ -1313,7 +1310,7 @@ fn broadcast_uma_allocations(
             ))
         })?;
         executor
-            .broadcast_allocation_slice(allocation_id, offset, byte_len, 0)
+            .broadcast_allocation_slice(allocation_id, offset, byte_len)
             .map_err(|e| {
                 BroadcastError::Fault(format!("rank 0 broadcast_allocation_slice failed: {e}"))
             })?;
@@ -1490,7 +1487,7 @@ fn run_follower_loop(
                 let len = usize::try_from(byte_len)
                     .map_err(|_| format!("follower broadcast byte_len {byte_len} overflow"))?;
                 executor
-                    .broadcast_allocation_slice(allocation_id, offset, len, 0)
+                    .broadcast_allocation_slice(allocation_id, offset, len)
                     .map_err(|e| format!("follower broadcast_allocation_slice failed: {e}"))
             })(),
         };

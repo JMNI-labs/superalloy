@@ -701,7 +701,6 @@ impl ProgramExecutor {
         mut self,
         transport: Arc<dyn CollectiveTransport>,
     ) -> Self {
-        const MIN_EMBED_PIN_BYTES: usize = 65_536;
         self.registered_collective_regions.clear();
         let mut alloc_ids = HashSet::new();
         for prog in self.model().programs() {
@@ -714,11 +713,7 @@ impl ProgramExecutor {
                 if matches!(
                     src,
                     ValueSource::EmbeddingRows | ValueSource::EmbeddingScales
-                ) && self
-                    .model()
-                    .allocation(binding.allocation_id)
-                    .is_some_and(|a| a.buffer.len() >= MIN_EMBED_PIN_BYTES)
-                {
+                ) {
                     alloc_ids.insert(binding.allocation_id);
                 }
             }
@@ -755,8 +750,8 @@ impl ProgramExecutor {
         self
     }
 
-    /// Broadcast `[offset .. offset + len)` of a shared UMA Metal allocation from `root` to every
-    /// rank over the attached [`CollectiveTransport`].
+    /// Broadcast `[offset .. offset + len)` of a shared UMA Metal allocation from rank 0 to every
+    /// follower rank over the attached [`CollectiveTransport`].
     ///
     /// Uses zero-copy NIC-to-UMA [`CollectiveTransport::broadcast_registered_raw`] whenever
     /// `alloc_id` was pinned in `registered_collective_regions`, falling back cleanly to
@@ -766,7 +761,6 @@ impl ProgramExecutor {
         alloc_id: u32,
         offset: usize,
         len: usize,
-        root: u32,
     ) -> Result<(), ForgeError> {
         self.check_not_poisoned()?;
         if len == 0 {
@@ -809,13 +803,15 @@ impl ProgramExecutor {
         }
         let slice = &mut bytes[offset..end];
         let res = match region {
-            Some(reg) => unsafe { transport.broadcast_registered_raw(root, reg, slice) },
-            None => transport.broadcast(root, slice),
+            Some(reg) => unsafe { transport.broadcast_registered_raw(0, reg, slice) },
+            None => transport.broadcast(0, slice),
         };
         res.map_err(|e| {
-            ForgeError::Poisoned(format!(
+            let msg = format!(
                 "lattice broadcast_allocation_slice(alloc={alloc_id}, off={offset}, len={len}) failed: {e}"
-            ))
+            );
+            self.poison.poison(&msg);
+            ForgeError::Poisoned(msg)
         })
     }
 
