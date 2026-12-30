@@ -288,6 +288,12 @@ unsafe extern "C" {
         value: u64,
         timeout_ms: u64,
     ) -> QuenchStatus;
+    pub fn quench_shared_event_wait_spin(
+        ev: *const QuenchSharedEvent,
+        value: u64,
+        spin_us: u32,
+        timeout_ms: u64,
+    ) -> QuenchStatus;
     pub fn quench_shared_event_destroy(ev: *mut QuenchSharedEvent);
 
     pub fn quench_counter_heap_create(

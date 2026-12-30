@@ -979,6 +979,16 @@ impl SharedEvent {
         let st = unsafe { ffi::quench_shared_event_wait(self.raw.as_ptr(), value, timeout_ms) };
         QuenchError::from_status(st)
     }
+
+    /// Hybrid spin-then-block wait: polls `signaledValue` with ARM64 `yield` for up to
+    /// `spin_us` microseconds before falling back to kernel `waitUntilSignaledValue:timeoutMS:`.
+    #[inline]
+    pub fn wait_spin(&self, value: u64, spin_us: u32, timeout_ms: u64) -> Result<(), QuenchError> {
+        let st = unsafe {
+            ffi::quench_shared_event_wait_spin(self.raw.as_ptr(), value, spin_us, timeout_ms)
+        };
+        QuenchError::from_status(st)
+    }
 }
 
 impl Drop for SharedEvent {
@@ -2087,5 +2097,39 @@ mod tests {
             assert_eq!(arch.fallback_compiled_count(), 0);
             assert!(arch.used_fallback_cache());
         }
+    }
+
+    #[test]
+    fn shared_event_wait_spin_immediate_async_and_timeout() {
+        let dev = Device::open(0).expect("open Metal 4 device");
+        let ev = std::sync::Arc::new(dev.create_shared_event(0).expect("create shared event"));
+
+        // 1. Already signaled fast path.
+        ev.signal(1).expect("signal 1");
+        ev.wait_spin(1, 500, 1_000).expect("already signaled");
+
+        // 2. Signaled during spin window (no kernel sleep needed).
+        let ev_bg = std::sync::Arc::clone(&ev);
+        let t1 = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_micros(150));
+            ev_bg.signal(2).expect("signal 2");
+        });
+        ev.wait_spin(2, 5_000, 1_000).expect("signaled during spin");
+        t1.join().unwrap();
+
+        // 3. Spin expires then wakes cleanly from kernel fallback.
+        let ev_bg2 = std::sync::Arc::clone(&ev);
+        let t2 = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            ev_bg2.signal(3).expect("signal 3");
+        });
+        ev.wait_spin(3, 100, 1_000).expect("signaled after spin fallback");
+        t2.join().unwrap();
+
+        // 4. Timeout returns QuenchError::Timeout cleanly.
+        let err = ev
+            .wait_spin(99, 500, 10)
+            .expect_err("unsignaled event must time out");
+        assert!(matches!(err, QuenchError::Timeout(_)), "got {err:?}");
     }
 }
