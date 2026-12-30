@@ -211,6 +211,58 @@ def write_aligned_ingot_safetensors(
     return path
 
 
+def build_hub_config_json(
+    contract: ServingContractSpec,
+    *,
+    hardware_identity: str,
+    publisher_id: str | None = None,
+    output_format: IngotOutputFormat = IngotOutputFormat.DIRECTORY,
+) -> dict[str, Any]:
+    """Build the Hugging Face repository ``config.json`` payload for a directory ingot."""
+    payload: dict[str, Any] = {
+        "architectures": ["SuperalloyIngot"],
+        "execution_abi": int(contract.execution_abi),
+        "hardware_identity": str(hardware_identity),
+        "identity": str(contract.identity),
+        "max_sequence_tokens": int(contract.max_sequence_tokens),
+        "model_contract_version": int(contract.model_contract_version),
+        "model_id": str(contract.model_id),
+        "model_type": "superalloy_ingot",
+        "output_format": output_format.value,
+        "payload_format_version": int(contract.payload_format_version),
+        "target_platform": "apple-silicon-metal4",
+    }
+    if publisher_id:
+        payload["publisher"] = str(publisher_id)
+    return payload
+
+
+def _write_hub_config_json(
+    out_path: Path,
+    contract: ServingContractSpec,
+    *,
+    hardware_identity: str,
+    publisher_id: str | None,
+    output_format: IngotOutputFormat,
+) -> str:
+    """Write ``out_path / "config.json"`` and return the emitted relative filename."""
+    hub_config_json = (
+        json.dumps(
+            build_hub_config_json(
+                contract,
+                hardware_identity=hardware_identity,
+                publisher_id=publisher_id,
+                output_format=output_format,
+            ),
+            indent=2,
+            sort_keys=True,
+        )
+        + "\n"
+    )
+    (out_path / "config.json").write_text(hub_config_json, encoding="utf-8")
+    return "config.json"
+
+
 class RuntimeCoreExporter:
     """Orchestrates the 9-stage preparation pipeline into a directory or packed ``ingot``."""
 
@@ -542,6 +594,13 @@ class RuntimeCoreExporter:
                         if src_path.resolve() != dst_path.resolve():
                             dst_path.parent.mkdir(parents=True, exist_ok=True)
                             shutil.copy2(src_path, dst_path)
+                    _write_hub_config_json(
+                        out_path,
+                        contract,
+                        hardware_identity=self.device.hardware_identity,
+                        publisher_id=resolved_publisher_id,
+                        output_format=output_format,
+                    )
                     emitted = sorted(
                         str(p.relative_to(out_path))
                         for p in out_path.rglob("*")
@@ -569,8 +628,21 @@ class RuntimeCoreExporter:
                     (out_path / "contract.json").write_bytes(contract_json)
                     (out_path / "allocations.json").write_bytes(allocations_json)
                     (out_path / "archive.mtl4archive").write_bytes(archive_bytes)
+                    _write_hub_config_json(
+                        out_path,
+                        contract,
+                        hardware_identity=self.device.hardware_identity,
+                        publisher_id=resolved_publisher_id,
+                        output_format=output_format,
+                    )
                     emitted.extend(
-                        ["contract.pb", "contract.json", "allocations.json", "archive.mtl4archive"]
+                        [
+                            "contract.pb",
+                            "contract.json",
+                            "allocations.json",
+                            "archive.mtl4archive",
+                            "config.json",
+                        ]
                     )
                     if artifacts.weight_payloads:
                         tensors_map = {
@@ -655,6 +727,7 @@ class RuntimeCoreExporter:
 
 __all__ = [
     "ExportResult",
+    "build_hub_config_json",
     "IngotOutputFormat",
     "ORDERED_STAGES",
     "PreparationStage",
