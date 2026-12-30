@@ -53,8 +53,30 @@ use superalloy_ingot::proto::{
     FrontendContract, ImageLayoutKind, ImagePreprocessorKind, ReasoningParserKind, ToolParserKind,
 };
 
-/// Maximum HTTP request body size (64 MiB, M4).
-const MAX_HTTP_BODY_BYTES: usize = 64 * 1024 * 1024;
+/// Default HTTP request body limit (64 MiB, M4) for text-only and small-vision cores.
+const DEFAULT_HTTP_BODY_BYTES: usize = 64 * 1024 * 1024;
+/// Upper bound on HTTP request body size (256 MiB) for large multi-image vision cores
+/// (e.g. 64 images / 65,536 patches encoded as base64 data URIs).
+const MAX_VISION_HTTP_BODY_BYTES: usize = 256 * 1024 * 1024;
+
+/// Derive the Axum request body limit from the loaded core's `VisionCapacity` so text-only and
+/// small-vision cores remain bounded at 64 MiB while large multi-image cores admit up to 256 MiB.
+fn resolve_http_body_limit(vision_capacity: &superalloy_ingot::proto::VisionCapacity) -> usize {
+    let patch_bytes = crate::runtime::vision_patch_bytes_for_capacity(vision_capacity);
+    let max_total_patches = crate::runtime::vision_max_total_patches_for_capacity(vision_capacity);
+    if patch_bytes == 0 || max_total_patches == 0 {
+        return DEFAULT_HTTP_BODY_BYTES;
+    }
+    let tensor_bytes = usize::try_from(max_total_patches)
+        .unwrap_or(usize::MAX)
+        .saturating_mul(patch_bytes);
+    // Allow base64 (~4/3) expansion + 16 MiB JSON/text headroom, bounded to [64 MiB, 256 MiB].
+    let scaled = tensor_bytes
+        .saturating_div(3)
+        .saturating_mul(4)
+        .saturating_add(16 * 1024 * 1024);
+    scaled.clamp(DEFAULT_HTTP_BODY_BYTES, MAX_VISION_HTTP_BODY_BYTES)
+}
 
 /// Build the complete Axum [`Router`] backed by [`EngineHandle`].
 pub fn build_router(engine: EngineHandle) -> Router {
@@ -64,6 +86,7 @@ pub fn build_router(engine: EngineHandle) -> Router {
 
 /// Build the router with shared transport state (origin policy, WS cap, shutdown watch).
 fn build_router_with_state(engine: EngineHandle, state: Arc<ServerState>) -> Router {
+    let body_limit = resolve_http_body_limit(&engine.info.vision_capacity);
     Router::new()
         .route("/health", get(health_handler))
         .route("/metrics", get(metrics_handler))
@@ -80,7 +103,7 @@ fn build_router_with_state(engine: EngineHandle, state: Arc<ServerState>) -> Rou
         )
         .route("/v1/messages", post(messages_handler))
         .route("/v1/messages/count_tokens", post(messages_count_tokens_handler))
-        .layer(DefaultBodyLimit::max(MAX_HTTP_BODY_BYTES))
+        .layer(DefaultBodyLimit::max(body_limit))
         .layer(Extension(Arc::clone(&state)))
         .layer(middleware::from_fn_with_state(state, browser_origin_guard))
         .with_state(engine)
@@ -6039,6 +6062,39 @@ mod tests {
         assert_eq!(vision_meta["max_model_len"], json!(8192));
         assert_eq!(vision_meta["max_concurrency"], json!(4));
         assert_eq!(vision_meta["prefill_chunk_size"], json!(512));
+
+        assert_eq!(
+            resolve_http_body_limit(&VisionCapacity::text_only()),
+            DEFAULT_HTTP_BODY_BYTES
+        );
+        assert_eq!(
+            resolve_http_body_limit(&VisionCapacity {
+                feature_slots: 1024,
+                features_per_request: 1024,
+                max_images: 4,
+                patches_per_feature: 4,
+                patch_capacities: vec![4096],
+                patch_size: 16,
+                image_token_id: 10,
+                image_newline_token_id: 12,
+                image_end_token_id: 0,
+            }),
+            DEFAULT_HTTP_BODY_BYTES
+        );
+        assert_eq!(
+            resolve_http_body_limit(&VisionCapacity {
+                feature_slots: 16384,
+                features_per_request: 16384,
+                max_images: 64,
+                patches_per_feature: 4,
+                patch_capacities: vec![512, 1024, 2048, 4096],
+                patch_size: 16,
+                image_token_id: 10,
+                image_newline_token_id: 12,
+                image_end_token_id: 0,
+            }),
+            MAX_VISION_HTTP_BODY_BYTES
+        );
     }
 
 }
