@@ -1703,9 +1703,9 @@ fn run_worker_loop(
                 // `upload_plan_inputs` probes `RowCache`, guaranteeing zero duplicate NVMe reads.
                 inflight_embed_prefetch.join_if_active();
                 // Auxiliary `ProgramKind::Vision` execution: for any multimodal lane entering its
-                // first Prefill / TerminalPrefill / ScoredPrefill / Mixed step, run the declared
-                // Vision encoder synchronously on an empty GPU window before staging the text step.
-                if let Some(vision_prog_idx) = executor.model().vision_program_index() {
+                // first Prefill / TerminalPrefill / ScoredPrefill / Mixed step, run the tightest
+                // declared Vision bucket synchronously on an empty GPU window before staging text.
+                if executor.model().has_vision_program() {
                     let pending_vision_lanes = pending_vision_lanes_for_plan(&plan, &streams);
                     if !pending_vision_lanes.is_empty() {
                         if executor.inflight_count() > 0 {
@@ -1715,6 +1715,24 @@ fn run_worker_loop(
                         let mut vision_failed = false;
                         for lane in pending_vision_lanes {
                             let t0 = Instant::now();
+                            let lane_total_patches: Option<u64> = streams
+                                .get(&lane.request_id)
+                                .and_then(|st| st.vision_grid_thw.as_ref())
+                                .map(|grid| {
+                                    grid.iter()
+                                        .fold(0u64, |acc, g| acc.saturating_add(u64::from(g[3])))
+                                });
+                            let Some(vision_prog_idx) = executor
+                                .model()
+                                .vision_program_index_for_patches(lane_total_patches)
+                            else {
+                                executor.inject_fault(
+                                    "no ProgramKind::Vision program available for multimodal lane"
+                                        .to_string(),
+                                );
+                                vision_failed = true;
+                                break;
+                            };
                             let vision_plan = build_vision_lane_plan(vision_prog_idx, &plan, lane.clone());
                             if let Err(e) = upload_plan_inputs(
                                 &mut executor,

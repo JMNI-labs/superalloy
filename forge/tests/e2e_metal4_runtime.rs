@@ -5636,6 +5636,42 @@ kernel void vision_encode_step(
     }
 }
 
+// Large-bucket ProgramKind::Vision encoder (token_capacity = 64): adds +2 to `vision_call_count[0]`
+// so the e2e test proves tightest-bucket routing (small <= 16 vs large <= 64).
+kernel void vision_encode_large_step(
+    device const float* image_tensor [[buffer(0)]],
+    device const int* request_slots [[buffer(1)]],
+    device const long* request_gens [[buffer(2)]],
+    device const int* query_lens [[buffer(3)]],
+    device uint* vision_features [[buffer(4)]],
+    device long* vision_feature_gens [[buffer(5)]],
+    device uint* vision_call_count [[buffer(6)]],
+    device const int* vision_grid_thw [[buffer(7)]],
+    uint tid [[thread_position_in_grid]])
+{
+    if (tid == 0) {
+        int slot = request_slots[0];
+        long gen = request_gens[0];
+        int qlen = query_lens[0];
+        if (slot > 0 && qlen > 0) {
+            int t0 = vision_grid_thw[0];
+            int gh0 = vision_grid_thw[1];
+            int gw0 = vision_grid_thw[2];
+            int pc0 = vision_grid_thw[3];
+            bool pad_zero = (vision_grid_thw[8] == 0) && (vision_grid_thw[9] == 0)
+                         && (vision_grid_thw[10] == 0) && (vision_grid_thw[11] == 0);
+            bool grid_ok = (t0 == 1) && (gh0 > 0) && (gw0 > 0) && (gh0 * gw0 == pc0) && pad_zero;
+            uint sum = uint(image_tensor[0] * 100.0f + 0.5f)
+                     + uint(image_tensor[1] * 100.0f + 0.5f)
+                     + uint(image_tensor[2] * 100.0f + 0.5f)
+                     + uint(image_tensor[3] * 100.0f + 0.5f);
+            vision_features[uint(slot)] = grid_ok ? sum : 63u;
+            vision_feature_gens[uint(slot)] = gen;
+            vision_call_count[0] += 2u;
+        }
+    }
+}
+
 // Chunk 1 non-terminal Prefill (4 tokens): verifies retained vision feature when image ran,
 // records 0 emitted tokens, status = Running.
 kernel void vision_prefill_chunk_step(
@@ -5767,6 +5803,7 @@ kernel void vision_decode_step(
         "vision_prefill_chunk_step",
         "vision_terminal_prefill_step",
         "vision_decode_step",
+        "vision_encode_large_step",
     ] {
         let _p = comp
             .build_pipeline(&lib, fn_name, fn_name, 0, false)
@@ -5810,12 +5847,38 @@ kernel void vision_decode_step(
                 req_threads_x: 0,
                 support_icb: false,
             },
+            PipelineSpec {
+                fn_name: "vision_encode_large_step".to_string(),
+                archive_label: "vision_encode_large_step".to_string(),
+                req_threads_x: 0,
+                support_icb: false,
+            },
         ],
         programs: vec![
             SerializedProgram {
                 name: "vision_encode".to_string(),
                 ops: vec![SymbolicOp::ComputeDispatch {
                     pipeline_idx: 0,
+                    grid: [1, 1, 1],
+                    tg: [1, 1, 1],
+                    tg_mem_bytes: 0,
+                    barrier_before: 0,
+                    bindings: vec![
+                        buf_arg(0, 1),  // image_tensor
+                        buf_arg(1, 4),  // request_slots
+                        buf_arg(2, 5),  // request_gens
+                        buf_arg(3, 6),  // query_lens
+                        buf_arg(4, 7),  // vision_features
+                        buf_arg(5, 8),  // vision_feature_gens
+                        buf_arg(6, 9),  // vision_call_count
+                        buf_arg(7, 14), // vision_grid_thw
+                    ],
+                }],
+            },
+            SerializedProgram {
+                name: "vision_encode_large".to_string(),
+                ops: vec![SymbolicOp::ComputeDispatch {
+                    pipeline_idx: 4,
                     grid: [1, 1, 1],
                     tg: [1, 1, 1],
                     tg_mem_bytes: 0,
@@ -5988,6 +6051,29 @@ kernel void vision_decode_step(
                 draft_tokens: None,
                 verify_tokens: None,
                 packed_token_capacity: 16,
+                state_rows_per_request: 1,
+                inputs: vec![
+                    vb(1, ValueSource::ImageTensor, InputIndexing::Scalar),
+                    vb(4, ValueSource::RequestSlot, InputIndexing::SubmissionRow),
+                    vb(5, ValueSource::RequestGeneration, InputIndexing::SubmissionRow),
+                    vb(6, ValueSource::QueryLength, InputIndexing::SubmissionRow),
+                    vb(14, ValueSource::VisionGridThw, InputIndexing::Scalar),
+                ],
+                state: vec![],
+                draft_cursor: None,
+                embedding_tables: vec![],
+                tuned_bindings: vec![],
+                arg_bindings: vec![],
+            },
+            GraphContract {
+                name: "vision_encode_large".to_string(),
+                kind: ProgramKind::Vision as i32,
+                batch_capacity: 1,
+                token_capacity: 64,
+                prefill_capacity: 0,
+                draft_tokens: None,
+                verify_tokens: None,
+                packed_token_capacity: 64,
                 state_rows_per_request: 1,
                 inputs: vec![
                     vb(1, ValueSource::ImageTensor, InputIndexing::Scalar),
@@ -6204,7 +6290,15 @@ kernel void vision_decode_step(
 
     assert_eq!(
         model.vision_program_index(),
+        model.program_index("vision_encode_large")
+    );
+    assert_eq!(
+        model.vision_program_index_for_patches(Some(8)),
         model.program_index("vision_encode")
+    );
+    assert_eq!(
+        model.vision_program_index_for_patches(Some(24)),
+        model.program_index("vision_encode_large")
     );
 
     let tok = NativeTokenizer::byte_fallback(512, vec![256]);
@@ -6303,12 +6397,12 @@ kernel void vision_decode_step(
     let out1 = run_req(
         vec![10, 11, 12, 13, 14, 15],
         Some(img1),
-        Some(vec![[1, 4, 6, 24]]),
+        Some(vec![[1, 2, 4, 8]]),
     )
     .await;
     assert_eq!(
         out1, "Z1!",
-        "Vision must run exactly once before Chunk 1 Prefill with valid VisionGridThw"
+        "8-patch request must route to small vision_encode bucket (token_capacity=16, +1) before Chunk 1 Prefill"
     );
 
     // 2. Text-only request #2: Vision must NOT run -> fallback 'A' and call_count stays '1' -> "A1!".
@@ -6319,7 +6413,8 @@ kernel void vision_decode_step(
     );
 
     // 3. Multimodal request #3 with fresh image floats [0.40, 0.30, 0.15, 0.04] -> sum = 89 ('Y'),
-    //    two-image grid_thw=[[1, 2, 4, 8], [1, 4, 4, 16]], call_count increments to 2 -> "Y2!".
+    //    two-image grid_thw=[[1, 2, 4, 8], [1, 4, 4, 16]] (24 patches > 16 -> routes to
+    //    vision_encode_large bucket token_capacity=64, call_count += 2 -> 3) -> "Y3!".
     let img3: Vec<u8> = [0.40f32, 0.30, 0.15, 0.04]
         .iter()
         .flat_map(|v| v.to_le_bytes())
@@ -6331,8 +6426,8 @@ kernel void vision_decode_step(
     )
     .await;
     assert_eq!(
-        out3, "Y2!",
-        "Second multimodal request must invoke Vision with fresh ImageTensor + VisionGridThw bytes"
+        out3, "Y3!",
+        "24-patch two-image request must route to large vision_encode_large bucket (token_capacity=64, +2)"
     );
 
     assert!(!engine.is_poisoned());

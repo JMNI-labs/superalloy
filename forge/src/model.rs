@@ -246,8 +246,9 @@ pub struct NativeModel {
     program_index_by_name: HashMap<String, usize>,
     /// Precomputed `Speculative` -> paired `SpeculativeDraft` (`<name>__draft`) program index map.
     speculative_draft_pair: Vec<Option<usize>>,
-    /// Precomputed index of the first `ProgramKind::Vision` auxiliary program, if declared.
-    vision_program_index: Option<usize>,
+    /// Precomputed `(program_index, token_capacity)` pairs for all declared `ProgramKind::Vision`
+    /// auxiliary programs, sorted ascending by `(token_capacity, program_index)`.
+    vision_programs: Vec<(usize, u64)>,
     /// Fallback executor-owned completion buffer if the core did not declare one in allocations.
     fallback_completion_buf: Option<Buffer>,
     /// Optional `F_NOCACHE` / RAM auxiliary embedding table store (PLE / n-gram lookup tables).
@@ -658,7 +659,13 @@ impl NativeModel {
                 prog.fused_draft_tokens_binding = None;
             }
         }
-        let vision_program_index = programs.iter().position(|p| p.kind == ProgramKind::Vision);
+        let mut vision_programs: Vec<(usize, u64)> = programs
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p.kind == ProgramKind::Vision)
+            .map(|(i, p)| (i, p.contract.token_capacity))
+            .collect();
+        vision_programs.sort_by_key(|&(i, cap)| (cap, i));
 
         let mut draft_kv_ring_state_rows: u32 = sizing.total_state_rows;
         for alloc in &dynamic_specs {
@@ -735,7 +742,7 @@ impl NativeModel {
             programs,
             program_index_by_name,
             speculative_draft_pair,
-            vision_program_index,
+            vision_programs,
             fallback_completion_buf,
             embedding_store,
             post_load_residency_bytes,
@@ -811,10 +818,24 @@ impl NativeModel {
             .flatten()
     }
 
-    /// Return the index of the first declared `ProgramKind::Vision` auxiliary program, if any.
+    /// Return whether any `ProgramKind::Vision` auxiliary program is declared in this core.
+    #[inline]
+    pub fn has_vision_program(&self) -> bool {
+        !self.vision_programs.is_empty()
+    }
+
+    /// Return the index of the largest-capacity declared `ProgramKind::Vision` auxiliary program, if any.
     #[inline]
     pub fn vision_program_index(&self) -> Option<usize> {
-        self.vision_program_index
+        self.vision_programs.last().map(|&(idx, _)| idx)
+    }
+
+    /// Select the smallest declared `ProgramKind::Vision` auxiliary program whose `token_capacity`
+    /// accommodates `total_patches`, falling back to the largest declared vision program when
+    /// `total_patches` is absent/zero or exceeds all declared buckets.
+    #[inline]
+    pub fn vision_program_index_for_patches(&self, total_patches: Option<u64>) -> Option<usize> {
+        select_vision_program_index(&self.vision_programs, total_patches)
     }
 
     /// Borrow `&EmbeddingTableStore` together with pairwise-disjoint writable UMA byte slices
@@ -3925,4 +3946,47 @@ mod tests {
             None
         );
     }
+
+    #[test]
+    fn select_vision_program_index_picks_tightest_bucket_and_preserves_single_program_compat() {
+        assert_eq!(select_vision_program_index(&[], Some(512)), None);
+        assert_eq!(select_vision_program_index(&[], None), None);
+
+        // Single-program core (backward compatible regardless of patch count or missing grid_thw).
+        let single = [(7usize, 4096u64)];
+        assert_eq!(select_vision_program_index(&single, Some(256)), Some(7));
+        assert_eq!(select_vision_program_index(&single, Some(4096)), Some(7));
+        assert_eq!(select_vision_program_index(&single, Some(5000)), Some(7));
+        assert_eq!(select_vision_program_index(&single, None), Some(7));
+
+        // Multi-bucket core sorted ascending by (token_capacity, program_index).
+        let multi = [(10usize, 1024u64), (11usize, 4096u64), (12usize, 16384u64)];
+        assert_eq!(select_vision_program_index(&multi, Some(1)), Some(10));
+        assert_eq!(select_vision_program_index(&multi, Some(1024)), Some(10));
+        assert_eq!(select_vision_program_index(&multi, Some(1025)), Some(11));
+        assert_eq!(select_vision_program_index(&multi, Some(4096)), Some(11));
+        assert_eq!(select_vision_program_index(&multi, Some(4097)), Some(12));
+        assert_eq!(select_vision_program_index(&multi, Some(16384)), Some(12));
+        // Missing/zero or over-cap falls back to largest declared vision bucket.
+        assert_eq!(select_vision_program_index(&multi, Some(0)), Some(12));
+        assert_eq!(select_vision_program_index(&multi, None), Some(12));
+        assert_eq!(select_vision_program_index(&multi, Some(32768)), Some(12));
+    }
+}
+
+/// Select the tightest `ProgramKind::Vision` program index from an ascending `(idx, token_capacity)` list.
+pub(crate) fn select_vision_program_index(
+    vision_programs: &[(usize, u64)],
+    total_patches: Option<u64>,
+) -> Option<usize> {
+    if vision_programs.is_empty() {
+        return None;
+    }
+    if let Some(patches) = total_patches
+        && patches > 0
+        && let Some(&(idx, _)) = vision_programs.iter().find(|&&(_, cap)| cap >= patches)
+    {
+        return Some(idx);
+    }
+    vision_programs.last().map(|&(idx, _)| idx)
 }
