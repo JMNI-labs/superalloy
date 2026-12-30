@@ -358,6 +358,16 @@ struct StagedCopy {
     size: u64,
 }
 
+/// Hybrid spin budget (us) for Decode/Speculative GPU->CPU collective shared-event waits.
+/// Decode/speculative layer segments on Apple Silicon run ~200-450 us; spinning up to 500 us
+/// on the dedicated P-core worker avoids 104x Mach kernel wakeup jitter per step while falling
+/// back to kernel wait on stalls.
+const COLLECTIVE_DECODE_EVENT_SPIN_US: u32 = 500;
+
+/// Shorter hybrid spin budget (us) for Prefill/TerminalPrefill GPU->CPU collective waits so
+/// multi-millisecond prefill segments yield the P-core cleanly to kernel wait.
+const COLLECTIVE_PREFILL_EVENT_SPIN_US: u32 = 100;
+
 const FRAME_STAGING_BYTES: usize = 1024 * 1024;
 /// Hard ceiling on dynamic frame staging growth (128 MiB) for large multimodal / pipelined inputs (C5).
 pub const MAX_FRAME_STAGING_BYTES: usize = 128 * 1024 * 1024;
@@ -2197,12 +2207,10 @@ impl ProgramExecutor {
         // Execute each collective stage synchronously against shared UMA buffers as each GPU
         // producer segment signals `collective_gpu_done_event`, then unblock the next GPU segment
         // and encode the following segment while GPU computes.
-        // Spin briefly on Decode/Speculative (layers ~200-450 us) to avoid 104x Mach wakeup
-        // jitter; use a shorter spin on Prefill so multi-millisecond segments yield cleanly.
         let event_spin_us: u32 = if matches!(kind, ProgramKind::Decode | ProgramKind::Speculative) {
-            500
+            COLLECTIVE_DECODE_EVENT_SPIN_US
         } else {
-            100
+            COLLECTIVE_PREFILL_EVENT_SPIN_US
         };
         let mut coll_res: Result<(), ForgeError> = Ok(());
         for (st, &(gpu_wait_val, signals_cpu)) in stages.iter().zip(stage_sync.iter()) {
