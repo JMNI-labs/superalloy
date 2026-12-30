@@ -1866,6 +1866,15 @@ impl StoreTables {
     ///   [`GatherWorkerPool`] into a bounded reusable wave buffer (`<= PREFETCH_WAVE_BYTES`).
     /// - Phase 3a: insert unique rows into `RowCache` via `insert_prefetch` (`prefetch_pending = 1`).
     pub fn prefetch_rows(&self, table_id: u32, row_ids: &[u64]) -> Result<usize, ForgeError> {
+        self.prefetch_rows_with_priority(table_id, row_ids, true)
+    }
+
+    fn prefetch_rows_with_priority(
+        &self,
+        table_id: u32,
+        row_ids: &[u64],
+        high_priority: bool,
+    ) -> Result<usize, ForgeError> {
         let shard = self.shards.get(&table_id).ok_or_else(|| {
             ForgeError::Contract(format!("unknown PLE embedding table id {table_id}"))
         })?;
@@ -1941,7 +1950,7 @@ impl StoreTables {
                 chunk,
                 row_bytes,
                 buf_slice,
-                false,
+                high_priority,
             )?;
             self.disk_reads
                 .fetch_add(chunk.len() as u64, Ordering::Relaxed);
@@ -2671,11 +2680,29 @@ impl StoreTables {
     /// [`Self::dispatch_multi_file_misses`], and inserts into `RowCache` with `prefetch_pending = 1`.
     /// Returns the total number of unique rows newly read from NVMe and inserted into `RowCache`.
     pub fn prefetch_multi(&self, reqs: &[(u32, &[u64])]) -> Result<usize, ForgeError> {
+        self.prefetch_multi_with_priority(reqs, true)
+    }
+
+    /// Background-priority variant of [`Self::prefetch_multi`]: queues pool helpers behind
+    /// foreground gathers and caps them at half the pool so interactive decode never stalls.
+    /// Intended only for asynchronous background next-chunk prefill prefetch.
+    pub fn prefetch_multi_background(
+        &self,
+        reqs: &[(u32, &[u64])],
+    ) -> Result<usize, ForgeError> {
+        self.prefetch_multi_with_priority(reqs, false)
+    }
+
+    fn prefetch_multi_with_priority(
+        &self,
+        reqs: &[(u32, &[u64])],
+        high_priority: bool,
+    ) -> Result<usize, ForgeError> {
         if reqs.is_empty() {
             return Ok(0);
         }
         if reqs.len() == 1 {
-            return self.prefetch_rows(reqs[0].0, reqs[0].1);
+            return self.prefetch_rows_with_priority(reqs[0].0, reqs[0].1, high_priority);
         }
 
         struct PrefetchTablePlan<'a> {
@@ -2886,7 +2913,7 @@ impl StoreTables {
                     wave_active_tables += 1;
                 }
                 debug_assert!(wave_rows > 0, "prefetch_multi wave must advance >= 1 row");
-                self.dispatch_multi_file_misses(&mut batches, false)?;
+                self.dispatch_multi_file_misses(&mut batches, high_priority)?;
             }
 
             // Insert wave rows into each table's RowCache with `prefetch_pending = 1`.
@@ -3529,7 +3556,8 @@ impl EmbeddingTableStore {
     }
 
     /// Unified cross-table parallel `RowCache` prefetch across multiple `(table_id, row_ids)`
-    /// entries in a single [`GatherWorkerPool`] batch (zero OS thread spawns).
+    /// entries in a single [`GatherWorkerPool`] batch (zero OS thread spawns), run at foreground
+    /// priority (full pool, ahead of background work).
     pub fn prefetch_multi(&self, reqs: &[(u32, &[u64])]) -> Result<usize, ForgeError> {
         self.tables.prefetch_multi(reqs)
     }
@@ -5603,8 +5631,8 @@ mod tests {
         }
         drop(pool);
 
-        // 2. Concurrent background `prefetch_multi` + foreground `gather_multi_into` on the same
-        // `StoreTables` must complete cleanly and produce bit-exact rows.
+        // 2. Concurrent background `prefetch_multi_background` + foreground `gather_multi_into`
+        // on the same `StoreTables` must complete cleanly and produce bit-exact rows.
         let dir = temp_dir("concurrent_prefetch_gather");
         let _c = Cleanup(dir.clone());
         let rows = 4096usize;
@@ -5664,11 +5692,11 @@ mod tests {
                     (1, ids_t1.as_slice()),
                 ];
                 let cached = prefetch_tables
-                    .prefetch_multi(&reqs)
-                    .expect("concurrent prefetch_multi");
+                    .prefetch_multi_background(&reqs)
+                    .expect("concurrent prefetch_multi_background");
                 assert!(
                     cached > 0,
-                    "prefetch_multi must warm rows on iteration {iter}"
+                    "prefetch_multi_background must warm rows on iteration {iter}"
                 );
             }
         });

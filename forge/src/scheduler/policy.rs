@@ -79,6 +79,22 @@ pub struct PolicyConfig {
     /// When `false` (`--no-mtp-adaptive-verification`), disables adaptive speculative fallback
     /// and always executes compiled speculative programs at full (or capped) width when active.
     pub mtp_adaptive_verification: bool,
+    /// Soft balanced-mode prefill ITL guard (`ms`): under Balanced with actively streaming
+    /// decoders, a smaller `Prefill` bucket completing within this duration may guard out a
+    /// larger/slower bucket when it is also efficiency-competitive.
+    pub balanced_prefill_itl_guard_ms: f64,
+    /// Hard ceiling (`ms`) for balanced-mode prefill guards: larger buckets above this duration
+    /// may still be guarded out by a competitive smaller bucket completing within the ceiling.
+    /// `Balanced` intentionally admits up to `600 ms` prefill chunks alongside streaming
+    /// decoders when no smaller, efficiency-competitive bucket is available.
+    pub balanced_prefill_hard_ceiling_ms: f64,
+    /// Minimum efficiency ratio (`smaller_tok_per_ms >= ratio * candidate_tok_per_ms`) required
+    /// for a smaller bucket to guard out a larger candidate. Prevents an inefficient tiny bucket
+    /// from collapsing large-MoE prefill into repeated full-weight reads: `Balanced`
+    /// intentionally admits up to `600 ms` prefill chunks alongside streaming decoders when
+    /// smaller `<= 200 ms` buckets achieve less than `65%` of the larger bucket's `tok/ms`
+    /// efficiency.
+    pub balanced_prefill_min_efficiency_ratio: f64,
 }
 
 impl Default for PolicyConfig {
@@ -102,6 +118,9 @@ impl PolicyConfig {
             checkpoint_extra_work_fraction: 0.05,
             mtp_draft_tokens: None,
             mtp_adaptive_verification: true,
+            balanced_prefill_itl_guard_ms: 200.0,
+            balanced_prefill_hard_ceiling_ms: 600.0,
+            balanced_prefill_min_efficiency_ratio: 0.65,
         }
     }
 
@@ -303,17 +322,6 @@ struct Candidate {
     raw_rate: f64,
     last_activity_ns: u64,
 }
-
-/// Soft balanced-mode prefill ITL guard: a smaller `Prefill` bucket completing within this
-/// duration may guard a larger/slower bucket when it is also efficiency-competitive.
-const BALANCED_PREFILL_ITL_GUARD_MS: f64 = 200.0;
-/// Hard ceiling for balanced-mode prefill guards: larger buckets above this duration may still
-/// be guarded out by a competitive smaller bucket completing within the ceiling.
-const BALANCED_PREFILL_HARD_CEILING_MS: f64 = 600.0;
-/// Minimum efficiency ratio (`smaller_tok_per_ms >= ratio * candidate_tok_per_ms`) required for a
-/// smaller bucket to guard out a larger candidate. Prevents an inefficient tiny bucket from
-/// collapsing large-MoE prefill into repeated full-weight reads.
-const BALANCED_PREFILL_MIN_EFFICIENCY_RATIO: f64 = 0.65;
 
 /// Select the highest-useful-work-per-second [`ScheduledPlan`] across all loaded prepared
 /// programs, honoring discovery, funded timing refresh, funded acceptance learning, dominance
@@ -766,12 +774,13 @@ pub fn select_plan(
                         } else {
                             0.0
                         };
-                        if req_est_ms > BALANCED_PREFILL_ITL_GUARD_MS {
-                            let guard_ms = if req_est_ms > BALANCED_PREFILL_HARD_CEILING_MS {
-                                BALANCED_PREFILL_HARD_CEILING_MS
-                            } else {
-                                BALANCED_PREFILL_ITL_GUARD_MS
-                            };
+                        if req_est_ms > policy.balanced_prefill_itl_guard_ms {
+                            let guard_ms =
+                                if req_est_ms > policy.balanced_prefill_hard_ceiling_ms {
+                                    policy.balanced_prefill_hard_ceiling_ms
+                                } else {
+                                    policy.balanced_prefill_itl_guard_ms
+                                };
                             let max_smaller = if let Some(target) = pending_target {
                                 target.saturating_sub(r.consumed_tokens).min(r.remaining_prompt_tokens)
                             } else if max_terminal_prefill_cap > 0 {
@@ -795,7 +804,8 @@ pub fn select_plan(
                                 }
                                 let c_tok_per_ms = (c_cap as f64) / c_est_ms;
                                 c_tok_per_ms
-                                    >= BALANCED_PREFILL_MIN_EFFICIENCY_RATIO * req_tok_per_ms
+                                    >= policy.balanced_prefill_min_efficiency_ratio
+                                        * req_tok_per_ms
                             });
                             if has_efficient_smaller_prefill {
                                 continue;

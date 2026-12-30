@@ -3082,7 +3082,7 @@ fn execute_next_chunk_embed_prefetch(tables: &StoreTables, job: &NextChunkPrefet
         .zip(spans.iter())
         .map(|(&tid, &(off, len))| (tid, &all_row_ids[off..off + len]))
         .collect();
-    let _ = tables.prefetch_multi(&reqs);
+    let _ = tables.prefetch_multi_background(&reqs);
 }
 
 /// Resolve `draft_k = verify_tokens - 1` for a `ProgramKind::Speculative` verify program
