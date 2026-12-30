@@ -1,12 +1,13 @@
-//! Pure-Rust CPU-packed EXIF-aware Vision Frontend for `superalloy-forge`.
+//! CPU-packed EXIF-aware Multi-Format Vision Frontend for `superalloy-forge`.
 //!
-//! Decodes `data:image/{jpeg,png,bmp};base64,...` multimodal inputs with zero external image
-//! dependencies:
-//! - Full JPEG APP1 EXIF orientation parsing (`II` little-endian & `MM` big-endian TIFF IFD0
-//!   tag `0x0112`, orientations `1..=8`) with exact pixel-preserving geometric transforms.
-//! - Pure-Rust PNG (RFC 1950 zlib + RFC 1951 DEFLATE stored/fixed/dynamic Huffman + scanline
-//!   filters `0..=4`), baseline DCT JPEG (`SOF0`, 1/3 components, 4:4:4 / 4:2:2 / 4:2:0), and
-//!   uncompressed 24/32-bit BMP decoders.
+//! Decodes RFC 2397 `data:image/<format>;base64,...` multimodal inputs across common web,
+//! desktop, and mobile formats:
+//! - Pure-Rust bounded decoders (via `image-rs`, zero C dependencies): JPEG (baseline &
+//!   progressive), PNG (8/16-bit, interlaced, alpha-over-white), WebP (VP8/VP8L/alpha),
+//!   GIF, BMP, TIFF, ICO, QOI, and PNM (PPM/PGM/PBM).
+//! - Native macOS ImageIO decoding for ISO-BMFF containers (HEIC, HEIF, AVIF) with pre-decode
+//!   dimension validation before pixel allocation.
+//! - Full EXIF orientation handling (`1..=8`) across JPEG, WebP, TIFF, PNG, and HEIC/AVIF.
 //! - Contract-driven resize & patch packing for `IMAGE_PREPROCESSOR_STANDARD_RGB_RESIZE`,
 //!   `DYNAMIC_PATCH_GRID`, `PATCH_MERGE`, `ROW_MAJOR_GRID`, and `PADDED_GRID`, feeding
 //!   `VALUE_SOURCE_IMAGE_TENSOR = 20`.
@@ -24,6 +25,8 @@ pub const MAX_RAW_IMAGE_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_IMAGE_DIMENSION: u32 = 8192;
 /// Maximum permitted pixel count (`width * height`) of a single decoded image (DoS cap).
 pub const MAX_IMAGE_PIXELS: u64 = 16_777_216;
+/// Maximum internal decoder scratch/pixel allocation per image (128 MiB DoS cap).
+const MAX_DECODE_ALLOC_BYTES: u64 = 128 * 1024 * 1024;
 /// Default ViT spatial patch size in pixels (`14x14`).
 pub const DEFAULT_PATCH_SIZE: u32 = 14;
 
@@ -116,7 +119,26 @@ pub fn parse_image_data_uri(url: &str) -> Result<(String, Vec<u8>), ForgeError> 
     let mime_raw = parts.next().unwrap_or("").to_ascii_lowercase();
     let mime = match mime_raw.as_str() {
         "image/jpg" => "image/jpeg".to_string(),
-        "image/jpeg" | "image/png" | "image/bmp" | "image/x-ms-bmp" => mime_raw,
+        "image/tif" => "image/tiff".to_string(),
+        "image/jpeg"
+        | "image/png"
+        | "image/webp"
+        | "image/gif"
+        | "image/bmp"
+        | "image/x-ms-bmp"
+        | "image/tiff"
+        | "image/x-icon"
+        | "image/vnd.microsoft.icon"
+        | "image/qoi"
+        | "image/x-portable-anymap"
+        | "image/x-portable-pixmap"
+        | "image/x-portable-graymap"
+        | "image/x-portable-bitmap"
+        | "image/heic"
+        | "image/heif"
+        | "image/heic-sequence"
+        | "image/heif-sequence"
+        | "image/avif" => mime_raw,
         other => {
             return Err(ForgeError::InvalidRequest(format!(
                 "unsupported image MIME type `{other}`"
@@ -459,10 +481,167 @@ pub fn apply_exif_orientation(img: RgbImage, orientation: u16) -> Result<RgbImag
 }
 
 // ============================================================================
-// Unified Auto-Detecting Image Decoder (JPEG + PNG + BMP)
+// Unified Auto-Detecting Multi-Format Image Decoder
 // ============================================================================
 
-/// Decode JPEG (with automatic EXIF orientation), PNG, or BMP bytes into an [`RgbImage`].
+fn build_image_limits() -> image::Limits {
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_IMAGE_DIMENSION);
+    limits.max_image_height = Some(MAX_IMAGE_DIMENSION);
+    limits.max_alloc = Some(MAX_DECODE_ALLOC_BYTES);
+    limits
+}
+
+fn image_orientation_to_exif(o: image::metadata::Orientation) -> u16 {
+    use image::metadata::Orientation;
+    match o {
+        Orientation::NoTransforms => 1,
+        Orientation::FlipHorizontal => 2,
+        Orientation::Rotate180 => 3,
+        Orientation::FlipVertical => 4,
+        Orientation::Rotate90FlipH => 5,
+        Orientation::Rotate90 => 6,
+        Orientation::Rotate270FlipH => 7,
+        Orientation::Rotate270 => 8,
+    }
+}
+
+/// Convert a decoded [`image::DynamicImage`] to opaque 8-bit sRGB, compositing any alpha
+/// channel cleanly over a white `(255, 255, 255)` background.
+fn dynamic_image_to_rgb_over_white(img: &image::DynamicImage) -> Result<RgbImage, ForgeError> {
+    let width = img.width();
+    let height = img.height();
+    validate_dimensions(width, height)?;
+    if img.color().has_alpha() {
+        let rgba = img.to_rgba8();
+        let mut rgb = Vec::with_capacity((width as usize) * (height as usize) * 3);
+        for px in rgba.pixels() {
+            let a = u16::from(px[3]);
+            if a == 255 {
+                rgb.push(px[0]);
+                rgb.push(px[1]);
+                rgb.push(px[2]);
+            } else {
+                let inv_a = 255u16 - a;
+                rgb.push(((u16::from(px[0]) * a + 255u16 * inv_a + 127) / 255) as u8);
+                rgb.push(((u16::from(px[1]) * a + 255u16 * inv_a + 127) / 255) as u8);
+                rgb.push(((u16::from(px[2]) * a + 255u16 * inv_a + 127) / 255) as u8);
+            }
+        }
+        RgbImage::new(width, height, rgb)
+    } else {
+        RgbImage::new(width, height, img.to_rgb8().into_raw())
+    }
+}
+
+/// Returns true if `bytes` is an ISO-BMFF container carrying HEIC, HEIF, or AVIF image data.
+fn is_isobmff_heif_or_avif(bytes: &[u8]) -> bool {
+    if bytes.len() < 12 || &bytes[4..8] != b"ftyp" {
+        return false;
+    }
+    let box_size = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize;
+    let end = if box_size >= 12 {
+        box_size.min(bytes.len()).min(128)
+    } else {
+        bytes.len().min(64)
+    };
+    let is_brand = |b: &[u8]| {
+        matches!(
+            b,
+            b"heic"
+                | b"heix"
+                | b"hevc"
+                | b"hevx"
+                | b"heim"
+                | b"heis"
+                | b"mif1"
+                | b"msf1"
+                | b"avif"
+                | b"avis"
+        )
+    };
+    if is_brand(&bytes[8..12]) {
+        return true;
+    }
+    // Compatible brands start at offset 16 (after 4B major_brand + 4B minor_version).
+    let mut pos = 16;
+    while pos + 4 <= end {
+        if is_brand(&bytes[pos..pos + 4]) {
+            return true;
+        }
+        pos += 4;
+    }
+    false
+}
+
+fn open_image_decoder(
+    bytes: &[u8],
+    format: image::ImageFormat,
+) -> Result<(impl image::ImageDecoder + '_, u32, u32, u16), ForgeError> {
+    use image::ImageDecoder;
+    use std::io::Cursor;
+
+    let mut reader = image::ImageReader::with_format(Cursor::new(bytes), format);
+    reader.limits(build_image_limits());
+    let mut decoder = reader
+        .into_decoder()
+        .map_err(|e| ForgeError::InvalidRequest(format!("image decode header failed: {e}")))?;
+    let (w, h) = decoder.dimensions();
+    validate_dimensions(w, h)?;
+    let orientation = if format == image::ImageFormat::Jpeg {
+        parse_jpeg_exif_orientation(bytes)?
+    } else {
+        decoder
+            .orientation()
+            .map(image_orientation_to_exif)
+            .unwrap_or(1)
+    };
+    Ok((decoder, w, h, orientation))
+}
+
+fn decode_with_image_format(
+    bytes: &[u8],
+    format: image::ImageFormat,
+) -> Result<RgbImage, ForgeError> {
+    let (decoder, _w, _h, orientation) = open_image_decoder(bytes, format)?;
+    let dyn_img = image::DynamicImage::from_decoder(decoder)
+        .map_err(|e| ForgeError::InvalidRequest(format!("image decode failed: {e}")))?;
+    let rgb = dynamic_image_to_rgb_over_white(&dyn_img)?;
+    apply_exif_orientation(rgb, orientation)
+}
+
+/// Probe post-EXIF `(width, height)` directly from image headers without allocating pixel buffers.
+fn probe_image_dimensions(bytes: &[u8]) -> Result<(u32, u32), ForgeError> {
+    if bytes.is_empty() || bytes.len() > MAX_RAW_IMAGE_BYTES {
+        return Err(ForgeError::InvalidRequest(format!(
+            "image byte length {} outside (0, {MAX_RAW_IMAGE_BYTES}]",
+            bytes.len()
+        )));
+    }
+    if is_isobmff_heif_or_avif(bytes) {
+        let (w, h, orientation) = probe_heif_or_avif_dimensions(bytes)?;
+        validate_dimensions(w, h)?;
+        return Ok(if matches!(orientation, 5..=8) {
+            (h, w)
+        } else {
+            (w, h)
+        });
+    }
+    let format = image::guess_format(bytes).map_err(|_| {
+        ForgeError::InvalidRequest(
+            "unrecognized or unsupported image format (expected JPEG, PNG, WebP, GIF, BMP, TIFF, ICO, QOI, PNM, HEIC/HEIF, or AVIF)".to_string(),
+        )
+    })?;
+    let (_decoder, w, h, orientation) = open_image_decoder(bytes, format)?;
+    Ok(if matches!(orientation, 5..=8) {
+        (h, w)
+    } else {
+        (w, h)
+    })
+}
+
+/// Auto-detect and decode JPEG (baseline & progressive + EXIF), PNG, WebP, GIF, BMP, TIFF,
+/// ICO, QOI, PNM, or (on macOS) HEIC/HEIF/AVIF bytes into an opaque 8-bit sRGB [`RgbImage`].
 pub fn decode_image_bytes(bytes: &[u8]) -> Result<RgbImage, ForgeError> {
     if bytes.is_empty() || bytes.len() > MAX_RAW_IMAGE_BYTES {
         return Err(ForgeError::InvalidRequest(format!(
@@ -470,1138 +649,357 @@ pub fn decode_image_bytes(bytes: &[u8]) -> Result<RgbImage, ForgeError> {
             bytes.len()
         )));
     }
-    if bytes.len() >= 8 && &bytes[0..8] == b"\x89PNG\r\n\x1a\n" {
-        decode_png(bytes)
-    } else if bytes.len() >= 2 && bytes[0] == 0xFF && bytes[1] == 0xD8 {
-        decode_jpeg(bytes)
-    } else if bytes.len() >= 54 && &bytes[0..2] == b"BM" {
-        decode_bmp(bytes)
-    } else {
-        Err(ForgeError::InvalidRequest(
-            "unrecognized or truncated image format (expected JPEG, PNG, or BMP)".to_string(),
-        ))
+    if is_isobmff_heif_or_avif(bytes) {
+        return decode_heif_or_avif(bytes);
     }
+    let format = image::guess_format(bytes).map_err(|_| {
+        ForgeError::InvalidRequest(
+            "unrecognized or unsupported image format (expected JPEG, PNG, WebP, GIF, BMP, TIFF, ICO, QOI, PNM, HEIC/HEIF, or AVIF)".to_string(),
+        )
+    })?;
+    decode_with_image_format(bytes, format)
 }
 
-// ============================================================================
-// Pure-Rust BMP Decoder (24-bit BGR / 32-bit BGRA, BI_RGB)
-// ============================================================================
-
+/// Decode BMP image bytes into an opaque 8-bit sRGB [`RgbImage`].
 pub fn decode_bmp(bytes: &[u8]) -> Result<RgbImage, ForgeError> {
-    if bytes.len() < 54 || &bytes[0..2] != b"BM" {
+    if bytes.len() < 26 || &bytes[0..2] != b"BM" {
         return Err(ForgeError::InvalidRequest("invalid BMP header".to_string()));
     }
-    let pixel_offset = u32::from_le_bytes(bytes[10..14].try_into().unwrap()) as usize;
-    let dib_size = u32::from_le_bytes(bytes[14..18].try_into().unwrap());
-    if dib_size < 40 {
-        return Err(ForgeError::InvalidRequest(format!(
-            "unsupported BMP DIB header size {dib_size}"
-        )));
-    }
-    let width_i32 = i32::from_le_bytes(bytes[18..22].try_into().unwrap());
-    let height_i32 = i32::from_le_bytes(bytes[22..26].try_into().unwrap());
-    let planes = u16::from_le_bytes(bytes[26..28].try_into().unwrap());
-    let bpp = u16::from_le_bytes(bytes[28..30].try_into().unwrap());
-    let compression = u32::from_le_bytes(bytes[30..34].try_into().unwrap());
-
-    if width_i32 <= 0 || height_i32 == 0 || planes != 1 || compression != 0 {
-        return Err(ForgeError::InvalidRequest(
-            "unsupported BMP geometry or compression (only uncompressed BI_RGB supported)"
-                .to_string(),
-        ));
-    }
-    if bpp != 24 && bpp != 32 {
-        return Err(ForgeError::InvalidRequest(format!(
-            "unsupported BMP bits-per-pixel {bpp} (expected 24 or 32)"
-        )));
-    }
-    let top_down = height_i32 < 0;
-    let width = width_i32 as u32;
-    let height = height_i32.unsigned_abs();
-    validate_dimensions(width, height)?;
-
-    let bytes_per_pixel = (bpp / 8) as usize;
-    let raw_stride = (width as usize) * bytes_per_pixel;
-    let row_stride = (raw_stride + 3) & !3;
-    let needed = pixel_offset
-        .checked_add(row_stride.checked_mul(height as usize).ok_or_else(|| {
-            ForgeError::InvalidRequest("BMP row stride overflow".to_string())
-        })?)
-        .ok_or_else(|| ForgeError::InvalidRequest("BMP size overflow".to_string()))?;
-    if needed > bytes.len() {
-        return Err(ForgeError::InvalidRequest(
-            "truncated BMP pixel data".to_string(),
-        ));
-    }
-
-    let mut rgb = vec![0u8; (width as usize) * (height as usize) * 3];
-    for y in 0..height as usize {
-        let src_row = if top_down { y } else { (height as usize) - 1 - y };
-        let row_base = pixel_offset + src_row * row_stride;
-        for x in 0..width as usize {
-            let s = row_base + x * bytes_per_pixel;
-            let d = (y * (width as usize) + x) * 3;
-            rgb[d] = bytes[s + 2]; // R
-            rgb[d + 1] = bytes[s + 1]; // G
-            rgb[d + 2] = bytes[s]; // B
-        }
-    }
-    RgbImage::new(width, height, rgb)
+    decode_with_image_format(bytes, image::ImageFormat::Bmp)
 }
 
-// ============================================================================
-// Pure-Rust PNG Decoder (RFC 1950 zlib + RFC 1951 DEFLATE + Filters 0..=4)
-// ============================================================================
-
+/// Decode PNG image bytes into an opaque 8-bit sRGB [`RgbImage`].
 pub fn decode_png(bytes: &[u8]) -> Result<RgbImage, ForgeError> {
-    if bytes.len() < 33 || &bytes[0..8] != b"\x89PNG\r\n\x1a\n" {
+    if bytes.len() < 8 || &bytes[0..8] != b"\x89PNG\r\n\x1a\n" {
         return Err(ForgeError::InvalidRequest("invalid PNG signature".to_string()));
     }
-    let mut pos = 8usize;
-    let mut width = 0u32;
-    let mut height = 0u32;
-    let mut color_type = 0u8;
-    let mut saw_ihdr = false;
-    let mut saw_iend = false;
-    let mut palette: Vec<[u8; 3]> = Vec::new();
-    let mut idat = Vec::new();
-
-    while pos + 12 <= bytes.len() {
-        let chunk_len = u32::from_be_bytes(bytes[pos..pos + 4].try_into().unwrap()) as usize;
-        let chunk_type = &bytes[pos + 4..pos + 8];
-        let data_start = pos + 8;
-        let data_end = data_start
-            .checked_add(chunk_len)
-            .ok_or_else(|| ForgeError::InvalidRequest("PNG chunk length overflow".to_string()))?;
-        if data_end + 4 > bytes.len() {
-            return Err(ForgeError::InvalidRequest("truncated PNG chunk".to_string()));
-        }
-        let data = &bytes[data_start..data_end];
-        pos = data_end + 4; // skip 4-byte CRC
-
-        match chunk_type {
-            b"IHDR" => {
-                if data.len() != 13 || saw_ihdr {
-                    return Err(ForgeError::InvalidRequest("malformed PNG IHDR".to_string()));
-                }
-                width = u32::from_be_bytes(data[0..4].try_into().unwrap());
-                height = u32::from_be_bytes(data[4..8].try_into().unwrap());
-                let bit_depth = data[8];
-                color_type = data[9];
-                let compression = data[10];
-                let filter = data[11];
-                let interlace = data[12];
-                validate_dimensions(width, height)?;
-                if bit_depth != 8 || compression != 0 || filter != 0 || interlace != 0 {
-                    return Err(ForgeError::InvalidRequest(format!(
-                        "unsupported PNG parameters (depth={bit_depth}, comp={compression}, filter={filter}, interlace={interlace})"
-                    )));
-                }
-                if !matches!(color_type, 0 | 2 | 3 | 4 | 6) {
-                    return Err(ForgeError::InvalidRequest(format!(
-                        "unsupported PNG color_type {color_type}"
-                    )));
-                }
-                saw_ihdr = true;
-            }
-            b"PLTE" => {
-                if data.len() % 3 != 0 {
-                    return Err(ForgeError::InvalidRequest("malformed PNG PLTE".to_string()));
-                }
-                palette = data.chunks_exact(3).map(|c| [c[0], c[1], c[2]]).collect();
-            }
-            b"IDAT" => {
-                if !saw_ihdr {
-                    return Err(ForgeError::InvalidRequest(
-                        "PNG IDAT before IHDR".to_string(),
-                    ));
-                }
-                if idat.len() + data.len() > MAX_RAW_IMAGE_BYTES {
-                    return Err(ForgeError::InvalidRequest(
-                        "PNG IDAT payload exceeds DoS cap".to_string(),
-                    ));
-                }
-                idat.extend_from_slice(data);
-            }
-            b"IEND" => {
-                saw_iend = true;
-                break;
-            }
-            _ => {}
-        }
-    }
-
-    if !saw_ihdr || !saw_iend || idat.is_empty() {
-        return Err(ForgeError::InvalidRequest(
-            "incomplete PNG stream (missing IHDR/IDAT/IEND)".to_string(),
-        ));
-    }
-
-    let channels: usize = match color_type {
-        0 | 3 => 1,
-        2 => 3,
-        4 => 2,
-        6 => 4,
-        _ => unreachable!(),
-    };
-    let row_bytes = (width as usize) * channels;
-    let expected_raw = (row_bytes + 1)
-        .checked_mul(height as usize)
-        .ok_or_else(|| ForgeError::InvalidRequest("PNG decoded size overflow".to_string()))?;
-    let raw = inflate_zlib(&idat, expected_raw)?;
-    if raw.len() != expected_raw {
-        return Err(ForgeError::InvalidRequest(format!(
-            "PNG decompressed byte count {} != expected {expected_raw}",
-            raw.len()
-        )));
-    }
-
-    // Unfilter scanlines (filters 0..=4).
-    let mut prev_row = vec![0u8; row_bytes];
-    let mut cur_row = vec![0u8; row_bytes];
-    let mut rgb = vec![0u8; (width as usize) * (height as usize) * 3];
-
-    for y in 0..height as usize {
-        let base = y * (row_bytes + 1);
-        let filter_type = raw[base];
-        let src = &raw[base + 1..base + 1 + row_bytes];
-        match filter_type {
-            0 => cur_row.copy_from_slice(src),
-            1 => {
-                for i in 0..row_bytes {
-                    let left = if i >= channels { cur_row[i - channels] } else { 0 };
-                    cur_row[i] = src[i].wrapping_add(left);
-                }
-            }
-            2 => {
-                for i in 0..row_bytes {
-                    cur_row[i] = src[i].wrapping_add(prev_row[i]);
-                }
-            }
-            3 => {
-                for i in 0..row_bytes {
-                    let left = if i >= channels {
-                        u16::from(cur_row[i - channels])
-                    } else {
-                        0
-                    };
-                    let up = u16::from(prev_row[i]);
-                    cur_row[i] = src[i].wrapping_add(((left + up) / 2) as u8);
-                }
-            }
-            4 => {
-                for i in 0..row_bytes {
-                    let a = if i >= channels { cur_row[i - channels] } else { 0 };
-                    let b = prev_row[i];
-                    let c = if i >= channels { prev_row[i - channels] } else { 0 };
-                    cur_row[i] = src[i].wrapping_add(paeth_predictor(a, b, c));
-                }
-            }
-            other => {
-                return Err(ForgeError::InvalidRequest(format!(
-                    "invalid PNG scanline filter type {other}"
-                )));
-            }
-        }
-
-        let dst_row = y * (width as usize) * 3;
-        match color_type {
-            0 => {
-                for x in 0..width as usize {
-                    let v = cur_row[x];
-                    rgb[dst_row + x * 3] = v;
-                    rgb[dst_row + x * 3 + 1] = v;
-                    rgb[dst_row + x * 3 + 2] = v;
-                }
-            }
-            2 => {
-                rgb[dst_row..dst_row + row_bytes].copy_from_slice(&cur_row);
-            }
-            3 => {
-                for x in 0..width as usize {
-                    let idx = cur_row[x] as usize;
-                    let col = palette.get(idx).copied().ok_or_else(|| {
-                        ForgeError::InvalidRequest("PNG palette index out of bounds".to_string())
-                    })?;
-                    rgb[dst_row + x * 3..dst_row + x * 3 + 3].copy_from_slice(&col);
-                }
-            }
-            4 => {
-                for x in 0..width as usize {
-                    let v = cur_row[x * 2];
-                    rgb[dst_row + x * 3] = v;
-                    rgb[dst_row + x * 3 + 1] = v;
-                    rgb[dst_row + x * 3 + 2] = v;
-                }
-            }
-            6 => {
-                for x in 0..width as usize {
-                    rgb[dst_row + x * 3] = cur_row[x * 4];
-                    rgb[dst_row + x * 3 + 1] = cur_row[x * 4 + 1];
-                    rgb[dst_row + x * 3 + 2] = cur_row[x * 4 + 2];
-                }
-            }
-            _ => unreachable!(),
-        }
-        std::mem::swap(&mut prev_row, &mut cur_row);
-    }
-
-    RgbImage::new(width, height, rgb)
+    decode_with_image_format(bytes, image::ImageFormat::Png)
 }
 
-#[inline]
-fn paeth_predictor(a: u8, b: u8, c: u8) -> u8 {
-    let a = i32::from(a);
-    let b = i32::from(b);
-    let c = i32::from(c);
-    let p = a + b - c;
-    let pa = (p - a).abs();
-    let pb = (p - b).abs();
-    let pc = (p - c).abs();
-    if pa <= pb && pa <= pc {
-        a as u8
-    } else if pb <= pc {
-        b as u8
-    } else {
-        c as u8
-    }
-}
-
-/// Pure-Rust RFC 1950 zlib + RFC 1951 DEFLATE decompressor (stored, fixed, and dynamic Huffman).
-fn inflate_zlib(data: &[u8], max_out: usize) -> Result<Vec<u8>, ForgeError> {
-    if data.len() < 6 {
-        return Err(ForgeError::InvalidRequest("truncated zlib stream".to_string()));
-    }
-    let cmf = data[0];
-    let flg = data[1];
-    if (cmf & 0x0F) != 8 || ((u16::from(cmf) * 256 + u16::from(flg)) % 31) != 0 {
-        return Err(ForgeError::InvalidRequest("invalid zlib header".to_string()));
-    }
-    if (flg & 0x20) != 0 {
-        return Err(ForgeError::InvalidRequest(
-            "preset zlib dictionary unsupported in PNG".to_string(),
-        ));
-    }
-
-    let mut br = BitReaderLsb::new(&data[2..data.len() - 4]);
-    let mut out = Vec::with_capacity(max_out.min(1024 * 1024));
-
-    loop {
-        let bfinal = br.read_bits(1)?;
-        let btype = br.read_bits(2)?;
-        match btype {
-            0 => {
-                // Stored uncompressed block
-                br.align_byte();
-                let len = br.read_u16_le()? as usize;
-                let nlen = br.read_u16_le()?;
-                if (len as u16) != !nlen {
-                    return Err(ForgeError::InvalidRequest(
-                        "DEFLATE stored block NLEN mismatch".to_string(),
-                    ));
-                }
-                if out.len() + len > max_out {
-                    return Err(ForgeError::InvalidRequest(
-                        "DEFLATE output exceeds expected image size".to_string(),
-                    ));
-                }
-                let slice = br.read_aligned_bytes(len)?;
-                out.extend_from_slice(slice);
-            }
-            1 => {
-                // Fixed Huffman block
-                let mut lit_lens = [0u8; 288];
-                lit_lens[0..144].fill(8);
-                lit_lens[144..256].fill(9);
-                lit_lens[256..280].fill(7);
-                lit_lens[280..288].fill(8);
-                let dist_lens = [5u8; 32];
-                let lit_tbl = InflateHuffman::from_lengths(&lit_lens)?;
-                let dist_tbl = InflateHuffman::from_lengths(&dist_lens)?;
-                decode_deflate_huffman(&mut br, &lit_tbl, &dist_tbl, &mut out, max_out)?;
-            }
-            2 => {
-                // Dynamic Huffman block
-                let hlit = br.read_bits(5)? as usize + 257;
-                let hdist = br.read_bits(5)? as usize + 1;
-                let hclen = br.read_bits(4)? as usize + 4;
-                const CL_ORDER: [usize; 19] = [
-                    16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15,
-                ];
-                let mut cl_lens = [0u8; 19];
-                for &idx in CL_ORDER.iter().take(hclen) {
-                    cl_lens[idx] = br.read_bits(3)? as u8;
-                }
-                let cl_tbl = InflateHuffman::from_lengths(&cl_lens)?;
-                let total = hlit + hdist;
-                let mut lens = Vec::with_capacity(total);
-                while lens.len() < total {
-                    let sym = cl_tbl.decode(&mut br)?;
-                    match sym {
-                        0..=15 => lens.push(sym as u8),
-                        16 => {
-                            let prev = *lens.last().ok_or_else(|| {
-                                ForgeError::InvalidRequest("invalid DEFLATE repeat code".to_string())
-                            })?;
-                            let rep = br.read_bits(2)? as usize + 3;
-                            for _ in 0..rep {
-                                lens.push(prev);
-                            }
-                        }
-                        17 => {
-                            let rep = br.read_bits(3)? as usize + 3;
-                            for _ in 0..rep {
-                                lens.push(0);
-                            }
-                        }
-                        18 => {
-                            let rep = br.read_bits(7)? as usize + 11;
-                            for _ in 0..rep {
-                                lens.push(0);
-                            }
-                        }
-                        _ => {
-                            return Err(ForgeError::InvalidRequest(
-                                "invalid DEFLATE code-length symbol".to_string(),
-                            ));
-                        }
-                    }
-                    if lens.len() > total {
-                        return Err(ForgeError::InvalidRequest(
-                            "DEFLATE code lengths overflow".to_string(),
-                        ));
-                    }
-                }
-                let lit_tbl = InflateHuffman::from_lengths(&lens[..hlit])?;
-                let dist_tbl = InflateHuffman::from_lengths(&lens[hlit..])?;
-                decode_deflate_huffman(&mut br, &lit_tbl, &dist_tbl, &mut out, max_out)?;
-            }
-            _ => {
-                return Err(ForgeError::InvalidRequest(
-                    "invalid DEFLATE block type 3".to_string(),
-                ));
-            }
-        }
-        if bfinal == 1 {
-            break;
-        }
-    }
-
-    // Verify trailing Adler-32 checksum.
-    let expected_adler = u32::from_be_bytes(data[data.len() - 4..].try_into().unwrap());
-    let actual_adler = adler32(&out);
-    if actual_adler != expected_adler {
-        return Err(ForgeError::InvalidRequest(format!(
-            "PNG zlib Adler-32 mismatch (got 0x{actual_adler:08x}, expected 0x{expected_adler:08x})"
-        )));
-    }
-    Ok(out)
-}
-
-fn adler32(data: &[u8]) -> u32 {
-    const MOD: u32 = 65_521;
-    let mut a = 1u32;
-    let mut b = 0u32;
-    for &byte in data {
-        a = (a + u32::from(byte)) % MOD;
-        b = (b + a) % MOD;
-    }
-    (b << 16) | a
-}
-
-struct BitReaderLsb<'a> {
-    data: &'a [u8],
-    byte_pos: usize,
-    bit_buf: u64,
-    bit_cnt: u32,
-}
-
-impl<'a> BitReaderLsb<'a> {
-    fn new(data: &'a [u8]) -> Self {
-        Self {
-            data,
-            byte_pos: 0,
-            bit_buf: 0,
-            bit_cnt: 0,
-        }
-    }
-
-    fn fill(&mut self, need: u32) {
-        while self.bit_cnt < need && self.byte_pos < self.data.len() {
-            self.bit_buf |= u64::from(self.data[self.byte_pos]) << self.bit_cnt;
-            self.byte_pos += 1;
-            self.bit_cnt += 8;
-        }
-    }
-
-    fn read_bits(&mut self, n: u32) -> Result<u32, ForgeError> {
-        if n == 0 {
-            return Ok(0);
-        }
-        self.fill(n);
-        if self.bit_cnt < n {
-            return Err(ForgeError::InvalidRequest(
-                "unexpected EOF in DEFLATE bitstream".to_string(),
-            ));
-        }
-        let val = (self.bit_buf & ((1u64 << n) - 1)) as u32;
-        self.bit_buf >>= n;
-        self.bit_cnt -= n;
-        Ok(val)
-    }
-
-    fn align_byte(&mut self) {
-        let drop_bits = self.bit_cnt % 8;
-        self.bit_buf >>= drop_bits;
-        self.bit_cnt -= drop_bits;
-    }
-
-    fn read_u16_le(&mut self) -> Result<u16, ForgeError> {
-        let lo = self.read_bits(8)? as u16;
-        let hi = self.read_bits(8)? as u16;
-        Ok(lo | (hi << 8))
-    }
-
-    fn read_aligned_bytes(&mut self, len: usize) -> Result<&'a [u8], ForgeError> {
-        let buffered_bytes = (self.bit_cnt / 8) as usize;
-        self.byte_pos -= buffered_bytes;
-        self.bit_buf = 0;
-        self.bit_cnt = 0;
-        let end = self.byte_pos.checked_add(len).ok_or_else(|| {
-            ForgeError::InvalidRequest("DEFLATE stored length overflow".to_string())
-        })?;
-        if end > self.data.len() {
-            return Err(ForgeError::InvalidRequest(
-                "truncated DEFLATE stored block".to_string(),
-            ));
-        }
-        let slice = &self.data[self.byte_pos..end];
-        self.byte_pos = end;
-        Ok(slice)
-    }
-}
-
-struct InflateHuffman {
-    counts: [u16; 16],
-    symbols: Vec<u16>,
-}
-
-impl InflateHuffman {
-    fn from_lengths(lengths: &[u8]) -> Result<Self, ForgeError> {
-        let mut counts = [0u16; 16];
-        for &len in lengths {
-            if len as usize >= 16 {
-                return Err(ForgeError::InvalidRequest(
-                    "DEFLATE Huffman code length > 15".to_string(),
-                ));
-            }
-            if len > 0 {
-                counts[len as usize] += 1;
-            }
-        }
-        let mut offsets = [0usize; 16];
-        let mut total = 0usize;
-        for bits in 1..16 {
-            offsets[bits] = total;
-            total += counts[bits] as usize;
-        }
-        let mut symbols = vec![0u16; total];
-        for (sym, &len) in lengths.iter().enumerate() {
-            if len > 0 {
-                symbols[offsets[len as usize]] = sym as u16;
-                offsets[len as usize] += 1;
-            }
-        }
-        Ok(Self { counts, symbols })
-    }
-
-    fn decode(&self, br: &mut BitReaderLsb<'_>) -> Result<u16, ForgeError> {
-        let mut code = 0i32;
-        let mut first = 0i32;
-        let mut index = 0usize;
-        for bits in 1..16 {
-            code |= br.read_bits(1)? as i32;
-            let count = i32::from(self.counts[bits]);
-            if code - count < first {
-                return Ok(self.symbols[index + (code - first) as usize]);
-            }
-            index += count as usize;
-            first = (first + count) << 1;
-            code <<= 1;
-        }
-        Err(ForgeError::InvalidRequest(
-            "invalid DEFLATE Huffman code".to_string(),
-        ))
-    }
-}
-
-fn decode_deflate_huffman(
-    br: &mut BitReaderLsb<'_>,
-    lit_tbl: &InflateHuffman,
-    dist_tbl: &InflateHuffman,
-    out: &mut Vec<u8>,
-    max_out: usize,
-) -> Result<(), ForgeError> {
-    const LEN_BASE: [usize; 29] = [
-        3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115,
-        131, 163, 195, 227, 258,
-    ];
-    const LEN_EXTRA: [u32; 29] = [
-        0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0,
-    ];
-    const DIST_BASE: [usize; 30] = [
-        1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537,
-        2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577,
-    ];
-    const DIST_EXTRA: [u32; 30] = [
-        0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12,
-        13, 13,
-    ];
-
-    loop {
-        let sym = lit_tbl.decode(br)?;
-        if sym < 256 {
-            if out.len() >= max_out {
-                return Err(ForgeError::InvalidRequest(
-                    "DEFLATE output exceeded expected size".to_string(),
-                ));
-            }
-            out.push(sym as u8);
-        } else if sym == 256 {
-            return Ok(());
-        } else {
-            let lidx = (sym - 257) as usize;
-            if lidx >= LEN_BASE.len() {
-                return Err(ForgeError::InvalidRequest(
-                    "invalid DEFLATE length symbol".to_string(),
-                ));
-            }
-            let length = LEN_BASE[lidx] + br.read_bits(LEN_EXTRA[lidx])? as usize;
-            let dsym = dist_tbl.decode(br)? as usize;
-            if dsym >= DIST_BASE.len() {
-                return Err(ForgeError::InvalidRequest(
-                    "invalid DEFLATE distance symbol".to_string(),
-                ));
-            }
-            let dist = DIST_BASE[dsym] + br.read_bits(DIST_EXTRA[dsym])? as usize;
-            if dist == 0 || dist > out.len() {
-                return Err(ForgeError::InvalidRequest(
-                    "invalid DEFLATE back-reference distance".to_string(),
-                ));
-            }
-            if out.len() + length > max_out {
-                return Err(ForgeError::InvalidRequest(
-                    "DEFLATE back-reference exceeded expected size".to_string(),
-                ));
-            }
-            for _ in 0..length {
-                let b = out[out.len() - dist];
-                out.push(b);
-            }
-        }
-    }
-}
-
-// ============================================================================
-// Pure-Rust Baseline DCT JPEG Decoder (SOF0 + APP1 EXIF Orientation)
-// ============================================================================
-
-const JPEG_ZIGZAG: [usize; 64] = [
-    0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5, 12, 19, 26, 33, 40, 48, 41, 34, 27, 20,
-    13, 6, 7, 14, 21, 28, 35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51, 58, 59,
-    52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63,
-];
-
-#[derive(Clone, Default)]
-struct JpegHuffman {
-    counts: [u8; 16],
-    symbols: Vec<u8>,
-}
-
-impl JpegHuffman {
-    fn decode(&self, br: &mut JpegBitReader<'_>) -> Result<u8, ForgeError> {
-        let mut code = 0i32;
-        let mut first = 0i32;
-        let mut idx = 0usize;
-        for bits in 0..16 {
-            code = (code << 1) | br.read_bit()? as i32;
-            let cnt = i32::from(self.counts[bits]);
-            if code - first < cnt {
-                return self.symbols.get(idx + (code - first) as usize).copied().ok_or_else(|| {
-                    ForgeError::InvalidRequest("JPEG Huffman symbol out of bounds".to_string())
-                });
-            }
-            idx += cnt as usize;
-            first = (first + cnt) << 1;
-        }
-        Err(ForgeError::InvalidRequest(
-            "invalid JPEG Huffman code".to_string(),
-        ))
-    }
-}
-
-struct JpegBitReader<'a> {
-    data: &'a [u8],
-    pos: usize,
-    bit_buf: u32,
-    bit_cnt: u8,
-}
-
-impl<'a> JpegBitReader<'a> {
-    fn new(data: &'a [u8], start: usize) -> Self {
-        Self {
-            data,
-            pos: start,
-            bit_buf: 0,
-            bit_cnt: 0,
-        }
-    }
-
-    fn next_byte(&mut self) -> Result<u8, ForgeError> {
-        while self.pos < self.data.len() {
-            let b = self.data[self.pos];
-            self.pos += 1;
-            if b == 0xFF {
-                if self.pos >= self.data.len() {
-                    return Ok(0);
-                }
-                let next = self.data[self.pos];
-                if next == 0x00 {
-                    self.pos += 1;
-                    return Ok(0xFF);
-                } else if next == 0xFF {
-                    continue;
-                } else {
-                    // Encountered marker (e.g., EOI or RST): step back so caller sees marker.
-                    self.pos -= 1;
-                    return Ok(0);
-                }
-            }
-            return Ok(b);
-        }
-        Ok(0)
-    }
-
-    fn read_bit(&mut self) -> Result<u32, ForgeError> {
-        if self.bit_cnt == 0 {
-            let b = self.next_byte()?;
-            self.bit_buf = u32::from(b);
-            self.bit_cnt = 8;
-        }
-        self.bit_cnt -= 1;
-        Ok((self.bit_buf >> self.bit_cnt) & 1)
-    }
-
-    fn read_bits(&mut self, n: u8) -> Result<i32, ForgeError> {
-        let mut v = 0i32;
-        for _ in 0..n {
-            v = (v << 1) | self.read_bit()? as i32;
-        }
-        Ok(v)
-    }
-
-    fn receive_extend(&mut self, n: u8) -> Result<i32, ForgeError> {
-        if n == 0 {
-            return Ok(0);
-        }
-        let v = self.read_bits(n)?;
-        let half = 1i32 << (n - 1);
-        if v < half {
-            Ok(v - ((1i32 << n) - 1))
-        } else {
-            Ok(v)
-        }
-    }
-
-    fn consume_restart_marker(&mut self) {
-        self.bit_buf = 0;
-        self.bit_cnt = 0;
-        while self.pos + 1 < self.data.len() {
-            if self.data[self.pos] == 0xFF {
-                let m = self.data[self.pos + 1];
-                if (0xD0..=0xD7).contains(&m) {
-                    self.pos += 2;
-                    return;
-                }
-            }
-            self.pos += 1;
-        }
-    }
-}
-
-#[derive(Clone, Copy)]
-struct JpegComp {
-    id: u8,
-    h_samp: usize,
-    v_samp: usize,
-    qt_idx: usize,
-    dc_tbl: usize,
-    ac_tbl: usize,
-}
-
-/// Decode a baseline DCT JPEG (`SOF0`) and automatically apply its APP1 EXIF orientation.
+/// Decode JPEG (baseline or progressive) image bytes with EXIF orientation applied.
 pub fn decode_jpeg(bytes: &[u8]) -> Result<RgbImage, ForgeError> {
-    let orientation = parse_jpeg_exif_orientation(bytes)?;
+    if bytes.len() < 4 || bytes[0] != 0xFF || bytes[1] != 0xD8 {
+        return Err(ForgeError::InvalidRequest("invalid JPEG SOI marker".to_string()));
+    }
+    decode_with_image_format(bytes, image::ImageFormat::Jpeg)
+}
 
-    let mut quant_tables: [Option<[i32; 64]>; 4] = [None; 4];
-    let mut dc_tables: [Option<JpegHuffman>; 4] = [None, None, None, None];
-    let mut ac_tables: [Option<JpegHuffman>; 4] = [None, None, None, None];
-    let mut width = 0u32;
-    let mut height = 0u32;
-    let mut comps: Vec<JpegComp> = Vec::new();
-    let mut restart_interval = 0usize;
-    let mut scan_start: Option<usize> = None;
+#[cfg(target_os = "macos")]
+mod macos_imageio {
+    use std::ffi::c_void;
+    use std::ptr;
 
-    let mut pos = 2usize;
-    while pos + 2 <= bytes.len() {
-        if bytes[pos] != 0xFF {
-            return Err(ForgeError::InvalidRequest(
-                "malformed JPEG marker stream".to_string(),
-            ));
-        }
-        while pos < bytes.len() && bytes[pos] == 0xFF {
-            pos += 1;
-        }
-        if pos >= bytes.len() {
-            break;
-        }
-        let marker = bytes[pos];
-        pos += 1;
-        if marker == 0xD9 {
-            break;
-        }
-        if (0xD0..=0xD7).contains(&marker) || marker == 0x01 {
-            continue;
-        }
-        if pos + 2 > bytes.len() {
-            return Err(ForgeError::InvalidRequest(
-                "truncated JPEG segment".to_string(),
-            ));
-        }
-        let seg_len = u16::from_be_bytes([bytes[pos], bytes[pos + 1]]) as usize;
-        if seg_len < 2 || pos + seg_len > bytes.len() {
-            return Err(ForgeError::InvalidRequest(
-                "JPEG segment exceeds buffer".to_string(),
-            ));
-        }
-        let seg = &bytes[pos + 2..pos + seg_len];
-        pos += seg_len;
+    use super::{apply_exif_orientation, validate_dimensions, RgbImage};
+    use crate::error::ForgeError;
 
-        match marker {
-            0xDB => {
-                // DQT
-                let mut p = 0usize;
-                while p < seg.len() {
-                    let info = seg[p];
-                    p += 1;
-                    let prec = info >> 4;
-                    let id = (info & 0x0F) as usize;
-                    if id >= 4 || prec > 1 {
-                        return Err(ForgeError::InvalidRequest("invalid JPEG DQT".to_string()));
-                    }
-                    let mut qt = [0i32; 64];
-                    if prec == 0 {
-                        if p + 64 > seg.len() {
-                            return Err(ForgeError::InvalidRequest("truncated DQT".to_string()));
-                        }
-                        for i in 0..64 {
-                            qt[JPEG_ZIGZAG[i]] = i32::from(seg[p + i]);
-                        }
-                        p += 64;
-                    } else {
-                        if p + 128 > seg.len() {
-                            return Err(ForgeError::InvalidRequest("truncated DQT16".to_string()));
-                        }
-                        for i in 0..64 {
-                            qt[JPEG_ZIGZAG[i]] =
-                                i32::from(u16::from_be_bytes([seg[p + 2 * i], seg[p + 2 * i + 1]]));
-                        }
-                        p += 128;
-                    }
-                    quant_tables[id] = Some(qt);
-                }
-            }
-            0xC0 => {
-                // SOF0 (Baseline DCT)
-                if seg.len() < 6 {
-                    return Err(ForgeError::InvalidRequest("truncated SOF0".to_string()));
-                }
-                let prec = seg[0];
-                height = u32::from(u16::from_be_bytes([seg[1], seg[2]]));
-                width = u32::from(u16::from_be_bytes([seg[3], seg[4]]));
-                let ncomp = seg[5] as usize;
-                validate_dimensions(width, height)?;
-                if prec != 8 || (ncomp != 1 && ncomp != 3) || seg.len() < 6 + ncomp * 3 {
-                    return Err(ForgeError::InvalidRequest(format!(
-                        "unsupported JPEG SOF0 (precision={prec}, components={ncomp})"
-                    )));
-                }
-                comps.clear();
-                for c in 0..ncomp {
-                    let id = seg[6 + c * 3];
-                    let samp = seg[6 + c * 3 + 1];
-                    let qt_idx = seg[6 + c * 3 + 2] as usize;
-                    let h_samp = (samp >> 4) as usize;
-                    let v_samp = (samp & 0x0F) as usize;
-                    if !(1..=2).contains(&h_samp) || !(1..=2).contains(&v_samp) || qt_idx >= 4 {
-                        return Err(ForgeError::InvalidRequest(
-                            "unsupported JPEG component sampling factor".to_string(),
-                        ));
-                    }
-                    comps.push(JpegComp {
-                        id,
-                        h_samp,
-                        v_samp,
-                        qt_idx,
-                        dc_tbl: 0,
-                        ac_tbl: 0,
-                    });
-                }
-            }
-            0xC2 => {
-                return Err(ForgeError::InvalidRequest(
-                    "progressive JPEG (SOF2) is unsupported; send baseline JPEG or PNG".to_string(),
-                ));
-            }
-            0xC4 => {
-                // DHT
-                let mut p = 0usize;
-                while p < seg.len() {
-                    if p + 17 > seg.len() {
-                        return Err(ForgeError::InvalidRequest("truncated DHT".to_string()));
-                    }
-                    let info = seg[p];
-                    let tc = info >> 4;
-                    let th = (info & 0x0F) as usize;
-                    if tc > 1 || th >= 4 {
-                        return Err(ForgeError::InvalidRequest("invalid JPEG DHT".to_string()));
-                    }
-                    let mut counts = [0u8; 16];
-                    counts.copy_from_slice(&seg[p + 1..p + 17]);
-                    p += 17;
-                    let total: usize = counts.iter().map(|&c| c as usize).sum();
-                    if p + total > seg.len() {
-                        return Err(ForgeError::InvalidRequest("truncated DHT symbols".to_string()));
-                    }
-                    let tbl = JpegHuffman {
-                        counts,
-                        symbols: seg[p..p + total].to_vec(),
-                    };
-                    p += total;
-                    if tc == 0 {
-                        dc_tables[th] = Some(tbl);
-                    } else {
-                        ac_tables[th] = Some(tbl);
-                    }
-                }
-            }
-            0xDD => {
-                if seg.len() != 2 {
-                    return Err(ForgeError::InvalidRequest("invalid JPEG DRI".to_string()));
-                }
-                restart_interval = u16::from_be_bytes([seg[0], seg[1]]) as usize;
-            }
-            0xDA => {
-                // SOS
-                if seg.is_empty() || comps.is_empty() {
-                    return Err(ForgeError::InvalidRequest("SOS before SOF0".to_string()));
-                }
-                let ns = seg[0] as usize;
-                if ns != comps.len() || seg.len() < 1 + ns * 2 + 3 {
-                    return Err(ForgeError::InvalidRequest("invalid JPEG SOS".to_string()));
-                }
-                for i in 0..ns {
-                    let cid = seg[1 + i * 2];
-                    let td_ta = seg[1 + i * 2 + 1];
-                    let dc = (td_ta >> 4) as usize;
-                    let ac = (td_ta & 0x0F) as usize;
-                    if dc >= 4 || ac >= 4 {
-                        return Err(ForgeError::InvalidRequest(
-                            "invalid JPEG SOS Huffman selector".to_string(),
-                        ));
-                    }
-                    if let Some(c) = comps.iter_mut().find(|c| c.id == cid) {
-                        c.dc_tbl = dc;
-                        c.ac_tbl = ac;
-                    }
-                }
-                scan_start = Some(pos);
-                break;
-            }
-            _ => {}
-        }
+    type CFTypeRef = *const c_void;
+    type CFDataRef = *const c_void;
+    type CFDictionaryRef = *const c_void;
+    type CFNumberRef = *const c_void;
+    type CFStringRef = *const c_void;
+    type CFAllocatorRef = *const c_void;
+    type CGImageSourceRef = *const c_void;
+    type CGImageRef = *const c_void;
+    type CGColorSpaceRef = *const c_void;
+    type CGContextRef = *const c_void;
+
+    const K_CF_NUMBER_SINT64_TYPE: i32 = 4;
+    // kCGImageAlphaPremultipliedLast (1) | kCGBitmapByteOrder32Big (4 << 12)
+    const K_CG_BITMAP_RGBA_PREMUL_LAST: u32 = 1 | (4 << 12);
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct CGPoint {
+        x: f64,
+        y: f64,
+    }
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct CGSize {
+        width: f64,
+        height: f64,
+    }
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct CGRect {
+        origin: CGPoint,
+        size: CGSize,
     }
 
-    let Some(start) = scan_start else {
-        return Err(ForgeError::InvalidRequest(
-            "JPEG missing SOS scan data".to_string(),
-        ));
-    };
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        fn CFDataCreate(allocator: CFAllocatorRef, bytes: *const u8, length: isize) -> CFDataRef;
+        fn CFDictionaryGetValue(dict: CFDictionaryRef, key: *const c_void) -> *const c_void;
+        fn CFNumberGetValue(number: CFNumberRef, the_type: i32, value_ptr: *mut c_void) -> bool;
+        fn CFRelease(cf: CFTypeRef);
+    }
 
-    let max_h = comps.iter().map(|c| c.h_samp).max().unwrap_or(1);
-    let max_v = comps.iter().map(|c| c.v_samp).max().unwrap_or(1);
-    let mcu_w = max_h * 8;
-    let mcu_h = max_v * 8;
-    let mcu_cols = (width as usize).div_ceil(mcu_w);
-    let mcu_rows = (height as usize).div_ceil(mcu_h);
+    #[link(name = "ImageIO", kind = "framework")]
+    unsafe extern "C" {
+        static kCGImagePropertyPixelWidth: CFStringRef;
+        static kCGImagePropertyPixelHeight: CFStringRef;
+        static kCGImagePropertyOrientation: CFStringRef;
+        fn CGImageSourceCreateWithData(
+            data: CFDataRef,
+            options: CFDictionaryRef,
+        ) -> CGImageSourceRef;
+        fn CGImageSourceCopyPropertiesAtIndex(
+            isrc: CGImageSourceRef,
+            index: usize,
+            options: CFDictionaryRef,
+        ) -> CFDictionaryRef;
+        fn CGImageSourceCreateImageAtIndex(
+            isrc: CGImageSourceRef,
+            index: usize,
+            options: CFDictionaryRef,
+        ) -> CGImageRef;
+    }
 
-    let mut br = JpegBitReader::new(bytes, start);
-    let mut dc_pred = [0i64; 3];
-    let mut rgb = vec![0u8; (width as usize) * (height as usize) * 3];
-    let mut mcu_idx = 0usize;
+    #[link(name = "CoreGraphics", kind = "framework")]
+    unsafe extern "C" {
+        fn CGColorSpaceCreateDeviceRGB() -> CGColorSpaceRef;
+        fn CGColorSpaceRelease(space: CGColorSpaceRef);
+        fn CGImageGetWidth(image: CGImageRef) -> usize;
+        fn CGImageGetHeight(image: CGImageRef) -> usize;
+        fn CGBitmapContextCreate(
+            data: *mut c_void,
+            width: usize,
+            height: usize,
+            bits_per_component: usize,
+            bytes_per_row: usize,
+            space: CGColorSpaceRef,
+            bitmap_info: u32,
+        ) -> CGContextRef;
+        fn CGContextDrawImage(c: CGContextRef, rect: CGRect, image: CGImageRef);
+        fn CGContextRelease(c: CGContextRef);
+        fn CGImageRelease(image: CGImageRef);
+    }
 
-    for my in 0..mcu_rows {
-        for mx in 0..mcu_cols {
-            if restart_interval > 0 && mcu_idx > 0 && mcu_idx % restart_interval == 0 {
-                br.consume_restart_marker();
-                dc_pred = [0; 3];
-            }
-            mcu_idx += 1;
-
-            // Decode each component's blocks inside this MCU.
-            let mut comp_planes = [[[0.0f64; 64]; 4]; 3];
-            for (ci, comp) in comps.iter().enumerate() {
-                let qt = quant_tables[comp.qt_idx].as_ref().ok_or_else(|| {
-                    ForgeError::InvalidRequest("JPEG missing DQT table".to_string())
-                })?;
-                let dc_t = dc_tables[comp.dc_tbl].as_ref().ok_or_else(|| {
-                    ForgeError::InvalidRequest("JPEG missing DC Huffman table".to_string())
-                })?;
-                let ac_t = ac_tables[comp.ac_tbl].as_ref().ok_or_else(|| {
-                    ForgeError::InvalidRequest("JPEG missing AC Huffman table".to_string())
-                })?;
-
-                let mut blk_idx = 0usize;
-                for _bv in 0..comp.v_samp {
-                    for _bh in 0..comp.h_samp {
-                        // M5: widening/checked `i64` arithmetic prevents `i32` overflow on crafted JPEGs.
-                        let mut coeffs = [0i64; 64];
-                        let dc_cat = dc_t.decode(&mut br)?;
-                        if dc_cat > 11 {
-                            return Err(ForgeError::InvalidRequest(
-                                "JPEG invalid DC category".to_string(),
-                            ));
-                        }
-                        let dc_delta = i64::from(br.receive_extend(dc_cat)?);
-                        dc_pred[ci] = dc_pred[ci].checked_add(dc_delta).ok_or_else(|| {
-                            ForgeError::InvalidRequest("JPEG DC predictor overflow".to_string())
-                        })?;
-                        coeffs[0] = dc_pred[ci].checked_mul(i64::from(qt[0])).ok_or_else(|| {
-                            ForgeError::InvalidRequest("JPEG DC dequant overflow".to_string())
-                        })?;
-
-                        let mut k = 1usize;
-                        while k < 64 {
-                            let rs = ac_t.decode(&mut br)?;
-                            if rs == 0 {
-                                break; // EOB
-                            }
-                            let run = (rs >> 4) as usize;
-                            let size = rs & 0x0F;
-                            if rs == 0xF0 {
-                                k += 16;
-                                continue;
-                            }
-                            k += run;
-                            if k >= 64 {
-                                break;
-                            }
-                            let val = i64::from(br.receive_extend(size)?);
-                            let zz = JPEG_ZIGZAG[k];
-                            coeffs[zz] = val.checked_mul(i64::from(qt[zz])).ok_or_else(|| {
-                                ForgeError::InvalidRequest("JPEG AC dequant overflow".to_string())
-                            })?;
-                            k += 1;
-                        }
-
-                        comp_planes[ci][blk_idx] = idct_8x8(&coeffs);
-                        blk_idx += 1;
-                    }
-                }
-            }
-
-            // Convert MCU pixels to RGB.
-            let x0 = mx * mcu_w;
-            let y0 = my * mcu_h;
-            for py in 0..mcu_h {
-                let iy = y0 + py;
-                if iy >= height as usize {
-                    continue;
-                }
-                for px in 0..mcu_w {
-                    let ix = x0 + px;
-                    if ix >= width as usize {
-                        continue;
-                    }
-                    let sample_comp = |ci: usize| -> f64 {
-                        let c = &comps[ci];
-                        let sx = px * c.h_samp / max_h;
-                        let sy = py * c.v_samp / max_v;
-                        let bx = sx / 8;
-                        let by = sy / 8;
-                        let blk = by * c.h_samp + bx;
-                        comp_planes[ci][blk][(sy % 8) * 8 + (sx % 8)]
-                    };
-                    let (r, g, b) = if comps.len() == 1 {
-                        let yv = clamp_u8(sample_comp(0) + 128.0);
-                        (yv, yv, yv)
-                    } else {
-                        let yv = sample_comp(0) + 128.0;
-                        let cb = sample_comp(1);
-                        let cr = sample_comp(2);
-                        let r = clamp_u8(yv + 1.402 * cr);
-                        let g = clamp_u8(yv - 0.344136 * cb - 0.714136 * cr);
-                        let b = clamp_u8(yv + 1.772 * cb);
-                        (r, g, b)
-                    };
-                    let dst = (iy * (width as usize) + ix) * 3;
-                    rgb[dst] = r;
-                    rgb[dst + 1] = g;
-                    rgb[dst + 2] = b;
-                }
+    struct CfGuard(CFTypeRef);
+    impl Drop for CfGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe { CFRelease(self.0) };
             }
         }
     }
 
-    let raw_img = RgbImage::new(width, height, rgb)?;
-    apply_exif_orientation(raw_img, orientation)
+    struct CgImageGuard(CGImageRef);
+    impl Drop for CgImageGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe { CGImageRelease(self.0) };
+            }
+        }
+    }
+
+    struct CgColorSpaceGuard(CGColorSpaceRef);
+    impl Drop for CgColorSpaceGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe { CGColorSpaceRelease(self.0) };
+            }
+        }
+    }
+
+    struct CgContextGuard(CGContextRef);
+    impl Drop for CgContextGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe { CGContextRelease(self.0) };
+            }
+        }
+    }
+
+    fn dict_get_i64(dict: CFDictionaryRef, key: CFStringRef) -> Option<i64> {
+        let val = unsafe { CFDictionaryGetValue(dict, key.cast()) };
+        if val.is_null() {
+            return None;
+        }
+        let mut out: i64 = 0;
+        let ok = unsafe {
+            CFNumberGetValue(
+                val.cast(),
+                K_CF_NUMBER_SINT64_TYPE,
+                (&mut out as *mut i64).cast(),
+            )
+        };
+        if ok { Some(out) } else { None }
+    }
+
+    fn open_source_and_props(bytes: &[u8]) -> Result<(CfGuard, CfGuard, u32, u32, u16), ForgeError> {
+        let cf_data = unsafe { CFDataCreate(ptr::null(), bytes.as_ptr(), bytes.len() as isize) };
+        if cf_data.is_null() {
+            return Err(ForgeError::InvalidRequest(
+                "failed to wrap image bytes for ImageIO".to_string(),
+            ));
+        }
+        let _data_guard = CfGuard(cf_data);
+
+        let src = unsafe { CGImageSourceCreateWithData(cf_data, ptr::null()) };
+        if src.is_null() {
+            return Err(ForgeError::InvalidRequest(
+                "ImageIO failed to parse HEIF/HEIC/AVIF container".to_string(),
+            ));
+        }
+        let src_guard = CfGuard(src);
+
+        let props = unsafe { CGImageSourceCopyPropertiesAtIndex(src, 0, ptr::null()) };
+        if props.is_null() {
+            return Err(ForgeError::InvalidRequest(
+                "ImageIO failed to read HEIF/HEIC/AVIF image properties".to_string(),
+            ));
+        }
+        let props_guard = CfGuard(props);
+
+        let w_i64 = dict_get_i64(props, unsafe { kCGImagePropertyPixelWidth }).ok_or_else(|| {
+            ForgeError::InvalidRequest("HEIF/HEIC/AVIF image missing pixel width".to_string())
+        })?;
+        let h_i64 =
+            dict_get_i64(props, unsafe { kCGImagePropertyPixelHeight }).ok_or_else(|| {
+                ForgeError::InvalidRequest("HEIF/HEIC/AVIF image missing pixel height".to_string())
+            })?;
+        if w_i64 <= 0 || h_i64 <= 0 || w_i64 > i64::from(u32::MAX) || h_i64 > i64::from(u32::MAX) {
+            return Err(ForgeError::InvalidRequest(format!(
+                "invalid HEIF/HEIC/AVIF image dimensions {w_i64}x{h_i64}"
+            )));
+        }
+        let w = w_i64 as u32;
+        let h = h_i64 as u32;
+        validate_dimensions(w, h)?;
+
+        let orientation = dict_get_i64(props, unsafe { kCGImagePropertyOrientation })
+            .and_then(|v| if (1..=8).contains(&v) { Some(v as u16) } else { None })
+            .unwrap_or(1);
+
+        Ok((src_guard, props_guard, w, h, orientation))
+    }
+
+    pub(super) fn probe_dimensions(bytes: &[u8]) -> Result<(u32, u32, u16), ForgeError> {
+        let (_src, _props, w, h, orientation) = open_source_and_props(bytes)?;
+        Ok((w, h, orientation))
+    }
+
+    pub(super) fn decode(bytes: &[u8]) -> Result<RgbImage, ForgeError> {
+        let (src_guard, _props, prop_w, prop_h, orientation) = open_source_and_props(bytes)?;
+
+        // Container header dimensions were already validated BEFORE decoding pixels.
+        let cg_img = unsafe { CGImageSourceCreateImageAtIndex(src_guard.0, 0, ptr::null()) };
+        if cg_img.is_null() {
+            return Err(ForgeError::InvalidRequest(
+                "ImageIO failed to decode HEIF/HEIC/AVIF frame".to_string(),
+            ));
+        }
+        let img_guard = CgImageGuard(cg_img);
+
+        // Size the RGBA render target from the actual decoded CGImage dimensions (re-validated
+        // against DoS bounds) rather than trusting container metadata alone.
+        let width = unsafe { CGImageGetWidth(img_guard.0) };
+        let height = unsafe { CGImageGetHeight(img_guard.0) };
+        let w = u32::try_from(width).map_err(|_| {
+            ForgeError::InvalidRequest(format!(
+                "decoded HEIF/HEIC/AVIF width {width} exceeds u32::MAX"
+            ))
+        })?;
+        let h = u32::try_from(height).map_err(|_| {
+            ForgeError::InvalidRequest(format!(
+                "decoded HEIF/HEIC/AVIF height {height} exceeds u32::MAX"
+            ))
+        })?;
+        validate_dimensions(w, h)?;
+        let effective_orientation = if matches!(orientation, 5..=8)
+            && prop_w != prop_h
+            && w == prop_h
+            && h == prop_w
+        {
+            1
+        } else {
+            orientation
+        };
+
+        let color_space = unsafe { CGColorSpaceCreateDeviceRGB() };
+        if color_space.is_null() {
+            return Err(ForgeError::InvalidRequest(
+                "CoreGraphics failed to create RGB color space".to_string(),
+            ));
+        }
+        let cs_guard = CgColorSpaceGuard(color_space);
+
+        let bytes_per_row = width
+            .checked_mul(4)
+            .ok_or_else(|| ForgeError::InvalidRequest("image row stride overflow".to_string()))?;
+        let rgba_len = bytes_per_row
+            .checked_mul(height)
+            .ok_or_else(|| ForgeError::InvalidRequest("image buffer size overflow".to_string()))?;
+        // Pre-fill with opaque white so transparent HEIF/AVIF pixels composite onto white.
+        let mut rgba = vec![255u8; rgba_len];
+
+        let ctx = unsafe {
+            CGBitmapContextCreate(
+                rgba.as_mut_ptr().cast(),
+                width,
+                height,
+                8,
+                bytes_per_row,
+                cs_guard.0,
+                K_CG_BITMAP_RGBA_PREMUL_LAST,
+            )
+        };
+        if ctx.is_null() {
+            return Err(ForgeError::InvalidRequest(
+                "CoreGraphics failed to create RGBA bitmap context".to_string(),
+            ));
+        }
+        let ctx_guard = CgContextGuard(ctx);
+
+        let rect = CGRect {
+            origin: CGPoint { x: 0.0, y: 0.0 },
+            size: CGSize {
+                width: f64::from(w),
+                height: f64::from(h),
+            },
+        };
+        unsafe { CGContextDrawImage(ctx_guard.0, rect, img_guard.0) };
+        drop(ctx_guard);
+
+        let mut rgb = Vec::with_capacity(width * height * 3);
+        for px in rgba.chunks_exact(4) {
+            rgb.push(px[0]);
+            rgb.push(px[1]);
+            rgb.push(px[2]);
+        }
+        let raw_img = RgbImage::new(w, h, rgb)?;
+        apply_exif_orientation(raw_img, effective_orientation)
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn probe_heif_or_avif_dimensions(bytes: &[u8]) -> Result<(u32, u32, u16), ForgeError> {
+    macos_imageio::probe_dimensions(bytes)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn probe_heif_or_avif_dimensions(_bytes: &[u8]) -> Result<(u32, u32, u16), ForgeError> {
+    Err(ForgeError::InvalidRequest(
+        "HEIF/HEIC/AVIF image decoding requires macOS ImageIO".to_string(),
+    ))
+}
+
+#[cfg(target_os = "macos")]
+fn decode_heif_or_avif(bytes: &[u8]) -> Result<RgbImage, ForgeError> {
+    macos_imageio::decode(bytes)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn decode_heif_or_avif(_bytes: &[u8]) -> Result<RgbImage, ForgeError> {
+    Err(ForgeError::InvalidRequest(
+        "HEIF/HEIC/AVIF image decoding requires macOS ImageIO".to_string(),
+    ))
 }
 
 #[inline]
 fn clamp_u8(v: f64) -> u8 {
     v.round().clamp(0.0, 255.0) as u8
-}
-
-/// Exact separable 8x8 IEEE-1180 inverse DCT (`f64`).
-fn idct_8x8(coeffs: &[i64; 64]) -> [f64; 64] {
-    use std::f64::consts::PI;
-    const INV_SQRT2: f64 = std::f64::consts::FRAC_1_SQRT_2;
-
-    let mut tmp = [0.0f64; 64];
-    for y in 0..8 {
-        for x in 0..8 {
-            let mut sum = 0.0;
-            for u in 0..8 {
-                let cu = if u == 0 { INV_SQRT2 } else { 1.0 };
-                let angle = ((2 * x + 1) as f64) * (u as f64) * PI / 16.0;
-                sum += cu * (coeffs[y * 8 + u] as f64) * angle.cos();
-            }
-            tmp[y * 8 + x] = 0.5 * sum;
-        }
-    }
-    let mut out = [0.0f64; 64];
-    for x in 0..8 {
-        for y in 0..8 {
-            let mut sum = 0.0;
-            for v in 0..8 {
-                let cv = if v == 0 { INV_SQRT2 } else { 1.0 };
-                let angle = ((2 * y + 1) as f64) * (v as f64) * PI / 16.0;
-                sum += cv * tmp[v * 8 + x] * angle.cos();
-            }
-            out[y * 8 + x] = 0.5 * sum;
-        }
-    }
-    out
 }
 
 // ============================================================================
@@ -1652,19 +1050,16 @@ pub fn resize_rgb_bilinear(img: &RgbImage, dst_w: u32, dst_h: u32) -> Result<Rgb
     RgbImage::new(dst_w, dst_h, out)
 }
 
-/// Select the target `(grid_h, grid_w)` patch dimensions respecting `VisionCapacity.patch_capacities`
+/// Select the target `(grid_h, grid_w)` patch dimensions respecting `max_patches`
 /// and `ImagePreprocessorKind` / `ImageLayoutKind`.
-fn compute_patch_grid_dims(
+fn compute_patch_grid_dims_for_budget(
     width: u32,
     height: u32,
-    capacity: &VisionCapacity,
+    max_patches: u64,
     preprocessor: ImagePreprocessorKind,
     layout: ImageLayoutKind,
     patch_size: u32,
 ) -> Result<(u32, u32), ForgeError> {
-    let max_patches = *capacity.patch_capacities.last().ok_or_else(|| {
-        ForgeError::InvalidRequest("vision contract has empty patch_capacities".to_string())
-    })? as u32;
     let merge_mult: u32 = if matches!(preprocessor, ImagePreprocessorKind::PatchMerge)
         || matches!(layout, ImageLayoutKind::MergedSpatial2x2)
     {
@@ -1672,10 +1067,16 @@ fn compute_patch_grid_dims(
     } else {
         1
     };
+    let min_grid_patches = u64::from(merge_mult) * u64::from(merge_mult);
+    if max_patches < min_grid_patches {
+        return Err(ForgeError::InvalidRequest(format!(
+            "patch budget {max_patches} is smaller than minimum {merge_mult}x{merge_mult} grid ({min_grid_patches} patches)"
+        )));
+    }
 
     let (mut gh, mut gw) = match preprocessor {
         ImagePreprocessorKind::StandardRgbResize => {
-            // Square grid whose patch count fits the largest bucket (or closest square <= max_patches).
+            // Square grid whose patch count fits `max_patches` (closest square <= max_patches).
             let side = ((max_patches as f64).sqrt().floor() as u32).max(merge_mult);
             let aligned = (side / merge_mult).max(1) * merge_mult;
             (aligned, aligned)
@@ -1688,11 +1089,11 @@ fn compute_patch_grid_dims(
             let nat_w = width.div_ceil(patch_size).max(merge_mult);
             let mut h_p = nat_h.div_ceil(merge_mult) * merge_mult;
             let mut w_p = nat_w.div_ceil(merge_mult) * merge_mult;
-            if u64::from(h_p) * u64::from(w_p) > u64::from(max_patches) {
+            if u64::from(h_p) * u64::from(w_p) > max_patches {
                 let scale = ((max_patches as f64) / ((h_p as f64) * (w_p as f64))).sqrt();
                 h_p = (((h_p as f64 * scale).floor() as u32) / merge_mult).max(1) * merge_mult;
                 w_p = (((w_p as f64 * scale).floor() as u32) / merge_mult).max(1) * merge_mult;
-                while u64::from(h_p) * u64::from(w_p) > u64::from(max_patches) {
+                while u64::from(h_p) * u64::from(w_p) > max_patches {
                     if h_p >= w_p && h_p > merge_mult {
                         h_p -= merge_mult;
                     } else if w_p > merge_mult {
@@ -1713,12 +1114,28 @@ fn compute_patch_grid_dims(
 
     gh = gh.max(merge_mult);
     gw = gw.max(merge_mult);
-    if u64::from(gh) * u64::from(gw) > u64::from(max_patches) {
+    if u64::from(gh) * u64::from(gw) > max_patches {
         return Err(ForgeError::InvalidRequest(format!(
             "computed patch grid {gh}x{gw} exceeds max patch capacity {max_patches}"
         )));
     }
     Ok((gh, gw))
+}
+
+/// Select the target `(grid_h, grid_w)` patch dimensions respecting `VisionCapacity.patch_capacities`
+/// and `ImagePreprocessorKind` / `ImageLayoutKind`.
+fn compute_patch_grid_dims(
+    width: u32,
+    height: u32,
+    capacity: &VisionCapacity,
+    preprocessor: ImagePreprocessorKind,
+    layout: ImageLayoutKind,
+    patch_size: u32,
+) -> Result<(u32, u32), ForgeError> {
+    let max_patches = *capacity.patch_capacities.last().ok_or_else(|| {
+        ForgeError::InvalidRequest("vision contract has empty patch_capacities".to_string())
+    })?;
+    compute_patch_grid_dims_for_budget(width, height, max_patches, preprocessor, layout, patch_size)
 }
 
 /// Decode, EXIF-orient, resize, and CPU-pack multimodal image URIs for `VALUE_SOURCE_IMAGE_TENSOR = 20`.
@@ -2006,15 +1423,13 @@ pub fn pack_raw_images(
         });
     }
 
-    // Multi-image pass 1: decode one image at a time, plan its `(gh, gw)`, and drop
-    // `RgbImage` immediately so peak memory stays bounded to a single decoded image.
+    // Multi-image pass 1: probe post-EXIF `(width, height)` from headers only (zero pixel
+    // decode / allocation!) to plan each image's `(gh, gw)` before streaming pass 2.
     let mut image_dims = Vec::with_capacity(raw_images.len());
     let mut planned_grids = Vec::with_capacity(raw_images.len());
     let mut total_planned: u64 = 0;
     for raw in raw_images {
-        let img = decode_image_bytes(raw)?;
-        let dims = (img.width, img.height);
-        drop(img);
+        let dims = probe_image_dimensions(raw)?;
         let (gh, gw) =
             compute_patch_grid_dims(dims.0, dims.1, capacity, preprocessor, layout, patch_size)?;
         total_planned = total_planned
@@ -2024,38 +1439,54 @@ pub fn pack_raw_images(
         planned_grids.push((gh, gw));
     }
 
-    // When multiple images collectively exceed `max_total_patches`, pick the largest
-    // declared bucket in `capacity.patch_capacities` that satisfies `c <= max_total_patches / n`
-    // (never synthesizing an undeclared bucket) and fail closed if none fits.
+    // When multiple images collectively exceed `max_total_patches`, water-fill the combined
+    // request patch budget across all images: smaller images keep their natural patch grid
+    // while larger images share the remaining budget so `sum(gh_i * gw_i) <= max_total_patches`.
+    // The vision encoder runs a single combined pass over all concatenated patches padded up
+    // to a declared `capacity.patch_capacities` bucket (`>= total_patches`), so individual
+    // images only need to satisfy `merge_mult` and `patches_per_feature` alignment.
     if total_planned > max_total_patches {
-        let per_image_budget = max_total_patches / (raw_images.len() as u64);
-        let scaled_bucket = capacity
-            .patch_capacities
-            .iter()
-            .copied()
-            .filter(|&c| c > 0 && c <= per_image_budget)
-            .max()
-            .ok_or_else(|| {
-                ForgeError::InvalidRequest(format!(
-                    "multi-image request ({} images, {} planned patches) exceeds max patch capacity {} and no declared patch_capacities bucket fits <= {}",
-                    raw_images.len(),
-                    total_planned,
-                    max_total_patches,
-                    per_image_budget
-                ))
-            })?;
-        let mut sub_cap = capacity.clone();
-        sub_cap.patch_capacities = vec![scaled_bucket];
+        let merge_mult: u64 = if merge_2x2 { 2 } else { 1 };
+        let min_per_image = (merge_mult * merge_mult).max(ppf);
+        let n_images = raw_images.len() as u64;
+        if n_images
+            .checked_mul(min_per_image)
+            .is_none_or(|need| need > max_total_patches)
+        {
+            return Err(ForgeError::InvalidRequest(format!(
+                "multi-image request ({n_images} images, {total_planned} planned patches) requires at least {} patches (min {min_per_image}/image), exceeding max patch capacity {max_total_patches}",
+                n_images.saturating_mul(min_per_image)
+            )));
+        }
+
+        let mut order: Vec<usize> = (0..raw_images.len()).collect();
+        order.sort_by_key(|&i| u64::from(planned_grids[i].0) * u64::from(planned_grids[i].1));
+
+        let mut rem_budget = max_total_patches;
+        let mut rem_count = n_images;
         let mut replanned_total: u64 = 0;
-        for (idx, &(w, h)) in image_dims.iter().enumerate() {
-            let (gh, gw) =
-                compute_patch_grid_dims(w, h, &sub_cap, preprocessor, layout, patch_size)?;
+        for idx in order {
+            let share = rem_budget / rem_count;
+            let (cur_gh, cur_gw) = planned_grids[idx];
+            let nat_patches = u64::from(cur_gh) * u64::from(cur_gw);
+            let (gh, gw) = if nat_patches <= share {
+                (cur_gh, cur_gw)
+            } else {
+                let (w, h) = image_dims[idx];
+                compute_patch_grid_dims_for_budget(w, h, share, preprocessor, layout, patch_size)?
+            };
             let patches = u64::from(gh) * u64::from(gw);
             if patches % ppf != 0 {
                 return Err(ForgeError::InvalidRequest(format!(
                     "rescaled image {idx} patch grid {gh}x{gw} ({patches} patches) is not divisible by patches_per_feature ({ppf})"
                 )));
             }
+            rem_budget = rem_budget.checked_sub(patches).ok_or_else(|| {
+                ForgeError::InvalidRequest(format!(
+                    "rescaled multi-image total patches exceeds max patch capacity ({max_total_patches})"
+                ))
+            })?;
+            rem_count -= 1;
             replanned_total = replanned_total.checked_add(patches).ok_or_else(|| {
                 ForgeError::InvalidRequest("rescaled total patch count overflow".to_string())
             })?;
@@ -2153,6 +1584,14 @@ mod tests {
             }
         }
         // Wrap in RFC 1950 zlib (stored DEFLATE block).
+        fn adler32(data: &[u8]) -> u32 {
+            let (mut s1, mut s2) = (1u32, 0u32);
+            for &b in data {
+                s1 = (s1 + u32::from(b)) % 65521;
+                s2 = (s2 + s1) % 65521;
+            }
+            (s2 << 16) | s1
+        }
         let mut zlib = Vec::new();
         zlib.push(0x78);
         zlib.push(0x01);
@@ -2165,11 +1604,22 @@ mod tests {
 
         let mut out = Vec::new();
         out.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        fn crc32_ieee(tag: &[u8; 4], body: &[u8]) -> u32 {
+            let mut crc = 0xFFFF_FFFFu32;
+            for &b in tag.iter().chain(body.iter()) {
+                crc ^= u32::from(b);
+                for _ in 0..8 {
+                    let mask = (crc & 1).wrapping_neg();
+                    crc = (crc >> 1) ^ (0xEDB8_8320u32 & mask);
+                }
+            }
+            !crc
+        }
         let push_chunk = |out: &mut Vec<u8>, tag: &[u8; 4], body: &[u8]| {
             out.extend_from_slice(&(body.len() as u32).to_be_bytes());
             out.extend_from_slice(tag);
             out.extend_from_slice(body);
-            out.extend_from_slice(&[0u8; 4]);
+            out.extend_from_slice(&crc32_ieee(tag, body).to_be_bytes());
         };
         let mut ihdr = [0u8; 13];
         ihdr[0..4].copy_from_slice(&img.width.to_be_bytes());
@@ -2182,13 +1632,28 @@ mod tests {
         out
     }
 
-    /// Build a minimal valid baseline 1-component (grayscale) 16x8 JPEG (2x1 MCUs) where MCU(0,0)
-    /// has bright value ~240 and MCU(1,0) has dark value ~20, carrying an exact APP1 EXIF orientation.
+    /// Build a minimal valid spec-compliant 16x8 JPEG where left 8x8 has bright value ~240
+    /// and right 8x8 has dark value ~20, carrying an exact APP1 EXIF orientation segment.
     fn encode_test_jpeg_with_exif(orientation: u16, little_endian: bool) -> Vec<u8> {
-        let mut out = Vec::new();
-        out.extend_from_slice(&[0xFF, 0xD8]); // SOI
+        use std::io::Cursor;
 
-        // APP1 EXIF segment
+        let mut rgb = Vec::with_capacity(16 * 8 * 3);
+        for _y in 0..8 {
+            for x in 0..16 {
+                let v = if x < 8 { 240u8 } else { 20u8 };
+                rgb.extend_from_slice(&[v, v, v]);
+            }
+        }
+        let dyn_img =
+            image::DynamicImage::ImageRgb8(image::RgbImage::from_raw(16, 8, rgb).unwrap());
+        let mut jpeg_buf = Cursor::new(Vec::new());
+        dyn_img
+            .write_to(&mut jpeg_buf, image::ImageFormat::Jpeg)
+            .expect("encode test JPEG");
+        let jpeg = jpeg_buf.into_inner();
+        assert_eq!(&jpeg[0..2], &[0xFF, 0xD8]);
+
+        // Build exact APP1 EXIF segment (II little-endian or MM big-endian) and splice after SOI.
         let mut tiff = Vec::new();
         if little_endian {
             tiff.extend_from_slice(b"II");
@@ -2215,74 +1680,12 @@ mod tests {
         }
         let mut app1 = b"Exif\0\0".to_vec();
         app1.extend_from_slice(&tiff);
-        out.extend_from_slice(&[0xFF, 0xE1]);
+
+        let mut out = Vec::with_capacity(jpeg.len() + app1.len() + 4);
+        out.extend_from_slice(&[0xFF, 0xD8, 0xFF, 0xE1]);
         out.extend_from_slice(&((app1.len() + 2) as u16).to_be_bytes());
         out.extend_from_slice(&app1);
-
-        // DQT table 0: all 1s
-        out.extend_from_slice(&[0xFF, 0xDB, 0x00, 67, 0x00]);
-        out.extend_from_slice(&[1u8; 64]);
-
-        // SOF0: 16x8 grayscale (1 component, 1x1 sampling)
-        out.extend_from_slice(&[
-            0xFF, 0xC0, 0x00, 11, 8, // precision=8
-            0x00, 8, // height=8
-            0x00, 16, // width=16
-            1,  // 1 component
-            1, 0x11, 0, // id=1, 1x1, qt=0
-        ]);
-
-        // DHT DC table 0: symbols 0 (code 0), 10 (code 10), 11 (code 11)
-        // counts: 1 code of len 1 (sym=0), 2 codes of len 2 (sym=10, sym=11)
-        let mut dc_dht = vec![0x00u8]; // tc=0, th=0
-        dc_dht.extend_from_slice(&[1, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
-        dc_dht.extend_from_slice(&[0, 10, 11]);
-        out.extend_from_slice(&[0xFF, 0xC4]);
-        out.extend_from_slice(&((dc_dht.len() + 2) as u16).to_be_bytes());
-        out.extend_from_slice(&dc_dht);
-
-        // DHT AC table 0: 1 code of len 1 -> EOB (0x00)
-        let mut ac_dht = vec![0x10u8]; // tc=1, th=0
-        ac_dht.extend_from_slice(&[1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
-        ac_dht.push(0x00);
-        out.extend_from_slice(&[0xFF, 0xC4]);
-        out.extend_from_slice(&((ac_dht.len() + 2) as u16).to_be_bytes());
-        out.extend_from_slice(&ac_dht);
-
-        // SOS: 1 component
-        out.extend_from_slice(&[0xFF, 0xDA, 0x00, 8, 1, 1, 0x00, 0, 63, 0]);
-
-        // Entropy bits:
-        // Block 0 (left 8x8): DC delta = +896 (cat 10, code `10`, bits 10_1110000000 -> pixel 128 + 896/8 = 240), AC EOB (`0`)
-        // Block 1 (right 8x8): DC delta = -1760 (cat 11, code `11`, val -1760 => bits = 2047 - 1760 = 287 = 00100011111 -> dc = -864 -> pixel 128 - 108 = 20), AC EOB (`0`)
-        let mut bits: Vec<u8> = Vec::new();
-        let push_bits = |bits: &mut Vec<u8>, val: u32, n: u8| {
-            for i in (0..n).rev() {
-                bits.push(((val >> i) & 1) as u8);
-            }
-        };
-        // Block 0: DC cat=10 (`10`), val=+896 (`1110000000`), AC EOB (`0`)
-        push_bits(&mut bits, 0b10, 2);
-        push_bits(&mut bits, 896, 10);
-        push_bits(&mut bits, 0, 1);
-        // Block 1: DC cat=11 (`11`), val=-1760 (encoded as 2047-1760=287), AC EOB (`0`)
-        push_bits(&mut bits, 0b11, 2);
-        push_bits(&mut bits, 2047 - 1760, 11);
-        push_bits(&mut bits, 0, 1);
-        while bits.len() % 8 != 0 {
-            bits.push(1);
-        }
-        for chunk in bits.chunks_exact(8) {
-            let mut b = 0u8;
-            for &bit in chunk {
-                b = (b << 1) | bit;
-            }
-            out.push(b);
-            if b == 0xFF {
-                out.push(0x00); // JPEG byte-stuffing
-            }
-        }
-        out.extend_from_slice(&[0xFF, 0xD9]); // EOI
+        out.extend_from_slice(&jpeg[2..]);
         out
     }
 
@@ -2661,8 +2064,9 @@ mod tests {
             vec![100, 10, 10, 10, 12, 10, 10, 10, 13, 200, 10, 13, 300]
         );
 
-        // 4c. Multi-image total-patch budget scaling picks the largest declared bucket
-        //     `<= max_patches / n` and never exceeds `max_patches`.
+        // 4c. Multi-image total-patch budget water-filling works for both multi-bucket and
+        //     single-bucket contracts, keeping `sum(patches) <= max_patches` and every image
+        //     aligned to `patches_per_feature`.
         let big_img = RgbImage::new(128, 128, vec![64u8; 128 * 128 * 3]).unwrap();
         let big_uri = format!(
             "data:image/png;base64,{}",
@@ -2670,7 +2074,7 @@ mod tests {
         );
         let mut cap_multi_buckets = cap_with_end.clone();
         cap_multi_buckets.patch_capacities = vec![16, 32, 64];
-        // 128x96 (6x8 = 48 patches each; 96 > 64) rescales into declared bucket 32 -> 4x6 = 24 patches each.
+        // 128x96 (6x8 = 48 patches each; 96 > 64) rescales cleanly into 32/image -> 4x6 = 24 patches each.
         let wide_big = RgbImage::new(128, 96, vec![64u8; 128 * 96 * 3]).unwrap();
         let wide_big_uri = format!(
             "data:image/png;base64,{}",
@@ -2682,11 +2086,11 @@ mod tests {
             ImagePreprocessorKind::PatchMerge,
             ImageLayoutKind::BracketedTokens,
         )
-        .expect("pack 2 large images using declared bucket <= 32");
+        .expect("pack 2 large images within combined budget");
         assert_eq!(packed_wide_pair.image_count, 2);
         assert!(
             packed_wide_pair.patch_counts.iter().all(|&p| p <= 32 && p % 4 == 0),
-            "each image must fit declared scaled bucket <= 32 and be divisible by ppf=4: {:?}",
+            "each image must fit its share <= 32 and be divisible by ppf=4: {:?}",
             packed_wide_pair.patch_counts
         );
         assert_eq!(packed_wide_pair.patch_counts, vec![24, 24]);
@@ -2700,31 +2104,60 @@ mod tests {
             total_wide * 16 * 16 * 3 * 4
         );
 
-        let packed_big_pair = pack_image_data_uris(
-            &[big_uri.clone(), big_uri.clone()],
-            &cap_with_end,
-            ImagePreprocessorKind::PatchMerge,
-            ImageLayoutKind::BracketedTokens,
-        )
-        .expect("pack 2 large images within budget");
-        assert_eq!(packed_big_pair.image_count, 2);
-        let total_big: usize = packed_big_pair.patch_counts.iter().sum();
-        assert!(
-            total_big <= 64,
-            "multi-image total patches ({total_big}) must fit within max_patches=64"
-        );
-        assert!(packed_big_pair.patch_counts.iter().all(|&p| p <= 16));
-
-        // 4d. Multi-image fail-closed when no declared bucket satisfies `c <= max_patches / n`.
+        // Single-bucket contract (e.g. patch_capacities = [64]) also rescales 4 large images
+        // cleanly into <= 64 combined patches (16 patches each) without requiring a per-image bucket.
         let mut cap_single_bucket = cap_with_end.clone();
+        cap_single_bucket.max_images = 4;
         cap_single_bucket.patch_capacities = vec![64];
-        let err = pack_image_data_uris(
-            &[big_uri.clone(), big_uri],
+        let packed_four_single_bucket = pack_image_data_uris(
+            &[
+                big_uri.clone(),
+                big_uri.clone(),
+                big_uri.clone(),
+                big_uri.clone(),
+            ],
             &cap_single_bucket,
             ImagePreprocessorKind::PatchMerge,
             ImageLayoutKind::BracketedTokens,
         )
-        .expect_err("must fail closed when no declared bucket fits max_patches / n");
+        .expect("pack 4 large images against single-bucket [64] contract");
+        assert_eq!(packed_four_single_bucket.image_count, 4);
+        assert_eq!(packed_four_single_bucket.patch_counts, vec![16, 16, 16, 16]);
+        let total_four: usize = packed_four_single_bucket.patch_counts.iter().sum();
+        assert!(total_four <= 64);
+
+        // 4d. Mixed-size water-filling preserves small images at full natural resolution and gives
+        //     all leftover budget to larger images (32x32=4 patches kept, 128x128 gets <= 60 -> 36).
+        let small_img = RgbImage::new(32, 32, vec![128u8; 32 * 32 * 3]).unwrap();
+        let small_uri = format!(
+            "data:image/png;base64,{}",
+            encode_base64(&encode_test_png(&small_img))
+        );
+        let packed_mixed = pack_image_data_uris(
+            &[big_uri.clone(), small_uri],
+            &cap_single_bucket,
+            ImagePreprocessorKind::PatchMerge,
+            ImageLayoutKind::BracketedTokens,
+        )
+        .expect("water-fill mixed small + large images");
+        assert_eq!(packed_mixed.patch_counts[1], 4, "small image keeps full 2x2=4 patches");
+        assert!(
+            packed_mixed.patch_counts[0] >= 36 && packed_mixed.patch_counts[0] <= 60,
+            "large image receives leftover budget instead of being crushed to 32: {:?}",
+            packed_mixed.patch_counts
+        );
+        assert!(packed_mixed.patch_counts.iter().sum::<usize>() <= 64);
+
+        // 4e. Multi-image fail-closed when `n * min_per_image > max_total_patches`.
+        let mut cap_too_small = cap_with_end.clone();
+        cap_too_small.patch_capacities = vec![4];
+        let err = pack_image_data_uris(
+            &[big_uri.clone(), big_uri],
+            &cap_too_small,
+            ImagePreprocessorKind::PatchMerge,
+            ImageLayoutKind::BracketedTokens,
+        )
+        .expect_err("must fail closed when n * min_per_image exceeds max_patches");
         assert!(
             matches!(err, ForgeError::InvalidRequest(_)),
             "expected ForgeError::InvalidRequest, got {err:?}"
@@ -2758,5 +2191,178 @@ mod tests {
                 "expected ForgeError::Contract for odd grid_thw {bad_grid:?} with cuts"
             );
         }
+    }
+
+    #[test]
+    fn multi_format_webp_gif_tiff_ico_qoi_pnm_and_alpha_over_white_decoding() {
+        use std::io::Cursor;
+
+        // Build a 28x28 RGB image with deterministic distinct quadrants.
+        let (w, h) = (28u32, 28u32);
+        let mut rgb_raw = Vec::with_capacity((w * h * 3) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                let (r, g, b) = match (x < 14, y < 14) {
+                    (true, true) => (220u8, 30u8, 40u8),
+                    (false, true) => (30u8, 200u8, 60u8),
+                    (true, false) => (40u8, 80u8, 230u8),
+                    (false, false) => (240u8, 210u8, 30u8),
+                };
+                rgb_raw.extend_from_slice(&[r, g, b]);
+            }
+        }
+        let expected = RgbImage::new(w, h, rgb_raw.clone()).unwrap();
+        let dyn_rgb =
+            image::DynamicImage::ImageRgb8(image::RgbImage::from_raw(w, h, rgb_raw).unwrap());
+
+        let cap = VisionCapacity {
+            feature_slots: 64,
+            features_per_request: 64,
+            max_images: 4,
+            patches_per_feature: 4,
+            patch_capacities: vec![4, 16, 64],
+            patch_size: 14,
+            image_token_id: 10,
+            image_newline_token_id: 12,
+            image_end_token_id: 13,
+        };
+
+        // 1. Round-trip lossless formats through data URI -> decode -> patch pack.
+        for (mime, fmt, exact_pixels) in [
+            ("image/webp", image::ImageFormat::WebP, true),
+            ("image/tiff", image::ImageFormat::Tiff, true),
+            ("image/tif", image::ImageFormat::Tiff, true),
+            ("image/x-icon", image::ImageFormat::Ico, true),
+            ("image/vnd.microsoft.icon", image::ImageFormat::Ico, true),
+            ("image/qoi", image::ImageFormat::Qoi, true),
+            ("image/x-portable-pixmap", image::ImageFormat::Pnm, true),
+            ("image/gif", image::ImageFormat::Gif, false),
+        ] {
+            let mut buf = Cursor::new(Vec::new());
+            let src_img = if fmt == image::ImageFormat::Ico {
+                image::DynamicImage::ImageRgba8(dyn_rgb.to_rgba8())
+            } else {
+                dyn_rgb.clone()
+            };
+            src_img
+                .write_to(&mut buf, fmt)
+                .unwrap_or_else(|e| panic!("encode {mime} failed: {e}"));
+            let encoded = buf.into_inner();
+            let uri = format!("data:{mime};base64,{}", encode_base64(&encoded));
+
+            let (norm_mime, raw) =
+                parse_image_data_uri(&uri).unwrap_or_else(|e| panic!("parse {mime} failed: {e}"));
+            assert!(!norm_mime.is_empty());
+            let decoded =
+                decode_image_bytes(&raw).unwrap_or_else(|e| panic!("decode {mime} failed: {e}"));
+            assert_eq!((decoded.width, decoded.height), (w, h), "dims for {mime}");
+            assert_eq!(probe_image_dimensions(&raw).unwrap(), (w, h));
+            if exact_pixels {
+                assert_eq!(decoded, expected, "pixel mismatch for {mime}");
+            }
+
+            let packed = pack_image_data_uris(
+                &[uri],
+                &cap,
+                ImagePreprocessorKind::PatchMerge,
+                ImageLayoutKind::BracketedTokens,
+            )
+            .unwrap_or_else(|e| panic!("pack {mime} failed: {e}"));
+            assert_eq!(packed.image_count, 1);
+            assert_eq!(packed.grid_thw, vec![[1, 2, 2]]);
+            assert_eq!(packed.patch_counts, vec![4]);
+        }
+
+        // 2. RGBA alpha compositing over white (WebP + PNG):
+        //    (0,0,0,0) -> (255,255,255), (255,0,0,128) -> (255,127,127), (10,20,30,255) -> (10,20,30).
+        let rgba_pixels: Vec<u8> = vec![
+            0, 0, 0, 0, // fully transparent black -> white
+            255, 0, 0, 128, // ~50% red -> light red over white
+            10, 20, 30, 255, // opaque
+            0, 255, 0, 0, // fully transparent green -> white
+        ];
+        let dyn_rgba = image::DynamicImage::ImageRgba8(
+            image::RgbaImage::from_raw(2, 2, rgba_pixels).unwrap(),
+        );
+        for fmt in [image::ImageFormat::WebP, image::ImageFormat::Png] {
+            let mut buf = Cursor::new(Vec::new());
+            dyn_rgba.write_to(&mut buf, fmt).unwrap();
+            let dec = decode_image_bytes(&buf.into_inner()).unwrap();
+            assert_eq!(dec.pixel(0, 0), [255, 255, 255]);
+            assert_eq!(dec.pixel(1, 0), [255, 127, 127]);
+            assert_eq!(dec.pixel(0, 1), [10, 20, 30]);
+            assert_eq!(dec.pixel(1, 1), [255, 255, 255]);
+        }
+
+        // 3. Fail-closed on unsupported/unsafe MIME types (e.g. SVG) and corrupt WebP/HEIC payloads.
+        assert!(parse_image_data_uri("data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=").is_err());
+        assert!(decode_image_bytes(b"RIFF\x00\x00\x00\x00WEBPtruncated").is_err());
+        assert!(is_isobmff_heif_or_avif(b"\x00\x00\x00\x18ftypheic\x00\x00\x00\x00mif1heic"));
+        assert!(is_isobmff_heif_or_avif(b"\x00\x00\x00\x1cftypavif\x00\x00\x00\x00avifmif1"));
+        assert!(!is_isobmff_heif_or_avif(b"\x00\x00\x00\x14ftypmp42\x00\x00\x00\x00mp42"));
+        assert!(decode_image_bytes(b"\x00\x00\x00\x18ftypheic\x00\x00\x00\x00mif1heic").is_err());
+
+        // 4. HEIC / HEIF / AVIF data URI MIME acceptance check.
+        for mime in ["image/heic", "image/heif", "image/avif"] {
+            let uri = format!("data:{mime};base64,AAAA");
+            let (parsed_mime, _) = parse_image_data_uri(&uri).expect("accept modern MIME");
+            assert_eq!(parsed_mime, mime);
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_imageio_decodes_real_heic_roundtrip() {
+        use std::io::Cursor;
+
+        // Encode a 28x28 PNG, convert to real HEIC via macOS built-in `sips`, and decode via ImageIO.
+        let mut rgb = Vec::with_capacity(28 * 28 * 3);
+        for y in 0..28u32 {
+            for x in 0..28u32 {
+                rgb.extend_from_slice(if x < 14 { &[230, 20, 20] } else { &[20, 40, 230] });
+                let _ = y;
+            }
+        }
+        let dyn_rgb =
+            image::DynamicImage::ImageRgb8(image::RgbImage::from_raw(28, 28, rgb).unwrap());
+        let mut png_buf = Cursor::new(Vec::new());
+        dyn_rgb.write_to(&mut png_buf, image::ImageFormat::Png).unwrap();
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "superalloy_heic_test_{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let png_path = tmp_dir.join("in.png");
+        let heic_path = tmp_dir.join("out.heic");
+        std::fs::write(&png_path, png_buf.into_inner()).unwrap();
+
+        let status = std::process::Command::new("/usr/bin/sips")
+            .args([
+                "-s",
+                "format",
+                "heic",
+                png_path.to_str().unwrap(),
+                "--out",
+                heic_path.to_str().unwrap(),
+            ])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .expect("invoke macOS sips");
+        assert!(status.success(), "sips heic conversion failed");
+
+        let heic_bytes = std::fs::read(&heic_path).unwrap();
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+
+        assert!(is_isobmff_heif_or_avif(&heic_bytes));
+        assert_eq!(probe_image_dimensions(&heic_bytes).unwrap(), (28, 28));
+        let decoded = decode_image_bytes(&heic_bytes).expect("decode real HEIC via ImageIO");
+        assert_eq!((decoded.width, decoded.height), (28, 28));
+        // Left half should remain strongly red; right half strongly blue after lossy HEIC compression.
+        let left = decoded.pixel(6, 14);
+        let right = decoded.pixel(22, 14);
+        assert!(left[0] > 180 && left[2] < 80, "expected red left pixel, got {left:?}");
+        assert!(right[2] > 180 && right[0] < 80, "expected blue right pixel, got {right:?}");
     }
 }

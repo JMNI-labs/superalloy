@@ -19,6 +19,7 @@ bytes = "1"
 futures-util = "0.3"
 hex = "0.4"
 http = "1"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "bmp", "webp", "gif", "tiff", "ico", "qoi", "pnm"] }
 minijinja = "2"
 prost = "0.14"
 serde = { version = "1", features = ["derive"] }
