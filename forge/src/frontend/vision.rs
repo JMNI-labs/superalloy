@@ -1045,19 +1045,16 @@ pub fn resize_rgb_bilinear(img: &RgbImage, dst_w: u32, dst_h: u32) -> Result<Rgb
     RgbImage::new(dst_w, dst_h, out)
 }
 
-/// Select the target `(grid_h, grid_w)` patch dimensions respecting `VisionCapacity.patch_capacities`
+/// Select the target `(grid_h, grid_w)` patch dimensions respecting `max_patches`
 /// and `ImagePreprocessorKind` / `ImageLayoutKind`.
-fn compute_patch_grid_dims(
+fn compute_patch_grid_dims_for_budget(
     width: u32,
     height: u32,
-    capacity: &VisionCapacity,
+    max_patches: u64,
     preprocessor: ImagePreprocessorKind,
     layout: ImageLayoutKind,
     patch_size: u32,
 ) -> Result<(u32, u32), ForgeError> {
-    let max_patches = *capacity.patch_capacities.last().ok_or_else(|| {
-        ForgeError::InvalidRequest("vision contract has empty patch_capacities".to_string())
-    })? as u32;
     let merge_mult: u32 = if matches!(preprocessor, ImagePreprocessorKind::PatchMerge)
         || matches!(layout, ImageLayoutKind::MergedSpatial2x2)
     {
@@ -1065,10 +1062,16 @@ fn compute_patch_grid_dims(
     } else {
         1
     };
+    let min_grid_patches = u64::from(merge_mult) * u64::from(merge_mult);
+    if max_patches < min_grid_patches {
+        return Err(ForgeError::InvalidRequest(format!(
+            "patch budget {max_patches} is smaller than minimum {merge_mult}x{merge_mult} grid ({min_grid_patches} patches)"
+        )));
+    }
 
     let (mut gh, mut gw) = match preprocessor {
         ImagePreprocessorKind::StandardRgbResize => {
-            // Square grid whose patch count fits the largest bucket (or closest square <= max_patches).
+            // Square grid whose patch count fits `max_patches` (closest square <= max_patches).
             let side = ((max_patches as f64).sqrt().floor() as u32).max(merge_mult);
             let aligned = (side / merge_mult).max(1) * merge_mult;
             (aligned, aligned)
@@ -1081,11 +1084,11 @@ fn compute_patch_grid_dims(
             let nat_w = width.div_ceil(patch_size).max(merge_mult);
             let mut h_p = nat_h.div_ceil(merge_mult) * merge_mult;
             let mut w_p = nat_w.div_ceil(merge_mult) * merge_mult;
-            if u64::from(h_p) * u64::from(w_p) > u64::from(max_patches) {
+            if u64::from(h_p) * u64::from(w_p) > max_patches {
                 let scale = ((max_patches as f64) / ((h_p as f64) * (w_p as f64))).sqrt();
                 h_p = (((h_p as f64 * scale).floor() as u32) / merge_mult).max(1) * merge_mult;
                 w_p = (((w_p as f64 * scale).floor() as u32) / merge_mult).max(1) * merge_mult;
-                while u64::from(h_p) * u64::from(w_p) > u64::from(max_patches) {
+                while u64::from(h_p) * u64::from(w_p) > max_patches {
                     if h_p >= w_p && h_p > merge_mult {
                         h_p -= merge_mult;
                     } else if w_p > merge_mult {
@@ -1106,12 +1109,28 @@ fn compute_patch_grid_dims(
 
     gh = gh.max(merge_mult);
     gw = gw.max(merge_mult);
-    if u64::from(gh) * u64::from(gw) > u64::from(max_patches) {
+    if u64::from(gh) * u64::from(gw) > max_patches {
         return Err(ForgeError::InvalidRequest(format!(
             "computed patch grid {gh}x{gw} exceeds max patch capacity {max_patches}"
         )));
     }
     Ok((gh, gw))
+}
+
+/// Select the target `(grid_h, grid_w)` patch dimensions respecting `VisionCapacity.patch_capacities`
+/// and `ImagePreprocessorKind` / `ImageLayoutKind`.
+fn compute_patch_grid_dims(
+    width: u32,
+    height: u32,
+    capacity: &VisionCapacity,
+    preprocessor: ImagePreprocessorKind,
+    layout: ImageLayoutKind,
+    patch_size: u32,
+) -> Result<(u32, u32), ForgeError> {
+    let max_patches = *capacity.patch_capacities.last().ok_or_else(|| {
+        ForgeError::InvalidRequest("vision contract has empty patch_capacities".to_string())
+    })?;
+    compute_patch_grid_dims_for_budget(width, height, max_patches, preprocessor, layout, patch_size)
 }
 
 /// Decode, EXIF-orient, resize, and CPU-pack multimodal image URIs for `VALUE_SOURCE_IMAGE_TENSOR = 20`.
@@ -1415,38 +1434,54 @@ pub fn pack_raw_images(
         planned_grids.push((gh, gw));
     }
 
-    // When multiple images collectively exceed `max_total_patches`, pick the largest
-    // declared bucket in `capacity.patch_capacities` that satisfies `c <= max_total_patches / n`
-    // (never synthesizing an undeclared bucket) and fail closed if none fits.
+    // When multiple images collectively exceed `max_total_patches`, water-fill the combined
+    // request patch budget across all images: smaller images keep their natural patch grid
+    // while larger images share the remaining budget so `sum(gh_i * gw_i) <= max_total_patches`.
+    // The vision encoder runs a single combined pass over all concatenated patches padded up
+    // to a declared `capacity.patch_capacities` bucket (`>= total_patches`), so individual
+    // images only need to satisfy `merge_mult` and `patches_per_feature` alignment.
     if total_planned > max_total_patches {
-        let per_image_budget = max_total_patches / (raw_images.len() as u64);
-        let scaled_bucket = capacity
-            .patch_capacities
-            .iter()
-            .copied()
-            .filter(|&c| c > 0 && c <= per_image_budget)
-            .max()
-            .ok_or_else(|| {
-                ForgeError::InvalidRequest(format!(
-                    "multi-image request ({} images, {} planned patches) exceeds max patch capacity {} and no declared patch_capacities bucket fits <= {}",
-                    raw_images.len(),
-                    total_planned,
-                    max_total_patches,
-                    per_image_budget
-                ))
-            })?;
-        let mut sub_cap = capacity.clone();
-        sub_cap.patch_capacities = vec![scaled_bucket];
+        let merge_mult: u64 = if merge_2x2 { 2 } else { 1 };
+        let min_per_image = (merge_mult * merge_mult).max(ppf);
+        let n_images = raw_images.len() as u64;
+        if n_images
+            .checked_mul(min_per_image)
+            .is_none_or(|need| need > max_total_patches)
+        {
+            return Err(ForgeError::InvalidRequest(format!(
+                "multi-image request ({n_images} images, {total_planned} planned patches) requires at least {} patches (min {min_per_image}/image), exceeding max patch capacity {max_total_patches}",
+                n_images.saturating_mul(min_per_image)
+            )));
+        }
+
+        let mut order: Vec<usize> = (0..raw_images.len()).collect();
+        order.sort_by_key(|&i| u64::from(planned_grids[i].0) * u64::from(planned_grids[i].1));
+
+        let mut rem_budget = max_total_patches;
+        let mut rem_count = n_images;
         let mut replanned_total: u64 = 0;
-        for (idx, &(w, h)) in image_dims.iter().enumerate() {
-            let (gh, gw) =
-                compute_patch_grid_dims(w, h, &sub_cap, preprocessor, layout, patch_size)?;
+        for idx in order {
+            let share = rem_budget / rem_count;
+            let (cur_gh, cur_gw) = planned_grids[idx];
+            let nat_patches = u64::from(cur_gh) * u64::from(cur_gw);
+            let (gh, gw) = if nat_patches <= share {
+                (cur_gh, cur_gw)
+            } else {
+                let (w, h) = image_dims[idx];
+                compute_patch_grid_dims_for_budget(w, h, share, preprocessor, layout, patch_size)?
+            };
             let patches = u64::from(gh) * u64::from(gw);
             if patches % ppf != 0 {
                 return Err(ForgeError::InvalidRequest(format!(
                     "rescaled image {idx} patch grid {gh}x{gw} ({patches} patches) is not divisible by patches_per_feature ({ppf})"
                 )));
             }
+            rem_budget = rem_budget.checked_sub(patches).ok_or_else(|| {
+                ForgeError::InvalidRequest(format!(
+                    "rescaled multi-image total patches exceeds max patch capacity ({max_total_patches})"
+                ))
+            })?;
+            rem_count -= 1;
             replanned_total = replanned_total.checked_add(patches).ok_or_else(|| {
                 ForgeError::InvalidRequest("rescaled total patch count overflow".to_string())
             })?;
@@ -2024,8 +2059,9 @@ mod tests {
             vec![100, 10, 10, 10, 12, 10, 10, 10, 13, 200, 10, 13, 300]
         );
 
-        // 4c. Multi-image total-patch budget scaling picks the largest declared bucket
-        //     `<= max_patches / n` and never exceeds `max_patches`.
+        // 4c. Multi-image total-patch budget water-filling works for both multi-bucket and
+        //     single-bucket contracts, keeping `sum(patches) <= max_patches` and every image
+        //     aligned to `patches_per_feature`.
         let big_img = RgbImage::new(128, 128, vec![64u8; 128 * 128 * 3]).unwrap();
         let big_uri = format!(
             "data:image/png;base64,{}",
@@ -2033,7 +2069,7 @@ mod tests {
         );
         let mut cap_multi_buckets = cap_with_end.clone();
         cap_multi_buckets.patch_capacities = vec![16, 32, 64];
-        // 128x96 (6x8 = 48 patches each; 96 > 64) rescales into declared bucket 32 -> 4x6 = 24 patches each.
+        // 128x96 (6x8 = 48 patches each; 96 > 64) rescales cleanly into 32/image -> 4x6 = 24 patches each.
         let wide_big = RgbImage::new(128, 96, vec![64u8; 128 * 96 * 3]).unwrap();
         let wide_big_uri = format!(
             "data:image/png;base64,{}",
@@ -2045,11 +2081,11 @@ mod tests {
             ImagePreprocessorKind::PatchMerge,
             ImageLayoutKind::BracketedTokens,
         )
-        .expect("pack 2 large images using declared bucket <= 32");
+        .expect("pack 2 large images within combined budget");
         assert_eq!(packed_wide_pair.image_count, 2);
         assert!(
             packed_wide_pair.patch_counts.iter().all(|&p| p <= 32 && p % 4 == 0),
-            "each image must fit declared scaled bucket <= 32 and be divisible by ppf=4: {:?}",
+            "each image must fit its share <= 32 and be divisible by ppf=4: {:?}",
             packed_wide_pair.patch_counts
         );
         assert_eq!(packed_wide_pair.patch_counts, vec![24, 24]);
@@ -2063,31 +2099,60 @@ mod tests {
             total_wide * 16 * 16 * 3 * 4
         );
 
-        let packed_big_pair = pack_image_data_uris(
-            &[big_uri.clone(), big_uri.clone()],
-            &cap_with_end,
-            ImagePreprocessorKind::PatchMerge,
-            ImageLayoutKind::BracketedTokens,
-        )
-        .expect("pack 2 large images within budget");
-        assert_eq!(packed_big_pair.image_count, 2);
-        let total_big: usize = packed_big_pair.patch_counts.iter().sum();
-        assert!(
-            total_big <= 64,
-            "multi-image total patches ({total_big}) must fit within max_patches=64"
-        );
-        assert!(packed_big_pair.patch_counts.iter().all(|&p| p <= 16));
-
-        // 4d. Multi-image fail-closed when no declared bucket satisfies `c <= max_patches / n`.
+        // Single-bucket contract (e.g. patch_capacities = [64]) also rescales 4 large images
+        // cleanly into <= 64 combined patches (16 patches each) without requiring a per-image bucket.
         let mut cap_single_bucket = cap_with_end.clone();
+        cap_single_bucket.max_images = 4;
         cap_single_bucket.patch_capacities = vec![64];
-        let err = pack_image_data_uris(
-            &[big_uri.clone(), big_uri],
+        let packed_four_single_bucket = pack_image_data_uris(
+            &[
+                big_uri.clone(),
+                big_uri.clone(),
+                big_uri.clone(),
+                big_uri.clone(),
+            ],
             &cap_single_bucket,
             ImagePreprocessorKind::PatchMerge,
             ImageLayoutKind::BracketedTokens,
         )
-        .expect_err("must fail closed when no declared bucket fits max_patches / n");
+        .expect("pack 4 large images against single-bucket [64] contract");
+        assert_eq!(packed_four_single_bucket.image_count, 4);
+        assert_eq!(packed_four_single_bucket.patch_counts, vec![16, 16, 16, 16]);
+        let total_four: usize = packed_four_single_bucket.patch_counts.iter().sum();
+        assert!(total_four <= 64);
+
+        // 4d. Mixed-size water-filling preserves small images at full natural resolution and gives
+        //     all leftover budget to larger images (32x32=4 patches kept, 128x128 gets <= 60 -> 36).
+        let small_img = RgbImage::new(32, 32, vec![128u8; 32 * 32 * 3]).unwrap();
+        let small_uri = format!(
+            "data:image/png;base64,{}",
+            encode_base64(&encode_test_png(&small_img))
+        );
+        let packed_mixed = pack_image_data_uris(
+            &[big_uri.clone(), small_uri],
+            &cap_single_bucket,
+            ImagePreprocessorKind::PatchMerge,
+            ImageLayoutKind::BracketedTokens,
+        )
+        .expect("water-fill mixed small + large images");
+        assert_eq!(packed_mixed.patch_counts[1], 4, "small image keeps full 2x2=4 patches");
+        assert!(
+            packed_mixed.patch_counts[0] >= 36 && packed_mixed.patch_counts[0] <= 60,
+            "large image receives leftover budget instead of being crushed to 32: {:?}",
+            packed_mixed.patch_counts
+        );
+        assert!(packed_mixed.patch_counts.iter().sum::<usize>() <= 64);
+
+        // 4e. Multi-image fail-closed when `n * min_per_image > max_total_patches`.
+        let mut cap_too_small = cap_with_end.clone();
+        cap_too_small.patch_capacities = vec![4];
+        let err = pack_image_data_uris(
+            &[big_uri.clone(), big_uri],
+            &cap_too_small,
+            ImagePreprocessorKind::PatchMerge,
+            ImageLayoutKind::BracketedTokens,
+        )
+        .expect_err("must fail closed when n * min_per_image exceeds max_patches");
         assert!(
             matches!(err, ForgeError::InvalidRequest(_)),
             "expected ForgeError::InvalidRequest, got {err:?}"
