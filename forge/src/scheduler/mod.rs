@@ -117,6 +117,10 @@ pub struct ActiveRequestStageRef<'a> {
     pub core_parameters: &'a [f32],
     /// Maximum n-gram order declared by the core (`max_ngram_order - 1` trailing tokens needed).
     pub max_ngram_order: usize,
+    /// Prefix snapshot state row (`SnapshotId.0`) to restore from on `ProgramKind::Restore` (`0` if none).
+    pub prefix_state_row: u32,
+    /// Target snapshot state row (`SnapshotId.0`) to write on `ProgramKind::Snapshot` (`0` if none).
+    pub snapshot_state_row: u32,
 }
 
 impl<'a> ActiveRequestStageRef<'a> {
@@ -269,9 +273,11 @@ struct ResidentRequest {
     has_host_stops: bool,
     needs_init: bool,
     needs_restore: bool,
+    restore_snapshot: Option<SnapshotId>,
     needs_uma_restore: Option<SnapshotId>,
     needs_resume: bool,
     needs_terminal_snapshot: bool,
+    terminal_snapshot: Option<SnapshotId>,
     preempting: bool,
     terminal_since_ns: u64,
     pinned_checkpoint: Option<CheckpointId>,
@@ -1129,6 +1135,7 @@ impl UsefulWorkScheduler {
             let mut pinned_cp = None;
             let mut pinned_pages_cache = Vec::new();
             let mut needs_restore = false;
+            let mut restore_snapshot = None;
             let mut needs_uma_restore = None;
             let mut needs_resume = false;
             if let Some(m) = gpu_match {
@@ -1142,6 +1149,7 @@ impl UsefulWorkScheduler {
                     .saturating_add(resident_consumed);
                 if self.has_program_kind(ProgramKind::Restore) {
                     needs_restore = true;
+                    restore_snapshot = Some(m.snapshot);
                 } else {
                     needs_uma_restore = Some(m.snapshot);
                 }
@@ -1186,9 +1194,11 @@ impl UsefulWorkScheduler {
                 has_host_stops: waiting_item.req.has_host_stops,
                 needs_init,
                 needs_restore,
+                restore_snapshot,
                 needs_uma_restore,
                 needs_resume,
                 needs_terminal_snapshot: false,
+                terminal_snapshot: None,
                 preempting: false,
                 terminal_since_ns: 0,
                 pinned_checkpoint: pinned_cp,
@@ -1401,19 +1411,19 @@ impl UsefulWorkScheduler {
             return false;
         };
 
-        if self.has_program_kind(ProgramKind::Snapshot) {
+        if self.has_program_kind(ProgramKind::Snapshot)
+            && self.arm_terminal_snapshot(slot, self.last_completed_fence)
+        {
             if let Some(r) = self.resident.get_mut(&slot) {
-                r.needs_terminal_snapshot = true;
                 r.preempting = true;
-                r.terminal_since_ns = self.now_ns;
-                self.preemptions_total += 1;
-                return true;
             }
-            return false;
+            self.preemptions_total += 1;
+            return true;
         }
 
-        // If the loaded core has no Snapshot program, immediately release and re-enqueue at head
-        // (safe because victim selection guaranteed `r.last_submitted_fence <= last_completed_fence`).
+        // If the loaded core has no Snapshot program (or all snapshot rows are pinned/exhausted),
+        // immediately release and re-enqueue at head (safe because victim selection guaranteed
+        // `r.last_submitted_fence <= last_completed_fence`).
         if let Some(r) = self.resident.remove(&slot) {
             debug_assert!(r.last_submitted_fence <= self.last_completed_fence);
             self.release_resident_resources(&r, Fence(self.last_completed_fence));
@@ -1711,6 +1721,7 @@ impl UsefulWorkScheduler {
         let mut probe_emitted_tokens: u64 = 0;
         let mut bursts = Vec::new();
         let mut slots_to_retire: Vec<(usize, bool)> = Vec::new();
+        let mut slots_needing_terminal_snapshot: Vec<usize> = Vec::new();
         let mut checkpoints_to_publish: Vec<(usize, usize, RetentionRole)> = Vec::new();
 
         let has_snapshot_prog = self.has_program_kind(ProgramKind::Snapshot);
@@ -1742,10 +1753,13 @@ impl UsefulWorkScheduler {
                 }
                 PlannedPhase::Restore => {
                     res.needs_restore = false;
+                    res.restore_snapshot = None;
                 }
                 PlannedPhase::Snapshot => {
                     let was_preempt = res.preempting;
                     res.needs_terminal_snapshot = false;
+                    // Keep `res.terminal_snapshot` populated until `release_resident_resources`
+                    // retires it behind `Fence(fence)`.
                     slots_to_retire.push((lane.slot, was_preempt));
                 }
                 PlannedPhase::Prefill { tokens, terminal } => {
@@ -1822,8 +1836,7 @@ impl UsefulWorkScheduler {
                     }
                     if finished {
                         if has_snapshot_prog {
-                            res.needs_terminal_snapshot = true;
-                            res.terminal_since_ns = self.now_ns;
+                            slots_needing_terminal_snapshot.push(lane.slot);
                         } else {
                             slots_to_retire.push((lane.slot, false));
                         }
@@ -1945,13 +1958,21 @@ impl UsefulWorkScheduler {
                     });
                     if finished {
                         if has_snapshot_prog {
-                            res.needs_terminal_snapshot = true;
-                            res.terminal_since_ns = self.now_ns;
+                            slots_needing_terminal_snapshot.push(lane.slot);
                         } else {
                             slots_to_retire.push((lane.slot, false));
                         }
                     }
                 }
+            }
+        }
+
+        // Allocate real destination `SnapshotId`s for slots entering `ProgramKind::Snapshot`.
+        // If all snapshot rows are pinned/exhausted, fall back to direct retirement instead of
+        // dispatching a GPU `Snapshot` into immutable null row 0.
+        for slot in slots_needing_terminal_snapshot {
+            if !self.arm_terminal_snapshot(slot, fence) {
+                slots_to_retire.push((slot, false));
             }
         }
 
@@ -2263,6 +2284,8 @@ impl UsefulWorkScheduler {
             .last()
             .copied()
             .or_else(|| r.prompt_tokens.last().copied());
+        let prefix_state_row = r.restore_snapshot.map(|s| s.0).unwrap_or(0);
+        let snapshot_state_row = r.terminal_snapshot.map(|s| s.0).unwrap_or(0);
         Some(ActiveRequestStageRef {
             prompt_tokens: &r.prompt_tokens,
             consumed_tokens: staged_consumed,
@@ -2279,6 +2302,8 @@ impl UsefulWorkScheduler {
             seed: r.seed,
             core_parameters: &r.core_parameters_staged,
             max_ngram_order: self.max_ngram_order,
+            prefix_state_row,
+            snapshot_state_row,
         })
     }
 
@@ -2638,15 +2663,43 @@ impl UsefulWorkScheduler {
         Ok(())
     }
 
+    fn arm_terminal_snapshot(&mut self, slot: usize, fence: u64) -> bool {
+        let Some(existing_snap) = self.resident.get(&slot).map(|r| r.terminal_snapshot) else {
+            return false;
+        };
+        let snap = if existing_snap.is_some() {
+            existing_snap
+        } else {
+            self.ensure_free_snapshot(fence);
+            self.prefix_tree.snapshots.alloc()
+        };
+        let Some(snap_id) = snap else {
+            return false;
+        };
+        if let Some(r) = self.resident.get_mut(&slot) {
+            r.needs_terminal_snapshot = true;
+            r.terminal_since_ns = self.now_ns;
+            if r.terminal_snapshot.is_none() {
+                r.terminal_snapshot = Some(snap_id);
+            }
+            true
+        } else {
+            if existing_snap.is_none() {
+                self.prefix_tree.snapshots.free(snap_id);
+            }
+            false
+        }
+    }
+
     fn release_resident_resources(&mut self, r: &ResidentRequest, fence: Fence) {
         if let Some(cid) = r.pinned_checkpoint {
             let _ = self.prefix_tree.unpin(cid);
         }
-        if !r.owned_pages.is_empty() {
+        if !r.owned_pages.is_empty() || r.terminal_snapshot.is_some() {
             self.prefix_tree
                 .enqueue_retired(superalloy_temper::RetiredResources {
                     pages: r.owned_pages.clone(),
-                    snapshot: None,
+                    snapshot: r.terminal_snapshot,
                     retire_after: fence,
                 });
         }
@@ -4426,5 +4479,137 @@ mod tests {
         fence += 1;
         sched.commit(&f2, fence).unwrap();
         assert_eq!(sched.inflight_count(), 2);
+    }
+
+    #[test]
+    fn terminal_snapshot_exhausted_falls_back_without_arming_row_zero() {
+        let mut graphs = simple_graphs();
+        graphs.push(GraphContract {
+            name: "snapshot_b1".to_string(),
+            kind: ProgramKind::Snapshot as i32,
+            batch_capacity: 1,
+            token_capacity: 1,
+            packed_token_capacity: 1,
+            state_rows_per_request: 1,
+            ..GraphContract::default()
+        });
+        let mut sched = UsefulWorkScheduler::new(
+            "test-exhausted-snap",
+            &graphs,
+            2,
+            256,
+            16,
+            1024,
+            256,
+            8,
+            3,
+            1,
+            8,
+            PolicyConfig::balanced(),
+            None,
+        )
+        .unwrap();
+
+        // Exhaust the sole snapshot row so `snapshots.alloc()` returns `None`.
+        let held = sched
+            .prefix_tree
+            .snapshots
+            .alloc()
+            .expect("sole snapshot row");
+        assert!(sched.prefix_tree.snapshots.alloc().is_none());
+
+        // 1. Finish path: when no snapshot row is free, request retires directly instead of
+        //    arming a GPU `ProgramKind::Snapshot` with null row 0.
+        let mut req1 = make_req(1, vec![1, 2, 3, 4]);
+        req1.max_output_tokens = 1;
+        sched.enqueue_request(req1).unwrap();
+        sched.advance_to(1_000).unwrap();
+        let plan = sched.plan().expect("terminal prefill plan");
+        assert_eq!(plan.kind, ProgramKind::TerminalPrefill);
+        sched.commit(&plan, 1).unwrap();
+        let rec = CompletionRecord {
+            lane: 0,
+            generation: plan.lanes[0].generation as i64,
+            submission_sequence: 1,
+            consumed_tokens: 4,
+            generated_tokens: 1,
+            token_id: 99,
+            status: CompletionStatus::StoppedLength,
+            error_code: 0,
+            emitted_count: 1,
+            offered_drafts: 0,
+            accepted_drafts: 0,
+            copy_offered_mask: 0,
+            draft_cache_consumed: -1,
+            verification_width: 1,
+            tokens: vec![99],
+        };
+        let timing = FrameTiming {
+            fence: 1,
+            frame_index: 0,
+            gpu_duration_ns: 100_000,
+            wall_duration_ns: 100_000,
+            was_isolated: true,
+        };
+        let bursts = sched.complete(1, &[rec], timing, 2_000).unwrap();
+        assert_eq!(bursts.len(), 1);
+        assert!(bursts[0].finished);
+        assert_eq!(
+            sched.active_count(),
+            0,
+            "finished request must retire directly when snapshot rows are exhausted"
+        );
+        assert!(
+            sched.plan().is_none(),
+            "must never schedule ProgramKind::Snapshot with row 0"
+        );
+
+        // 2. Preempt path: when no snapshot row is free, preemption falls back to immediate
+        //    release + requeue instead of arming a row-0 Snapshot.
+        let req2 = make_req(2, vec![5, 6, 7, 8]);
+        sched.enqueue_request(req2).unwrap();
+        sched.advance_to(3_000).unwrap();
+        let plan2 = sched.plan().expect("req2 terminal prefill");
+        sched.commit(&plan2, 2).unwrap();
+        let rec2 = CompletionRecord {
+            lane: 0,
+            generation: plan2.lanes[0].generation as i64,
+            submission_sequence: 2,
+            consumed_tokens: 4,
+            generated_tokens: 1,
+            token_id: 42,
+            status: CompletionStatus::Running,
+            error_code: 0,
+            emitted_count: 1,
+            offered_drafts: 0,
+            accepted_drafts: 0,
+            copy_offered_mask: 0,
+            draft_cache_consumed: -1,
+            verification_width: 1,
+            tokens: vec![42],
+        };
+        sched.complete(2, &[rec2], timing, 4_000).unwrap();
+        assert_eq!(sched.active_count(), 1);
+        assert!(sched.preempt_newest_decoder(None));
+        assert_eq!(
+            sched.active_count(),
+            0,
+            "preempted request must be released immediately when snapshot rows are exhausted"
+        );
+        assert_eq!(
+            sched.waiting.len(),
+            1,
+            "preempted request must be re-enqueued for recompute"
+        );
+        assert!(
+            sched
+                .resident
+                .values()
+                .all(|r| !r.needs_terminal_snapshot || r.terminal_snapshot.is_some()),
+            "no resident request may arm needs_terminal_snapshot without a SnapshotId"
+        );
+
+        // Release held row so Drop/sanity is clean.
+        sched.prefix_tree.snapshots.free(held);
     }
 }

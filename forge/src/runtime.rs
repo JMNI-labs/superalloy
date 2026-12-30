@@ -3833,6 +3833,35 @@ fn encode_value_source_into(
             }
             true
         }
+        ValueSource::LiveStateRows
+        | ValueSource::PrefixStateRow
+        | ValueSource::SnapshotStateRow => {
+            let n = lane_cap.min(avail_bytes / 4);
+            if n == 0 {
+                return false;
+            }
+            out.reserve(n * 4);
+            for i in 0..n {
+                let row = match src {
+                    ValueSource::LiveStateRows => {
+                        plan.lanes.get(i).map(|l| l.slot as u32).unwrap_or(0u32)
+                    }
+                    ValueSource::PrefixStateRow => lane_views
+                        .get(i)
+                        .and_then(|v| v.as_ref())
+                        .map(|v| v.prefix_state_row)
+                        .unwrap_or(0u32),
+                    ValueSource::SnapshotStateRow => lane_views
+                        .get(i)
+                        .and_then(|v| v.as_ref())
+                        .map(|v| v.snapshot_state_row)
+                        .unwrap_or(0u32),
+                    _ => unreachable!(),
+                };
+                out.extend_from_slice(&row.to_le_bytes());
+            }
+            true
+        }
         ValueSource::CoreParameter => {
             let n = lane_cap.min(avail_bytes / 4);
             if n == 0 {
@@ -6717,6 +6746,8 @@ mod tests {
             seed: 0,
             core_parameters: &[],
             max_ngram_order: 1,
+            prefix_state_row: 0,
+            snapshot_state_row: 0,
         }
     }
 
@@ -7245,6 +7276,8 @@ mod tests {
             seed: 0,
             core_parameters: &[],
             max_ngram_order: 3,
+            prefix_state_row: 0,
+            snapshot_state_row: 0,
         };
         let decode_plan = ScheduledPlan::test_stub(
             ProgramKind::Decode,
@@ -7336,6 +7369,8 @@ mod tests {
             seed: 0,
             core_parameters: &[],
             max_ngram_order: 3,
+            prefix_state_row: 0,
+            snapshot_state_row: 0,
         };
         let prefill_plan = ScheduledPlan::test_stub(
             ProgramKind::Prefill,
@@ -7718,6 +7753,8 @@ mod tests {
             seed: 0,
             core_parameters: &[],
             max_ngram_order,
+            prefix_state_row: 0,
+            snapshot_state_row: 0,
         };
         let make_prefill_plan = |kind: ProgramKind, chunk_tokens: usize| {
             ScheduledPlan::test_stub(
@@ -8125,6 +8162,8 @@ mod tests {
             seed: 0,
             core_parameters: &[],
             max_ngram_order: 3,
+            prefix_state_row: 0,
+            snapshot_state_row: 0,
         };
         let plan = ScheduledPlan::test_stub(
             ProgramKind::Speculative,
@@ -8287,6 +8326,8 @@ mod tests {
             seed: 0,
             core_parameters: &[],
             max_ngram_order: 3,
+            prefix_state_row: 0,
+            snapshot_state_row: 0,
         };
         let view1 = ActiveRequestStageRef {
             prompt_tokens: &prompt1,
@@ -8304,6 +8345,8 @@ mod tests {
             seed: 0,
             core_parameters: &[],
             max_ngram_order: 3,
+            prefix_state_row: 0,
+            snapshot_state_row: 0,
         };
         let views = [Some(view0), Some(view1)];
 
@@ -8783,5 +8826,221 @@ mod tests {
             Some(2),
         )
         .is_err());
+    }
+
+    #[test]
+    fn encode_state_row_value_sources_populates_init_restore_and_snapshot_rows() {
+        let graphs = vec![
+            make_graph("init", ProgramKind::Init, 4, 0),
+            make_graph("restore", ProgramKind::Restore, 4, 0),
+            make_graph("snapshot", ProgramKind::Snapshot, 4, 0),
+            make_graph("prefill_64", ProgramKind::Prefill, 1, 64),
+            make_graph("terminal_prefill_64", ProgramKind::TerminalPrefill, 1, 64),
+            make_graph("decode_b4", ProgramKind::Decode, 4, 4),
+        ];
+        // first_snapshot_row = 5 (rows 1..=4 are active slots, rows 5..=8 are snapshot rows).
+        let mut sched = UsefulWorkScheduler::new(
+            "unit-test-state-row-sources",
+            &graphs,
+            4,
+            512,
+            64,
+            1024,
+            256,
+            64,
+            5,
+            4,
+            16,
+            PolicyConfig::balanced(),
+            None,
+        )
+        .unwrap();
+
+        let shared_prefix: Vec<u32> = (10..138).collect(); // 2 pages (128 tokens)
+        let mut prompt1 = shared_prefix.clone();
+        prompt1.extend_from_slice(&[90, 91]);
+        sched
+            .enqueue_request(SchedulerRequest {
+                id: 1,
+                prompt_tokens: prompt1,
+                message_cuts: vec![MessageCut {
+                    token_offset: 128,
+                    role: superalloy_temper::RetentionRole::Message,
+                }],
+                max_output_tokens: 1,
+                seed: 1,
+                sampling: None,
+                core_parameters: Vec::new(),
+                cache_salt: None,
+                skip_prefix_cache_write: false,
+                constrained: false,
+                has_host_stops: false,
+                arrival_ns: 0,
+            })
+            .unwrap();
+        sched.advance_to(10).unwrap();
+
+        let streams = HashMap::new();
+        let tok = NativeTokenizer::byte_fallback(300, vec![256]);
+        let lane_cap = 4usize;
+        let timing = FrameTiming {
+            fence: 1,
+            frame_index: 0,
+            gpu_duration_ns: 100_000,
+            wall_duration_ns: 100_000,
+            was_isolated: true,
+        };
+
+        // 1. Cold request must first schedule Init with LiveStateRows == [slot, 0, 0, 0].
+        let init_plan = sched.plan().expect("init plan");
+        assert_eq!(init_plan.kind, ProgramKind::Init);
+        let req1_slot = init_plan.lanes[0].slot as u32;
+        assert!(req1_slot >= 1);
+        let live_bytes = encode_value_source_bytes(
+            ValueSource::LiveStateRows,
+            0,
+            lane_cap * 4,
+            lane_cap,
+            &init_plan,
+            &sched,
+            &streams,
+            &tok,
+        )
+        .expect("LiveStateRows bytes");
+        let live_rows: Vec<u32> = live_bytes
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        assert_eq!(live_rows, vec![req1_slot, 0, 0, 0]);
+
+        // Run req 1 through Init -> Prefill (publishes checkpoint at offset 8) -> TerminalPrefill -> Snapshot.
+        let mut fence = 0u64;
+        let mut published_snapshot: Option<u32> = None;
+        let mut saw_snapshot_plan = false;
+        while sched.active_count() > 0 {
+            let plan = sched.plan().expect("plan req1");
+            if plan.kind == ProgramKind::Snapshot {
+                saw_snapshot_plan = true;
+                let snap_bytes = encode_value_source_bytes(
+                    ValueSource::SnapshotStateRow,
+                    0,
+                    lane_cap * 4,
+                    lane_cap,
+                    &plan,
+                    &sched,
+                    &streams,
+                    &tok,
+                )
+                .expect("SnapshotStateRow bytes");
+                let snap_rows: Vec<u32> = snap_bytes
+                    .chunks_exact(4)
+                    .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+                    .collect();
+                assert!(
+                    (5..9).contains(&snap_rows[0]) && snap_rows[1..] == [0, 0, 0],
+                    "expected SnapshotStateRow to encode allocated snapshot row in 5..9, got {snap_rows:?}"
+                );
+            }
+            fence += 1;
+            assert!(fence <= 12);
+            sched.commit(&plan, fence).unwrap();
+            let recs: Vec<CompletionRecord> = plan
+                .lanes
+                .iter()
+                .enumerate()
+                .map(|(idx, lane)| {
+                    let is_term = matches!(lane.phase, PlannedPhase::Prefill { terminal: true, .. });
+                    CompletionRecord {
+                        lane: idx,
+                        generation: lane.generation as i64,
+                        submission_sequence: fence as i64,
+                        consumed_tokens: 0,
+                        generated_tokens: if is_term { 1 } else { 0 },
+                        token_id: if is_term { 42 } else { -1 },
+                        status: if is_term {
+                            CompletionStatus::StoppedLength
+                        } else {
+                            CompletionStatus::Running
+                        },
+                        error_code: 0,
+                        emitted_count: if is_term { 1 } else { 0 },
+                        offered_drafts: 0,
+                        accepted_drafts: 0,
+                        copy_offered_mask: 0,
+                        draft_cache_consumed: -1,
+                        verification_width: 1,
+                        tokens: if is_term { vec![42] } else { vec![] },
+                    }
+                })
+                .collect();
+            sched.complete(fence, &recs, timing, fence * 1_000).unwrap();
+            for snap in sched.drain_pending_uma_snapshots() {
+                published_snapshot = Some(snap.dst_snapshot.0);
+            }
+        }
+        assert!(saw_snapshot_plan, "expected terminal Snapshot phase");
+        let snap_row = published_snapshot.expect("prefix checkpoint snapshot must be published");
+        assert!((5..9).contains(&snap_row), "snapshot row {snap_row} out of range");
+
+        // 2. Warm request sharing the 8-token prefix must schedule Restore with
+        //    PrefixStateRow == [snap_row, 0, 0, 0] and LiveStateRows == [req2_slot, 0, 0, 0].
+        let mut prompt2 = shared_prefix;
+        prompt2.extend_from_slice(&[92, 93]);
+        sched
+            .enqueue_request(SchedulerRequest {
+                id: 2,
+                prompt_tokens: prompt2,
+                message_cuts: Vec::new(),
+                max_output_tokens: 1,
+                seed: 2,
+                sampling: None,
+                core_parameters: Vec::new(),
+                cache_salt: None,
+                skip_prefix_cache_write: false,
+                constrained: false,
+                has_host_stops: false,
+                arrival_ns: 100,
+            })
+            .unwrap();
+        sched.advance_to(110).unwrap();
+
+        let restore_plan = sched.plan().expect("restore plan");
+        assert_eq!(restore_plan.kind, ProgramKind::Restore);
+        let req2_slot = restore_plan.lanes[0].slot as u32;
+        assert!(req2_slot >= 1 && req2_slot <= 4);
+
+        let prefix_bytes = encode_value_source_bytes(
+            ValueSource::PrefixStateRow,
+            0,
+            lane_cap * 4,
+            lane_cap,
+            &restore_plan,
+            &sched,
+            &streams,
+            &tok,
+        )
+        .expect("PrefixStateRow bytes");
+        let prefix_rows: Vec<u32> = prefix_bytes
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        assert_eq!(prefix_rows, vec![snap_row, 0, 0, 0]);
+
+        let dst_live_bytes = encode_value_source_bytes(
+            ValueSource::LiveStateRows,
+            0,
+            lane_cap * 4,
+            lane_cap,
+            &restore_plan,
+            &sched,
+            &streams,
+            &tok,
+        )
+        .expect("LiveStateRows bytes on restore");
+        let dst_live_rows: Vec<u32> = dst_live_bytes
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        assert_eq!(dst_live_rows, vec![req2_slot, 0, 0, 0]);
     }
 }
