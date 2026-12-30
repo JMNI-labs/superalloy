@@ -27,6 +27,7 @@ superalloy-pyrometer = { path = "../pyrometer" }
 superalloy-quench = { path = "../quench" }
 superalloy-temper-mgr = { path = "../temper-mgr" }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal"] }
+tracing = { version = "0.1", default-features = false, features = ["std"] }
 
 [dev-dependencies]
 ed25519-dalek = { version = "2", default-features = false, features = ["std"] }

@@ -1718,6 +1718,7 @@ dependencies = [
  "superalloy-quench",
  "superalloy-temper-mgr",
  "tokio",
+ "tracing",
 ]
 
 [[package]]
@@ -1754,6 +1755,7 @@ dependencies = [
  "thiserror",
  "tokio",
  "tokio-stream",
+ "tracing",
 ]
 
 [[package]]

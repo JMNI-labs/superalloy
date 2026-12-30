@@ -99,6 +99,10 @@ pub struct SessionConfig {
     pub core_parameters: BTreeMap<String, f32>,
     pub queue_capacity: usize,
     pub drain_timeout: Duration,
+    /// Maximum time a generation request may wait for admission / first token (`504` on expiry).
+    pub queue_timeout: Option<Duration>,
+    /// Maximum wall-clock duration for a single HTTP generation request (`504` on expiry).
+    pub request_timeout: Option<Duration>,
 }
 
 impl SessionConfig {
@@ -148,6 +152,8 @@ impl SessionConfig {
             core_parameters: BTreeMap::new(),
             queue_capacity: 64,
             drain_timeout: Duration::from_secs(5),
+            queue_timeout: None,
+            request_timeout: None,
         }
     }
 
@@ -175,6 +181,8 @@ impl SessionConfig {
 pub struct ServingSession {
     engine: EngineHandle,
     allowed_origins: Vec<String>,
+    queue_timeout: Option<Duration>,
+    request_timeout: Option<Duration>,
     _followers: Option<FollowerProcessGuard>,
 }
 
@@ -619,6 +627,8 @@ impl ServingSession {
         Ok(Self {
             engine,
             allowed_origins: cfg.allowed_origins,
+            queue_timeout: cfg.queue_timeout,
+            request_timeout: cfg.request_timeout,
             _followers: follower_guard,
         })
     }
@@ -679,6 +689,8 @@ impl ServingSession {
             addr,
             ServerTransportConfig {
                 allowed_origins: self.allowed_origins,
+                queue_timeout: self.queue_timeout,
+                request_timeout: self.request_timeout,
                 ..Default::default()
             },
         )

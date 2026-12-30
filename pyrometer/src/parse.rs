@@ -699,6 +699,7 @@ const RECOGNIZED_SERVE_METRICS: &[&str] = &[
     "superalloy_prefix_cache_reused_tokens_total",
     "superalloy_temper_restores_total",
     "superalloy_temper_spills_total",
+    "superalloy_preemptions_total",
     "superalloy_speculative_steps_total",
     "superalloy_speculative_drafted_tokens_total",
     "superalloy_speculative_accepted_tokens_total",
@@ -842,6 +843,7 @@ pub fn parse_prometheus_metrics(text: &str, models_json: Option<&str>) -> Option
             }
             "superalloy_temper_restores_total" => temper_restores_total = as_u64(value),
             "superalloy_temper_spills_total" => temper_spills_total = as_u64(value),
+            "superalloy_preemptions_total" => preemptions_total = as_u64(value),
             "superalloy_speculative_steps_total" => speculative_steps_total = as_u64(value),
             "superalloy_speculative_drafted_tokens_total" => {
                 speculative_drafted_total = as_u64(value);
@@ -1239,6 +1241,7 @@ superalloy_prefix_misses_total 5
 superalloy_prefix_cache_reused_tokens_total 2048
 superalloy_temper_restores_total 3
 superalloy_temper_spills_total 4
+superalloy_preemptions_total 3
 superalloy_executor_poisoned 0
 superalloy_active_requests 2
 superalloy_requests_active 2
@@ -1271,7 +1274,7 @@ superalloy_time_per_output_token_seconds_bucket{le="+Inf"} 7
         assert_eq!(serve.queued_requests, 1);
         assert_eq!(serve.completed_requests_total, 100);
         assert_eq!(serve.failed_requests_total, 2);
-        assert_eq!(serve.preemptions_total, 0);
+        assert_eq!(serve.preemptions_total, 3);
         assert_eq!(serve.prefill_tokens_total, 4800);
         assert_eq!(serve.decode_tokens_total, 3900);
         assert_eq!(serve.kv_pages_used, 128);
