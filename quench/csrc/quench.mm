@@ -5,6 +5,7 @@
 
 #include <CommonCrypto/CommonDigest.h>
 #include <sys/sysctl.h>
+#include <time.h>
 #include <unistd.h>
 
 #include <atomic>
@@ -237,6 +238,9 @@ struct QuenchDevice {
 struct QuenchQueue {
     id<MTL4CommandQueue> queue;
     size_t timestamp_entry_size;
+    MTL4CommitOptions* cached_commit_opts = nil;
+    QuenchCommitCallback cached_error_cb = nullptr;
+    void* cached_cb_ctx = nullptr;
 };
 
 struct QuenchAllocator {
@@ -1095,13 +1099,66 @@ extern "C" uint64_t quench_shared_event_signaled_value(const QuenchSharedEvent* 
 extern "C" QuenchStatus quench_shared_event_signal(
     QuenchSharedEvent* ev,
     uint64_t value) {
+    if (!ev) {
+        set_last_error("quench_shared_event_signal: null event");
+        return QUENCH_ERR_INVALID_ARG;
+    }
+    ev->event.signaledValue = value;
+    return QUENCH_OK;
+}
+
+extern "C" QuenchStatus quench_shared_event_wait_spin(
+    const QuenchSharedEvent* ev,
+    uint64_t value,
+    uint32_t spin_us,
+    uint64_t timeout_ms) {
+    if (!ev) {
+        set_last_error("quench_shared_event_wait_spin: null event");
+        return QUENCH_ERR_INVALID_ARG;
+    }
+    id<MTLSharedEvent> event = ev->event;
+    if (event.signaledValue >= value) {
+        return QUENCH_OK;
+    }
+    uint64_t remaining_ms = timeout_ms;
+    if (spin_us > 0) {
+        const uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        const uint64_t timeout_ns =
+            (timeout_ms > (UINT64_MAX / 1000000ULL)) ? UINT64_MAX : (timeout_ms * 1000000ULL);
+        const uint64_t spin_ns = static_cast<uint64_t>(spin_us) * 1000ULL;
+        const uint64_t budget_ns = (spin_ns < timeout_ns) ? spin_ns : timeout_ns;
+        uint32_t iter = 0;
+        for (;;) {
+            if (event.signaledValue >= value) {
+                return QUENCH_OK;
+            }
+            if ((++iter & 15u) == 0u) {
+                const uint64_t elapsed_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0;
+                if (elapsed_ns >= budget_ns) {
+                    const uint64_t elapsed_ms = elapsed_ns / 1000000ULL;
+                    if (elapsed_ms >= timeout_ms) {
+                        set_last_error("quench_shared_event_wait_spin: timed out waiting for GPU shared event");
+                        return QUENCH_ERR_TIMEOUT;
+                    }
+                    remaining_ms = timeout_ms - elapsed_ms;
+                    break;
+                }
+            }
+#if defined(__aarch64__)
+            __builtin_arm_yield();
+#endif
+        }
+    }
     @autoreleasepool {
         clear_last_error();
-        if (!ev) {
-            set_last_error("quench_shared_event_signal: null event");
-            return QUENCH_ERR_INVALID_ARG;
+        if (event.signaledValue >= value) {
+            return QUENCH_OK;
         }
-        ev->event.signaledValue = value;
+        BOOL ok = [event waitUntilSignaledValue:value timeoutMS:remaining_ms];
+        if (!ok) {
+            set_last_error("quench_shared_event_wait_spin: timed out waiting for GPU shared event");
+            return QUENCH_ERR_TIMEOUT;
+        }
         return QUENCH_OK;
     }
 }
@@ -1110,22 +1167,7 @@ extern "C" QuenchStatus quench_shared_event_wait(
     const QuenchSharedEvent* ev,
     uint64_t value,
     uint64_t timeout_ms) {
-    @autoreleasepool {
-        clear_last_error();
-        if (!ev) {
-            set_last_error("quench_shared_event_wait: null event");
-            return QUENCH_ERR_INVALID_ARG;
-        }
-        if (ev->event.signaledValue >= value) {
-            return QUENCH_OK;
-        }
-        BOOL ok = [ev->event waitUntilSignaledValue:value timeoutMS:timeout_ms];
-        if (!ok) {
-            set_last_error("quench_shared_event_wait: timed out waiting for GPU shared event");
-            return QUENCH_ERR_TIMEOUT;
-        }
-        return QUENCH_OK;
-    }
+    return quench_shared_event_wait_spin(ev, value, 0, timeout_ms);
 }
 
 extern "C" void quench_shared_event_destroy(QuenchSharedEvent* ev) {
@@ -2062,8 +2104,13 @@ extern "C" QuenchStatus quench_submit_program_segment(
 
         // Commit each split CB individually in FIFO order on the same MTL4CommandQueue so each
         // split CB gets its own Metal submission boundary without blocking the host thread.
-        for (size_t i = 0; i < used_cbs; ++i) {
-            if (on_error_cb != nullptr) {
+        MTL4CommitOptions* commit_opts = nil;
+        if (on_error_cb != nullptr) {
+            if (q->cached_commit_opts != nil &&
+                q->cached_error_cb == on_error_cb &&
+                q->cached_cb_ctx == cb_ctx) {
+                commit_opts = q->cached_commit_opts;
+            } else {
                 MTL4CommitOptions* opts = [[MTL4CommitOptions alloc] init];
                 [opts addFeedbackHandler:^(id<MTL4CommitFeedback> feedback) {
                     @autoreleasepool {
@@ -2076,7 +2123,15 @@ extern "C" QuenchStatus quench_submit_program_segment(
                         }
                     }
                 }];
-                [q->queue commit:&commit_cbs[i] count:1 options:opts];
+                q->cached_commit_opts = opts;
+                q->cached_error_cb = on_error_cb;
+                q->cached_cb_ctx = cb_ctx;
+                commit_opts = opts;
+            }
+        }
+        for (size_t i = 0; i < used_cbs; ++i) {
+            if (commit_opts != nil) {
+                [q->queue commit:&commit_cbs[i] count:1 options:commit_opts];
             } else {
                 [q->queue commit:&commit_cbs[i] count:1];
             }

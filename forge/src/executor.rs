@@ -358,6 +358,16 @@ struct StagedCopy {
     size: u64,
 }
 
+/// Hybrid spin budget (us) for Decode/Speculative GPU->CPU collective shared-event waits.
+/// Decode/speculative layer segments on Apple Silicon run ~200-450 us; spinning up to 500 us
+/// on the dedicated P-core worker avoids 104x Mach kernel wakeup jitter per step while falling
+/// back to kernel wait on stalls.
+const COLLECTIVE_DECODE_EVENT_SPIN_US: u32 = 500;
+
+/// Shorter hybrid spin budget (us) for Prefill/TerminalPrefill GPU->CPU collective waits so
+/// multi-millisecond prefill segments yield the P-core cleanly to kernel wait.
+const COLLECTIVE_PREFILL_EVENT_SPIN_US: u32 = 100;
+
 const FRAME_STAGING_BYTES: usize = 1024 * 1024;
 /// Hard ceiling on dynamic frame staging growth (128 MiB) for large multimodal / pipelined inputs (C5).
 pub const MAX_FRAME_STAGING_BYTES: usize = 128 * 1024 * 1024;
@@ -2101,68 +2111,114 @@ impl ProgramExecutor {
             cur_cpu_seq,
         );
 
-        let submit_res: Result<(), superalloy_quench::QuenchError> = {
-            let model = self.model.as_ref().unwrap();
+        // Interleaved 1-ahead Metal 4 segment submission:
+        // Submit Segment 0 + Segment 1 up front so GPU starts Segment 0 immediately (and has
+        // Segment 1 queued behind `cpu_done = 1`), then encode & commit Segment `k + 2` while
+        // GPU executes Segment `k + 1`. Hides steady-state CB encoding behind GPU compute
+        // and eliminates the post-Segment-0 GPU idle bubble.
+        let mut next_seg_to_submit = 0usize;
+        let mut cb_cursor = 0usize;
+        let mut last_submitted_gpu_sig: Option<u64> = None;
+        let mut final_fence_submitted = false;
+
+        let mut submit_next_seg = |model: &NativeModel,
+                                   allocator: &CommandAllocator,
+                                   cmd_buf_ptrs: &[*mut superalloy_quench::ffi::QuenchCmdBuf],
+                                   counter_heap: &CounterHeap,
+                                   shared_event: &SharedEvent,
+                                   gpu_done_ev: &SharedEvent,
+                                   cpu_done_ev: &SharedEvent|
+         -> Result<bool, superalloy_quench::QuenchError> {
+            if next_seg_to_submit >= gpu_segs.len() {
+                return Ok(false);
+            }
+            let seg_idx = next_seg_to_submit;
+            let seg = &gpu_segs[seg_idx];
             let base_prog = &model.programs()[program_index].quench_program;
-            let mut cb_cursor = 0usize;
-            let mut res = Ok(());
-            for (seg_idx, seg) in gpu_segs.iter().enumerate() {
-                if let Some(wait_val) = seg.wait_cpu_val {
-                    if let Err(e) = model
-                        .queue
-                        .wait_event(&self.collective_cpu_done_event, wait_val)
-                    {
-                        res = Err(e);
-                        break;
-                    }
-                }
-                let is_first = seg_idx == 0;
-                let is_last = seg_idx + 1 == gpu_segs.len();
-                let ts_flags = (u32::from(is_first)) | (u32::from(is_last) << 1);
-                let force_leading_device_barrier = !is_first || seg.wait_cpu_val.is_some();
-                let seg_cb_ptrs =
-                    &self.cmd_buf_ptrs[frame_index][cb_cursor..cb_cursor + seg.cbs_needed];
-                cb_cursor += seg.cbs_needed;
-                let seg_fence = if let Some(gpu_sig) = seg.signal_gpu_val {
-                    Some((&self.collective_gpu_done_event, gpu_sig))
-                } else if seg.signal_final_fence {
-                    Some((&self.shared_event, fence))
-                } else {
-                    None
-                };
-                if let Err(e) = model.queue.submit_program_segment_raw(
+            if let Some(wait_val) = seg.wait_cpu_val {
+                model.queue.wait_event(cpu_done_ev, wait_val)?;
+            }
+            let is_first = seg_idx == 0;
+            let is_last = seg_idx + 1 == gpu_segs.len();
+            let ts_flags = (u32::from(is_first)) | (u32::from(is_last) << 1);
+            let force_leading_device_barrier = !is_first || seg.wait_cpu_val.is_some();
+            let seg_cb_ptrs = &cmd_buf_ptrs[cb_cursor..cb_cursor + seg.cbs_needed];
+            cb_cursor += seg.cbs_needed;
+            let seg_fence = if let Some(gpu_sig) = seg.signal_gpu_val {
+                Some((gpu_done_ev, gpu_sig))
+            } else if seg.signal_final_fence {
+                Some((shared_event, fence))
+            } else {
+                None
+            };
+            model.queue.submit_program_segment_raw(
+                allocator,
+                seg_cb_ptrs,
+                ops_split,
+                model.pipeline_ptrs(),
+                base_prog,
+                seg.start..seg.end,
+                Some((counter_heap, ts_start_idx, ts_resolve_addr)),
+                ts_flags,
+                force_leading_device_barrier,
+                seg_fence,
+                Some((metal_commit_error_cb, err_ctx_ptr)),
+            )?;
+            if let Some(gpu_sig) = seg.signal_gpu_val {
+                last_submitted_gpu_sig = Some(gpu_sig);
+            } else if seg.signal_final_fence {
+                final_fence_submitted = true;
+            }
+            next_seg_to_submit += 1;
+            Ok(true)
+        };
+
+        let mut submit_err: Option<superalloy_quench::QuenchError> = None;
+        let initial_segs = gpu_segs.len().min(2);
+        {
+            let model = self.model.as_ref().unwrap();
+            for _ in 0..initial_segs {
+                if let Err(e) = submit_next_seg(
+                    model,
                     &self.allocators[frame_index],
-                    seg_cb_ptrs,
-                    ops_split,
-                    model.pipeline_ptrs(),
-                    base_prog,
-                    seg.start..seg.end,
-                    Some((&self.counter_heap, ts_start_idx, ts_resolve_addr)),
-                    ts_flags,
-                    force_leading_device_barrier,
-                    seg_fence,
-                    Some((metal_commit_error_cb, err_ctx_ptr)),
+                    &self.cmd_buf_ptrs[frame_index],
+                    &self.counter_heap,
+                    &self.shared_event,
+                    &self.collective_gpu_done_event,
+                    &self.collective_cpu_done_event,
                 ) {
-                    res = Err(e);
+                    submit_err = Some(e);
                     break;
                 }
             }
-            res
-        };
+        }
 
-        if let Err(e) = submit_res {
+        if let Some(e) = submit_err {
             drop(stage_guard);
+            drop(submit_next_seg);
+            if let Some(sig) = last_submitted_gpu_sig {
+                let _ = self.collective_gpu_done_event.wait(sig, 5_000);
+            }
             self.poison
                 .poison(format!("Metal 4 segmented collective submit failed: {e}"));
             return Err(ForgeError::Poisoned(e.to_string()));
         }
 
         // Execute each collective stage synchronously against shared UMA buffers as each GPU
-        // producer segment signals `collective_gpu_done_event`, then unblock the next GPU segment.
+        // producer segment signals `collective_gpu_done_event`, then unblock the next GPU segment
+        // and encode the following segment while GPU computes.
+        let event_spin_us: u32 = if matches!(kind, ProgramKind::Decode | ProgramKind::Speculative) {
+            COLLECTIVE_DECODE_EVENT_SPIN_US
+        } else {
+            COLLECTIVE_PREFILL_EVENT_SPIN_US
+        };
         let mut coll_res: Result<(), ForgeError> = Ok(());
         for (st, &(gpu_wait_val, signals_cpu)) in stages.iter().zip(stage_sync.iter()) {
             if let Some(wait_val) = gpu_wait_val {
-                if let Err(e) = self.collective_gpu_done_event.wait(wait_val, 30_000) {
+                if let Err(e) = self
+                    .collective_gpu_done_event
+                    .wait_spin(wait_val, event_spin_us, 30_000)
+                {
                     coll_res = Err(ForgeError::Poisoned(format!(
                         "collective GPU wait(seq={wait_val}) failed: {e}"
                     )));
@@ -2190,16 +2246,58 @@ impl ProgramExecutor {
                     )));
                     break;
                 }
+
+                let model = self.model.as_ref().unwrap();
+                if let Err(e) = submit_next_seg(
+                    model,
+                    &self.allocators[frame_index],
+                    &self.cmd_buf_ptrs[frame_index],
+                    &self.counter_heap,
+                    &self.shared_event,
+                    &self.collective_gpu_done_event,
+                    &self.collective_cpu_done_event,
+                ) {
+                    coll_res = Err(ForgeError::Poisoned(format!(
+                        "Metal 4 interleaved collective segment submit failed: {e}"
+                    )));
+                    break;
+                }
+            }
+        }
+        if coll_res.is_ok() {
+            let model = self.model.as_ref().unwrap();
+            loop {
+                match submit_next_seg(
+                    model,
+                    &self.allocators[frame_index],
+                    &self.cmd_buf_ptrs[frame_index],
+                    &self.counter_heap,
+                    &self.shared_event,
+                    &self.collective_gpu_done_event,
+                    &self.collective_cpu_done_event,
+                ) {
+                    Ok(true) => {}
+                    Ok(false) => break,
+                    Err(e) => {
+                        coll_res = Err(ForgeError::Poisoned(format!(
+                            "Metal 4 trailing collective segment submit failed: {e}"
+                        )));
+                        break;
+                    }
+                }
             }
         }
         drop(stage_guard);
+        drop(submit_next_seg);
 
         if let Err(e) = coll_res {
-            if has_trailing_gpu {
+            if final_fence_submitted {
                 let _ = self.shared_event.wait(fence, 5_000);
                 self.completed_fence = self
                     .completed_fence
                     .max(self.shared_event.signaled_value());
+            } else if let Some(sig) = last_submitted_gpu_sig {
+                let _ = self.collective_gpu_done_event.wait(sig, 5_000);
             }
             self.poison.poison(format!("collective execution failed: {e}"));
             return Err(ForgeError::Poisoned(e.to_string()));

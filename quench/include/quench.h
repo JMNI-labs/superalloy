@@ -205,6 +205,11 @@ QuenchStatus quench_shared_event_wait(
     const QuenchSharedEvent* ev,
     uint64_t value,
     uint64_t timeout_ms);
+QuenchStatus quench_shared_event_wait_spin(
+    const QuenchSharedEvent* ev,
+    uint64_t value,
+    uint32_t spin_us,
+    uint64_t timeout_ms);
 void         quench_shared_event_destroy(QuenchSharedEvent* ev);
 
 QuenchStatus quench_counter_heap_create(
