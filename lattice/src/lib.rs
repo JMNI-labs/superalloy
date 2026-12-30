@@ -15,9 +15,11 @@ pub mod transport;
 pub use coordinator::{CollectiveKind, RankConsensus, RankCoordinator, SingleRankCoordinator};
 pub use error::LatticeError;
 pub use fabric::{
-    parse_hardware_ports, parse_thunderbolt_ports, plan_cluster_tb5_links, BridgeStatus, CableLink,
-    ClusterSetupPlan, FabricDiagnostics, FabricShape, HostLinkAssignment, HostSetupPlan,
-    HostTbSnapshot, LocalInterface, RailPlan, ThunderboltPort, MAX_RAILS, MAX_UC_QPS_PER_HOST,
+    parse_hardware_ports, parse_ifconfig_snapshot, parse_thunderbolt_ports, plan_cluster_tb5_links,
+    plan_fleet_mesh_subnets, plan_fleet_subnets, plan_fleet_tb5_setup, BridgeStatus, CableLink,
+    ClusterSetupPlan, FabricDiagnostics, FabricShape, FleetSetupPlan, FleetSubnetLink,
+    FleetSubnetPlan, FleetTopology, HostLinkAssignment, HostSetupPlan, HostTbSnapshot,
+    LocalInterface, RailPlan, ThunderboltPort, MAX_RAILS, MAX_UC_QPS_PER_HOST,
 };
 pub use grant::{
     verifying_key_fingerprint, ControllerSet, GrantClaims, GrantScope, SignedControllerSet,

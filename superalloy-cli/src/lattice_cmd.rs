@@ -1,5 +1,6 @@
-//! `superalloy lattice` CLI subcommands (`probe` and `bench`) for multi-Mac TB5 bring-up.
+//! `superalloy lattice` CLI subcommands (`probe`, `setup`, and `bench`) for multi-Mac TB5 bring-up.
 
+use std::collections::HashSet;
 use std::net::{IpAddr, SocketAddr};
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -10,11 +11,13 @@ use sha2::{Digest, Sha256};
 
 use superalloy::SuperalloyError;
 use superalloy_lattice::{
-    detect_routable_local_ip, CollectiveDtype, CollectiveTransport, DEFAULT_MULTI_RAIL_MIN_BYTES,
-    FabricDiagnostics, GrantPolicy, HostTbSnapshot, LiveRdma, MAX_RAILS, RankConsensus,
+    detect_routable_local_ip, parse_hardware_ports, parse_ifconfig_snapshot,
+    parse_thunderbolt_ports, plan_fleet_tb5_setup, BridgeStatus, CollectiveDtype,
+    CollectiveTransport, DEFAULT_MULTI_RAIL_MIN_BYTES, FabricDiagnostics, FleetSetupPlan,
+    FleetTopology, GrantPolicy, HostTbSnapshot, LiveRdma, LocalInterface, MAX_RAILS, RankConsensus,
     RankCoordinator, RankEndpoint, RankId, RdmaBackend, RendezvousConfig, RendezvousHello,
     TcpRailListeners, TcpRailTransport, TcpRankCoordinator, UcCollectiveTransport, UcLink,
-    WorldTopology, parse_hardware_ports, parse_thunderbolt_ports, plan_cluster_tb5_links,
+    WorldTopology,
 };
 
 #[derive(Debug, Args)]
@@ -33,17 +36,52 @@ pub enum LatticeCommand {
     Bench(LatticeBenchArgs),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum CliFleetTopology {
+    /// Automatically pick point-to-point/full-mesh for <= 4 hosts (or infer from live cables), ring for larger fleets.
+    Auto,
+    /// Point-to-point (2 hosts) or full mesh (3..=4 hosts).
+    Mesh,
+    /// Closed bidirectional ring along neighbor edges `(r, (r + 1) % N)`.
+    Ring,
+}
+
+impl From<CliFleetTopology> for FleetTopology {
+    fn from(v: CliFleetTopology) -> Self {
+        match v {
+            CliFleetTopology::Auto => FleetTopology::Auto,
+            CliFleetTopology::Mesh => FleetTopology::Mesh,
+            CliFleetTopology::Ring => FleetTopology::Ring,
+        }
+    }
+}
+
 #[derive(Debug, Args)]
 pub struct LatticeSetupArgs {
-    /// Ordered comma-separated list of cluster hosts (`localhost` for this Mac, SSH aliases for peers).
-    #[arg(long, value_delimiter = ',', required = true, value_name = "HOST,...")]
+    /// Ordered comma-separated list of cluster hosts (`localhost` / local hostname runs locally;
+    /// remote hosts run via `ssh -o BatchMode=yes -o ConnectTimeout=5`).
+    #[arg(long, value_delimiter = ',', value_name = "HOST,...")]
     pub hosts: Vec<String>,
+
+    /// Optional SSH username override for remote hosts that do not specify `user@host`.
+    #[arg(long, value_name = "USER")]
+    pub ssh_user: Option<String>,
+
+    /// Link topology for multi-host `/30` subnet planning (`auto`, `mesh`, or `ring`).
+    #[arg(long, value_enum, default_value_t = CliFleetTopology::Auto)]
+    pub topology: CliFleetTopology,
+
+    /// Cables per connected host pair (default: auto-detected from active links / `1..=3`).
+    #[arg(long, value_name = "N")]
+    pub cables_per_pair: Option<usize>,
 
     /// Two-octet private IPv4 prefix for /30 point-to-point TB5 subnets (default: `10.200`).
     #[arg(long, default_value = "10.200", value_name = "A.B")]
     pub subnet_prefix: String,
 
-    /// Execute the generated `bridge0` teardown and `/30` `ifconfig` commands over SSH / locally (requires passwordless sudo).
+    /// Execute the generated `bridge0` teardown and `/30` `ifconfig` commands over SSH / locally
+    /// using `sudo -n`, then run a post-apply fleet probe to verify zero `bridge0` hazards and
+    /// configured `/30` subnets.
     #[arg(long, default_value_t = false)]
     pub apply: bool,
 
@@ -60,11 +98,23 @@ pub struct LatticeSetupArgs {
 
 #[derive(Debug, Args)]
 pub struct LatticeProbeArgs {
-    /// Emit machine-readable JSON diagnostics.
+    /// Optional comma-separated list of cluster hosts to probe in parallel
+    /// (`localhost` / local hostname runs locally; remote hosts run via
+    /// `ssh -o BatchMode=yes -o ConnectTimeout=5`).
+    #[arg(long, value_delimiter = ',', value_name = "HOST,...")]
+    pub hosts: Vec<String>,
+
+    /// Optional SSH username override for remote hosts that do not specify `user@host`.
+    #[arg(long, value_name = "USER")]
+    pub ssh_user: Option<String>,
+
+    /// Emit machine-readable JSON diagnostics (JSON array when `--hosts` is provided).
     #[arg(long, default_value_t = false)]
     pub json: bool,
 
-    /// Fail with non-zero exit if an active `bridge0` L2 loop hazard is detected.
+    /// Fail with non-zero exit if an active `bridge0` L2 loop hazard is detected (or, with
+    /// `--hosts`, if any host in the fleet fails readiness: unreachable, `rdma_ctl` disabled,
+    /// `bridge0` hazard, or missing TB5 links).
     #[arg(long, default_value_t = false)]
     pub strict: bool,
 }
@@ -219,16 +269,103 @@ pub fn run_lattice(args: LatticeArgs) -> Result<(), SuperalloyError> {
     }
 }
 
-fn is_local_host(host: &str) -> bool {
-    matches!(host, "localhost" | "127.0.0.1" | "::1" | ".")
+fn detect_local_hostname() -> Option<String> {
+    let out = Command::new("hostname").output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let name = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    (!name.is_empty()).then_some(name)
 }
 
-fn run_host_command(host: &str, cmd: &str, args: &[&str]) -> Result<String, SuperalloyError> {
-    let out = if is_local_host(host) {
+fn is_local_host_with_name(host: &str, local_hostname: Option<&str>) -> bool {
+    let trimmed = host.trim();
+    if matches!(trimmed, "localhost" | "127.0.0.1" | "::1" | ".") {
+        return true;
+    }
+    if trimmed.contains('@') {
+        return false;
+    }
+    if let Some(local) = local_hostname {
+        let local = local.trim();
+        if !local.is_empty() {
+            if trimmed.eq_ignore_ascii_case(local) {
+                return true;
+            }
+            let local_short = local.split('.').next().unwrap_or(local);
+            let host_short = trimmed.strip_suffix(".local").unwrap_or(trimmed);
+            if !local_short.is_empty()
+                && (trimmed.eq_ignore_ascii_case(local_short)
+                    || host_short.eq_ignore_ascii_case(local_short))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn format_ssh_target(host: &str, ssh_user: Option<&str>) -> String {
+    let trimmed = host.trim();
+    if let Some(user) = ssh_user.map(str::trim).filter(|u| !u.is_empty())
+        && !trimmed.contains('@')
+    {
+        format!("{user}@{trimmed}")
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn to_non_interactive_sudo(cmd: &str) -> String {
+    cmd.replace("sudo ", "sudo -n ")
+}
+
+fn format_apply_failure_hint(
+    host: &str,
+    ssh_user: Option<&str>,
+    status: &str,
+    stderr: &str,
+) -> String {
+    let stderr_trimmed = stderr.trim();
+    let stderr_lower = stderr_trimmed.to_ascii_lowercase();
+    let looks_like_sudo = stderr_lower.contains("password")
+        || stderr_lower.contains("a terminal is required")
+        || stderr_lower.contains("no tty")
+        || stderr_lower.contains("sudo:");
+    if looks_like_sudo {
+        let sudo_user = ssh_user
+            .map(str::trim)
+            .filter(|u| !u.is_empty())
+            .or_else(|| host.split_once('@').map(|(u, _)| u))
+            .unwrap_or("<user>");
+        format!(
+            "apply setup on {host} exited with {status}: non-interactive `sudo -n` failed ({stderr_trimmed}). \
+             Hint: configure passwordless sudo on {host} via `sudo visudo -f /etc/sudoers.d/superalloy-lattice` \
+             with `{sudo_user} ALL=(root) NOPASSWD: /sbin/ifconfig, /usr/bin/tee, /bin/chmod, /bin/launchctl`, \
+             or omit `--apply` to print the dry-run commands and run them interactively."
+        )
+    } else if stderr_trimmed.is_empty() {
+        format!(
+            "apply setup on {host} exited with {status} (omit `--apply` to print dry-run commands)"
+        )
+    } else {
+        format!("apply setup on {host} exited with {status}: {stderr_trimmed}")
+    }
+}
+
+fn run_host_command(
+    host: &str,
+    ssh_user: Option<&str>,
+    local_hostname: Option<&str>,
+    cmd: &str,
+    args: &[&str],
+) -> Result<String, SuperalloyError> {
+    let out = if is_local_host_with_name(host, local_hostname) {
         Command::new(cmd).args(args).output()
     } else {
+        let target = format_ssh_target(host, ssh_user);
         let mut ssh = Command::new("ssh");
-        ssh.args(["-o", "BatchMode=yes", "-o", "ConnectTimeout=5", host, cmd]);
+        ssh.args(["-o", "BatchMode=yes", "-o", "ConnectTimeout=5", &target, cmd]);
         ssh.args(args);
         ssh.output()
     }
@@ -244,41 +381,528 @@ fn run_host_command(host: &str, cmd: &str, args: &[&str]) -> Result<String, Supe
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
-fn collect_host_tb_snapshot(host: &str) -> Result<HostTbSnapshot, SuperalloyError> {
-    let sp_json = run_host_command(host, "system_profiler", &["SPThunderboltDataType", "-json"])?;
-    let hw_text = run_host_command(host, "networksetup", &["-listallhardwareports"])?;
+fn run_host_shell(
+    host: &str,
+    ssh_user: Option<&str>,
+    local_hostname: Option<&str>,
+    script: &str,
+) -> Result<std::process::Output, SuperalloyError> {
+    if is_local_host_with_name(host, local_hostname) {
+        Command::new("sh").args(["-c", script]).output()
+    } else {
+        let target = format_ssh_target(host, ssh_user);
+        Command::new("ssh")
+            .args(["-o", "BatchMode=yes", "-o", "ConnectTimeout=5", &target, script])
+            .output()
+    }
+    .map_err(|e| SuperalloyError::Config(format!("failed running shell command on {host}: {e}")))
+}
+
+fn parse_ibv_devices_output(text: &str) -> Vec<String> {
+    text.lines()
+        .filter_map(|line| {
+            let tok = line.split_whitespace().next()?;
+            tok.starts_with("rdma_").then(|| tok.to_string())
+        })
+        .collect()
+}
+
+fn extract_tb5_links(
+    hw_ports: &std::collections::BTreeMap<String, String>,
+    interfaces: &[LocalInterface],
+) -> Vec<LocalInterface> {
+    let tb_devs: HashSet<&str> = hw_ports
+        .iter()
+        .filter(|(port, _)| {
+            port.starts_with("Thunderbolt ") && !port.starts_with("Thunderbolt Bridge")
+        })
+        .map(|(_, dev)| dev.as_str())
+        .collect();
+    if !tb_devs.is_empty() {
+        interfaces
+            .iter()
+            .filter(|iface| tb_devs.contains(iface.name.as_str()))
+            .cloned()
+            .collect()
+    } else {
+        // Fallback when hardware port map is unavailable: include active interfaces with private
+        // point-to-point / link-local IPv4 or `anri*` RDMA netifs.
+        interfaces
+            .iter()
+            .filter(|iface| {
+                iface.is_rdma_netif
+                    || (iface.active
+                        && iface.ipv4.is_some_and(|ip| {
+                            let o = ip.octets();
+                            (o[0] == 10 && o[1] == 200) || (o[0] == 169 && o[1] == 254)
+                        }))
+            })
+            .cloned()
+            .collect()
+    }
+}
+
+/// Per-host readiness diagnostics collected by `superalloy lattice probe --hosts ...`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+struct FleetHostProbe {
+    host: String,
+    ssh_target: String,
+    reachable: bool,
+    error: Option<String>,
+    hostname: String,
+    rdma_ctl_status: String,
+    rdma_devices: Vec<String>,
+    bridge0: BridgeStatus,
+    tb5_links: Vec<LocalInterface>,
+    interfaces: Vec<LocalInterface>,
+    ready: bool,
+    issues: Vec<String>,
+}
+
+/// Aggregated readiness summary across a probed fleet.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FleetReadinessSummary {
+    total_hosts: usize,
+    ready_hosts: usize,
+    failed_hosts: Vec<String>,
+    all_ready: bool,
+}
+
+fn evaluate_host_readiness(probe: &mut FleetHostProbe) {
+    probe.issues.clear();
+    if !probe.reachable {
+        let reason = probe
+            .error
+            .clone()
+            .unwrap_or_else(|| "host unreachable".to_string());
+        probe.issues.push(format!("unreachable: {reason}"));
+        probe.ready = false;
+        return;
+    }
+    if probe.rdma_ctl_status != "enabled" {
+        probe.issues.push(format!(
+            "rdma_ctl is '{}' (expected 'enabled')",
+            probe.rdma_ctl_status
+        ));
+    } else if probe.rdma_devices.is_empty() {
+        probe.issues.push(
+            "rdma_ctl is enabled but no rdma_* devices were enumerated".to_string(),
+        );
+    }
+    if probe.bridge0.loop_hazard {
+        probe.issues.push(format!(
+            "active bridge0 L2 loop hazard (members: {})",
+            probe.bridge0.members.join(", ")
+        ));
+    }
+    let has_active_tb5 = probe
+        .tb5_links
+        .iter()
+        .any(|l| l.active && l.ipv4.is_some());
+    if !has_active_tb5 {
+        probe
+            .issues
+            .push("missing active TB5 link with IPv4 address".to_string());
+    }
+    probe.ready = probe.issues.is_empty();
+}
+
+fn evaluate_fleet_readiness(probes: &[FleetHostProbe]) -> FleetReadinessSummary {
+    let total_hosts = probes.len();
+    let mut ready_hosts = 0usize;
+    let mut failed_hosts = Vec::new();
+    for p in probes {
+        if p.ready {
+            ready_hosts += 1;
+        } else {
+            failed_hosts.push(p.host.clone());
+        }
+    }
+    let all_ready = total_hosts > 0 && failed_hosts.is_empty();
+    FleetReadinessSummary {
+        total_hosts,
+        ready_hosts,
+        failed_hosts,
+        all_ready,
+    }
+}
+
+fn check_fleet_strict(probes: &[FleetHostProbe]) -> Result<(), SuperalloyError> {
+    let summary = evaluate_fleet_readiness(probes);
+    if !summary.all_ready {
+        let details = probes
+            .iter()
+            .filter(|p| !p.ready)
+            .map(|p| format!("{} ({})", p.host, p.issues.join("; ")))
+            .collect::<Vec<_>>()
+            .join(" | ");
+        return Err(SuperalloyError::Config(format!(
+            "fleet readiness check failed under --strict ({}/{} ready): {details}",
+            summary.ready_hosts, summary.total_hosts
+        )));
+    }
+    Ok(())
+}
+
+const REMOTE_PROBE_SCRIPT: &str = "\
+printf '===HOSTNAME===\\n'; hostname 2>/dev/null || echo unknown; \
+printf '===RDMA_CTL===\\n'; rdma_ctl status 2>/dev/null || echo unavailable; \
+printf '===IBV_DEVICES===\\n'; ibv_devices 2>/dev/null || true; \
+printf '===HW_PORTS===\\n'; networksetup -listallhardwareports 2>/dev/null || true; \
+printf '===IFCONFIG===\\n'; ifconfig -a 2>/dev/null || true";
+
+fn parse_remote_probe_output(host: &str, ssh_target: &str, raw: &str) -> FleetHostProbe {
+    let mut section = "";
+    let mut hostname_buf = String::new();
+    let mut rdma_ctl_buf = String::new();
+    let mut ibv_buf = String::new();
+    let mut hw_buf = String::new();
+    let mut ifconfig_buf = String::new();
+
+    for line in raw.lines() {
+        match line.trim() {
+            "===HOSTNAME===" => section = "hostname",
+            "===RDMA_CTL===" => section = "rdma_ctl",
+            "===IBV_DEVICES===" => section = "ibv",
+            "===HW_PORTS===" => section = "hw",
+            "===IFCONFIG===" => section = "ifconfig",
+            _ => match section {
+                "hostname" => {
+                    if hostname_buf.is_empty() && !line.trim().is_empty() {
+                        hostname_buf.push_str(line.trim());
+                    }
+                }
+                "rdma_ctl" => {
+                    if rdma_ctl_buf.is_empty() && !line.trim().is_empty() {
+                        rdma_ctl_buf.push_str(line.trim());
+                    }
+                }
+                "ibv" => {
+                    ibv_buf.push_str(line);
+                    ibv_buf.push('\n');
+                }
+                "hw" => {
+                    hw_buf.push_str(line);
+                    hw_buf.push('\n');
+                }
+                "ifconfig" => {
+                    ifconfig_buf.push_str(line);
+                    ifconfig_buf.push('\n');
+                }
+                _ => {}
+            },
+        }
+    }
+
+    let hostname = if hostname_buf.is_empty() {
+        host.to_string()
+    } else {
+        hostname_buf
+    };
+    let rdma_ctl_status = if rdma_ctl_buf.is_empty() {
+        "unavailable".to_string()
+    } else {
+        rdma_ctl_buf
+    };
+    let rdma_devices = parse_ibv_devices_output(&ibv_buf);
+    let hw_ports = parse_hardware_ports(&hw_buf);
+    let (bridge0, interfaces) = parse_ifconfig_snapshot(&ifconfig_buf);
+    let tb5_links = extract_tb5_links(&hw_ports, &interfaces);
+
+    let mut probe = FleetHostProbe {
+        host: host.to_string(),
+        ssh_target: ssh_target.to_string(),
+        reachable: true,
+        error: None,
+        hostname,
+        rdma_ctl_status,
+        rdma_devices,
+        bridge0,
+        tb5_links,
+        interfaces,
+        ready: false,
+        issues: Vec::new(),
+    };
+    evaluate_host_readiness(&mut probe);
+    probe
+}
+
+fn probe_single_fleet_host(
+    host: &str,
+    ssh_user: Option<&str>,
+    local_hostname: Option<&str>,
+) -> FleetHostProbe {
+    if is_local_host_with_name(host, local_hostname) {
+        let diag = FabricDiagnostics::probe();
+        let hw_text = Command::new("networksetup")
+            .args(["-listallhardwareports"])
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+            .unwrap_or_default();
+        let hw_ports = parse_hardware_ports(&hw_text);
+        let tb5_links = extract_tb5_links(&hw_ports, &diag.interfaces);
+        let mut probe = FleetHostProbe {
+            host: host.to_string(),
+            ssh_target: "local".to_string(),
+            reachable: true,
+            error: None,
+            hostname: diag.hostname,
+            rdma_ctl_status: diag.rdma_ctl_status,
+            rdma_devices: diag.rdma_devices,
+            bridge0: diag.bridge0,
+            tb5_links,
+            interfaces: diag.interfaces,
+            ready: false,
+            issues: Vec::new(),
+        };
+        evaluate_host_readiness(&mut probe);
+        return probe;
+    }
+
+    let ssh_target = format_ssh_target(host, ssh_user);
+    match run_host_shell(host, ssh_user, local_hostname, REMOTE_PROBE_SCRIPT) {
+        Ok(out) if out.status.success() => {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            parse_remote_probe_output(host, &ssh_target, &stdout)
+        }
+        Ok(out) => {
+            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            let err_msg = if stderr.is_empty() {
+                format!("ssh exited with {}", out.status)
+            } else {
+                format!("ssh exited with {}: {stderr}", out.status)
+            };
+            let mut probe = FleetHostProbe {
+                host: host.to_string(),
+                ssh_target,
+                reachable: false,
+                error: Some(err_msg),
+                hostname: host.to_string(),
+                rdma_ctl_status: "unreachable".to_string(),
+                rdma_devices: Vec::new(),
+                bridge0: BridgeStatus {
+                    present: false,
+                    up: false,
+                    members: Vec::new(),
+                    loop_hazard: false,
+                },
+                tb5_links: Vec::new(),
+                interfaces: Vec::new(),
+                ready: false,
+                issues: Vec::new(),
+            };
+            evaluate_host_readiness(&mut probe);
+            probe
+        }
+        Err(e) => {
+            let mut probe = FleetHostProbe {
+                host: host.to_string(),
+                ssh_target,
+                reachable: false,
+                error: Some(e.to_string()),
+                hostname: host.to_string(),
+                rdma_ctl_status: "unreachable".to_string(),
+                rdma_devices: Vec::new(),
+                bridge0: BridgeStatus {
+                    present: false,
+                    up: false,
+                    members: Vec::new(),
+                    loop_hazard: false,
+                },
+                tb5_links: Vec::new(),
+                interfaces: Vec::new(),
+                ready: false,
+                issues: Vec::new(),
+            };
+            evaluate_host_readiness(&mut probe);
+            probe
+        }
+    }
+}
+
+fn probe_fleet_hosts(hosts: &[String], ssh_user: Option<&str>) -> Vec<FleetHostProbe> {
+    let local_hostname = detect_local_hostname();
+    let local_ref = local_hostname.as_deref();
+    std::thread::scope(|s| {
+        let handles: Vec<_> = hosts
+            .iter()
+            .map(|h| s.spawn(move || probe_single_fleet_host(h, ssh_user, local_ref)))
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().expect("fleet probe worker thread panicked"))
+            .collect()
+    })
+}
+
+fn print_fleet_probe_table(probes: &[FleetHostProbe], header_prefix: &str) {
+    let summary = evaluate_fleet_readiness(probes);
+    let host_word = if summary.total_hosts == 1 {
+        "host"
+    } else {
+        "hosts"
+    };
+    println!(
+        "=== {header_prefix} (fleet: {} {host_word}, {}/{} ready) ===",
+        summary.total_hosts, summary.ready_hosts, summary.total_hosts
+    );
+    println!(
+        "{:<20} {:<8} {:<12} {:<24} {:<16} {}",
+        "HOST", "STATUS", "RDMA_CTL", "RDMA_DEVS", "BRIDGE0", "TB5_LINKS"
+    );
+    for p in probes {
+        let status = if p.ready {
+            "READY"
+        } else if !p.reachable {
+            "UNREACH"
+        } else {
+            "FAIL"
+        };
+        let rdma_devs = if p.rdma_devices.is_empty() {
+            "(none)".to_string()
+        } else {
+            p.rdma_devices.join(",")
+        };
+        let bridge_col = if !p.reachable {
+            "-".to_string()
+        } else if p.bridge0.loop_hazard {
+            format!("LOOP_HAZARD({})", p.bridge0.members.len())
+        } else if p.bridge0.present && p.bridge0.up {
+            format!("up({})", p.bridge0.members.len())
+        } else {
+            "ok".to_string()
+        };
+        let tb5_col = if !p.reachable {
+            "-".to_string()
+        } else {
+            let active_links: Vec<String> = p
+                .tb5_links
+                .iter()
+                .filter(|l| l.active || l.ipv4.is_some())
+                .map(|l| match l.ipv4 {
+                    Some(ip) => format!("{}={ip}", l.name),
+                    None => format!("{}(no-ip)", l.name),
+                })
+                .collect();
+            if active_links.is_empty() {
+                "(none)".to_string()
+            } else {
+                active_links.join(", ")
+            }
+        };
+        println!(
+            "{:<20} {:<8} {:<12} {:<24} {:<16} {}",
+            p.host, status, p.rdma_ctl_status, rdma_devs, bridge_col, tb5_col
+        );
+    }
+    let failed: Vec<&FleetHostProbe> = probes.iter().filter(|p| !p.ready).collect();
+    if !failed.is_empty() {
+        println!("\nIssues:");
+        for p in failed {
+            println!("  [FAIL] {}: {}", p.host, p.issues.join("; "));
+        }
+    }
+}
+
+fn verify_post_apply_fleet(
+    plan: &FleetSetupPlan,
+    probes: &[FleetHostProbe],
+) -> Result<(), Vec<String>> {
+    let mut errors = Vec::new();
+    for host_plan in &plan.hosts {
+        let Some(probe) = probes.iter().find(|p| p.host == host_plan.host) else {
+            errors.push(format!(
+                "host '{}' missing from post-apply fleet probe",
+                host_plan.host
+            ));
+            continue;
+        };
+        if !probe.reachable {
+            errors.push(format!(
+                "host '{}' unreachable after apply: {}",
+                host_plan.host,
+                probe.error.as_deref().unwrap_or("unknown SSH error")
+            ));
+            continue;
+        }
+        if probe.bridge0.loop_hazard {
+            errors.push(format!(
+                "host '{}' still has active bridge0 loop hazard after apply (members: {})",
+                host_plan.host,
+                probe.bridge0.members.join(", ")
+            ));
+        }
+        for link in &host_plan.links {
+            let found_ip = probe
+                .interfaces
+                .iter()
+                .chain(probe.tb5_links.iter())
+                .find(|i| i.name == link.iface)
+                .and_then(|i| i.ipv4);
+            if found_ip != Some(link.local_ip) {
+                errors.push(format!(
+                    "host '{}' interface '{}' expected /30 IP {} after apply, found {:?}",
+                    host_plan.host, link.iface, link.local_ip, found_ip
+                ));
+            }
+        }
+    }
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors)
+    }
+}
+
+fn collect_host_tb_snapshot(
+    host: &str,
+    ssh_user: Option<&str>,
+    local_hostname: Option<&str>,
+) -> Result<HostTbSnapshot, SuperalloyError> {
+    let sp_json = run_host_command(
+        host,
+        ssh_user,
+        local_hostname,
+        "system_profiler",
+        &["SPThunderboltDataType", "-json"],
+    )?;
+    let hw_text = run_host_command(
+        host,
+        ssh_user,
+        local_hostname,
+        "networksetup",
+        &["-listallhardwareports"],
+    )?;
     let hw_ports = parse_hardware_ports(&hw_text);
     let ports = parse_thunderbolt_ports(&sp_json, &hw_ports)
         .map_err(|e| SuperalloyError::Config(format!("parse TB5 ports on {host}: {e}")))?;
 
-    let rdma_ctl_status = run_host_command(host, "rdma_ctl", &["status"])
-        .map(|s| s.trim().to_string())
-        .unwrap_or_else(|_| "unavailable".to_string());
-    let rdma_devices = run_host_command(host, "ibv_devices", &[])
-        .map(|s| {
-            s.lines()
-                .filter_map(|line| {
-                    let tok = line.split_whitespace().next()?;
-                    if tok.starts_with("rdma_") {
-                        Some(tok.to_string())
-                    } else {
-                        None
-                    }
-                })
-                .collect::<Vec<_>>()
-        })
+    let rdma_ctl_status = run_host_command(
+        host,
+        ssh_user,
+        local_hostname,
+        "rdma_ctl",
+        &["status"],
+    )
+    .map(|s| s.trim().to_string())
+    .unwrap_or_else(|_| "unavailable".to_string());
+    let rdma_devices = run_host_command(host, ssh_user, local_hostname, "ibv_devices", &[])
+        .map(|s| parse_ibv_devices_output(&s))
         .unwrap_or_default();
-    let bridge0_members = run_host_command(host, "ifconfig", &["bridge0"])
-        .map(|s| {
-            s.lines()
-                .filter_map(|line| {
-                    let t = line.trim();
-                    let rest = t.strip_prefix("member:")?;
-                    rest.split_whitespace().next().map(|m| m.to_string())
-                })
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
+    let bridge0_members =
+        run_host_command(host, ssh_user, local_hostname, "ifconfig", &["bridge0"])
+            .map(|s| {
+                s.lines()
+                    .filter_map(|line| {
+                        let t = line.trim();
+                        let rest = t.strip_prefix("member:")?;
+                        rest.split_whitespace().next().map(|m| m.to_string())
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
 
     Ok(HostTbSnapshot {
         host: host.to_string(),
@@ -289,7 +913,8 @@ fn collect_host_tb_snapshot(host: &str) -> Result<HostTbSnapshot, SuperalloyErro
     })
 }
 
-const BRIDGE0_DAEMON_PLIST_PATH: &str = "/Library/LaunchDaemons/com.superalloy.disable-tb-bridge.plist";
+const BRIDGE0_DAEMON_PLIST_PATH: &str =
+    "/Library/LaunchDaemons/com.superalloy.disable-tb-bridge.plist";
 
 fn bridge0_persist_install_command() -> String {
     let plist = concat!(
@@ -321,18 +946,48 @@ fn bridge0_persist_install_command() -> String {
     )
 }
 
+#[derive(Debug, Serialize)]
+struct FleetSetupApplyReport {
+    plan: FleetSetupPlan,
+    post_apply_probe: Vec<FleetHostProbe>,
+    verified: bool,
+    verification_errors: Vec<String>,
+}
+
 fn run_setup(args: LatticeSetupArgs) -> Result<(), SuperalloyError> {
-    if args.hosts.len() < 2 {
+    let hosts: Vec<String> = args
+        .hosts
+        .iter()
+        .map(|h| h.trim().to_string())
+        .filter(|h| !h.is_empty())
+        .collect();
+    if hosts.len() < 2 {
         return Err(SuperalloyError::Config(
-            "--hosts requires at least 2 hosts (e.g. --hosts localhost,superalloy0)".to_string(),
+            "--hosts requires at least 2 hosts (e.g. --hosts localhost,host1)".to_string(),
         ));
     }
-    let mut snapshots = Vec::with_capacity(args.hosts.len());
-    for host in &args.hosts {
-        snapshots.push(collect_host_tb_snapshot(host)?);
-    }
-    let mut plan = plan_cluster_tb5_links(&snapshots, &args.subnet_prefix)
-        .map_err(|e| SuperalloyError::Config(e.to_string()))?;
+    let local_hostname = detect_local_hostname();
+    let local_ref = local_hostname.as_deref();
+    let ssh_user = args.ssh_user.as_deref();
+
+    let snapshots: Vec<HostTbSnapshot> = std::thread::scope(|s| {
+        let handles: Vec<_> = hosts
+            .iter()
+            .map(|h| s.spawn(move || collect_host_tb_snapshot(h, ssh_user, local_ref)))
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().expect("setup snapshot worker panicked"))
+            .collect::<Result<Vec<_>, _>>()
+    })?;
+
+    let mut plan = plan_fleet_tb5_setup(
+        &snapshots,
+        args.topology.into(),
+        args.cables_per_pair,
+        &args.subnet_prefix,
+    )
+    .map_err(|e| SuperalloyError::Config(e.to_string()))?;
 
     if args.persist {
         let persist_cmd = bridge0_persist_install_command();
@@ -341,45 +996,73 @@ fn run_setup(args: LatticeSetupArgs) -> Result<(), SuperalloyError> {
         }
     }
 
+    let mut post_apply_probe: Option<(Vec<FleetHostProbe>, Vec<String>)> = None;
     if args.apply {
         for host_plan in &plan.hosts {
-            let joined = host_plan.commands.join(" && ");
-            let status = if is_local_host(&host_plan.host) {
-                Command::new("sh").args(["-c", &joined]).status()
-            } else {
-                Command::new("ssh")
-                    .args(["-o", "BatchMode=yes", &host_plan.host, &joined])
-                    .status()
-            }
-            .map_err(|e| {
-                SuperalloyError::Config(format!("apply setup on {} failed: {e}", host_plan.host))
-            })?;
-            if !status.success() {
-                return Err(SuperalloyError::Config(format!(
-                    "apply setup on {} exited with {status} (passwordless sudo required for --apply; omit --apply to print commands)",
-                    host_plan.host
+            let joined = to_non_interactive_sudo(&host_plan.commands.join(" && "));
+            let out = run_host_shell(&host_plan.host, ssh_user, local_ref, &joined)?;
+            if !out.status.success() {
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                return Err(SuperalloyError::Config(format_apply_failure_hint(
+                    &host_plan.host,
+                    ssh_user,
+                    &out.status.to_string(),
+                    &stderr,
                 )));
             }
         }
+        let probes = probe_fleet_hosts(&hosts, ssh_user);
+        let verify_errs = verify_post_apply_fleet(&plan, &probes)
+            .err()
+            .unwrap_or_default();
+        post_apply_probe = Some((probes, verify_errs));
     }
 
     if args.json {
+        if let Some((probes, verify_errs)) = post_apply_probe {
+            let verified = verify_errs.is_empty();
+            let report = FleetSetupApplyReport {
+                plan,
+                post_apply_probe: probes,
+                verified,
+                verification_errors: verify_errs.clone(),
+            };
+            let out = serde_json::to_string_pretty(&report)
+                .map_err(|e| SuperalloyError::Config(format!("serialize setup report: {e}")))?;
+            println!("{out}");
+            if !verified {
+                return Err(SuperalloyError::Config(format!(
+                    "post-apply fleet verification failed: {}",
+                    verify_errs.join("; ")
+                )));
+            }
+            return Ok(());
+        }
         let out = serde_json::to_string_pretty(&plan)
             .map_err(|e| SuperalloyError::Config(format!("serialize setup plan: {e}")))?;
         println!("{out}");
         return Ok(());
     }
 
+    let mode_label = if args.apply { "apply" } else { "dry-run" };
     println!(
-        "=== superalloy lattice setup ({} hosts, {} matched TB5 cables, prefix {}.x.y/30) ===",
+        "=== superalloy lattice setup [{mode_label}] ({} hosts, topology={:?}, {} cables/pair, {} links, prefix {}.x.y/30) ===",
         plan.hosts.len(),
+        plan.topology,
+        plan.cables_per_pair,
         plan.links.len(),
         plan.subnet_prefix
     );
+    if !plan.warnings.is_empty() {
+        println!("Preflight warnings:");
+        for w in &plan.warnings {
+            println!("  [WARN] {w}");
+        }
+    }
     if plan.links.is_empty() {
         println!("No inter-host Thunderbolt 5 cables matched between the supplied hosts.");
     } else {
-        println!("Discovered 80 Gb/s AppleThunderboltIP cable wiring:");
+        println!("Planned 80 Gb/s Thunderbolt 5 /30 point-to-point wiring:");
         for link in &plan.links {
             println!(
                 "  cable #{}: rank {} ({}:{} {}) <==[{}]==> rank {} ({}:{} {})",
@@ -398,18 +1081,47 @@ fn run_setup(args: LatticeSetupArgs) -> Result<(), SuperalloyError> {
     }
 
     let mut needs_rdma = Vec::new();
-    println!("\nHost readiness & {} commands:", if args.apply { "applied" } else { "recommended" });
+    println!(
+        "\nHost targets & {} commands:",
+        if args.apply { "applied" } else { "planned (dry-run)" }
+    );
     for h in &plan.hosts {
+        let target_label = if is_local_host_with_name(&h.host, local_ref) {
+            "local".to_string()
+        } else {
+            format!(
+                "ssh -o BatchMode=yes -o ConnectTimeout=5 {}",
+                format_ssh_target(&h.host, ssh_user)
+            )
+        };
         let rdma_summary = if h.rdma_ctl_status == "enabled" {
             format!("enabled ({})", h.rdma_devices.join(", "))
         } else {
             needs_rdma.push(h.host.clone());
-            format!("{} (TCP works now; Recovery `rdma_ctl enable` unlocks <50us RDMA)", h.rdma_ctl_status)
+            format!(
+                "{} (TCP works now; Recovery `rdma_ctl enable` unlocks <50us RDMA)",
+                h.rdma_ctl_status
+            )
         };
-        println!("  [rank {}] {} | rdma_ctl: {}", h.rank, h.host, rdma_summary);
+        println!(
+            "  [rank {}] {} [{}] | rdma_ctl: {}",
+            h.rank, h.host, target_label, rdma_summary
+        );
         for cmd in &h.commands {
             println!("    {cmd}");
         }
+    }
+
+    if let Some((probes, verify_errs)) = post_apply_probe {
+        println!();
+        print_fleet_probe_table(&probes, "post-apply fleet verification");
+        if !verify_errs.is_empty() {
+            return Err(SuperalloyError::Config(format!(
+                "post-apply fleet verification failed: {}",
+                verify_errs.join("; ")
+            )));
+        }
+        println!("Post-apply verification: PASS (zero bridge0 hazards, all /30 subnets configured)");
     }
 
     if plan.hosts.len() == 2 && !plan.hosts[0].links.is_empty() {
@@ -459,6 +1171,28 @@ fn run_setup(args: LatticeSetupArgs) -> Result<(), SuperalloyError> {
 }
 
 fn run_probe(args: LatticeProbeArgs) -> Result<(), SuperalloyError> {
+    let hosts: Vec<String> = args
+        .hosts
+        .iter()
+        .map(|h| h.trim().to_string())
+        .filter(|h| !h.is_empty())
+        .collect();
+    if !hosts.is_empty() {
+        let probes = probe_fleet_hosts(&hosts, args.ssh_user.as_deref());
+        if args.json {
+            let out = serde_json::to_string_pretty(&probes).map_err(|e| {
+                SuperalloyError::Config(format!("failed to serialize fleet probe: {e}"))
+            })?;
+            println!("{out}");
+        } else {
+            print_fleet_probe_table(&probes, "superalloy lattice probe");
+        }
+        if args.strict {
+            check_fleet_strict(&probes)?;
+        }
+        return Ok(());
+    }
+
     let diag = FabricDiagnostics::probe();
     if args.json {
         let out = serde_json::to_string_pretty(&diag)
@@ -1348,4 +2082,377 @@ fn verify_metal4_gpu_to_tb5_dma(
         )));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+    use std::net::Ipv4Addr;
+    use superalloy_lattice::{HostLinkAssignment, HostSetupPlan};
+
+    #[derive(Debug, Parser)]
+    #[command(name = "superalloy")]
+    struct TestLatticeCli {
+        #[command(subcommand)]
+        top: TestTop,
+    }
+
+    #[derive(Debug, Subcommand)]
+    enum TestTop {
+        Lattice(LatticeArgs),
+    }
+
+    fn make_healthy_probe(host: &str, ips: &[(&str, Ipv4Addr)]) -> FleetHostProbe {
+        let tb5_links: Vec<LocalInterface> = ips
+            .iter()
+            .map(|(name, ip)| LocalInterface {
+                name: (*name).to_string(),
+                ipv4: Some(*ip),
+                active: true,
+                is_rdma_netif: false,
+                is_bridge_member: false,
+            })
+            .collect();
+        let rdma_devices: Vec<String> = ips
+            .iter()
+            .map(|(name, _)| format!("rdma_{name}"))
+            .collect();
+        let mut p = FleetHostProbe {
+            host: host.to_string(),
+            ssh_target: host.to_string(),
+            reachable: true,
+            error: None,
+            hostname: host.to_string(),
+            rdma_ctl_status: "enabled".to_string(),
+            rdma_devices,
+            bridge0: BridgeStatus {
+                present: false,
+                up: false,
+                members: vec![],
+                loop_hazard: false,
+            },
+            interfaces: tb5_links.clone(),
+            tb5_links,
+            ready: false,
+            issues: vec![],
+        };
+        evaluate_host_readiness(&mut p);
+        p
+    }
+
+    #[test]
+    fn cli_parses_fleet_probe_and_setup_flags() {
+        // 1. `lattice probe --hosts ... --ssh-user ... --strict --json`
+        let parsed = TestLatticeCli::try_parse_from([
+            "superalloy",
+            "lattice",
+            "probe",
+            "--hosts",
+            "localhost,studio1,studio2,studio3",
+            "--ssh-user",
+            "ops",
+            "--strict",
+            "--json",
+        ])
+        .expect("parse fleet probe");
+        match parsed.top {
+            TestTop::Lattice(LatticeArgs {
+                command: LatticeCommand::Probe(p),
+            }) => {
+                assert_eq!(p.hosts, vec!["localhost", "studio1", "studio2", "studio3"]);
+                assert_eq!(p.ssh_user.as_deref(), Some("ops"));
+                assert!(p.strict);
+                assert!(p.json);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        // 2. Single-host default `lattice probe`
+        let parsed_local = TestLatticeCli::try_parse_from(["superalloy", "lattice", "probe"])
+            .expect("parse local probe");
+        match parsed_local.top {
+            TestTop::Lattice(LatticeArgs {
+                command: LatticeCommand::Probe(p),
+            }) => {
+                assert!(p.hosts.is_empty());
+                assert_eq!(p.ssh_user, None);
+                assert!(!p.strict);
+                assert!(!p.json);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        // 3. `lattice setup --hosts ... --topology mesh --cables-per-pair 2 --apply --persist`
+        let parsed_setup = TestLatticeCli::try_parse_from([
+            "superalloy",
+            "lattice",
+            "setup",
+            "--hosts",
+            "localhost,studio1,studio2,studio3",
+            "--topology",
+            "mesh",
+            "--cables-per-pair",
+            "2",
+            "--apply",
+            "--persist",
+        ])
+        .expect("parse fleet setup mesh");
+        match parsed_setup.top {
+            TestTop::Lattice(LatticeArgs {
+                command: LatticeCommand::Setup(s),
+            }) => {
+                assert_eq!(s.hosts, vec!["localhost", "studio1", "studio2", "studio3"]);
+                assert_eq!(s.topology, CliFleetTopology::Mesh);
+                assert_eq!(s.cables_per_pair, Some(2));
+                assert_eq!(s.subnet_prefix, "10.200");
+                assert!(s.apply);
+                assert!(s.persist);
+                assert!(!s.json);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        // 4. `lattice setup --hosts ... --topology ring --ssh-user admin --json` (dry-run defaults)
+        let parsed_ring = TestLatticeCli::try_parse_from([
+            "superalloy",
+            "lattice",
+            "setup",
+            "--hosts",
+            "h0,h1,h2,h3",
+            "--topology",
+            "ring",
+            "--ssh-user",
+            "admin",
+            "--json",
+        ])
+        .expect("parse fleet setup ring");
+        match parsed_ring.top {
+            TestTop::Lattice(LatticeArgs {
+                command: LatticeCommand::Setup(s),
+            }) => {
+                assert_eq!(s.topology, CliFleetTopology::Ring);
+                assert_eq!(s.cables_per_pair, None);
+                assert_eq!(s.ssh_user.as_deref(), Some("admin"));
+                assert!(!s.apply);
+                assert!(!s.persist);
+                assert!(s.json);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn local_host_detection_and_ssh_user_target_formatting() {
+        assert!(is_local_host_with_name("localhost", Some("mac-pro.local")));
+        assert!(is_local_host_with_name("127.0.0.1", Some("mac-pro.local")));
+        assert!(is_local_host_with_name("mac-pro.local", Some("mac-pro.local")));
+        assert!(is_local_host_with_name("mac-pro", Some("mac-pro.local")));
+        assert!(!is_local_host_with_name("studio1", Some("mac-pro.local")));
+        assert!(!is_local_host_with_name("ops@mac-pro.local", Some("mac-pro.local")));
+
+        assert_eq!(format_ssh_target("studio1", None), "studio1");
+        assert_eq!(format_ssh_target("studio1", Some("ops")), "ops@studio1");
+        assert_eq!(format_ssh_target("root@studio1", Some("ops")), "root@studio1");
+    }
+
+    #[test]
+    fn remote_probe_parser_extracts_rdma_bridge_and_tb5_links() {
+        let raw_ok = "\
+===HOSTNAME===
+studio1.local
+===RDMA_CTL===
+enabled
+===IBV_DEVICES===
+    device          node GUID
+    ------          ----------------
+    rdma_en1        0011223344556677
+    rdma_en2        0011223344556678
+===HW_PORTS===
+Hardware Port: Thunderbolt 1
+Device: en1
+Ethernet Address: aa:bb:cc:dd:ee:01
+
+Hardware Port: Thunderbolt 2
+Device: en2
+Ethernet Address: aa:bb:cc:dd:ee:02
+
+Hardware Port: Thunderbolt Bridge
+Device: bridge0
+===IFCONFIG===
+en1: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 1500
+\tinet 10.200.1.2 netmask 0xfffffffc broadcast 10.200.1.3
+\tstatus: active
+en2: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 1500
+\tinet 10.200.4.1 netmask 0xfffffffc broadcast 10.200.4.3
+\tstatus: active
+";
+        let ok = parse_remote_probe_output("studio1", "ops@studio1", raw_ok);
+        assert!(ok.ready, "issues: {:?}", ok.issues);
+        assert_eq!(ok.hostname, "studio1.local");
+        assert_eq!(ok.rdma_devices, vec!["rdma_en1", "rdma_en2"]);
+        assert!(!ok.bridge0.loop_hazard);
+        assert_eq!(ok.tb5_links.len(), 2);
+        assert_eq!(ok.tb5_links[0].ipv4, Some(Ipv4Addr::new(10, 200, 1, 2)));
+
+        let raw_bad = "\
+===HOSTNAME===
+studio2.local
+===RDMA_CTL===
+disabled
+===IBV_DEVICES===
+===HW_PORTS===
+Hardware Port: Thunderbolt 1
+Device: en1
+
+Hardware Port: Thunderbolt 2
+Device: en2
+===IFCONFIG===
+en1: flags=8963<UP,BROADCAST,SMART,RUNNING,PROMISC,SIMPLEX,MULTICAST> mtu 1500
+\tstatus: active
+en2: flags=8963<UP,BROADCAST,SMART,RUNNING,PROMISC,SIMPLEX,MULTICAST> mtu 1500
+\tstatus: active
+bridge0: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 1500
+\tmember: en1 flags=3<LEARNING,DISCOVER>
+\tmember: en2 flags=3<LEARNING,DISCOVER>
+\tstatus: active
+";
+        let bad = parse_remote_probe_output("studio2", "ops@studio2", raw_bad);
+        assert!(!bad.ready);
+        assert!(bad.bridge0.loop_hazard);
+        assert_eq!(bad.issues.len(), 3);
+    }
+
+    #[test]
+    fn fleet_readiness_aggregation_detects_one_bad_host_out_of_four_in_strict_mode() {
+        let h0 = make_healthy_probe("studio0", &[("en1", Ipv4Addr::new(10, 200, 1, 1))]);
+        let h1 = make_healthy_probe("studio1", &[("en1", Ipv4Addr::new(10, 200, 1, 2))]);
+        let h2 = make_healthy_probe("studio2", &[("en1", Ipv4Addr::new(10, 200, 2, 2))]);
+        let h3 = make_healthy_probe("studio3", &[("en1", Ipv4Addr::new(10, 200, 3, 2))]);
+
+        // All 4 healthy -> strict passes & serializes as JSON array of 4 objects.
+        let healthy = vec![h0.clone(), h1.clone(), h2.clone(), h3.clone()];
+        let summary_ok = evaluate_fleet_readiness(&healthy);
+        assert_eq!(summary_ok.total_hosts, 4);
+        assert_eq!(summary_ok.ready_hosts, 4);
+        assert!(summary_ok.all_ready);
+        check_fleet_strict(&healthy).expect("4/4 ready passes --strict");
+        let json_val: serde_json::Value =
+            serde_json::to_value(&healthy).expect("serialize fleet probe array");
+        assert_eq!(json_val.as_array().map(Vec::len), Some(4));
+
+        // 1 bad host (rdma_ctl disabled) out of 4 -> strict fails naming studio2!
+        let mut bad_rdma = h2.clone();
+        bad_rdma.rdma_ctl_status = "disabled".to_string();
+        evaluate_host_readiness(&mut bad_rdma);
+        let fleet_bad_rdma = vec![h0.clone(), h1.clone(), bad_rdma, h3.clone()];
+        let summary_bad = evaluate_fleet_readiness(&fleet_bad_rdma);
+        assert_eq!(summary_bad.ready_hosts, 3);
+        assert_eq!(summary_bad.failed_hosts, vec!["studio2"]);
+        assert!(!summary_bad.all_ready);
+        let err = check_fleet_strict(&fleet_bad_rdma).expect_err("1 bad host must fail --strict");
+        assert!(err.to_string().contains("studio2"), "err={err}");
+
+        // 1 bad host (bridge0 loop hazard) out of 4 -> strict fails!
+        let mut bad_bridge = h2.clone();
+        bad_bridge.bridge0 = BridgeStatus {
+            present: true,
+            up: true,
+            members: vec!["en1".into(), "en2".into()],
+            loop_hazard: true,
+        };
+        evaluate_host_readiness(&mut bad_bridge);
+        let fleet_bad_bridge = vec![h0.clone(), h1.clone(), bad_bridge, h3.clone()];
+        assert!(check_fleet_strict(&fleet_bad_bridge).is_err());
+
+        // 1 bad host (missing active TB5 link) out of 4 -> strict fails!
+        let mut bad_tb5 = h2;
+        bad_tb5.tb5_links.clear();
+        evaluate_host_readiness(&mut bad_tb5);
+        let fleet_bad_tb5 = vec![h0, h1, bad_tb5, h3];
+        assert!(check_fleet_strict(&fleet_bad_tb5).is_err());
+    }
+
+    #[test]
+    fn non_interactive_sudo_and_post_apply_verification_catch_failures() {
+        let raw = "sudo ifconfig bridge0 down && sudo ifconfig en1 inet 10.200.1.1 netmask 255.255.255.252 up";
+        let converted = to_non_interactive_sudo(raw);
+        assert_eq!(
+            converted,
+            "sudo -n ifconfig bridge0 down && sudo -n ifconfig en1 inet 10.200.1.1 netmask 255.255.255.252 up"
+        );
+
+        let hint = format_apply_failure_hint(
+            "studio1",
+            Some("ops"),
+            "exit status: 1",
+            "sudo: a password is required",
+        );
+        assert!(hint.contains("sudo -n"));
+        assert!(hint.contains("visudo"));
+        assert!(hint.contains("ops ALL=(root) NOPASSWD:"));
+
+        let plan = FleetSetupPlan {
+            topology: FleetTopology::Mesh,
+            cables_per_pair: 1,
+            required_ports_per_host: 1,
+            subnet_prefix: "10.200".to_string(),
+            bridge0_hazard_hosts: vec![],
+            warnings: vec![],
+            links: vec![],
+            hosts: vec![
+                HostSetupPlan {
+                    rank: 0,
+                    host: "studio0".into(),
+                    rdma_ctl_status: "enabled".into(),
+                    rdma_devices: vec!["rdma_en1".into()],
+                    bridge0_members: vec![],
+                    links: vec![HostLinkAssignment {
+                        iface: "en1".into(),
+                        rdma_device: "rdma_en1".into(),
+                        local_ip: Ipv4Addr::new(10, 200, 1, 1),
+                        peer_rank: 1,
+                        peer_host: "studio1".into(),
+                        peer_iface: "en1".into(),
+                        peer_ip: Ipv4Addr::new(10, 200, 1, 2),
+                        speed: "80 Gb/s".into(),
+                    }],
+                    commands: vec![],
+                },
+                HostSetupPlan {
+                    rank: 1,
+                    host: "studio1".into(),
+                    rdma_ctl_status: "enabled".into(),
+                    rdma_devices: vec!["rdma_en1".into()],
+                    bridge0_members: vec![],
+                    links: vec![HostLinkAssignment {
+                        iface: "en1".into(),
+                        rdma_device: "rdma_en1".into(),
+                        local_ip: Ipv4Addr::new(10, 200, 1, 2),
+                        peer_rank: 0,
+                        peer_host: "studio0".into(),
+                        peer_iface: "en1".into(),
+                        peer_ip: Ipv4Addr::new(10, 200, 1, 1),
+                        speed: "80 Gb/s".into(),
+                    }],
+                    commands: vec![],
+                },
+            ],
+        };
+
+        let good_probes = vec![
+            make_healthy_probe("studio0", &[("en1", Ipv4Addr::new(10, 200, 1, 1))]),
+            make_healthy_probe("studio1", &[("en1", Ipv4Addr::new(10, 200, 1, 2))]),
+        ];
+        verify_post_apply_fleet(&plan, &good_probes).expect("clean post-apply probes pass");
+
+        let mut bad_probes = good_probes;
+        bad_probes[1].interfaces[0].ipv4 = None;
+        bad_probes[1].tb5_links[0].ipv4 = None;
+        bad_probes[1].bridge0.loop_hazard = true;
+        bad_probes[1].bridge0.members = vec!["en1".into(), "en2".into()];
+        let errs = verify_post_apply_fleet(&plan, &bad_probes)
+            .expect_err("missing IP and bridge0 hazard must fail post-apply check");
+        assert_eq!(errs.len(), 2);
+    }
 }
