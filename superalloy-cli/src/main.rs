@@ -2200,11 +2200,13 @@ async fn dispatch(cli: Cli) -> Result<(), SuperalloyError> {
                     println!("{}", serde_json::to_string_pretty(&report)?);
                 } else {
                     println!(
-                        "Pulled {}@{} -> {} ({} reused via CoW, {} downloaded; {})",
+                        "Pulled {}@{} -> {} ({} reused from cache ({} CoW, {} copied), {} downloaded; {})",
                         report.repo_id,
                         report.revision,
                         report.output_dir.display(),
                         report.files_reused,
+                        report.progress.cloned_files,
+                        report.progress.copied_files,
                         report.files_downloaded,
                         report.progress
                     );

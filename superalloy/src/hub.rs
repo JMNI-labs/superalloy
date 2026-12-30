@@ -5,6 +5,7 @@
 //! `VerifiedBlobCache`. Actual remote transport is intentionally decoupled so offline
 //! local-ingot serving and tests never require network connectivity.
 
+use std::collections::HashSet;
 use std::fmt;
 use std::fs::{self, File};
 use std::io::{Read, Write};
@@ -528,14 +529,40 @@ impl HubClient {
     }
 
     /// List every file in `repo_id` at `revision` via the Hugging Face tree API.
+    ///
+    /// The tree endpoint paginates and advertises the next page through the HTTP `Link` header
+    /// (`rel="next"`). Follow that chain page by page, enforcing a hard page cap and rejecting
+    /// repeated URLs so pagination cannot loop or silently truncate.
     pub fn list_repo_files(
         &self,
         repo_id: &str,
         revision: &str,
     ) -> Result<Vec<HubTreeEntry>, SuperalloyError> {
-        let url = self.build_tree_url(repo_id, revision)?;
-        let body = curl_fetch_json(&url, self.config.auth_token.as_deref())?;
-        parse_hub_tree_response(&body)
+        const MAX_TREE_PAGES: usize = 100;
+        let mut entries = Vec::new();
+        let mut visited: HashSet<String> = HashSet::new();
+        let mut page_count = 0usize;
+        let mut next_url = Some(self.build_tree_url(repo_id, revision)?);
+
+        while let Some(url) = next_url.take() {
+            if page_count >= MAX_TREE_PAGES {
+                return Err(SuperalloyError::Hub(format!(
+                    "Hub tree listing for {repo_id}@{revision} exceeded MAX_TREE_PAGES ({MAX_TREE_PAGES})"
+                )));
+            }
+            if !visited.insert(url.clone()) {
+                return Err(SuperalloyError::Hub(format!(
+                    "Hub tree pagination for {repo_id}@{revision} repeated URL `{url}`"
+                )));
+            }
+            page_count += 1;
+            let (body, headers) =
+                curl_fetch_json_with_headers(&url, self.config.auth_token.as_deref())?;
+            entries.extend(parse_hub_tree_response(&body)?);
+            next_url = parse_next_link_header(&headers, &self.config.base_url)?;
+        }
+
+        Ok(entries)
     }
 
     /// Pull every published file in `repo_id` at `revision` into `output_dir`.
@@ -1021,6 +1048,201 @@ fn curl_fetch_json(url: &str, auth_token: Option<&str>) -> Result<String, Supera
     String::from_utf8(output.stdout).map_err(|e| {
         SuperalloyError::Hub(format!("Hub JSON response is not valid UTF-8: {e}"))
     })
+}
+
+/// Parse a Hugging Face tree API HTTP `Link` header for a `rel="next"` URL.
+///
+/// Only the final HTTP response header block is inspected (redirects produce multiple blocks).
+/// A present `rel="next"` URL must be a well-formed HTTPS URL with the same origin as
+/// `expected_base_url`; malformed, non-HTTPS, or cross-origin next links are hard errors.
+fn parse_next_link_header(
+    headers: &str,
+    expected_base_url: &str,
+) -> Result<Option<String>, SuperalloyError> {
+    let expected_origin = https_origin(expected_base_url).map_err(|_| {
+        SuperalloyError::Hub(format!(
+            "Hub base_url `{expected_base_url}` is not a valid HTTPS origin"
+        ))
+    })?;
+
+    let mut final_block_start = None;
+    for (index, line) in headers.lines().enumerate() {
+        if line.starts_with("HTTP/") {
+            final_block_start = Some(index);
+        }
+    }
+    let Some(start) = final_block_start else {
+        return Ok(None);
+    };
+
+    for line in headers.lines().skip(start + 1) {
+        if line.trim().is_empty() {
+            break;
+        }
+        let Some((name, value)) = line.split_once(':') else {
+            continue;
+        };
+        if !name.trim().eq_ignore_ascii_case("link") {
+            continue;
+        }
+        for entry in split_link_header_entries(value) {
+            let entry = entry.trim();
+            if !entry.starts_with('<') {
+                continue;
+            }
+            let Some(close) = entry.find('>') else {
+                continue;
+            };
+            let url = &entry[1..close];
+            let params = &entry[close + 1..];
+            let mut is_next = false;
+            for param in params.split(';') {
+                let param = param.trim();
+                if param.is_empty() {
+                    continue;
+                }
+                let Some((key, raw_value)) = param.split_once('=') else {
+                    continue;
+                };
+                if !key.trim().eq_ignore_ascii_case("rel") {
+                    continue;
+                }
+                let value = raw_value.trim();
+                let rel = value
+                    .strip_prefix('"')
+                    .and_then(|v| v.strip_suffix('"'))
+                    .unwrap_or(value);
+                if rel.eq_ignore_ascii_case("next") {
+                    is_next = true;
+                }
+            }
+            if !is_next {
+                continue;
+            }
+            let url = url.trim();
+            let origin = https_origin(url).map_err(|_| {
+                SuperalloyError::Hub(format!(
+                    "Hub tree pagination Link rel=\"next\" URL `{url}` is malformed or not HTTPS"
+                ))
+            })?;
+            if origin != expected_origin {
+                return Err(SuperalloyError::Hub(format!(
+                    "Hub tree pagination Link rel=\"next\" URL `{url}` is cross-origin \
+                     (expected `{expected_origin}`)"
+                )));
+            }
+            return Ok(Some(url.to_string()));
+        }
+    }
+    Ok(None)
+}
+
+/// Split a `Link` header value on top-level commas, ignoring commas inside `<...>` or quotes.
+fn split_link_header_entries(value: &str) -> Vec<&str> {
+    let mut entries = Vec::new();
+    let mut start = 0usize;
+    let mut in_angle = false;
+    let mut in_quotes = false;
+    for (idx, ch) in value.char_indices() {
+        match ch {
+            '<' if !in_quotes => in_angle = true,
+            '>' if !in_quotes => in_angle = false,
+            '"' if !in_angle => in_quotes = !in_quotes,
+            ',' if !in_angle && !in_quotes => {
+                entries.push(&value[start..idx]);
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    entries.push(&value[start..]);
+    entries
+}
+
+/// Validate an HTTPS URL and return its normalized `https://host[:port]` origin.
+fn https_origin(url: &str) -> Result<String, SuperalloyError> {
+    validate_https_request_url(url)?;
+    let rest = url.strip_prefix("https://").ok_or_else(|| {
+        SuperalloyError::Hub(format!("Hub request URL `{url}` must use https://"))
+    })?;
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    if authority.is_empty() {
+        return Err(SuperalloyError::Hub(format!(
+            "Hub request URL `{url}` is missing a host"
+        )));
+    }
+    Ok(format!("https://{}", authority.to_ascii_lowercase()))
+}
+
+/// RAII guard that removes a temporary curl header dump file when dropped.
+struct TempHeaderFile(PathBuf);
+
+impl Drop for TempHeaderFile {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+/// Fetch a Hub JSON response body together with the raw HTTP response headers.
+///
+/// Headers are dumped to a uniquely named temporary file removed on return or error.
+fn curl_fetch_json_with_headers(
+    url: &str,
+    auth_token: Option<&str>,
+) -> Result<(String, String), SuperalloyError> {
+    validate_https_request_url(url)?;
+    let header_path = std::env::temp_dir().join(format!(
+        "superalloy_hub_headers_{}_{}.tmp",
+        std::process::id(),
+        ADOPT_SEQ.fetch_add(1, Ordering::Relaxed),
+    ));
+    let _header_guard = TempHeaderFile(header_path.clone());
+    let header_str = header_path.to_str().ok_or_else(|| {
+        SuperalloyError::Hub(format!(
+            "temporary Hub header path {} is not valid UTF-8",
+            header_path.display()
+        ))
+    })?;
+
+    let child = spawn_curl_with_auth(
+        &[
+            "--location",
+            "--max-time",
+            "15",
+            "--header",
+            "Accept: application/json",
+            "--dump-header",
+            header_str,
+            "--url",
+            url,
+        ],
+        auth_token,
+        "Hub JSON request",
+    )?;
+    let output = child.wait_with_output().map_err(|e| {
+        SuperalloyError::Hub(format!(
+            "failed to wait for /usr/bin/curl Hub JSON request: {e}"
+        ))
+    })?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(SuperalloyError::Hub(format!(
+            "Hub JSON request failed (curl status {}): {}",
+            output.status,
+            stderr.trim()
+        )));
+    }
+    let body = String::from_utf8(output.stdout).map_err(|e| {
+        SuperalloyError::Hub(format!("Hub JSON response is not valid UTF-8: {e}"))
+    })?;
+    let header_bytes = fs::read(&header_path).map_err(|e| {
+        SuperalloyError::Hub(format!(
+            "failed to read Hub response headers from {}: {e}",
+            header_path.display()
+        ))
+    })?;
+    let headers = String::from_utf8_lossy(&header_bytes).into_owned();
+    Ok((body, headers))
 }
 
 fn percent_encode_query_value(value: &str) -> String {
@@ -1966,6 +2188,108 @@ mod tests {
                 .expect("empty tree")
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn parse_next_link_header_extracts_next_alongside_prev() {
+        let headers = concat!(
+            "HTTP/2 200\r\n",
+            "content-type: application/json\r\n",
+            "link: <https://huggingface.co/api/models/org/model/tree/main?recursive=true&cursor=prev>; rel=\"prev\", ",
+            "<https://huggingface.co/api/models/org/model/tree/main?recursive=true&cursor=next&foo=bar>; rel=\"next\"; foo=\"bar\"\r\n",
+            "\r\n",
+        );
+        let next = parse_next_link_header(headers, "https://huggingface.co")
+            .expect("parse link")
+            .expect("next url");
+        assert_eq!(
+            next,
+            "https://huggingface.co/api/models/org/model/tree/main?recursive=true&cursor=next&foo=bar"
+        );
+
+        // Unquoted rel=next and case-insensitive header/parameter names are accepted.
+        let headers = "HTTP/2 200\r\nLINK: <https://huggingface.co/next>; REL=NEXT\r\n\r\n";
+        assert_eq!(
+            parse_next_link_header(headers, "https://huggingface.co/")
+                .expect("parse link")
+                .as_deref(),
+            Some("https://huggingface.co/next")
+        );
+    }
+
+    #[test]
+    fn parse_next_link_header_uses_only_final_header_block() {
+        let headers = concat!(
+            "HTTP/2 301\r\n",
+            "location: https://huggingface.co/api/models/org/model/tree/main?recursive=true\r\n",
+            "link: <https://huggingface.co/api/models/org/model/tree/main?cursor=stale>; rel=\"next\"\r\n",
+            "\r\n",
+            "HTTP/2 200\r\n",
+            "link: <https://huggingface.co/api/models/org/model/tree/main?cursor=fresh>; rel=\"next\"\r\n",
+            "\r\n",
+        );
+        assert_eq!(
+            parse_next_link_header(headers, "https://huggingface.co")
+                .expect("parse link")
+                .as_deref(),
+            Some("https://huggingface.co/api/models/org/model/tree/main?cursor=fresh")
+        );
+
+        // A redirect block's Link header is ignored when the final block has none.
+        let headers = concat!(
+            "HTTP/2 301\r\n",
+            "link: <https://huggingface.co/stale>; rel=\"next\"\r\n",
+            "\r\n",
+            "HTTP/2 200\r\n",
+            "content-type: application/json\r\n",
+            "\r\n",
+        );
+        assert_eq!(
+            parse_next_link_header(headers, "https://huggingface.co").expect("parse link"),
+            None
+        );
+    }
+
+    #[test]
+    fn parse_next_link_header_returns_none_without_next() {
+        assert_eq!(
+            parse_next_link_header("", "https://huggingface.co").expect("empty"),
+            None
+        );
+        assert_eq!(
+            parse_next_link_header(
+                "HTTP/2 200\r\ncontent-type: application/json\r\n\r\n",
+                "https://huggingface.co"
+            )
+            .expect("no link header"),
+            None
+        );
+        assert_eq!(
+            parse_next_link_header(
+                "HTTP/2 200\r\nlink: <https://huggingface.co/prev>; rel=\"prev\"\r\n\r\n",
+                "https://huggingface.co"
+            )
+            .expect("prev only"),
+            None
+        );
+    }
+
+    #[test]
+    fn parse_next_link_header_rejects_non_https_and_cross_origin_next() {
+        for bad in [
+            "HTTP/2 200\r\nlink: <http://huggingface.co/next>; rel=\"next\"\r\n\r\n",
+            "HTTP/2 200\r\nlink: <https://evil.example/next>; rel=\"next\"\r\n\r\n",
+            "HTTP/2 200\r\nlink: <https://huggingface.co@evil.example/next>; rel=\"next\"\r\n\r\n",
+            "HTTP/2 200\r\nlink: <https://huggingface.co:8443/next>; rel=\"next\"\r\n\r\n",
+            "HTTP/2 200\r\nlink: <https://huggingface.co/bad path>; rel=\"next\"\r\n\r\n",
+        ] {
+            let err = parse_next_link_header(bad, "https://huggingface.co")
+                .expect_err("invalid next link must fail");
+            assert!(
+                err.to_string().to_lowercase().contains("hub"),
+                "unexpected error for `{bad:?}`: {err}"
+            );
+        }
     }
 
     #[test]
