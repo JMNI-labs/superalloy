@@ -74,6 +74,10 @@ enum ControlMessage {
         sequence: u64,
         detail: String,
     },
+    ControlPayload {
+        len: u32,
+    },
+    Shutdown,
 }
 
 /// Optional cryptographic admission policy enforced during rendezvous.
@@ -447,6 +451,113 @@ fn connect_bound_v4(
     Ok(unsafe { TcpStream::from_raw_fd(fd) })
 }
 
+#[cfg(unix)]
+fn poll_stream_readable(stream: &TcpStream, timeout: Duration) -> Result<bool, LatticeError> {
+    use std::os::fd::AsRawFd;
+
+    let mut pfd = libc::pollfd {
+        fd: stream.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    let ms = timeout.as_millis().min(i32::MAX as u128) as libc::c_int;
+    let rc = unsafe { libc::poll(&mut pfd, 1, ms) };
+    if rc < 0 {
+        let err = std::io::Error::last_os_error();
+        if err.kind() == std::io::ErrorKind::Interrupted {
+            return Ok(false);
+        }
+        return Err(LatticeError::Io(err));
+    }
+    Ok(rc > 0)
+}
+
+#[cfg(unix)]
+fn check_peer_alive_nonblocking(
+    stream: &mut TcpStream,
+    peer_rank: u32,
+) -> Result<(), LatticeError> {
+    use std::os::fd::AsRawFd;
+
+    let mut pfd = libc::pollfd {
+        fd: stream.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    let rc = unsafe { libc::poll(&mut pfd, 1, 0) };
+    if rc < 0 {
+        let err = std::io::Error::last_os_error();
+        if err.kind() != std::io::ErrorKind::Interrupted {
+            return Err(LatticeError::Io(err));
+        }
+        return Ok(());
+    }
+    if rc == 0 {
+        return Ok(());
+    }
+    if (pfd.revents & (libc::POLLERR | libc::POLLNVAL)) != 0 {
+        return Err(LatticeError::PeerFailed {
+            rank: peer_rank,
+            detail: "peer control socket error".to_string(),
+        });
+    }
+    let mut peek = [0u8; 1];
+    let n = unsafe {
+        libc::recv(
+            stream.as_raw_fd(),
+            peek.as_mut_ptr().cast(),
+            1,
+            libc::MSG_PEEK | libc::MSG_DONTWAIT,
+        )
+    };
+    if n == 0 {
+        return Err(LatticeError::PeerFailed {
+            rank: peer_rank,
+            detail: "peer control connection closed (EOF)".to_string(),
+        });
+    }
+    if n < 0 {
+        let err = std::io::Error::last_os_error();
+        if err.kind() != std::io::ErrorKind::WouldBlock
+            && err.kind() != std::io::ErrorKind::Interrupted
+        {
+            return Err(LatticeError::PeerFailed {
+                rank: peer_rank,
+                detail: format!("peer control socket failed: {err}"),
+            });
+        }
+        return Ok(());
+    }
+    // Unsolicited message arrived from follower (expected on Poison or graceful Shutdown).
+    match recv_frame::<ControlMessage>(stream) {
+        Ok(ControlMessage::Shutdown) => Err(LatticeError::ShutDown),
+        Ok(ControlMessage::Poison { detail, .. }) => Err(LatticeError::PeerFailed {
+            rank: peer_rank,
+            detail,
+        }),
+        Ok(other) => Err(LatticeError::Protocol(format!(
+            "unexpected unsolicited message from rank {peer_rank}: {other:?}"
+        ))),
+        Err(e) => Err(LatticeError::PeerFailed {
+            rank: peer_rank,
+            detail: format!("peer control channel failed: {e}"),
+        }),
+    }
+}
+
+#[cfg(not(unix))]
+fn check_peer_alive_nonblocking(
+    _stream: &mut TcpStream,
+    _peer_rank: u32,
+) -> Result<(), LatticeError> {
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn poll_stream_readable(_stream: &TcpStream, _timeout: Duration) -> Result<bool, LatticeError> {
+    Ok(true)
+}
+
 #[cfg(not(unix))]
 fn connect_bound_v4(
     remote: std::net::SocketAddrV4,
@@ -662,6 +773,10 @@ impl RankCoordinator for TcpRankCoordinator {
                             sequence: s,
                             rank: r,
                         } if s == sequence && r == expected_rank => {}
+                        ControlMessage::Shutdown => {
+                            self.shut_down.store(true, Ordering::Release);
+                            return Err(LatticeError::ShutDown);
+                        }
                         ControlMessage::Poison { detail, .. } => {
                             return Err(self.poison_with(LatticeError::PeerFailed {
                                 rank: expected_rank,
@@ -697,6 +812,10 @@ impl RankCoordinator for TcpRankCoordinator {
                 )?;
                 match recv_frame::<ControlMessage>(&mut stream)? {
                     ControlMessage::BarrierAck { sequence: s } if s == sequence => Ok(()),
+                    ControlMessage::Shutdown => {
+                        self.shut_down.store(true, Ordering::Release);
+                        return Err(LatticeError::ShutDown);
+                    }
                     ControlMessage::Poison { detail, .. } => {
                         Err(LatticeError::PeerFailed { rank: 0, detail })
                     }
@@ -746,6 +865,10 @@ impl RankCoordinator for TcpRankCoordinator {
                                     hex::encode(local.completion_digest),
                                 ));
                             }
+                        }
+                        ControlMessage::Shutdown => {
+                            self.shut_down.store(true, Ordering::Release);
+                            return Err(LatticeError::ShutDown);
                         }
                         ControlMessage::Poison { detail, .. } => {
                             mismatch = Some(format!("rank {expected_rank} poisoned: {detail}"));
@@ -809,6 +932,10 @@ impl RankCoordinator for TcpRankCoordinator {
                         status_code,
                         completion_digest,
                     }),
+                    ControlMessage::Shutdown => {
+                        self.shut_down.store(true, Ordering::Release);
+                        return Err(LatticeError::ShutDown);
+                    }
                     ControlMessage::Poison { sequence, detail } => {
                         Err(LatticeError::ConsensusMismatch { sequence, detail })
                     }
@@ -828,8 +955,141 @@ impl RankCoordinator for TcpRankCoordinator {
         }
     }
 
+    fn broadcast_control(&self, payload: &[u8]) -> Result<(), LatticeError> {
+        self.check_state()?;
+        if payload.len() > MAX_CONTROL_FRAME_BYTES {
+            return Err(self.poison_with(LatticeError::Protocol(format!(
+                "control payload length {} exceeds max {}",
+                payload.len(),
+                MAX_CONTROL_FRAME_BYTES
+            ))));
+        }
+        let CoordinatorRole::Leader { peers } = &self.role else {
+            return Err(self.poison_with(LatticeError::Protocol(
+                "broadcast_control called on follower coordinator".to_string(),
+            )));
+        };
+        let hdr = ControlMessage::ControlPayload {
+            len: payload.len() as u32,
+        };
+        for (idx, peer_mutex) in peers.iter().enumerate() {
+            let peer_rank = (idx + 1) as u32;
+            let mut stream = peer_mutex
+                .lock()
+                .map_err(|_| LatticeError::Transport("peer mutex poisoned".into()))?;
+            if let Err(e) = check_peer_alive_nonblocking(&mut stream, peer_rank) {
+                if matches!(e, LatticeError::ShutDown) {
+                    self.shut_down.store(true, Ordering::Release);
+                    return Err(LatticeError::ShutDown);
+                }
+                return Err(self.poison_with(e));
+            }
+            if let Err(e) = send_frame(&mut stream, &hdr) {
+                return Err(self.poison_with(e));
+            }
+            if !payload.is_empty() {
+                if let Err(e) = stream.write_all(payload).and_then(|()| stream.flush()) {
+                    return Err(self.poison_with(LatticeError::Io(e)));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn recv_control(&self) -> Result<Option<Vec<u8>>, LatticeError> {
+        let CoordinatorRole::Follower { leader } = &self.role else {
+            return Err(LatticeError::Protocol(
+                "recv_control called on leader coordinator".to_string(),
+            ));
+        };
+        loop {
+            if self.shut_down.load(Ordering::Acquire) {
+                return Ok(None);
+            }
+            if self.poisoned.load(Ordering::Acquire) {
+                return Err(LatticeError::Transport(
+                    "rank coordinator is permanently poisoned".to_string(),
+                ));
+            }
+            let mut stream = leader
+                .lock()
+                .map_err(|_| LatticeError::Transport("leader mutex poisoned".into()))?;
+            match poll_stream_readable(&stream, Duration::from_millis(100)) {
+                Ok(false) => {
+                    drop(stream);
+                    continue;
+                }
+                Ok(true) => {}
+                Err(e) => {
+                    if self.shut_down.load(Ordering::Acquire) {
+                        return Ok(None);
+                    }
+                    return Err(self.poison_with(e));
+                }
+            }
+            if self.shut_down.load(Ordering::Acquire) {
+                return Ok(None);
+            }
+            match recv_frame::<ControlMessage>(&mut stream) {
+                Ok(ControlMessage::ControlPayload { len }) => {
+                    let n = len as usize;
+                    if n > MAX_CONTROL_FRAME_BYTES {
+                        return Err(self.poison_with(LatticeError::Protocol(format!(
+                            "control payload length {n} exceeds max {MAX_CONTROL_FRAME_BYTES}"
+                        ))));
+                    }
+                    let mut buf = vec![0u8; n];
+                    if n > 0 {
+                        if let Err(e) = stream.read_exact(&mut buf) {
+                            return Err(self.poison_with(LatticeError::Io(e)));
+                        }
+                    }
+                    return Ok(Some(buf));
+                }
+                Ok(ControlMessage::Shutdown) => {
+                    self.shut_down.store(true, Ordering::Release);
+                    return Ok(None);
+                }
+                Ok(ControlMessage::Poison { detail, .. }) => {
+                    return Err(self.poison_with(LatticeError::PeerFailed { rank: 0, detail }));
+                }
+                Ok(other) => {
+                    return Err(self.poison_with(LatticeError::Protocol(format!(
+                        "unexpected control message from leader: {other:?}"
+                    ))));
+                }
+                Err(e) => {
+                    if self.shut_down.load(Ordering::Acquire) {
+                        return Ok(None);
+                    }
+                    return Err(self.poison_with(e));
+                }
+            }
+        }
+    }
+
     fn shutdown(&self) {
-        self.shut_down.store(true, Ordering::Release);
+        if self.shut_down.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        if !self.poisoned.load(Ordering::Acquire) {
+            match &self.role {
+                CoordinatorRole::Leader { peers } => {
+                    for peer_mutex in peers {
+                        if let Ok(mut stream) = peer_mutex.lock() {
+                            let _ = send_frame(&mut stream, &ControlMessage::Shutdown);
+                            let _ = stream.shutdown(Shutdown::Both);
+                        }
+                    }
+                }
+                CoordinatorRole::Follower { leader } => {
+                    if let Ok(mut stream) = leader.lock() {
+                        let _ = send_frame(&mut stream, &ControlMessage::Shutdown);
+                        let _ = stream.shutdown(Shutdown::Both);
+                    }
+                }
+            }
+        }
     }
 
     fn poison(&self, detail: &str) {

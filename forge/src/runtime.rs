@@ -15,7 +15,7 @@ use superalloy_ingot::proto::{
 };
 use superalloy_ingot::ResolvedSamplingRequest;
 use superalloy_lattice::{
-    CollectiveTransport, RankConsensus, RankCoordinator, SingleRankCoordinator,
+    CollectiveTransport, LatticeError, RankConsensus, RankCoordinator, SingleRankCoordinator,
 };
 use superalloy_temper::HostStore;
 use tokio::sync::mpsc as tokio_mpsc;
@@ -243,6 +243,8 @@ pub struct EngineHandle {
     ingress_limit: usize,
     max_image_tensor_bytes: usize,
     api_key: Option<String>,
+    coordinator: Arc<dyn RankCoordinator>,
+    is_follower: bool,
     worker_join: Arc<Mutex<Option<JoinHandle<()>>>>,
     drain_timeout: Duration,
 }
@@ -474,27 +476,52 @@ impl EngineHandle {
         let worker_info = Arc::clone(&info);
         let worker_tracked = Arc::clone(&tracked_ingress);
 
-        let worker_coordinator =
-            coordinator.unwrap_or_else(|| Box::new(SingleRankCoordinator::new(device_ordinal)));
+        let worker_coordinator: Arc<dyn RankCoordinator> = Arc::from(
+            coordinator.unwrap_or_else(|| Box::new(SingleRankCoordinator::new(device_ordinal))),
+        );
+        if worker_coordinator.world_size() > 1
+            && executor.model().programs().iter().any(|p| {
+                p.fused_draft_ready_op.is_some() && p.fused_draft_tokens_binding.is_some()
+            })
+        {
+            let msg = "multi-rank distributed serving does not yet support fused single-submission draft/embedding-pipelined speculative programs";
+            worker_coordinator.poison(msg);
+            return Err(ForgeError::Contract(msg.to_string()));
+        }
+        let is_follower = worker_coordinator.is_follower();
+        let thread_coordinator = Arc::clone(&worker_coordinator);
+        let panic_coordinator = Arc::clone(&worker_coordinator);
 
         let handle = thread::Builder::new()
-            .name("superalloy-forge-pcore".to_string())
+            .name(if is_follower {
+                "superalloy-forge-follower".to_string()
+            } else {
+                "superalloy-forge-pcore".to_string()
+            })
             .spawn(move || {
                 // Pin dedicated model worker thread to Apple Silicon P-core QoS (`flux`).
                 let _ = superalloy_flux::pin_current_thread_pcore();
 
                 let result = catch_unwind(AssertUnwindSafe(|| {
-                    run_worker_loop(
-                        executor,
-                        scheduler,
-                        worker_coordinator,
-                        cmd_rx,
-                        worker_tok,
-                        worker_info,
-                        worker_metrics,
-                        worker_tracked,
-                        gpu_timeout_ms,
-                    );
+                    if is_follower {
+                        run_follower_loop(
+                            executor,
+                            thread_coordinator,
+                            gpu_timeout_ms,
+                        );
+                    } else {
+                        run_worker_loop(
+                            executor,
+                            scheduler,
+                            thread_coordinator,
+                            cmd_rx,
+                            worker_tok,
+                            worker_info,
+                            worker_metrics,
+                            worker_tracked,
+                            gpu_timeout_ms,
+                        );
+                    }
                 }));
                 if let Err(payload) = result {
                     let msg = if let Some(s) = payload.downcast_ref::<&str>() {
@@ -505,6 +532,7 @@ impl EngineHandle {
                         "unknown panic in P-core model worker".to_string()
                     };
                     worker_poison.poison(format!("worker thread panicked: {msg}"));
+                    panic_coordinator.poison(&format!("worker thread panicked: {msg}"));
                 }
             })
             .map_err(ForgeError::Io)?;
@@ -523,6 +551,8 @@ impl EngineHandle {
             ingress_limit,
             max_image_tensor_bytes,
             api_key: config.api_key,
+            coordinator: worker_coordinator,
+            is_follower,
             worker_join: Arc::new(Mutex::new(Some(handle))),
             drain_timeout: effective_drain_timeout,
         })
@@ -530,6 +560,33 @@ impl EngineHandle {
 
     pub fn api_key(&self) -> Option<&str> {
         self.api_key.as_deref()
+    }
+
+    /// True when this engine runs as a multi-rank follower (`world_size > 1 && rank > 0`).
+    #[inline]
+    pub fn is_follower(&self) -> bool {
+        self.is_follower
+    }
+
+    /// Local rank ordinal (`0` for single-rank or distributed leader).
+    #[inline]
+    pub fn local_rank(&self) -> u32 {
+        self.coordinator.local_rank().0
+    }
+
+    /// Total number of tensor-parallel ranks (`1` for single-Mac).
+    #[inline]
+    pub fn world_size(&self) -> u32 {
+        self.coordinator.world_size()
+    }
+
+    /// Block the current thread until the P-core worker thread exits (used by follower ranks).
+    pub fn wait_worker_exit(&self) {
+        if let Ok(mut guard) = self.worker_join.lock() {
+            if let Some(jh) = guard.take() {
+                let _ = jh.join();
+            }
+        }
     }
 
     #[inline]
@@ -688,14 +745,14 @@ impl EngineHandle {
     /// drains active GPU fences and `temper` disk writes, and joins the P-core worker thread.
     pub fn shutdown_drain(&self) {
         self.draining.store(true, Ordering::Release);
-        let _ = self.cmd_tx.send(WorkerCommand::Shutdown {
-            timeout: self.drain_timeout,
-        });
-        if let Ok(mut guard) = self.worker_join.lock() {
-            if let Some(jh) = guard.take() {
-                let _ = jh.join();
-            }
+        if self.is_follower {
+            self.coordinator.shutdown();
+        } else {
+            let _ = self.cmd_tx.send(WorkerCommand::Shutdown {
+                timeout: self.drain_timeout,
+            });
         }
+        self.wait_worker_exit();
     }
 }
 
@@ -847,11 +904,416 @@ pub fn compute_completion_digest(sequence: u64, records: &[CompletionRecord]) ->
     h.finalize().into()
 }
 
+/// Compact binary control op broadcast from rank 0 (leader) to follower ranks over
+/// [`RankCoordinator::broadcast_control`] so every rank executes identical GPU steps,
+/// staged inputs, and UMA cache state mutations in strict lockstep.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum FollowerControlOp {
+    ExecuteProgram {
+        program_index: u32,
+        writes: Vec<(u32, u64, Vec<u8>)>,
+    },
+    ExecuteAuxiliary {
+        program_index: u32,
+        writes: Vec<(u32, u64, Vec<u8>)>,
+    },
+    CopyStateRow {
+        dst_row: u32,
+        src_row: u32,
+    },
+    WriteStateRow {
+        row: u32,
+        bytes: Vec<u8>,
+    },
+    WriteKvPage {
+        page_id: u32,
+        bytes: Vec<u8>,
+    },
+}
+
+/// Borrowed encoding view of [`FollowerControlOp`] avoiding redundant payload clones on
+/// large state-row / KV-page restore broadcasts.
+enum FollowerControlOpRef<'a> {
+    ExecuteProgram {
+        program_index: u32,
+        writes: &'a [(u32, u64, Vec<u8>)],
+    },
+    ExecuteAuxiliary {
+        program_index: u32,
+        writes: &'a [(u32, u64, Vec<u8>)],
+    },
+    CopyStateRow {
+        dst_row: u32,
+        src_row: u32,
+    },
+    WriteStateRow {
+        row: u32,
+        bytes: &'a [u8],
+    },
+    WriteKvPage {
+        page_id: u32,
+        bytes: &'a [u8],
+    },
+}
+
+fn encode_program_op(
+    out: &mut Vec<u8>,
+    tag: u8,
+    program_index: u32,
+    writes: &[(u32, u64, Vec<u8>)],
+) {
+    out.push(tag);
+    out.extend_from_slice(&program_index.to_le_bytes());
+    out.extend_from_slice(&(writes.len() as u32).to_le_bytes());
+    for (alloc_id, offset, data) in writes {
+        out.extend_from_slice(&alloc_id.to_le_bytes());
+        out.extend_from_slice(&offset.to_le_bytes());
+        out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        out.extend_from_slice(data);
+    }
+}
+
+impl FollowerControlOpRef<'_> {
+    fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        match *self {
+            Self::ExecuteProgram {
+                program_index,
+                writes,
+            } => encode_program_op(&mut out, 1, program_index, writes),
+            Self::ExecuteAuxiliary {
+                program_index,
+                writes,
+            } => encode_program_op(&mut out, 2, program_index, writes),
+            Self::CopyStateRow { dst_row, src_row } => {
+                out.push(3);
+                out.extend_from_slice(&dst_row.to_le_bytes());
+                out.extend_from_slice(&src_row.to_le_bytes());
+            }
+            Self::WriteStateRow { row, bytes } => {
+                out.push(4);
+                out.extend_from_slice(&row.to_le_bytes());
+                out.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+                out.extend_from_slice(bytes);
+            }
+            Self::WriteKvPage { page_id, bytes } => {
+                out.push(5);
+                out.extend_from_slice(&page_id.to_le_bytes());
+                out.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+                out.extend_from_slice(bytes);
+            }
+        }
+        out
+    }
+}
+
+impl FollowerControlOp {
+    #[cfg(test)]
+    fn encode(&self) -> Vec<u8> {
+        match self {
+            Self::ExecuteProgram {
+                program_index,
+                writes,
+            } => FollowerControlOpRef::ExecuteProgram {
+                program_index: *program_index,
+                writes,
+            }
+            .encode(),
+            Self::ExecuteAuxiliary {
+                program_index,
+                writes,
+            } => FollowerControlOpRef::ExecuteAuxiliary {
+                program_index: *program_index,
+                writes,
+            }
+            .encode(),
+            Self::CopyStateRow { dst_row, src_row } => FollowerControlOpRef::CopyStateRow {
+                dst_row: *dst_row,
+                src_row: *src_row,
+            }
+            .encode(),
+            Self::WriteStateRow { row, bytes } => FollowerControlOpRef::WriteStateRow {
+                row: *row,
+                bytes,
+            }
+            .encode(),
+            Self::WriteKvPage { page_id, bytes } => FollowerControlOpRef::WriteKvPage {
+                page_id: *page_id,
+                bytes,
+            }
+            .encode(),
+        }
+    }
+
+    fn decode(buf: &[u8]) -> Result<Self, String> {
+        let mut cursor = 0usize;
+        let read_u8 = |c: &mut usize| -> Result<u8, String> {
+            let b = *buf
+                .get(*c)
+                .ok_or_else(|| "truncated follower control tag".to_string())?;
+            *c += 1;
+            Ok(b)
+        };
+        let read_u32 = |c: &mut usize| -> Result<u32, String> {
+            let end = c
+                .checked_add(4)
+                .ok_or_else(|| "follower control offset overflow".to_string())?;
+            let slice = buf
+                .get(*c..end)
+                .ok_or_else(|| "truncated follower control u32".to_string())?;
+            *c = end;
+            Ok(u32::from_le_bytes(slice.try_into().unwrap()))
+        };
+        let read_u64 = |c: &mut usize| -> Result<u64, String> {
+            let end = c
+                .checked_add(8)
+                .ok_or_else(|| "follower control offset overflow".to_string())?;
+            let slice = buf
+                .get(*c..end)
+                .ok_or_else(|| "truncated follower control u64".to_string())?;
+            *c = end;
+            Ok(u64::from_le_bytes(slice.try_into().unwrap()))
+        };
+        let read_bytes = |c: &mut usize| -> Result<Vec<u8>, String> {
+            let len = read_u32(c)? as usize;
+            let end = c
+                .checked_add(len)
+                .ok_or_else(|| "follower control slice overflow".to_string())?;
+            let slice = buf
+                .get(*c..end)
+                .ok_or_else(|| "truncated follower control payload".to_string())?;
+            *c = end;
+            Ok(slice.to_vec())
+        };
+        let read_writes = |c: &mut usize| -> Result<Vec<(u32, u64, Vec<u8>)>, String> {
+            let count = read_u32(c)? as usize;
+            let mut writes = Vec::with_capacity(count.min(4096));
+            for _ in 0..count {
+                let alloc_id = read_u32(c)?;
+                let offset = read_u64(c)?;
+                let data = read_bytes(c)?;
+                writes.push((alloc_id, offset, data));
+            }
+            Ok(writes)
+        };
+
+        let tag = read_u8(&mut cursor)?;
+        let op = match tag {
+            1 => {
+                let program_index = read_u32(&mut cursor)?;
+                let writes = read_writes(&mut cursor)?;
+                Self::ExecuteProgram {
+                    program_index,
+                    writes,
+                }
+            }
+            2 => {
+                let program_index = read_u32(&mut cursor)?;
+                let writes = read_writes(&mut cursor)?;
+                Self::ExecuteAuxiliary {
+                    program_index,
+                    writes,
+                }
+            }
+            3 => {
+                let dst_row = read_u32(&mut cursor)?;
+                let src_row = read_u32(&mut cursor)?;
+                Self::CopyStateRow { dst_row, src_row }
+            }
+            4 => {
+                let row = read_u32(&mut cursor)?;
+                let bytes = read_bytes(&mut cursor)?;
+                Self::WriteStateRow { row, bytes }
+            }
+            5 => {
+                let page_id = read_u32(&mut cursor)?;
+                let bytes = read_bytes(&mut cursor)?;
+                Self::WriteKvPage { page_id, bytes }
+            }
+            other => {
+                return Err(format!("unknown follower control op tag {other}"));
+            }
+        };
+        if cursor != buf.len() {
+            return Err(format!(
+                "trailing {} bytes in follower control op",
+                buf.len() - cursor
+            ));
+        }
+        Ok(op)
+    }
+}
+
+enum BroadcastError {
+    /// A peer rank initiated a graceful shutdown (`SIGINT`/`SIGTERM`), not a fault.
+    PeerShutDown,
+    /// Transport, protocol, capacity, or peer crash error requiring permanent poison.
+    Fault(String),
+}
+
+fn broadcast_follower_op(
+    coordinator: &dyn RankCoordinator,
+    op: FollowerControlOpRef<'_>,
+) -> Result<(), BroadcastError> {
+    if coordinator.world_size() <= 1 {
+        return Ok(());
+    }
+    let encoded = op.encode();
+    coordinator.broadcast_control(&encoded).map_err(|e| match e {
+        LatticeError::ShutDown => BroadcastError::PeerShutDown,
+        other => BroadcastError::Fault(format!("follower control broadcast failed: {other}")),
+    })
+}
+
+fn broadcast_staged_program(
+    coordinator: &dyn RankCoordinator,
+    executor: &ProgramExecutor,
+    auxiliary: bool,
+    program_index: usize,
+) -> Result<(), BroadcastError> {
+    if coordinator.world_size() <= 1 {
+        return Ok(());
+    }
+    let writes = executor
+        .snapshot_pending_writes()
+        .map_err(|e| BroadcastError::Fault(format!("staged write snapshot failed: {e}")))?;
+    let op = if auxiliary {
+        FollowerControlOpRef::ExecuteAuxiliary {
+            program_index: program_index as u32,
+            writes: &writes,
+        }
+    } else {
+        FollowerControlOpRef::ExecuteProgram {
+            program_index: program_index as u32,
+            writes: &writes,
+        }
+    };
+    broadcast_follower_op(coordinator, op)
+}
+
+fn record_broadcast_error(
+    err: BroadcastError,
+    executor: &ProgramExecutor,
+    shutting_down: &mut bool,
+    peer_shut_down: &mut bool,
+) {
+    match err {
+        BroadcastError::PeerShutDown => {
+            *shutting_down = true;
+            *peer_shut_down = true;
+        }
+        BroadcastError::Fault(msg) => {
+            executor.inject_fault(msg);
+        }
+    }
+}
+
+fn run_follower_loop(
+    mut executor: ProgramExecutor,
+    coordinator: Arc<dyn RankCoordinator>,
+    gpu_timeout_ms: u64,
+) {
+    loop {
+        if executor.is_poisoned() {
+            break;
+        }
+        let payload = match coordinator.recv_control() {
+            Ok(Some(bytes)) => bytes,
+            Ok(None) => break,
+            Err(e) => {
+                let msg = format!("follower control channel failed: {e}");
+                executor.inject_fault(msg.clone());
+                coordinator.poison(&msg);
+                break;
+            }
+        };
+
+        let op = match FollowerControlOp::decode(&payload) {
+            Ok(op) => op,
+            Err(e) => {
+                let msg = format!("follower control decode failed: {e}");
+                executor.inject_fault(msg.clone());
+                coordinator.poison(&msg);
+                break;
+            }
+        };
+
+        let exec_res: Result<(), String> = match op {
+            FollowerControlOp::ExecuteProgram {
+                program_index,
+                writes,
+            } => (|| {
+                for (alloc_id, offset, data) in writes {
+                    executor
+                        .stage_input_write(alloc_id, offset, &data)
+                        .map_err(|e| format!("follower stage_input_write failed: {e}"))?;
+                }
+                let pipe_ctx = PipeliningContext {
+                    cost_unknown_or_stale: true,
+                    ..Default::default()
+                };
+                executor
+                    .submit(program_index as usize, pipe_ctx)
+                    .map_err(|e| format!("follower submit failed: {e}"))?;
+                let frame = executor
+                    .wait_next_completion(gpu_timeout_ms)
+                    .map_err(|e| format!("follower wait_next_completion failed: {e}"))?
+                    .ok_or_else(|| "follower wait_next_completion returned None".to_string())?;
+                let vote = RankConsensus {
+                    sequence: frame.fence,
+                    status_code: 0,
+                    completion_digest: compute_completion_digest(frame.fence, &frame.records),
+                };
+                match coordinator.exchange_consensus(vote) {
+                    Ok(_) => Ok(()),
+                    Err(LatticeError::ShutDown) => Ok(()),
+                    Err(e) => Err(format!("follower rank consensus failed: {e}")),
+                }
+            })(),
+            FollowerControlOp::ExecuteAuxiliary {
+                program_index,
+                writes,
+            } => (|| {
+                for (alloc_id, offset, data) in writes {
+                    executor
+                        .stage_input_write(alloc_id, offset, &data)
+                        .map_err(|e| format!("follower aux stage_input_write failed: {e}"))?;
+                }
+                executor
+                    .execute_auxiliary_program(program_index as usize, gpu_timeout_ms)
+                    .map_err(|e| format!("follower auxiliary execution failed: {e}"))?;
+                Ok(())
+            })(),
+            FollowerControlOp::CopyStateRow { dst_row, src_row } => executor
+                .model_mut()
+                .copy_state_row(dst_row, src_row)
+                .map_err(|e| format!("follower copy_state_row failed: {e}")),
+            FollowerControlOp::WriteStateRow { row, bytes } => executor
+                .model_mut()
+                .write_state_row_bytes(row, &bytes)
+                .map_err(|e| format!("follower write_state_row_bytes failed: {e}")),
+            FollowerControlOp::WriteKvPage { page_id, bytes } => executor
+                .model_mut()
+                .write_kv_page_bytes(page_id, &bytes)
+                .map_err(|e| format!("follower write_kv_page_bytes failed: {e}")),
+        };
+
+        if let Err(msg) = exec_res {
+            executor.inject_fault(msg.clone());
+            coordinator.poison(&msg);
+            break;
+        }
+    }
+
+    coordinator.shutdown();
+    let _ = executor.shutdown_drain(Duration::from_secs(5));
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_worker_loop(
     mut executor: ProgramExecutor,
     mut scheduler: UsefulWorkScheduler,
-    coordinator: Box<dyn RankCoordinator>,
+    coordinator: Arc<dyn RankCoordinator>,
     cmd_rx: mpsc::Receiver<WorkerCommand>,
     tokenizer: Arc<NativeTokenizer>,
     info: Arc<ModelInfo>,
@@ -860,6 +1322,10 @@ fn run_worker_loop(
     gpu_timeout_ms: u64,
 ) {
     let start_instant = Instant::now();
+    let is_distributed = coordinator.world_size() > 1;
+    let max_submit_inflight = if is_distributed { 1 } else { 2 };
+    let mut poison_broadcasted = false;
+    let mut peer_shut_down = false;
     let mut streams: HashMap<u64, ActiveStreamState> = HashMap::new();
     let mut staging_scratch: Vec<u8> = Vec::with_capacity(64 * 1024);
     let default_grammar_mask: Vec<u8> = vec![0xFFu8; tokenizer.vocab_size().div_ceil(32) * 4];
@@ -1019,6 +1485,10 @@ fn run_worker_loop(
                 .poison_state()
                 .reason()
                 .unwrap_or_else(|| "executor poisoned".to_string());
+            if is_distributed && !poison_broadcasted {
+                poison_broadcasted = true;
+                coordinator.poison(&reason);
+            }
             for (req_id, st) in streams.drain() {
                 let _ = st.tx.send(StreamEvent::Error {
                     message: reason.clone(),
@@ -1039,6 +1509,30 @@ fn run_worker_loop(
             }
             thread::sleep(Duration::from_millis(5));
             continue;
+        }
+
+        // 2b. If a peer rank gracefully shut down, cancel active streams cleanly (non-poisoned)
+        //     and exit once GPU drains.
+        if peer_shut_down {
+            inflight_embed_prefetch.join_if_active();
+            for (req_id, st) in streams.drain() {
+                let _ = st.tx.send(StreamEvent::Error {
+                    message: "peer rank shut down cleanly".to_string(),
+                    poisoned: false,
+                });
+                scheduler.cancel_request(req_id);
+                metrics
+                    .requests_failed_total
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+            let released = scheduler.take_released_count();
+            if released > 0 {
+                tracked_ingress.fetch_sub(released, Ordering::AcqRel);
+            }
+            metrics.update_scheduler_snapshot(scheduler.metrics_snapshot());
+            if executor.inflight_count() == 0 {
+                break;
+            }
         }
 
         // 3. Advance scheduler, write fetched NVMe checkpoints into UMA buffers BEFORE publishing
@@ -1065,6 +1559,20 @@ fn run_worker_loop(
                                     .is_err()
                                 {
                                     write_ok = false;
+                                } else if let Err(e) = broadcast_follower_op(
+                                    coordinator.as_ref(),
+                                    FollowerControlOpRef::WriteStateRow {
+                                        row: restore.snapshot.0,
+                                        bytes: row_bytes,
+                                    },
+                                ) {
+                                    record_broadcast_error(
+                                        e,
+                                        &executor,
+                                        &mut shutting_down,
+                                        &mut peer_shut_down,
+                                    );
+                                    write_ok = false;
                                 }
                             }
                             None => write_ok = false,
@@ -1079,6 +1587,22 @@ fn run_worker_loop(
                                 write_ok = false;
                                 break;
                             }
+                            if let Err(e) = broadcast_follower_op(
+                                coordinator.as_ref(),
+                                FollowerControlOpRef::WriteKvPage {
+                                    page_id: pid.0,
+                                    bytes: pbytes,
+                                },
+                            ) {
+                                record_broadcast_error(
+                                    e,
+                                    &executor,
+                                    &mut shutting_down,
+                                    &mut peer_shut_down,
+                                );
+                                write_ok = false;
+                                break;
+                            }
                         }
                     }
                     if write_ok {
@@ -1088,6 +1612,20 @@ fn run_worker_loop(
                                 .write_state_row_bytes(restore.snapshot.0, row_bytes)
                                 .is_err()
                             {
+                                write_ok = false;
+                            } else if let Err(e) = broadcast_follower_op(
+                                coordinator.as_ref(),
+                                FollowerControlOpRef::WriteStateRow {
+                                    row: restore.snapshot.0,
+                                    bytes: row_bytes,
+                                },
+                            ) {
+                                record_broadcast_error(
+                                    e,
+                                    &executor,
+                                    &mut shutting_down,
+                                    &mut peer_shut_down,
+                                );
                                 write_ok = false;
                             }
                         }
@@ -1113,6 +1651,22 @@ fn run_worker_loop(
                         restore_failed = true;
                         break;
                     }
+                    if let Err(e) = broadcast_follower_op(
+                        coordinator.as_ref(),
+                        FollowerControlOpRef::CopyStateRow {
+                            dst_row: slot as u32,
+                            src_row: snap.0,
+                        },
+                    ) {
+                        record_broadcast_error(
+                            e,
+                            &executor,
+                            &mut shutting_down,
+                            &mut peer_shut_down,
+                        );
+                        restore_failed = true;
+                        break;
+                    }
                 }
                 if restore_failed {
                     continue;
@@ -1123,8 +1677,11 @@ fn run_worker_loop(
         }
 
         // 4. Plan & submit next GPU step(s) while pipeline slots are open (up to 2-frame overlap).
-        if !waiting_for_uma_restore && (!shutting_down || scheduler.active_count() > 0) {
-            while executor.inflight_count() < 2 && !executor.is_poisoned() {
+        if !waiting_for_uma_restore && !peer_shut_down && (!shutting_down || scheduler.active_count() > 0) {
+            while executor.inflight_count() < max_submit_inflight
+                && !executor.is_poisoned()
+                && !peer_shut_down
+            {
                 if executor.inflight_count() > 0 {
                     // Proactively ensure KV pages cover the 2nd pipelined frame before staging!
                     let _ = scheduler.ensure_decode_page_growth();
@@ -1169,8 +1726,24 @@ fn run_worker_loop(
                                 None,
                                 None,
                                 false,
+                                !is_distributed,
                             ) {
                                 executor.inject_fault(format!("vision input upload failed: {e}"));
+                                vision_failed = true;
+                                break;
+                            }
+                            if let Err(e) = broadcast_staged_program(
+                                coordinator.as_ref(),
+                                &executor,
+                                true,
+                                vision_prog_idx,
+                            ) {
+                                record_broadcast_error(
+                                    e,
+                                    &executor,
+                                    &mut shutting_down,
+                                    &mut peer_shut_down,
+                                );
                                 vision_failed = true;
                                 break;
                             }
@@ -1248,8 +1821,23 @@ fn run_worker_loop(
                         None,
                         None,
                         false,
+                        !is_distributed,
                     ) {
                         executor.inject_fault(format!("draft input upload failed: {e}"));
+                        break;
+                    }
+                    if let Err(e) = broadcast_staged_program(
+                        coordinator.as_ref(),
+                        &executor,
+                        true,
+                        draft_prog_idx,
+                    ) {
+                        record_broadcast_error(
+                            e,
+                            &executor,
+                            &mut shutting_down,
+                            &mut peer_shut_down,
+                        );
                         break;
                     }
                     let draft_sub = match executor.submit_auxiliary_program(draft_prog_idx) {
@@ -1329,7 +1917,7 @@ fn run_worker_loop(
                         }
                     }
 
-                    let allow_defer = executor.is_strictly_idle();
+                    let allow_defer = executor.is_strictly_idle() && !is_distributed;
                     let deferred = match upload_plan_inputs(
                         &mut executor,
                         plan.program_index,
@@ -1344,6 +1932,7 @@ fn run_worker_loop(
                         Some((draft_ids, draft_k)),
                         None,
                         allow_defer,
+                        !is_distributed,
                     ) {
                         Ok(d) => d,
                         Err(e) => {
@@ -1375,7 +1964,7 @@ fn run_worker_loop(
                         let sl = speculative_spec_lanes(verify_contract, &plan, lane_cap);
                         (dk, sl)
                     };
-                    let allow_defer = executor.is_strictly_idle();
+                    let allow_defer = executor.is_strictly_idle() && !is_distributed;
                     let deferred = match upload_plan_inputs(
                         &mut executor,
                         plan.program_index,
@@ -1390,6 +1979,7 @@ fn run_worker_loop(
                         None,
                         Some((spec_lanes, draft_k)),
                         allow_defer,
+                        !is_distributed,
                     ) {
                         Ok(d) => d,
                         Err(e) => {
@@ -1408,7 +1998,7 @@ fn run_worker_loop(
                         )),
                     )
                 } else {
-                    let allow_defer = executor.is_strictly_idle();
+                    let allow_defer = executor.is_strictly_idle() && !is_distributed;
                     let deferred = match upload_plan_inputs(
                         &mut executor,
                         plan.program_index,
@@ -1423,6 +2013,7 @@ fn run_worker_loop(
                         None,
                         None,
                         allow_defer,
+                        !is_distributed,
                     ) {
                         Ok(d) => d,
                         Err(e) => {
@@ -1556,6 +2147,20 @@ fn run_worker_loop(
                         },
                     )
                 } else {
+                    if let Err(e) = broadcast_staged_program(
+                        coordinator.as_ref(),
+                        &executor,
+                        false,
+                        plan.program_index,
+                    ) {
+                        record_broadcast_error(
+                            e,
+                            &executor,
+                            &mut shutting_down,
+                            &mut peer_shut_down,
+                        );
+                        break;
+                    }
                     executor.submit(plan.program_index, pipe_ctx)
                 };
                 match submit_res {
@@ -1628,7 +2233,12 @@ fn run_worker_loop(
                     completion_digest: compute_completion_digest(frame.fence, &frame.records),
                 };
                 if let Err(e) = coordinator.exchange_consensus(vote) {
-                    executor.inject_fault(format!("rank consensus failed: {e}"));
+                    if matches!(e, LatticeError::ShutDown) {
+                        shutting_down = true;
+                        peer_shut_down = true;
+                    } else {
+                        executor.inject_fault(format!("rank consensus failed: {e}"));
+                    }
                     continue;
                 }
 
@@ -1648,6 +2258,22 @@ fn run_worker_loop(
                                 .copy_state_row(snap_req.dst_snapshot.0, snap_req.src_slot as u32)
                             {
                                 executor.inject_fault(format!("UMA prefix snapshot failed: {e}"));
+                                snap_failed = true;
+                                break;
+                            }
+                            if let Err(e) = broadcast_follower_op(
+                                coordinator.as_ref(),
+                                FollowerControlOpRef::CopyStateRow {
+                                    dst_row: snap_req.dst_snapshot.0,
+                                    src_row: snap_req.src_slot as u32,
+                                },
+                            ) {
+                                record_broadcast_error(
+                                    e,
+                                    &executor,
+                                    &mut shutting_down,
+                                    &mut peer_shut_down,
+                                );
                                 snap_failed = true;
                                 break;
                             }
@@ -3667,6 +4293,7 @@ fn upload_plan_inputs(
     spec_draft_tokens: Option<(&[i32], usize)>,
     fused_spec_draft_shape: Option<(usize, usize)>,
     allow_pipelined_defer: bool,
+    allow_direct_uma_embed: bool,
 ) -> Result<Option<DeferredPipelinedEmbeddings>, ForgeError> {
     let (num_inputs, contract_verify_tokens, contract_batch_cap) = {
         let contract = &executor.model().programs()[program_index].contract;
@@ -3851,8 +4478,8 @@ fn upload_plan_inputs(
         };
 
         if resolved.total_bytes > 0 {
-            let direct_uma =
-                embedding_tasks_can_direct_uma(executor, &embedding_tasks, &resolved.spans);
+            let direct_uma = allow_direct_uma_embed
+                && embedding_tasks_can_direct_uma(executor, &embedding_tasks, &resolved.spans);
 
             // Recipe-free Layer-Pipelined `MTLSharedEvent` Gather:
             // - For small fused Draft<->Verify (`total_rows < LAYER_PIPELINED_MIN_TOTAL_ROWS`),
@@ -7363,5 +7990,49 @@ mod tests {
             false
         ));
         assert!(!should_defer_pipelined_embeddings(true, false, 256, true));
+    }
+
+    #[test]
+    fn follower_control_op_binary_codec_roundtrips_and_rejects_corruption() {
+        let cases = vec![
+            FollowerControlOp::ExecuteProgram {
+                program_index: 7,
+                writes: vec![
+                    (11, 0, vec![1, 2, 3, 4]),
+                    (42, 128, vec![0xAA; 256]),
+                ],
+            },
+            FollowerControlOp::ExecuteAuxiliary {
+                program_index: 23,
+                writes: vec![],
+            },
+            FollowerControlOp::CopyStateRow {
+                dst_row: 5,
+                src_row: 1,
+            },
+            FollowerControlOp::WriteStateRow {
+                row: 3,
+                bytes: vec![9, 8, 7],
+            },
+            FollowerControlOp::WriteKvPage {
+                page_id: 99,
+                bytes: vec![0x55; 64],
+            },
+        ];
+        for op in cases {
+            let encoded = op.encode();
+            let decoded = FollowerControlOp::decode(&encoded).expect("decode follower op");
+            assert_eq!(decoded, op);
+            // Truncation fails cleanly.
+            if !encoded.is_empty() {
+                assert!(FollowerControlOp::decode(&encoded[..encoded.len() - 1]).is_err());
+            }
+            // Trailing garbage fails cleanly.
+            let mut extra = encoded.clone();
+            extra.push(0xFF);
+            assert!(FollowerControlOp::decode(&extra).is_err());
+        }
+        assert!(FollowerControlOp::decode(&[]).is_err());
+        assert!(FollowerControlOp::decode(&[99]).is_err());
     }
 }
