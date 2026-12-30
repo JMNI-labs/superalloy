@@ -1315,7 +1315,12 @@ impl GatherWorkerPool {
         Self { shared, workers }
     }
 
-    fn dispatch_helpers(&self, ctx: *const StealBatchContext, helper_count: usize) {
+    fn dispatch_helpers(
+        &self,
+        ctx: *const StealBatchContext,
+        helper_count: usize,
+        high_priority: bool,
+    ) {
         if helper_count == 0 {
             return;
         }
@@ -1323,7 +1328,11 @@ impl GatherWorkerPool {
         {
             let mut q = self.shared.queue.lock().unwrap_or_else(|e| e.into_inner());
             for _ in 0..helper_count {
-                q.jobs.push_back(job);
+                if high_priority {
+                    q.jobs.push_front(job);
+                } else {
+                    q.jobs.push_back(job);
+                }
             }
         }
         if helper_count >= self.workers.len() {
@@ -1422,6 +1431,7 @@ impl StoreTables {
     fn dispatch_multi_file_misses(
         &self,
         batches: &mut [MultiFileMissBatch<'_>],
+        high_priority: bool,
     ) -> Result<(), ForgeError> {
         let mut total_misses = 0usize;
         let mut active_count = 0usize;
@@ -1487,8 +1497,14 @@ impl StoreTables {
             });
         }
 
-        // Full GatherWorkerPool concurrency for both single-table and multi-table gathers.
-        let n_threads = (pool.workers.len() + 1)
+        // Full GatherWorkerPool concurrency for foreground gathers; background prefetch uses at
+        // most half the helper workers so foreground Decode gathers are never queued behind it.
+        let max_helpers = if high_priority {
+            pool.workers.len()
+        } else {
+            (pool.workers.len() / 2).max(1)
+        };
+        let n_threads = (max_helpers + 1)
             .min(total_misses)
             .min(MAX_GATHER_POOL_THREADS + 1);
         // Adaptive micro-batch size: 1 miss/tile on small decode/spec batches for maximum QD,
@@ -1575,7 +1591,7 @@ impl StoreTables {
 
         let mut guard = BatchWaitGuard::new(&ctx.completion);
         if helper_count > 0 {
-            pool.dispatch_helpers(ctx_ptr, helper_count);
+            pool.dispatch_helpers(ctx_ptr, helper_count, high_priority);
         }
 
         let local_res = with_caller_io_scratch(|io_buf| run_steal_loop(&ctx, io_buf));
@@ -1607,6 +1623,7 @@ impl StoreTables {
         unique_misses: &mut [(u64, u64, usize)],
         elem_bytes: usize,
         dst: &mut [u8],
+        high_priority: bool,
     ) -> Result<(), ForgeError> {
         if unique_misses.is_empty() {
             return Ok(());
@@ -1672,7 +1689,7 @@ impl StoreTables {
             unique_misses,
             dst: writer,
         }];
-        self.dispatch_multi_file_misses(&mut single_batch)
+        self.dispatch_multi_file_misses(&mut single_batch, high_priority)
     }
     pub fn row_ids_per_token(&self, table_id: u32) -> Result<usize, ForgeError> {
         let shard = self.shards.get(&table_id).ok_or_else(|| {
@@ -1849,6 +1866,15 @@ impl StoreTables {
     ///   [`GatherWorkerPool`] into a bounded reusable wave buffer (`<= PREFETCH_WAVE_BYTES`).
     /// - Phase 3a: insert unique rows into `RowCache` via `insert_prefetch` (`prefetch_pending = 1`).
     pub fn prefetch_rows(&self, table_id: u32, row_ids: &[u64]) -> Result<usize, ForgeError> {
+        self.prefetch_rows_with_priority(table_id, row_ids, true)
+    }
+
+    fn prefetch_rows_with_priority(
+        &self,
+        table_id: u32,
+        row_ids: &[u64],
+        high_priority: bool,
+    ) -> Result<usize, ForgeError> {
         let shard = self.shards.get(&table_id).ok_or_else(|| {
             ForgeError::Contract(format!("unknown PLE embedding table id {table_id}"))
         })?;
@@ -1924,6 +1950,7 @@ impl StoreTables {
                 chunk,
                 row_bytes,
                 buf_slice,
+                high_priority,
             )?;
             self.disk_reads
                 .fetch_add(chunk.len() as u64, Ordering::Relaxed);
@@ -2039,6 +2066,7 @@ impl StoreTables {
                     unique_slice,
                     row_bytes,
                     dst,
+                    true,
                 )?;
                 self.disk_reads
                     .fetch_add(unique_slice.len() as u64, Ordering::Relaxed);
@@ -2119,6 +2147,7 @@ impl StoreTables {
             unique_slice,
             row_bytes,
             dst,
+            true,
         )?;
         self.disk_reads
             .fetch_add(unique_slice.len() as u64, Ordering::Relaxed);
@@ -2234,6 +2263,7 @@ impl StoreTables {
             unique_slice,
             scale_bytes,
             dst,
+            true,
         )?;
         self.disk_reads
             .fetch_add(unique_slice.len() as u64, Ordering::Relaxed);
@@ -2545,6 +2575,7 @@ impl StoreTables {
                     st.unique_misses.as_mut_slice(),
                     st.elem_bytes,
                     &mut reqs[0].dst[..st.total_bytes],
+                    true,
                 )?;
             }
         } else {
@@ -2562,7 +2593,7 @@ impl StoreTables {
                     dst: writer,
                 });
             }
-            self.dispatch_multi_file_misses(&mut batches)?;
+            self.dispatch_multi_file_misses(&mut batches, true)?;
         }
 
         let total_disk_reads: u64 = states
@@ -2649,11 +2680,29 @@ impl StoreTables {
     /// [`Self::dispatch_multi_file_misses`], and inserts into `RowCache` with `prefetch_pending = 1`.
     /// Returns the total number of unique rows newly read from NVMe and inserted into `RowCache`.
     pub fn prefetch_multi(&self, reqs: &[(u32, &[u64])]) -> Result<usize, ForgeError> {
+        self.prefetch_multi_with_priority(reqs, true)
+    }
+
+    /// Background-priority variant of [`Self::prefetch_multi`]: queues pool helpers behind
+    /// foreground gathers and caps them at half the pool so interactive decode never stalls.
+    /// Intended only for asynchronous background next-chunk prefill prefetch.
+    pub fn prefetch_multi_background(
+        &self,
+        reqs: &[(u32, &[u64])],
+    ) -> Result<usize, ForgeError> {
+        self.prefetch_multi_with_priority(reqs, false)
+    }
+
+    fn prefetch_multi_with_priority(
+        &self,
+        reqs: &[(u32, &[u64])],
+        high_priority: bool,
+    ) -> Result<usize, ForgeError> {
         if reqs.is_empty() {
             return Ok(0);
         }
         if reqs.len() == 1 {
-            return self.prefetch_rows(reqs[0].0, reqs[0].1);
+            return self.prefetch_rows_with_priority(reqs[0].0, reqs[0].1, high_priority);
         }
 
         struct PrefetchTablePlan<'a> {
@@ -2864,7 +2913,7 @@ impl StoreTables {
                     wave_active_tables += 1;
                 }
                 debug_assert!(wave_rows > 0, "prefetch_multi wave must advance >= 1 row");
-                self.dispatch_multi_file_misses(&mut batches)?;
+                self.dispatch_multi_file_misses(&mut batches, high_priority)?;
             }
 
             // Insert wave rows into each table's RowCache with `prefetch_pending = 1`.
@@ -3507,7 +3556,8 @@ impl EmbeddingTableStore {
     }
 
     /// Unified cross-table parallel `RowCache` prefetch across multiple `(table_id, row_ids)`
-    /// entries in a single [`GatherWorkerPool`] batch (zero OS thread spawns).
+    /// entries in a single [`GatherWorkerPool`] batch (zero OS thread spawns), run at foreground
+    /// priority (full pool, ahead of background work).
     pub fn prefetch_multi(&self, reqs: &[(u32, &[u64])]) -> Result<usize, ForgeError> {
         self.tables.prefetch_multi(reqs)
     }
@@ -5540,5 +5590,162 @@ mod tests {
         assert!(rc1.get(1, 3, &mut probe));
         assert!(rc1.get(1, 11, &mut probe));
         assert!(rc1.get(1, 27, &mut probe));
+    }
+
+    #[test]
+    fn concurrent_prefetch_multi_and_gather_multi_into_priority_and_bit_exact() {
+        use std::sync::Barrier;
+
+        // 1. `dispatch_helpers` must enqueue `high_priority` foreground jobs ahead of background jobs.
+        let shared = Arc::new(PoolShared {
+            queue: Mutex::new(PoolQueue {
+                jobs: VecDeque::with_capacity(8),
+                shutdown: false,
+            }),
+            cvar: Condvar::new(),
+        });
+        let pool = GatherWorkerPool {
+            shared: Arc::clone(&shared),
+            workers: Vec::new(),
+        };
+        let bg_marker = 0u8;
+        let fg_marker = 0u8;
+        let bg_ctx = (&bg_marker as *const u8) as *const StealBatchContext;
+        let fg_ctx = (&fg_marker as *const u8) as *const StealBatchContext;
+        pool.dispatch_helpers(bg_ctx, 3, false);
+        pool.dispatch_helpers(fg_ctx, 2, true);
+        {
+            let q = shared.queue.lock().unwrap();
+            let order: Vec<usize> = q.jobs.iter().map(|j| j.ctx as usize).collect();
+            let expected = vec![
+                fg_ctx as usize,
+                fg_ctx as usize,
+                bg_ctx as usize,
+                bg_ctx as usize,
+                bg_ctx as usize,
+            ];
+            assert_eq!(
+                order, expected,
+                "high_priority jobs must enqueue ahead of background jobs"
+            );
+        }
+        drop(pool);
+
+        // 2. Concurrent background `prefetch_multi_background` + foreground `gather_multi_into`
+        // on the same `StoreTables` must complete cleanly and produce bit-exact rows.
+        let dir = temp_dir("concurrent_prefetch_gather");
+        let _c = Cleanup(dir.clone());
+        let rows = 4096usize;
+        let row_bytes = 192usize;
+        let mut descs = Vec::with_capacity(2);
+        let mut ref_tables = Vec::with_capacity(2);
+        for t in 0..2u32 {
+            let mut data = make_reference_table(rows, row_bytes);
+            for (i, b) in data.iter_mut().enumerate() {
+                *b ^= ((t as usize * 67 + i * 5) & 0xFF) as u8;
+            }
+            let name = format!("conc.shard{t}");
+            let hdr = write_ple_shard(
+                &dir.join(format!("{name}.ple")),
+                rows as u64,
+                row_bytes,
+                &data,
+            )
+            .unwrap();
+            descs.push(EmbeddingTableDesc {
+                id: t,
+                name: name.clone(),
+                rows: rows as u64,
+                embedding_width: 160,
+                scale_block: 32,
+                row_bytes: row_bytes as u32,
+                scale_row_bytes: 0,
+                shard_filename: format!("{name}.ple"),
+                shard_sha256: hdr.sha256.to_vec(),
+                ..EmbeddingTableDesc::default()
+            });
+            ref_tables.push(data);
+        }
+        let cfg = EmbeddingTableRuntimeConfig {
+            storage: EmbeddingTableStorage::Disk,
+            cache_size_bytes: 2 * 2048 * row_bytes as u64,
+            resident_scales: false,
+            worker_threads: 8,
+        };
+        let store = EmbeddingTableStore::open_from_dir(&descs, &dir, 64 * 1024, true)
+            .unwrap()
+            .with_runtime_config(cfg)
+            .unwrap();
+        let tables = store.clone_shared_tables();
+        let barrier = Arc::new(Barrier::new(2));
+
+        let prefetch_tables = Arc::clone(&tables);
+        let prefetch_barrier = Arc::clone(&barrier);
+        let prefetch_handle = thread::spawn(move || {
+            prefetch_barrier.wait();
+            for iter in 0..4usize {
+                let base = 1024 + iter * 512;
+                let ids_t0: Vec<u64> = (0..512).map(|i| (base + i) as u64).collect();
+                let ids_t1: Vec<u64> = (0..512).map(|i| (base + i + 37) as u64).collect();
+                let reqs: Vec<(u32, &[u64])> = vec![
+                    (0, ids_t0.as_slice()),
+                    (1, ids_t1.as_slice()),
+                ];
+                let cached = prefetch_tables
+                    .prefetch_multi_background(&reqs)
+                    .expect("concurrent prefetch_multi_background");
+                assert!(
+                    cached > 0,
+                    "prefetch_multi_background must warm rows on iteration {iter}"
+                );
+            }
+        });
+
+        barrier.wait();
+        let mut gathered = 0usize;
+        for _ in 0..4 {
+            let ids_t0: Vec<u64> = (0..48).map(|i| (i * 7 + 3) as u64).collect();
+            let ids_t1: Vec<u64> = (0..48).map(|i| (i * 5 + 11) as u64).collect();
+            let mut buf_t0 = vec![0u8; ids_t0.len() * row_bytes];
+            let mut buf_t1 = vec![0u8; ids_t1.len() * row_bytes];
+            {
+                let mut reqs = [
+                    MultiTableGatherRequest {
+                        table_id: 0,
+                        row_ids: &ids_t0,
+                        is_scales: false,
+                        dst: buf_t0.as_mut_slice(),
+                    },
+                    MultiTableGatherRequest {
+                        table_id: 1,
+                        row_ids: &ids_t1,
+                        is_scales: false,
+                        dst: buf_t1.as_mut_slice(),
+                    },
+                ];
+                tables
+                    .gather_multi_into(&mut reqs)
+                    .expect("concurrent gather_multi_into");
+            }
+            for (i, &rid) in ids_t0.iter().enumerate() {
+                let r = rid as usize;
+                assert_eq!(
+                    &buf_t0[i * row_bytes..(i + 1) * row_bytes],
+                    &ref_tables[0][r * row_bytes..(r + 1) * row_bytes]
+                );
+            }
+            for (i, &rid) in ids_t1.iter().enumerate() {
+                let r = rid as usize;
+                assert_eq!(
+                    &buf_t1[i * row_bytes..(i + 1) * row_bytes],
+                    &ref_tables[1][r * row_bytes..(r + 1) * row_bytes]
+                );
+            }
+            gathered += ids_t0.len() + ids_t1.len();
+        }
+        prefetch_handle
+            .join()
+            .expect("prefetch thread must not panic/deadlock");
+        assert_eq!(gathered, 4 * (48 + 48));
     }
 }

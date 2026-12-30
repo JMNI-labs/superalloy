@@ -79,6 +79,22 @@ pub struct PolicyConfig {
     /// When `false` (`--no-mtp-adaptive-verification`), disables adaptive speculative fallback
     /// and always executes compiled speculative programs at full (or capped) width when active.
     pub mtp_adaptive_verification: bool,
+    /// Soft balanced-mode prefill ITL guard (`ms`): under Balanced with actively streaming
+    /// decoders, a smaller `Prefill` bucket completing within this duration may guard out a
+    /// larger/slower bucket when it is also efficiency-competitive.
+    pub balanced_prefill_itl_guard_ms: f64,
+    /// Hard ceiling (`ms`) for balanced-mode prefill guards: larger buckets above this duration
+    /// may still be guarded out by a competitive smaller bucket completing within the ceiling.
+    /// `Balanced` intentionally admits up to `600 ms` prefill chunks alongside streaming
+    /// decoders when no smaller, efficiency-competitive bucket is available.
+    pub balanced_prefill_hard_ceiling_ms: f64,
+    /// Minimum efficiency ratio (`smaller_tok_per_ms >= ratio * candidate_tok_per_ms`) required
+    /// for a smaller bucket to guard out a larger candidate. Prevents an inefficient tiny bucket
+    /// from collapsing large-MoE prefill into repeated full-weight reads: `Balanced`
+    /// intentionally admits up to `600 ms` prefill chunks alongside streaming decoders when
+    /// smaller `<= 200 ms` buckets achieve less than `65%` of the larger bucket's `tok/ms`
+    /// efficiency.
+    pub balanced_prefill_min_efficiency_ratio: f64,
 }
 
 impl Default for PolicyConfig {
@@ -102,6 +118,9 @@ impl PolicyConfig {
             checkpoint_extra_work_fraction: 0.05,
             mtp_draft_tokens: None,
             mtp_adaptive_verification: true,
+            balanced_prefill_itl_guard_ms: 200.0,
+            balanced_prefill_hard_ceiling_ms: 600.0,
+            balanced_prefill_min_efficiency_ratio: 0.65,
         }
     }
 
@@ -678,7 +697,7 @@ pub fn select_plan(
                         .next_checkpoint_target
                         .filter(|&target| target > r.consumed_tokens);
 
-                    let take = if is_terminal_prog {
+                    let tokens_needed = if is_terminal_prog {
                         // Never pick TerminalPrefill while an earlier page-aligned checkpoint
                         // target must be paused & snapshotted first.
                         if pending_target.is_some() {
@@ -729,6 +748,11 @@ pub fn select_plan(
                         } else if cap != best_cap {
                             continue;
                         }
+                        tokens_needed
+                    };
+                    let take = if is_terminal_prog {
+                        tokens_needed
+                    } else {
                         tokens_needed.min(cap)
                     };
 
@@ -737,12 +761,26 @@ pub fn select_plan(
                     }
                     // Under Balanced with actively streaming decoders, prevent chunk-1 cold
                     // `token_rate_per_ms = 0.05` from selecting a >200 ms Prefill/TerminalPrefill
-                    // bucket when a smaller Prefill chunk bucket exists!
+                    // bucket when a smaller, efficiency-competitive Prefill chunk bucket exists.
+                    // Larger buckets above the hard ceiling can be guarded by a competitive
+                    // smaller bucket within the ceiling, but an inefficient tiny bucket (e.g.
+                    // 128-token buckets on a large MoE) must never collapse chunk size.
                     if active_balanced_decoders && freshness != EstimateFreshness::Unknown {
                         let req_est_ms = costs
                             .estimated_prefill_ms(&prog.cost_key, take as u64, now_ns)
                             .unwrap_or(est_ms);
-                        if req_est_ms > 200.0 {
+                        let req_tok_per_ms = if req_est_ms > 0.0 {
+                            (take as f64) / req_est_ms
+                        } else {
+                            0.0
+                        };
+                        if req_est_ms > policy.balanced_prefill_itl_guard_ms {
+                            let guard_ms =
+                                if req_est_ms > policy.balanced_prefill_hard_ceiling_ms {
+                                    policy.balanced_prefill_hard_ceiling_ms
+                                } else {
+                                    policy.balanced_prefill_itl_guard_ms
+                                };
                             let max_smaller = if let Some(target) = pending_target {
                                 target.saturating_sub(r.consumed_tokens).min(r.remaining_prompt_tokens)
                             } else if max_terminal_prefill_cap > 0 {
@@ -750,7 +788,7 @@ pub fn select_plan(
                             } else {
                                 r.remaining_prompt_tokens
                             };
-                            let has_smaller_prefill = catalog.iter().any(|c| {
+                            let has_efficient_smaller_prefill = catalog.iter().any(|c| {
                                 if c.kind != ProgramKind::Prefill {
                                     return false;
                                 }
@@ -761,16 +799,23 @@ pub fn select_plan(
                                 let c_est_ms = costs
                                     .estimated_prefill_ms(&c.cost_key, c_cap as u64, now_ns)
                                     .unwrap_or(0.0);
-                                c_est_ms <= 200.0
+                                if c_est_ms <= 0.0 || c_est_ms > guard_ms {
+                                    return false;
+                                }
+                                let c_tok_per_ms = (c_cap as f64) / c_est_ms;
+                                c_tok_per_ms
+                                    >= policy.balanced_prefill_min_efficiency_ratio
+                                        * req_tok_per_ms
                             });
-                            if has_smaller_prefill {
+                            if has_efficient_smaller_prefill {
                                 continue;
                             }
                         }
                     }
                     // #1113: normalize prefill token rate only from the smallest padding-dominant
-                    // capacity doing identical work `take`.
-                    let prefill_norm = costs.prefill_token_rate_normalizer(take, now_ns);
+                    // capacity doing identical work `tokens_needed`, preventing a tiny bucket from
+                    // subsidizing large buckets' throughput advantage.
+                    let prefill_norm = costs.prefill_token_rate_normalizer(tokens_needed, now_ns);
                     let mut val = (take as f64)
                         * r.service
                             .prefill_token_price_normalized(policy.token_fairness, prefill_norm);
@@ -1134,12 +1179,13 @@ pub fn select_plan(
                         let pending_target = r
                             .next_checkpoint_target
                             .filter(|&target| target > r.consumed_tokens);
-                        let cap_limit = pending_target
+                        let tokens_needed = pending_target
                             .map(|t| t.saturating_sub(r.consumed_tokens))
                             .unwrap_or(r.remaining_prompt_tokens);
-                        let take = r.remaining_prompt_tokens.min(pcap).min(cap_limit);
+                        let take = tokens_needed.min(pcap);
                         let terminal = pending_target.is_none() && take == r.remaining_prompt_tokens;
-                        let prefill_norm = costs.prefill_token_rate_normalizer(take, now_ns);
+                        let prefill_norm =
+                            costs.prefill_token_rate_normalizer(tokens_needed, now_ns);
                         let mut val = (take as f64)
                             * r.service
                                 .prefill_token_price_normalized(policy.token_fairness, prefill_norm);
@@ -3185,6 +3231,84 @@ mod tests {
         .unwrap();
         assert_eq!(plan_slow.kind, ProgramKind::Prefill);
         assert_eq!(plan_slow.program_name, "prefill_512");
+    }
+
+    #[test]
+    fn large_moe_balanced_avoids_inefficient_128_collapse_and_caps_4096() {
+        let decode_b16 = make_batched_prog(0, "decode_b16", ProgramKind::Decode, 16, None, None);
+        let catalog = vec![
+            decode_b16.clone(),
+            make_prefill_prog(1, "prefill_32", ProgramKind::Prefill, 32),
+            make_prefill_prog(2, "prefill_128", ProgramKind::Prefill, 128),
+            make_prefill_prog(3, "prefill_512", ProgramKind::Prefill, 512),
+            make_prefill_prog(4, "prefill_2048", ProgramKind::Prefill, 2048),
+            make_prefill_prog(5, "prefill_4096", ProgramKind::Prefill, 4096),
+        ];
+        let mut costs = CostCatalog::new(DEFAULT_ESTIMATE_TTL_NS);
+        for p in &catalog {
+            costs.register(p.cost_key);
+        }
+        // Large-MoE bucket timings: prefill_128 = 115 ms (1.11 tok/ms) is only 28% of
+        // prefill_2048 (4.02 tok/ms), while prefill_4096 (980 ms, 4.18 tok/ms) exceeds the
+        // hard ceiling and must be guarded by prefill_2048.
+        costs.observe(catalog[0].cost_key, 15_000_000, 0, 1_000);
+        costs.observe(catalog[1].cost_key, 90_000_000, 0, 1_000);
+        costs.observe(catalog[2].cost_key, 115_000_000, 0, 1_000);
+        costs.observe(catalog[3].cost_key, 220_000_000, 0, 1_000);
+        costs.observe(catalog[4].cost_key, 510_000_000, 0, 1_000);
+        costs.observe(catalog[5].cost_key, 980_000_000, 0, 1_000);
+
+        let ledgers = RefreshLedgers::new();
+        let pop = PopulationPrior::new();
+        let mut reqs: Vec<RunnableRequestView> = (0..4)
+            .map(|i| {
+                let mut d = make_decoder(AcceptanceProfile::from_population(&pop));
+                d.index = i;
+                d.request_id = (i + 1) as u64;
+                d.slot = i + 1;
+                d.service.record_interval(1, 15.0, 1.0, true, 100.0);
+                d
+            })
+            .collect();
+        reqs.push(RunnableRequestView {
+            index: 4,
+            request_id: 100,
+            slot: 5,
+            generation: 100,
+            needs_init: false,
+            needs_restore: false,
+            needs_resume: false,
+            needs_terminal_snapshot: false,
+            terminal_since_ns: 0,
+            consumed_tokens: 0,
+            remaining_prompt_tokens: 30_000,
+            next_checkpoint_target: None,
+            remaining_output_budget: 64,
+            constrained: false,
+            has_host_stops: false,
+            has_host_pending_tokens: false,
+            service: RequestServiceState::new(0),
+            acceptance: AcceptanceProfile::from_population(&pop),
+        });
+
+        let plan = select_plan(
+            &catalog,
+            &reqs,
+            &costs,
+            &ledgers,
+            &PolicyConfig::balanced(),
+            2_000,
+            0,
+        )
+        .unwrap();
+        assert_eq!(plan.kind, ProgramKind::Prefill);
+        assert!(
+            matches!(plan.program_name.as_str(), "prefill_512" | "prefill_2048"),
+            "large MoE 30k prompt under Balanced must avoid inefficient prefill_128 collapse and \
+             capped prefill_4096, got {} ({} ms)",
+            plan.program_name,
+            plan.estimated_duration_ns / 1_000_000
+        );
     }
 
     /// Build an `AcceptanceProfile` with explicit per-depth survivals `[s0, s1, s2]` and
