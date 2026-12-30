@@ -707,6 +707,15 @@ const RECOGNIZED_SERVE_METRICS: &[&str] = &[
     "superalloy_executor_poisoned",
     "superalloy_time_to_first_token_seconds_bucket",
     "superalloy_time_per_output_token_seconds_bucket",
+    "superalloy_lattice_world_size",
+    "superalloy_lattice_rank",
+    "superalloy_lattice_rails_active",
+    "superalloy_lattice_qps_active",
+    "superalloy_lattice_pinned_metal_regions",
+    "superalloy_lattice_collectives_total",
+    "superalloy_lattice_collective_bytes_total",
+    "superalloy_lattice_collective_seconds_total",
+    "superalloy_lattice_collective_max_seconds",
     "vllm:prompt_tokens_total",
     "vllm:generation_tokens_total",
     "vllm:num_requests_running",
@@ -767,6 +776,15 @@ pub fn parse_prometheus_metrics(text: &str, models_json: Option<&str>) -> Option
     let mut sa_tpot_buckets: Vec<(f64, u64)> = Vec::new();
     let mut vllm_itl_buckets: Vec<(f64, u64)> = Vec::new();
     let mut vllm_tpot_buckets: Vec<(f64, u64)> = Vec::new();
+    let mut lattice_world_size: u32 = 0;
+    let mut lattice_rank: u32 = 0;
+    let mut lattice_rails_active: u32 = 0;
+    let mut lattice_qps_active: u32 = 0;
+    let mut lattice_pinned_metal_regions: u64 = 0;
+    let mut lattice_collectives_total: u64 = 0;
+    let mut lattice_collective_bytes_total: u64 = 0;
+    let mut lattice_collective_seconds_total: f64 = 0.0;
+    let mut lattice_collective_max_seconds: f64 = 0.0;
 
     for raw_line in text.lines() {
         let Some((name, labels, value)) = split_metric_line(raw_line) else {
@@ -845,6 +863,25 @@ pub fn parse_prometheus_metrics(text: &str, models_json: Option<&str>) -> Option
                 if let Some(le) = parse_le(labels) {
                     bucket_add(&mut sa_tpot_buckets, le, as_u64(value));
                 }
+            }
+            "superalloy_lattice_world_size" => lattice_world_size = as_u64(value) as u32,
+            "superalloy_lattice_rank" => lattice_rank = as_u64(value) as u32,
+            "superalloy_lattice_rails_active" => lattice_rails_active = as_u64(value) as u32,
+            "superalloy_lattice_qps_active" => lattice_qps_active = as_u64(value) as u32,
+            "superalloy_lattice_pinned_metal_regions" => {
+                lattice_pinned_metal_regions = as_u64(value);
+            }
+            "superalloy_lattice_collectives_total" => {
+                lattice_collectives_total = as_u64(value);
+            }
+            "superalloy_lattice_collective_bytes_total" => {
+                lattice_collective_bytes_total = as_u64(value);
+            }
+            "superalloy_lattice_collective_seconds_total" => {
+                lattice_collective_seconds_total = value.max(0.0);
+            }
+            "superalloy_lattice_collective_max_seconds" => {
+                lattice_collective_max_seconds = value.max(0.0);
             }
             "vllm:prompt_tokens_total" => {
                 prefill_tokens_total = prefill_tokens_total.saturating_add(as_u64(value));
@@ -976,6 +1013,15 @@ pub fn parse_prometheus_metrics(text: &str, models_json: Option<&str>) -> Option
         poisoned,
         ttft_buckets,
         tpot_buckets,
+        lattice_world_size,
+        lattice_rank,
+        lattice_rails_active,
+        lattice_qps_active,
+        lattice_pinned_metal_regions,
+        lattice_collectives_total,
+        lattice_collective_bytes_total,
+        lattice_collective_seconds_total,
+        lattice_collective_max_seconds,
     })
 }
 
@@ -1356,5 +1402,32 @@ vllm:inter_token_latency_seconds_bucket{le="+Inf"} 4
         let json = serde_json::to_string(&sample).unwrap();
         let back: Sample = serde_json::from_str(&json).unwrap();
         assert_eq!(sample, back);
+    }
+
+    #[test]
+    fn parses_superalloy_lattice_rdma_metrics() {
+        let metrics = "\
+superalloy_requests_active 1
+superalloy_lattice_world_size 2
+superalloy_lattice_rank 0
+superalloy_lattice_rails_active 3
+superalloy_lattice_qps_active 6
+superalloy_lattice_pinned_metal_regions 4
+superalloy_lattice_collectives_total 1200
+superalloy_lattice_collective_bytes_total 104857600
+superalloy_lattice_collective_seconds_total 0.180000
+superalloy_lattice_collective_max_seconds 0.000420
+";
+        let serve = parse_prometheus_metrics(metrics, None).expect("lattice metrics");
+        assert_eq!(serve.stack, "superalloy");
+        assert_eq!(serve.lattice_world_size, 2);
+        assert_eq!(serve.lattice_rank, 0);
+        assert_eq!(serve.lattice_rails_active, 3);
+        assert_eq!(serve.lattice_qps_active, 6);
+        assert_eq!(serve.lattice_pinned_metal_regions, 4);
+        assert_eq!(serve.lattice_collectives_total, 1200);
+        assert_eq!(serve.lattice_collective_bytes_total, 104_857_600);
+        approx(serve.lattice_collective_seconds_total, 0.18);
+        approx(serve.lattice_collective_max_seconds, 0.00042);
     }
 }

@@ -35,6 +35,26 @@ impl Default for Health {
     }
 }
 
+/// Derived live Lattice collective telemetry for a multi-rank serving node (`world_size > 1`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct LatticeTelemetry {
+    pub world_size: u32,
+    pub rank: u32,
+    pub rails_active: u32,
+    pub qps_active: u32,
+    pub pinned_metal_regions: u64,
+    pub collectives_total: u64,
+    pub collective_bytes_total: u64,
+    /// Instantaneous collective throughput in gigabits per second (`Gb/s`).
+    pub collective_gbps: f64,
+    /// Instantaneous collective operation rate (`ops/s`).
+    pub collective_ops_per_sec: f64,
+    /// Average collective wall latency (`µs/op`), instantaneous when ops advanced else cumulative.
+    pub collective_avg_us: Option<f64>,
+    /// Maximum observed single collective wall latency (`µs`).
+    pub collective_max_us: Option<f64>,
+}
+
 /// Point-in-time rates and rolling metrics computed for one [`Sample`].
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct Derived {
@@ -93,6 +113,9 @@ pub struct Derived {
     pub ttft_p95_ms: Option<f64>,
     pub tpot_p50_ms: Option<f64>,
     pub tpot_p95_ms: Option<f64>,
+
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lattice: Option<LatticeTelemetry>,
 }
 
 /// History and polling state for one node.
@@ -167,6 +190,33 @@ impl NodeHistory {
             derived.kv_pages_used = serve.kv_pages_used;
             derived.kv_pages_total = serve.kv_pages_total;
             derived.kv_used_bytes = serve.kv_used_bytes;
+
+            if serve.lattice_world_size > 1 {
+                let cumulative_avg_us = if serve.lattice_collectives_total > 0 {
+                    Some(
+                        (serve.lattice_collective_seconds_total
+                            / serve.lattice_collectives_total as f64)
+                            * 1_000_000.0,
+                    )
+                } else {
+                    None
+                };
+                let max_us = (serve.lattice_collective_max_seconds > 0.0)
+                    .then_some(serve.lattice_collective_max_seconds * 1_000_000.0);
+                derived.lattice = Some(LatticeTelemetry {
+                    world_size: serve.lattice_world_size,
+                    rank: serve.lattice_rank,
+                    rails_active: serve.lattice_rails_active,
+                    qps_active: serve.lattice_qps_active,
+                    pinned_metal_regions: serve.lattice_pinned_metal_regions,
+                    collectives_total: serve.lattice_collectives_total,
+                    collective_bytes_total: serve.lattice_collective_bytes_total,
+                    collective_gbps: 0.0,
+                    collective_ops_per_sec: 0.0,
+                    collective_avg_us: cumulative_avg_us,
+                    collective_max_us: max_us,
+                });
+            }
 
             if let (Some((prev, _)), Some(dt)) = (self.points.back(), prev_dt) {
                 if let Some(prev_serve) = prev.serve.as_ref() {
@@ -554,6 +604,25 @@ fn derive_serve_rates(prev: &ServeSample, curr: &ServeSample, dt: f64, derived: 
     if drafted > 0 {
         derived.spec_accept_ratio = Some(accepted as f64 / drafted as f64);
     }
+
+    if let Some(lattice) = derived.lattice.as_mut() {
+        if prev.lattice_world_size == curr.lattice_world_size {
+            let d_ops = curr
+                .lattice_collectives_total
+                .saturating_sub(prev.lattice_collectives_total);
+            let d_bytes = curr
+                .lattice_collective_bytes_total
+                .saturating_sub(prev.lattice_collective_bytes_total);
+            let d_secs = (curr.lattice_collective_seconds_total
+                - prev.lattice_collective_seconds_total)
+                .max(0.0);
+            lattice.collective_gbps = (d_bytes as f64 * 8.0) / (dt * 1_000_000_000.0);
+            lattice.collective_ops_per_sec = d_ops as f64 / dt;
+            if d_ops > 0 {
+                lattice.collective_avg_us = Some((d_secs / d_ops as f64) * 1_000_000.0);
+            }
+        }
+    }
 }
 
 /// True when cumulative serving counters went backwards.
@@ -572,6 +641,9 @@ fn serve_counter_reset(prev: &ServeSample, curr: &ServeSample) -> bool {
         || curr.speculative_drafted_total < prev.speculative_drafted_total
         || curr.speculative_accepted_total < prev.speculative_accepted_total
         || curr.pipelined_frames_total < prev.pipelined_frames_total
+        || curr.lattice_collectives_total < prev.lattice_collectives_total
+        || curr.lattice_collective_bytes_total < prev.lattice_collective_bytes_total
+        || curr.lattice_collective_seconds_total + 1e-9 < prev.lattice_collective_seconds_total
 }
 
 /// True when two consecutive samples cannot share a continuous rate segment:
@@ -1052,5 +1124,72 @@ mod tests {
             Health::Down("no route".to_string())
         );
         assert_eq!(cluster.iter().count(), 2);
+    }
+
+    #[test]
+    fn lattice_collective_rates_gbps_and_latency_us() {
+        let mut h = NodeHistory::new();
+
+        // Single-Mac sample (`lattice_world_size == 0` or `1`) yields `None`.
+        let single = serving_sample(100, 0, 10, 5);
+        h.push_sample(single);
+        assert!(h.latest().unwrap().1.lattice.is_none());
+
+        // Multi-rank TP2 sample 1: 100 ops, 100 MB, 0.020 s (cumulative 200 µs/op).
+        let mut s1 = serving_sample(101, 1000, 20, 10);
+        let sv1 = s1.serve.as_mut().unwrap();
+        sv1.lattice_world_size = 2;
+        sv1.lattice_rank = 0;
+        sv1.lattice_rails_active = 3;
+        sv1.lattice_qps_active = 6;
+        sv1.lattice_pinned_metal_regions = 4;
+        sv1.lattice_collectives_total = 100;
+        sv1.lattice_collective_bytes_total = 100_000_000;
+        sv1.lattice_collective_seconds_total = 0.020;
+        sv1.lattice_collective_max_seconds = 0.000400;
+        h.push_sample(s1);
+
+        let l1 = h.latest().unwrap().1.lattice.as_ref().expect("tp2 lattice");
+        assert_eq!(l1.world_size, 2);
+        assert_eq!(l1.rails_active, 3);
+        assert_eq!(l1.qps_active, 6);
+        assert_eq!(l1.pinned_metal_regions, 4);
+        assert_eq!(l1.collective_gbps, 0.0);
+        assert!((l1.collective_avg_us.unwrap() - 200.0).abs() < 1e-6);
+        assert!((l1.collective_max_us.unwrap() - 400.0).abs() < 1e-6);
+
+        // Multi-rank TP2 sample 2 (2 seconds later): +200 ops, +500_000_000 bytes (2.0 Gb/s), +0.030 s (150 µs/op).
+        let mut s2 = serving_sample(103, 3000, 40, 20);
+        let sv2 = s2.serve.as_mut().unwrap();
+        sv2.lattice_world_size = 2;
+        sv2.lattice_rank = 0;
+        sv2.lattice_rails_active = 3;
+        sv2.lattice_qps_active = 6;
+        sv2.lattice_pinned_metal_regions = 4;
+        sv2.lattice_collectives_total = 300;
+        sv2.lattice_collective_bytes_total = 600_000_000;
+        sv2.lattice_collective_seconds_total = 0.050;
+        sv2.lattice_collective_max_seconds = 0.000450;
+        h.push_sample(s2);
+
+        let l2 = h.latest().unwrap().1.lattice.as_ref().expect("tp2 lattice 2");
+        // 500_000_000 bytes * 8 bits / (2.0 s * 1e9) = 2.0 Gb/s.
+        assert!((l2.collective_gbps - 2.0).abs() < 1e-9);
+        assert!((l2.collective_ops_per_sec - 100.0).abs() < 1e-9);
+        // 0.030 s / 200 ops = 150 µs/op.
+        assert!((l2.collective_avg_us.unwrap() - 150.0).abs() < 1e-6);
+        assert!((l2.collective_max_us.unwrap() - 450.0).abs() < 1e-6);
+
+        // Counter reset (server restart): rate drops cleanly to 0 rather than underflowing.
+        let mut s3 = serving_sample(104, 4000, 0, 0);
+        let sv3 = s3.serve.as_mut().unwrap();
+        sv3.lattice_world_size = 2;
+        sv3.lattice_collectives_total = 10;
+        sv3.lattice_collective_bytes_total = 1_000_000;
+        sv3.lattice_collective_seconds_total = 0.001;
+        h.push_sample(s3);
+        let l3 = h.latest().unwrap().1.lattice.as_ref().expect("tp2 reset");
+        assert_eq!(l3.collective_gbps, 0.0);
+        assert!((l3.collective_avg_us.unwrap() - 100.0).abs() < 1e-6);
     }
 }

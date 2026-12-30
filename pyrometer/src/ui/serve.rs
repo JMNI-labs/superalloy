@@ -14,7 +14,7 @@ use super::{
 use crate::app::{AppState, Hit};
 use crate::config::NodeConfig;
 use crate::graph::{BrailleAreaChart, GraphPalette, fmt_bytes, fmt_pct, fmt_rate_short};
-use crate::history::{Derived, NodeHistory};
+use crate::history::{Derived, LatticeTelemetry, NodeHistory};
 use crate::serving::{GroupState, GroupSummary, summaries};
 use crate::theme::Theme;
 use crate::ui::widgets::{fmt_latency_ms, fmt_opt_pct, framed_block};
@@ -57,11 +57,18 @@ pub(crate) fn draw(
         .max(4);
     let gpu_rows = groups[sel].gpus().count().max(1) as u16;
     let gpu_h = (gpu_rows + 3).clamp(4, 12).min(area.height / 3).max(4);
-    let detail_h: u16 = if area.height >= 26 { 6 } else { 0 };
+    let lattice = groups[sel].lattice.as_ref().filter(|l| l.world_size > 1);
+    let lattice_h: u16 = if lattice.is_some() && area.height >= 16 {
+        1
+    } else {
+        0
+    };
+    let detail_h: u16 = if area.height >= 26 + lattice_h { 6 } else { 0 };
     let rows = Layout::vertical([
         Constraint::Length(table_h),
         Constraint::Min(6),
         Constraint::Length(detail_h),
+        Constraint::Length(lattice_h),
         Constraint::Length(gpu_h),
     ])
     .split(area);
@@ -71,7 +78,99 @@ pub(crate) fn draw(
     if detail_h > 0 {
         draw_detail(buf, rows[2], &groups[sel], app, theme);
     }
-    draw_gpus(buf, rows[3], &groups[sel], app, now_unix, theme);
+    if let Some(lat) = lattice
+        && lattice_h > 0
+    {
+        draw_lattice_strip(buf, rows[3], lat, theme);
+    }
+    draw_gpus(buf, rows[4], &groups[sel], app, now_unix, theme);
+}
+
+fn fmt_collective_us(us: Option<f64>) -> String {
+    match us {
+        Some(v) if v.is_finite() && v >= 0.0 => {
+            if v >= 1000.0 {
+                format!("{:.2} ms", v / 1000.0)
+            } else {
+                format!("{v:.0} µs")
+            }
+        }
+        _ => "—".to_string(),
+    }
+}
+
+fn draw_lattice_strip(buf: &mut Buffer, area: Rect, lattice: &LatticeTelemetry, theme: &Theme) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    let bg = Style::new().bg(theme.surface);
+    let fabric_text = if lattice.qps_active > 0 {
+        format!(
+            "{} rails · {} QPs",
+            lattice.rails_active, lattice.qps_active
+        )
+    } else {
+        format!("{} tcp rails", lattice.rails_active)
+    };
+    let gbps = if lattice.collective_gbps.is_finite() && lattice.collective_gbps > 0.0 {
+        lattice.collective_gbps
+    } else {
+        0.0
+    };
+    let gbps_color = if gbps > 0.0 { theme.ok } else { theme.dim };
+    let avg_text = match lattice.collective_avg_us {
+        Some(_) => format!("{}/op", fmt_collective_us(lattice.collective_avg_us)),
+        None => "—/op".to_string(),
+    };
+
+    let mut spans: Vec<Span<'static>> = vec![
+        Span::styled(
+            " lattice ",
+            bg.fg(theme.accent)
+                .add_modifier(ratatui::style::Modifier::BOLD),
+        ),
+        Span::styled(
+            format!("TP{} ", lattice.world_size),
+            bg.fg(theme.fg)
+                .add_modifier(ratatui::style::Modifier::BOLD),
+        ),
+        Span::styled(format!("r{} · {fabric_text} · ", lattice.rank), bg.fg(theme.dim)),
+        Span::styled(
+            format!("{gbps:.2} Gb/s"),
+            bg.fg(gbps_color)
+                .add_modifier(ratatui::style::Modifier::BOLD),
+        ),
+        Span::styled(" · ", bg.fg(theme.dim)),
+        Span::styled(
+            avg_text,
+            bg.fg(theme.series[1])
+                .add_modifier(ratatui::style::Modifier::BOLD),
+        ),
+    ];
+    if lattice.collective_max_us.is_some() {
+        spans.push(Span::styled(
+            format!(" (max {})", fmt_collective_us(lattice.collective_max_us)),
+            bg.fg(theme.dim),
+        ));
+    }
+    spans.push(Span::styled(
+        format!(" · {} ops", fmt_rate_short(lattice.collectives_total as f64)),
+        bg.fg(theme.fg),
+    ));
+    if lattice.pinned_metal_regions > 0 {
+        spans.push(Span::styled(
+            format!(" · {} Metal MRs", lattice.pinned_metal_regions),
+            bg.fg(theme.accent),
+        ));
+    }
+
+    let width = area.width as usize;
+    let mut line = truncate_line(Line::from(spans), width);
+    let used = line.width();
+    if used < width {
+        line.spans.push(Span::styled(" ".repeat(width - used), bg));
+    }
+    Paragraph::new(line).style(bg).render(area, buf);
 }
 
 #[allow(clippy::too_many_arguments)]

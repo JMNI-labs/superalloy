@@ -160,6 +160,16 @@ pub struct ServeSample {
     pub ttft_buckets: Vec<(f64, u64)>,
     /// TPOT/ITL histogram buckets: `(upper bound seconds, cumulative count)`.
     pub tpot_buckets: Vec<(f64, u64)>,
+    /// Multi-rank Lattice collective telemetry scraped from `superalloy_lattice_*` metrics.
+    pub lattice_world_size: u32,
+    pub lattice_rank: u32,
+    pub lattice_rails_active: u32,
+    pub lattice_qps_active: u32,
+    pub lattice_pinned_metal_regions: u64,
+    pub lattice_collectives_total: u64,
+    pub lattice_collective_bytes_total: u64,
+    pub lattice_collective_seconds_total: f64,
+    pub lattice_collective_max_seconds: f64,
 }
 
 impl ServeSample {

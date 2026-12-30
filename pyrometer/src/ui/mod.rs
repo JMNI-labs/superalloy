@@ -726,6 +726,7 @@ mod tests {
                 (0.05, tick * 9),
                 (f64::INFINITY, tick * 10),
             ],
+            ..ServeSample::default()
         };
         if tick == 0 {
             serve.completed_requests_total = 0;
@@ -908,8 +909,50 @@ mod tests {
         assert!(text.contains("UMA memory"));
         assert!(text.contains("held by"));
         assert!(text.contains("local r0"));
+        // Single-Mac group (`world_size <= 1`) keeps the Lattice strip hidden.
+        assert!(!text.contains("lattice"), "{text}");
         // Braille charts painted.
         assert!(text.chars().any(|c| ('\u{2800}'..='\u{28ff}').contains(&c)));
+    }
+
+    #[test]
+    fn serve_page_shows_lattice_rdma_strip_when_world_size_gt_one() {
+        let nodes = vec![
+            test_node("studio-r0", Some("tp2"), Some("10.0.0.1")),
+            test_node("studio-r1", Some("tp2"), Some("10.0.0.2")),
+        ];
+        let mut app = AppState::new(test_config(nodes), None);
+        let mut s0a = sample_at(100, 0, 1);
+        let mut s0b = sample_at(101, 1000, 2);
+        for (s, ops, bytes, secs) in [
+            (&mut s0a, 100u64, 50_000_000u64, 0.015),
+            (&mut s0b, 300u64, 300_000_000u64, 0.045),
+        ] {
+            let sv = s.serve.as_mut().unwrap();
+            sv.lattice_world_size = 2;
+            sv.lattice_rank = 0;
+            sv.lattice_rails_active = 3;
+            sv.lattice_qps_active = 6;
+            sv.lattice_pinned_metal_regions = 4;
+            sv.lattice_collectives_total = ops;
+            sv.lattice_collective_bytes_total = bytes;
+            sv.lattice_collective_seconds_total = secs;
+            sv.lattice_collective_max_seconds = 0.000380;
+        }
+        app.cluster_history.push_sample("studio-r0", s0a);
+        app.cluster_history.push_sample("studio-r0", s0b);
+        app.cluster_history
+            .push_sample("studio-r1", sample_at(101, 1000, 1));
+        app.page = Page::Serve;
+
+        let text = draw_app(&mut app, 140, 44, 101);
+        assert!(text.contains("lattice"), "{text}");
+        assert!(text.contains("TP2"), "{text}");
+        assert!(text.contains("3 rails · 6 QPs"), "{text}");
+        assert!(text.contains("2.00 Gb/s"), "{text}");
+        assert!(text.contains("150 µs/op"), "{text}");
+        assert!(text.contains("max 380 µs"), "{text}");
+        assert!(text.contains("4 Metal MRs"), "{text}");
     }
 
     #[test]

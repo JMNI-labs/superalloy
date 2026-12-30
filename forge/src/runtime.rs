@@ -463,6 +463,7 @@ impl EngineHandle {
         if let Some(transport) = collective_transport {
             executor = executor.with_collective_transport(transport);
         }
+        metrics.update_lattice_from_executor(&executor);
 
         let (cmd_tx, cmd_rx) = mpsc::channel::<WorkerCommand>();
         let tokenizer_arc = Arc::new(tokenizer);
@@ -507,6 +508,7 @@ impl EngineHandle {
                         run_follower_loop(
                             executor,
                             thread_coordinator,
+                            worker_metrics,
                             gpu_timeout_ms,
                         );
                     } else {
@@ -1211,6 +1213,7 @@ fn record_broadcast_error(
 fn run_follower_loop(
     mut executor: ProgramExecutor,
     coordinator: Arc<dyn RankCoordinator>,
+    metrics: Arc<ForgeMetrics>,
     gpu_timeout_ms: u64,
 ) {
     loop {
@@ -1303,6 +1306,7 @@ fn run_follower_loop(
             coordinator.poison(&msg);
             break;
         }
+        metrics.update_lattice_from_executor(&executor);
     }
 
     coordinator.shutdown();
@@ -2314,6 +2318,9 @@ fn run_worker_loop(
                             scheduler.last_completed_reason(),
                             frame.timing.gpu_duration_ns.max(1),
                         );
+                        if is_distributed {
+                            metrics.update_lattice_from_executor(&executor);
+                        }
 
                         let step_now = Instant::now();
                         for burst in bursts {
