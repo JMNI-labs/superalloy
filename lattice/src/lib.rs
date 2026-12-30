@@ -1630,10 +1630,17 @@ Hardware Port: Thunderbolt 3\nDevice: en4\n";
         }
     }
 
-    fn assert_plan_symmetry(plan: &MultiNodeRdmaPlan) {
+    /// Verify cross-rank plan symmetry, shared `/30` subnets, unique local indices, and QP ceiling;
+    /// returns `(cables_per_peer, rails_per_peer, qps_per_rank)` derived directly from `plan`.
+    fn assert_plan_symmetry(
+        plan: &MultiNodeRdmaPlan,
+        all_dests: &[Vec<RdmaDestination>],
+    ) -> (usize, usize, usize) {
         let world = plan.world_size as usize;
         assert_eq!(plan.per_rank_peers.len(), world);
-        assert!(plan.qps_per_rank <= MAX_UC_QPS_PER_HOST);
+        assert_eq!(all_dests.len(), world);
+        let mut expected_qps_per_rank: Option<usize> = None;
+        let mut expected_rails_per_peer: Option<usize> = None;
         for rank in 0..world {
             assert_eq!(plan.per_rank_peers[rank].len(), world);
             assert!(plan.per_rank_peers[rank][rank].is_empty());
@@ -1643,14 +1650,23 @@ Hardware Port: Thunderbolt 3\nDevice: en4\n";
                 let fwd = &plan.per_rank_peers[rank][peer];
                 let rev = &plan.per_rank_peers[peer][rank];
                 assert_eq!(fwd.len(), rev.len());
+                if !fwd.is_empty() {
+                    if let Some(rpp) = expected_rails_per_peer {
+                        assert_eq!(fwd.len(), rpp);
+                    } else {
+                        expected_rails_per_peer = Some(fwd.len());
+                    }
+                }
                 rank_qps += fwd.len();
                 for (a, b) in fwd.iter().zip(rev.iter()) {
                     assert_eq!(a.peer_rank, peer);
                     assert_eq!(b.peer_rank, rank);
-                    assert_eq!(a.subnet, b.subnet);
-                    assert_eq!(a.stream_idx, b.stream_idx);
                     assert_eq!(a.local_dest_idx, b.peer_dest_idx);
                     assert_eq!(a.peer_dest_idx, b.local_dest_idx);
+                    assert_eq!(
+                        all_dests[rank][a.local_dest_idx].ipv4_slash30_subnet(),
+                        all_dests[peer][b.local_dest_idx].ipv4_slash30_subnet()
+                    );
                     assert!(
                         used_local.insert(a.local_dest_idx),
                         "duplicate local_dest_idx {} on rank {rank}",
@@ -1658,8 +1674,17 @@ Hardware Port: Thunderbolt 3\nDevice: en4\n";
                     );
                 }
             }
-            assert_eq!(rank_qps, plan.qps_per_rank);
+            assert!(rank_qps <= MAX_UC_QPS_PER_HOST);
+            if let Some(qpr) = expected_qps_per_rank {
+                assert_eq!(rank_qps, qpr);
+            } else {
+                expected_qps_per_rank = Some(rank_qps);
+            }
         }
+        let rails_per_peer = expected_rails_per_peer.expect("at least one peer");
+        assert!(rails_per_peer.is_multiple_of(plan.streams_per_cable));
+        let cables_per_peer = rails_per_peer / plan.streams_per_cable;
+        (cables_per_peer, rails_per_peer, expected_qps_per_rank.unwrap())
     }
 
     #[test]
@@ -1689,17 +1714,15 @@ Hardware Port: Thunderbolt 3\nDevice: en4\n";
                 ));
             }
         }
-        let p2p_plan = plan_multinode_rdma_fabric(2, &[p2p_r0, p2p_r1]).expect("2-node 3-cable");
+        let p2p_dests = vec![p2p_r0, p2p_r1];
+        let p2p_plan = plan_multinode_rdma_fabric(2, &p2p_dests).expect("2-node 3-cable");
         assert_eq!(p2p_plan.shape, FabricShape::PointToPoint);
-        assert_eq!(p2p_plan.cables_per_peer, 3);
         assert_eq!(p2p_plan.streams_per_cable, 2);
-        assert_eq!(p2p_plan.rails_per_peer, 6);
-        assert_eq!(p2p_plan.qps_per_rank, 6);
-        assert_plan_symmetry(&p2p_plan);
+        assert_eq!(assert_plan_symmetry(&p2p_plan, &p2p_dests), (3, 6, 6));
         // Canonical order: stream 0 cables [1, 2, 3], then stream 1 cables [1, 2, 3].
         let subnets: Vec<[u8; 4]> = p2p_plan.per_rank_peers[0][1]
             .iter()
-            .map(|p| p.subnet)
+            .map(|p| p2p_dests[0][p.local_dest_idx].ipv4_slash30_subnet().unwrap())
             .collect();
         assert_eq!(
             subnets,
@@ -1738,11 +1761,8 @@ Hardware Port: Thunderbolt 3\nDevice: en4\n";
         }
         let mesh6_plan = plan_multinode_rdma_fabric(4, &mesh6).expect("4-node 6-cable mesh");
         assert_eq!(mesh6_plan.shape, FabricShape::FullMesh);
-        assert_eq!(mesh6_plan.cables_per_peer, 1);
         assert_eq!(mesh6_plan.streams_per_cable, 2);
-        assert_eq!(mesh6_plan.rails_per_peer, 2);
-        assert_eq!(mesh6_plan.qps_per_rank, 6);
-        assert_plan_symmetry(&mesh6_plan);
+        assert_eq!(assert_plan_symmetry(&mesh6_plan, &mesh6), (1, 2, 6));
 
         // 3. 4-node 12-cable Full-Mesh (2 cables/pair, 1 QP/cable -> 6 QPs/host <= 10).
         let mut mesh12: Vec<Vec<RdmaDestination>> = vec![Vec::new(); 4];
@@ -1768,11 +1788,8 @@ Hardware Port: Thunderbolt 3\nDevice: en4\n";
         }
         let mesh12_plan = plan_multinode_rdma_fabric(4, &mesh12).expect("4-node 12-cable mesh");
         assert_eq!(mesh12_plan.shape, FabricShape::FullMesh);
-        assert_eq!(mesh12_plan.cables_per_peer, 2);
         assert_eq!(mesh12_plan.streams_per_cable, 1);
-        assert_eq!(mesh12_plan.rails_per_peer, 2);
-        assert_eq!(mesh12_plan.qps_per_rank, 6);
-        assert_plan_symmetry(&mesh12_plan);
+        assert_eq!(assert_plan_symmetry(&mesh12_plan, &mesh12), (2, 2, 6));
 
         // 4. 4-node Ring (2 cables/edge, 2 QPs/cable -> 8 QPs/host <= 10; diagonals absent).
         let mut ring8: Vec<Vec<RdmaDestination>> = vec![Vec::new(); 4];
@@ -1799,13 +1816,10 @@ Hardware Port: Thunderbolt 3\nDevice: en4\n";
         }
         let ring8_plan = plan_multinode_rdma_fabric(4, &ring8).expect("4-node 8-cable ring");
         assert_eq!(ring8_plan.shape, FabricShape::Ring);
-        assert_eq!(ring8_plan.cables_per_peer, 2);
         assert_eq!(ring8_plan.streams_per_cable, 2);
-        assert_eq!(ring8_plan.rails_per_peer, 4);
-        assert_eq!(ring8_plan.qps_per_rank, 8);
         assert!(ring8_plan.per_rank_peers[0][2].is_empty());
         assert!(ring8_plan.per_rank_peers[1][3].is_empty());
-        assert_plan_symmetry(&ring8_plan);
+        assert_eq!(assert_plan_symmetry(&ring8_plan, &ring8), (2, 4, 8));
 
         // 5. 16-node Ring (3 cables/edge -> 6 QPs/host <= 10; FullMesh skipped since 15 > 10).
         let mut ring16: Vec<Vec<RdmaDestination>> = vec![Vec::new(); 16];
@@ -1830,10 +1844,8 @@ Hardware Port: Thunderbolt 3\nDevice: en4\n";
         }
         let ring16_plan = plan_multinode_rdma_fabric(16, &ring16).expect("16-node ring");
         assert_eq!(ring16_plan.shape, FabricShape::Ring);
-        assert_eq!(ring16_plan.cables_per_peer, 3);
         assert_eq!(ring16_plan.streams_per_cable, 1);
-        assert_eq!(ring16_plan.qps_per_rank, 6);
-        assert_plan_symmetry(&ring16_plan);
+        assert_eq!(assert_plan_symmetry(&ring16_plan, &ring16), (3, 3, 6));
 
         // 6. Missing ring edge (3 -> 0 removed) -> cleanly falls back to TCP (`None`).
         let mut broken_ring: Vec<Vec<RdmaDestination>> = vec![Vec::new(); 4];
@@ -1901,7 +1913,7 @@ Hardware Port: Thunderbolt 3\nDevice: en4\n";
             let mut preopened_links = Vec::with_capacity(world);
             let mut all_dests = Vec::with_capacity(world);
             for (r, devs) in rank_devs.iter().enumerate() {
-                let (links, dests) = preopen_uc_links(mock.clone(), r as u32, devs).unwrap();
+                let (links, dests) = preopen_uc_links(mock.clone(), r as u32, devs, None).unwrap();
                 assert_eq!(links.len(), 6);
                 preopened_links.push(links);
                 all_dests.push(dests);
@@ -1909,9 +1921,8 @@ Hardware Port: Thunderbolt 3\nDevice: en4\n";
             let plan = plan_multinode_rdma_fabric(world as u32, &all_dests)
                 .expect("4-node 12-cable FullMesh plan");
             assert_eq!(plan.shape, FabricShape::FullMesh);
-            assert_eq!(plan.cables_per_peer, 2);
             assert_eq!(plan.streams_per_cable, 1);
-            assert_eq!(plan.qps_per_rank, 6);
+            assert_eq!(assert_plan_symmetry(&plan, &all_dests), (2, 2, 6));
 
             let barrier = std::sync::Barrier::new(world);
             let transports: Vec<UcCollectiveTransport<MockRdma>> = std::thread::scope(|s| {
@@ -2006,7 +2017,7 @@ Hardware Port: Thunderbolt 3\nDevice: en4\n";
             let mut preopened_links = Vec::with_capacity(world);
             let mut all_dests = Vec::with_capacity(world);
             for (r, devs) in rank_devs.iter().enumerate() {
-                let (links, dests) = preopen_uc_links(mock.clone(), r as u32, devs).unwrap();
+                let (links, dests) = preopen_uc_links(mock.clone(), r as u32, devs, None).unwrap();
                 preopened_links.push(links);
                 all_dests.push(dests);
             }
@@ -2021,11 +2032,8 @@ Hardware Port: Thunderbolt 3\nDevice: en4\n";
             let plan = plan_multinode_rdma_fabric(world as u32, &all_dests)
                 .expect("4-node 8-cable Ring plan");
             assert_eq!(plan.shape, FabricShape::Ring);
-            assert_eq!(plan.cables_per_peer, 2);
             assert_eq!(plan.streams_per_cable, 2);
-            assert_eq!(plan.rails_per_peer, 4);
-            assert_eq!(plan.qps_per_rank, 8);
-            assert_plan_symmetry(&plan);
+            assert_eq!(assert_plan_symmetry(&plan, &all_dests), (2, 4, 8));
 
             let barrier = std::sync::Barrier::new(world);
             let transports: Vec<UcCollectiveTransport<MockRdma>> = std::thread::scope(|s| {

@@ -1528,10 +1528,18 @@ fn bootstrap_distributed_session(
     active_rdma_devs.sort();
     active_rdma_devs.truncate(MAX_UC_QPS_PER_HOST);
 
+    let mut rdma_preopen_error: Option<String> = None;
     let (preopened_links, rdma_destinations) = if !active_rdma_devs.is_empty() {
-        match preopen_uc_links(LiveRdma, local_rank, &active_rdma_devs) {
+        match preopen_uc_links(LiveRdma, local_rank, &active_rdma_devs, None) {
             Ok(pair) => pair,
-            Err(_) => (Vec::new(), Vec::new()),
+            Err(e) => {
+                eprintln!(
+                    "superalloy: warning: rank {local_rank}/{world_size} failed to pre-open TB5 UC RDMA links on [{}]: {e}; falling back to tcp-rails",
+                    active_rdma_devs.join(", ")
+                );
+                rdma_preopen_error = Some(e.to_string());
+                (Vec::new(), Vec::new())
+            }
         }
     } else {
         (Vec::new(), Vec::new())
@@ -1588,6 +1596,37 @@ fn bootstrap_distributed_session(
         .map_err(|e| SuperalloyError::Config(format!("UC transport bootstrap failed: {e}")))?;
         Arc::new(uc)
     } else {
+        if !rdv_addr.ip().is_loopback() {
+            let per_rank_counts: Vec<String> = coord
+                .welcome()
+                .all_rdma_destinations
+                .iter()
+                .enumerate()
+                .map(|(r, d)| format!("rank{r}={}", d.len()))
+                .collect();
+            if !preopened_links.is_empty() {
+                eprintln!(
+                    "superalloy: warning: rank {local_rank}/{world_size} RDMA fabric plan returned None \
+                     (advertised destinations: [{}]; dropping {} pre-opened UC link(s) on [{}]); \
+                     falling back to tcp-rails",
+                    per_rank_counts.join(", "),
+                    preopened_links.len(),
+                    active_rdma_devs.join(", "),
+                );
+            } else if let Some(ref err) = rdma_preopen_error {
+                eprintln!(
+                    "superalloy: warning: rank {local_rank}/{world_size} falling back to tcp-rails \
+                     after RDMA pre-open error ({err}; advertised destinations: [{}])",
+                    per_rank_counts.join(", "),
+                );
+            } else {
+                eprintln!(
+                    "superalloy: warning: rank {local_rank}/{world_size} RDMA fabric plan returned None \
+                     (advertised destinations: [{}]); falling back to tcp-rails",
+                    per_rank_counts.join(", "),
+                );
+            }
+        }
         drop(preopened_links);
         let listeners = match tcp_listeners {
             Some(l) => l,

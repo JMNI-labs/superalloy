@@ -12,12 +12,12 @@ use sha2::{Digest, Sha256};
 use superalloy::SuperalloyError;
 use superalloy_lattice::{
     detect_routable_local_ip, parse_hardware_ports, parse_ifconfig_snapshot,
-    parse_thunderbolt_ports, plan_fleet_tb5_setup, BridgeStatus, CollectiveDtype,
-    CollectiveTransport, DEFAULT_MULTI_RAIL_MIN_BYTES, FabricDiagnostics, FleetSetupPlan,
-    FleetTopology, GrantPolicy, HostTbSnapshot, LiveRdma, LocalInterface, MAX_RAILS, RankConsensus,
-    RankCoordinator, RankEndpoint, RankId, RdmaBackend, RendezvousConfig, RendezvousHello,
-    TcpRailListeners, TcpRailTransport, TcpRankCoordinator, UcCollectiveTransport, UcLink,
-    WorldTopology,
+    parse_thunderbolt_ports, plan_fleet_tb5_setup, preopen_streams_per_device, preopen_uc_links,
+    BridgeStatus, CollectiveDtype, CollectiveTransport, DEFAULT_MULTI_RAIL_MIN_BYTES,
+    FabricDiagnostics, FleetSetupPlan, FleetTopology, GrantPolicy, HostTbSnapshot, LiveRdma,
+    LocalInterface, MAX_RAILS, RankConsensus, RankCoordinator, RankEndpoint, RankId, RdmaBackend,
+    RendezvousConfig, RendezvousHello, TcpRailListeners, TcpRailTransport, TcpRankCoordinator,
+    UcCollectiveTransport, WorldTopology,
 };
 
 #[derive(Debug, Args)]
@@ -1512,13 +1512,9 @@ fn run_bench(args: LatticeBenchArgs) -> Result<(), SuperalloyError> {
                         active_devs.len()
                     )));
                 }
-                let streams_per_rail = args.streams_per_rail.unwrap_or_else(|| {
-                    if active_devs.len() * 2 <= superalloy_lattice::MAX_UC_QPS_PER_HOST {
-                        2
-                    } else {
-                        1
-                    }
-                });
+                let streams_per_rail = args
+                    .streams_per_rail
+                    .unwrap_or_else(|| preopen_streams_per_device(active_devs.len()));
                 if !(1..=4).contains(&streams_per_rail) {
                     return Err(SuperalloyError::Config(format!(
                         "--streams-per-rail must be in 1..=4, got {streams_per_rail}"
@@ -1535,31 +1531,13 @@ fn run_bench(args: LatticeBenchArgs) -> Result<(), SuperalloyError> {
                         superalloy_lattice::MAX_UC_QPS_PER_HOST
                     )));
                 }
-                // Open links and sort canonically by (stream_idx, /30 subnet) when all ports carry
-                // IPv4 /30 subnets so both ranks assign identical physical cables to stripe `r`.
-                let mut opened: Vec<(Option<[u8; 4]>, usize, UcLink<LiveRdma>)> =
-                    Vec::with_capacity(total_qps);
-                for stream_idx in 0..streams_per_rail {
-                    for (rail_idx, dev_name) in active_devs.iter().enumerate() {
-                        let chan_idx = stream_idx * active_devs.len() + rail_idx;
-                        let psn = 1000 + args.rank * 64 + chan_idx as u32;
-                        let link = UcLink::open(LiveRdma, dev_name, psn).map_err(|e| {
-                            SuperalloyError::Config(format!("open RDMA device '{dev_name}': {e}"))
-                        })?;
-                        let sub = link.local_destination().ipv4_slash30_subnet();
-                        opened.push((sub, stream_idx, link));
-                    }
-                }
-                if opened.iter().all(|(sub, _, _)| sub.is_some()) {
-                    // Canonical stripe order: stream_idx outer, /30 subnet inner (round-robin across cables).
-                    opened.sort_by_key(|(sub, stream_idx, _)| (*stream_idx, *sub));
-                }
-                let mut links: Vec<UcLink<LiveRdma>> = Vec::with_capacity(opened.len());
-                let mut dests = Vec::with_capacity(opened.len());
-                for (_, _, link) in opened {
-                    dests.push(link.local_destination());
-                    links.push(link);
-                }
+                let (links, dests) = preopen_uc_links(
+                    LiveRdma,
+                    args.rank,
+                    &active_devs,
+                    Some(streams_per_rail),
+                )
+                .map_err(|e| SuperalloyError::Config(format!("open RDMA links: {e}")))?;
                 let hello = RendezvousHello {
                     rank: args.rank,
                     world_size: args.world,
