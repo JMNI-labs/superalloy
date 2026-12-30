@@ -1570,7 +1570,16 @@ async fn dispatch(cli: Cli) -> Result<(), SuperalloyError> {
             let (cfg, addr) = resolve_run_config(&args, &file_cfg, trust_store)?;
 
             let session = ServingSession::start(cfg)?;
-            eprintln!("{}", format_startup_summary(&session.engine().info, addr));
+            if session.engine().is_follower() {
+                eprintln!(
+                    "superalloy follower rank {}/{} ready for `{}` (waiting on rank 0 control stream)",
+                    session.engine().local_rank(),
+                    session.engine().world_size(),
+                    session.engine().info.primary_model_id(),
+                );
+            } else {
+                eprintln!("{}", format_startup_summary(&session.engine().info, addr));
+            }
             session.serve(addr).await?;
             Ok(())
         }

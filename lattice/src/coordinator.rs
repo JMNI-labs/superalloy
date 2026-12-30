@@ -34,6 +34,11 @@ pub trait RankCoordinator: Send + Sync {
         self.topology().world_size()
     }
 
+    /// True when this rank is a non-leader follower in a multi-rank deployment (`rank > 0`).
+    fn is_follower(&self) -> bool {
+        self.world_size() > 1 && self.local_rank().0 > 0
+    }
+
     /// Synchronize all ranks at step `sequence`.
     fn barrier(&self, sequence: u64) -> Result<(), LatticeError>;
 
@@ -42,6 +47,23 @@ pub trait RankCoordinator: Send + Sync {
     /// Returns the agreed [`RankConsensus`] or [`LatticeError::ConsensusMismatch`] if any peer
     /// diverges (which transitions the executor permanently to `Poisoned`).
     fn exchange_consensus(&self, local: RankConsensus) -> Result<RankConsensus, LatticeError>;
+
+    /// Broadcast an opaque leader-scheduled control payload from rank 0 to all follower ranks.
+    ///
+    /// Single-rank coordinators treat this as a no-op.
+    fn broadcast_control(&self, payload: &[u8]) -> Result<(), LatticeError> {
+        let _ = payload;
+        Ok(())
+    }
+
+    /// Block until rank 0 broadcasts the next control payload (follower ranks only).
+    ///
+    /// Returns `Ok(None)` when rank 0 initiates a clean shutdown.
+    fn recv_control(&self) -> Result<Option<Vec<u8>>, LatticeError> {
+        Err(LatticeError::Protocol(
+            "recv_control called on non-follower coordinator".to_string(),
+        ))
+    }
 
     /// Mark the coordinator shut down cleanly.
     fn shutdown(&self);

@@ -1186,4 +1186,194 @@ Hardware Port: Thunderbolt 3\nDevice: en4\n";
         // Each FullMesh rank ran exactly 3 collectives above (all_to_all + small & large broadcast).
         assert_eq!(mesh_t[0].stats().ops_completed, 3);
     }
+
+    #[test]
+    fn tcp_coordinator_broadcast_control_shutdown_and_poison() {
+        let port = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+        let addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+        let endpoints = vec![
+            RankEndpoint {
+                rank: RankId(0),
+                host: "127.0.0.1".into(),
+                port,
+                device_ordinal: 0,
+            },
+            RankEndpoint {
+                rank: RankId(1),
+                host: "127.0.0.1".into(),
+                port,
+                device_ordinal: 0,
+            },
+        ];
+        let topo0 = WorldTopology::new(2, RankId(0), endpoints.clone()).unwrap();
+        let topo1 = WorldTopology::new(2, RankId(1), endpoints).unwrap();
+        let fp = topo0.fingerprint();
+
+        let cfg = RendezvousConfig::new(addr);
+        let h0 = RendezvousHello {
+            rank: 0,
+            world_size: 2,
+            topology_fingerprint: fp,
+            proposed_capacity_bytes: 32 * 1024 * 1024 * 1024,
+            grant: None,
+            rail_addrs: vec![],
+            rdma_destinations: vec![],
+        };
+        let h1 = RendezvousHello {
+            rank: 1,
+            world_size: 2,
+            topology_fingerprint: fp,
+            proposed_capacity_bytes: 32 * 1024 * 1024 * 1024,
+            grant: None,
+            rail_addrs: vec![],
+            rdma_destinations: vec![],
+        };
+
+        let (c0, c1) = std::thread::scope(|s| {
+            let t0 = s.spawn(|| TcpRankCoordinator::bootstrap(topo0, &cfg, h0).unwrap());
+            std::thread::sleep(Duration::from_millis(20));
+            let t1 = s.spawn(|| TcpRankCoordinator::bootstrap(topo1, &cfg, h1).unwrap());
+            (t0.join().unwrap(), t1.join().unwrap())
+        });
+
+        assert!(!c0.is_follower());
+        assert!(c1.is_follower());
+
+        let msg_a = b"step-payload-alpha".to_vec();
+        let msg_b = vec![0x5Au8; 65_536];
+        let (rx_a, rx_b, rx_eof) = std::thread::scope(|s| {
+            let follower = s.spawn(|| {
+                let a = c1.recv_control().unwrap().expect("payload a");
+                let b = c1.recv_control().unwrap().expect("payload b");
+                let eof = c1.recv_control().unwrap();
+                (a, b, eof)
+            });
+            c0.broadcast_control(&msg_a).unwrap();
+            c0.broadcast_control(&msg_b).unwrap();
+            c0.shutdown();
+            follower.join().unwrap()
+        });
+        assert_eq!(rx_a, msg_a);
+        assert_eq!(rx_b, msg_b);
+        assert!(rx_eof.is_none(), "clean leader shutdown must return Ok(None)");
+
+        // Separate session: leader poison wakes follower recv_control with PeerFailed.
+        let port2 = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+        let addr2: SocketAddr = format!("127.0.0.1:{port2}").parse().unwrap();
+        let endpoints2 = vec![
+            RankEndpoint {
+                rank: RankId(0),
+                host: "127.0.0.1".into(),
+                port: port2,
+                device_ordinal: 0,
+            },
+            RankEndpoint {
+                rank: RankId(1),
+                host: "127.0.0.1".into(),
+                port: port2,
+                device_ordinal: 0,
+            },
+        ];
+        let topo0b = WorldTopology::new(2, RankId(0), endpoints2.clone()).unwrap();
+        let topo1b = WorldTopology::new(2, RankId(1), endpoints2).unwrap();
+        let fp2 = topo0b.fingerprint();
+        let cfg2 = RendezvousConfig::new(addr2);
+        let h0b = RendezvousHello {
+            rank: 0,
+            world_size: 2,
+            topology_fingerprint: fp2,
+            proposed_capacity_bytes: 16 * 1024 * 1024 * 1024,
+            grant: None,
+            rail_addrs: vec![],
+            rdma_destinations: vec![],
+        };
+        let h1b = RendezvousHello {
+            rank: 1,
+            world_size: 2,
+            topology_fingerprint: fp2,
+            proposed_capacity_bytes: 16 * 1024 * 1024 * 1024,
+            grant: None,
+            rail_addrs: vec![],
+            rdma_destinations: vec![],
+        };
+        let (p0, p1) = std::thread::scope(|s| {
+            let t0 = s.spawn(|| TcpRankCoordinator::bootstrap(topo0b, &cfg2, h0b).unwrap());
+            std::thread::sleep(Duration::from_millis(20));
+            let t1 = s.spawn(|| TcpRankCoordinator::bootstrap(topo1b, &cfg2, h1b).unwrap());
+            (t0.join().unwrap(), t1.join().unwrap())
+        });
+        let err = std::thread::scope(|s| {
+            let follower = s.spawn(|| p1.recv_control());
+            std::thread::sleep(Duration::from_millis(30));
+            p0.poison("injected leader fault");
+            follower.join().unwrap()
+        });
+        assert!(
+            matches!(err, Err(LatticeError::PeerFailed { rank: 0, .. })),
+            "expected PeerFailed from leader poison, got {err:?}"
+        );
+
+        // Separate session: follower drops/exits while idle -> leader broadcast_control fails
+        // immediately via non-blocking peer liveness check (never stalls for 30s).
+        let port3 = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+        let addr3: SocketAddr = format!("127.0.0.1:{port3}").parse().unwrap();
+        let endpoints3 = vec![
+            RankEndpoint {
+                rank: RankId(0),
+                host: "127.0.0.1".into(),
+                port: port3,
+                device_ordinal: 0,
+            },
+            RankEndpoint {
+                rank: RankId(1),
+                host: "127.0.0.1".into(),
+                port: port3,
+                device_ordinal: 0,
+            },
+        ];
+        let topo0c = WorldTopology::new(2, RankId(0), endpoints3.clone()).unwrap();
+        let topo1c = WorldTopology::new(2, RankId(1), endpoints3).unwrap();
+        let fp3 = topo0c.fingerprint();
+        let cfg3 = RendezvousConfig::new(addr3);
+        let h0c = RendezvousHello {
+            rank: 0,
+            world_size: 2,
+            topology_fingerprint: fp3,
+            proposed_capacity_bytes: 16 * 1024 * 1024 * 1024,
+            grant: None,
+            rail_addrs: vec![],
+            rdma_destinations: vec![],
+        };
+        let h1c = RendezvousHello {
+            rank: 1,
+            world_size: 2,
+            topology_fingerprint: fp3,
+            proposed_capacity_bytes: 16 * 1024 * 1024 * 1024,
+            grant: None,
+            rail_addrs: vec![],
+            rdma_destinations: vec![],
+        };
+        let (d0, d1) = std::thread::scope(|s| {
+            let t0 = s.spawn(|| TcpRankCoordinator::bootstrap(topo0c, &cfg3, h0c).unwrap());
+            std::thread::sleep(Duration::from_millis(20));
+            let t1 = s.spawn(|| TcpRankCoordinator::bootstrap(topo1c, &cfg3, h1c).unwrap());
+            (t0.join().unwrap(), t1.join().unwrap())
+        });
+        drop(d1);
+        std::thread::sleep(Duration::from_millis(20));
+        let bcast_err = d0.broadcast_control(b"next-step");
+        assert!(
+            matches!(bcast_err, Err(LatticeError::PeerFailed { rank: 1, .. })),
+            "expected instant PeerFailed when follower dropped, got {bcast_err:?}"
+        );
+    }
 }

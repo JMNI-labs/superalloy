@@ -460,6 +460,52 @@ impl ServingSession {
     }
 
     pub async fn serve(self, addr: SocketAddr) -> Result<(), SuperalloyError> {
+        if self.engine.is_follower() {
+            let wait_engine = self.engine.clone();
+            let mut worker_done = tokio::task::spawn_blocking(move || {
+                wait_engine.wait_worker_exit();
+            });
+            let shutdown_signal = async {
+                #[cfg(unix)]
+                {
+                    let mut sigterm = tokio::signal::unix::signal(
+                        tokio::signal::unix::SignalKind::terminate(),
+                    )
+                    .ok();
+                    tokio::select! {
+                        _ = tokio::signal::ctrl_c() => {}
+                        _ = async {
+                            if let Some(ref mut s) = sigterm {
+                                s.recv().await;
+                            } else {
+                                std::future::pending::<()>().await;
+                            }
+                        } => {}
+                    }
+                }
+                #[cfg(not(unix))]
+                {
+                    let _ = tokio::signal::ctrl_c().await;
+                }
+            };
+            tokio::select! {
+                _ = &mut worker_done => {}
+                _ = shutdown_signal => {
+                    let stop_engine = self.engine.clone();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        stop_engine.shutdown_drain();
+                    })
+                    .await;
+                    let _ = worker_done.await;
+                }
+            }
+            if let Some(reason) = self.engine.poison_reason() {
+                return Err(SuperalloyError::Forge(
+                    superalloy_forge::ForgeError::Poisoned(reason),
+                ));
+            }
+            return Ok(());
+        }
         serve_with_config(
             self.engine,
             addr,

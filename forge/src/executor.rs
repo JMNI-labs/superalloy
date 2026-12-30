@@ -826,6 +826,27 @@ impl ProgramExecutor {
         Ok(())
     }
 
+    /// Snapshot all currently staged `(dst_alloc_id, dst_offset, bytes)` input writes from the
+    /// upcoming frame's staging buffer (used by rank 0 in multi-rank deployments to replicate
+    /// exact step inputs to follower ranks before calling `submit`).
+    pub fn snapshot_pending_writes(&self) -> Vec<(u32, u64, Vec<u8>)> {
+        if self.pending_copies.is_empty() {
+            return Vec::new();
+        }
+        let staging_bytes = self.staging_bufs[self.next_frame].as_bytes();
+        let mut out = Vec::with_capacity(self.pending_copies.len());
+        for c in &self.pending_copies {
+            let start = c.src_offset as usize;
+            let len = c.size as usize;
+            if let Some(end) = start.checked_add(len) {
+                if end <= staging_bytes.len() {
+                    out.push((c.dst_alloc_id, c.dst_offset, staging_bytes[start..end].to_vec()));
+                }
+            }
+        }
+        out
+    }
+
     /// Stage a host-to-GPU input write into the upcoming frame's disjoint staging buffer.
     ///
     /// Copies are executed in-order at the start of the frame's `MTL4ComputeCommandEncoder`
