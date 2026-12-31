@@ -472,7 +472,7 @@ pub struct ProgramExecutor {
     /// Pre-allocated reusable command list scratch buffer for staged-copy + prepared-program
     /// submission (eliminates per-step `Program` / per-op `Vec` allocations).
     staged_program: Program,
-    shared_event: Arc<SharedEvent>,
+    shared_event: SharedEvent,
     /// Dedicated CPU->GPU `MTLSharedEvent` for recipe-free layer-pipelined multi-table embedding
     /// gather (orthogonal to GPU-signaled frame completion `shared_event`).
     pipelined_embed_event: SharedEvent,
@@ -662,7 +662,7 @@ impl ProgramExecutor {
         let ptrs1: Vec<*mut superalloy_quench::ffi::QuenchCmdBuf> =
             cbs1.iter().map(CommandBuffer::raw_ptr).collect();
 
-        let shared_event = Arc::new(model.device.create_shared_event(0)?);
+        let shared_event = model.device.create_shared_event(0)?;
         let pipelined_embed_event = model.device.create_shared_event(0)?;
         let draft_done_event = model.device.create_shared_event(0)?;
         let collective_gpu_done_event = model.device.create_shared_event(0)?;
@@ -1711,7 +1711,7 @@ impl ProgramExecutor {
                     );
                     Some((&self.draft_done_event, d_seq))
                 } else if is_last {
-                    Some((self.shared_event.as_ref(), fence))
+                    Some((&self.shared_event, fence))
                 } else {
                     None
                 };

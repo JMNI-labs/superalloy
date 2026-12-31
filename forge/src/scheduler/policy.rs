@@ -95,7 +95,7 @@ pub struct PolicyConfig {
     /// smaller `<= 200 ms` buckets achieve less than `65%` of the larger bucket's `tok/ms`
     /// efficiency.
     pub balanced_prefill_min_efficiency_ratio: f64,
-    /// Optional hard cap on prefill/terminal-prefill graph token capacity (`None` preserves the full catalog).
+    /// Optional hard cap on prefill/terminal-prefill/scored-prefill graph token capacity (`None` preserves the full catalog).
     pub max_prefill_chunk: Option<usize>,
 }
 
@@ -346,6 +346,7 @@ fn watchdog_max_prefill_cap(
     now_ns: u64,
 ) -> Option<usize> {
     let mut prefill_caps: Vec<usize> = Vec::new();
+    let mut min_chunkable_prefill_cap: Option<usize> = None;
     let mut observed_max_ms: std::collections::BTreeMap<usize, f64> =
         std::collections::BTreeMap::new();
     for c in catalog {
@@ -357,6 +358,17 @@ fn watchdog_max_prefill_cap(
         }
         let cap = (c.contract.token_capacity as usize).max(1);
         prefill_caps.push(cap);
+        if matches!(c.kind, ProgramKind::Prefill | ProgramKind::ScoredPrefill) {
+            min_chunkable_prefill_cap = Some(match min_chunkable_prefill_cap {
+                Some(cur) => cur.min(cap),
+                None => cap,
+            });
+        }
+        // Only trust fresh entries so post-TTL stale entries (which return unscaled `base_ms`
+        // without `max_observed_fill` scaling) cannot under-extrapolate large buckets.
+        if costs.freshness(&c.cost_key, now_ns) != EstimateFreshness::Fresh {
+            continue;
+        }
         // Scale partial-fill observations up to the full bucket capacity (`cap`) via
         // `max_observed_fill` so a 2048 bucket observed only on a 500-token fill is not
         // mistaken for a fast full-bucket timing.
@@ -374,17 +386,14 @@ fn watchdog_max_prefill_cap(
     if prefill_caps.len() <= 1 {
         return None;
     }
-    let min_prefill_cap = prefill_caps[0];
+    let min_floor = min_chunkable_prefill_cap.unwrap_or(prefill_caps[0]);
     let max_catalog_cap = *prefill_caps.last().unwrap();
 
     if observed_max_ms.is_empty() {
         let cold = WATCHDOG_COLD_START_CAP;
-        let has_small_prefill = catalog.iter().any(|c| {
-            matches!(
-                c.kind,
-                ProgramKind::Prefill | ProgramKind::TerminalPrefill | ProgramKind::ScoredPrefill
-            ) && (c.contract.token_capacity as usize).max(1) <= cold
-        });
+        // Require a chunkable Prefill/ScoredPrefill bucket <= cold so a small TerminalPrefill
+        // alone cannot eliminate all large-prompt Prefill buckets.
+        let has_small_prefill = min_chunkable_prefill_cap.is_some_and(|cap| cap <= cold);
         let has_large_prefill = prefill_caps.iter().any(|&cap| cap > cold);
         return (has_small_prefill && has_large_prefill).then_some(cold);
     }
@@ -406,8 +415,8 @@ fn watchdog_max_prefill_cap(
             max_safe_cap = Some(cap);
         }
     }
-    // Never eliminate every prefill bucket: fall back to the smallest catalog capacity.
-    let max_safe_cap = max_safe_cap.unwrap_or(min_prefill_cap);
+    // Never eliminate all large-prompt Prefill/ScoredPrefill buckets.
+    let max_safe_cap = max_safe_cap.unwrap_or(min_floor).max(min_floor);
     (max_safe_cap < max_catalog_cap).then_some(max_safe_cap)
 }
 
@@ -3808,5 +3817,53 @@ mod tests {
             "expected displaced_tokens_per_ns from b8_d2 (>0.75 tok/ms), got {}",
             p_probe_d3.displaced_tokens_per_ns * 1_000_000.0
         );
+    }
+
+    #[test]
+    fn watchdog_ignores_stale_partial_fill_and_falls_back_to_cold_start_cap() {
+        let catalog = vec![
+            make_prefill_prog(0, "prefill_512", ProgramKind::Prefill, 512),
+            make_prefill_prog(1, "prefill_2048", ProgramKind::Prefill, 2048),
+            make_prefill_prog(2, "prefill_8192", ProgramKind::Prefill, 8192),
+        ];
+        let mut costs = CostCatalog::new(1_000);
+        for p in &catalog {
+            costs.register(p.cost_key);
+        }
+        // Partial 500-token fill taking 400 ms on the 2048 bucket at t=100 (scales to 1638 ms fresh).
+        costs.observe_with_fill(catalog[1].cost_key, 400_000_000, 0, 500, 100);
+        assert_eq!(
+            watchdog_max_prefill_cap(&catalog, &costs, 500),
+            Some(2048),
+            "fresh partial fill must block 8192"
+        );
+        // Past TTL (t=5_000 > 100 + 1_000), stale entry must be ignored rather than returning
+        // unscaled 400 ms / 2048 and wrongly unlocking 8192.
+        assert_eq!(
+            watchdog_max_prefill_cap(&catalog, &costs, 5_000),
+            Some(2048),
+            "stale partial fill must fall back to cold-start cap instead of unlocking 8192"
+        );
+    }
+
+    #[test]
+    fn watchdog_never_eliminates_all_prefill_buckets_when_only_terminal_prefill_is_small() {
+        let catalog = vec![
+            make_prefill_prog(0, "terminal_256", ProgramKind::TerminalPrefill, 256),
+            make_prefill_prog(1, "prefill_4096", ProgramKind::Prefill, 4096),
+            make_prefill_prog(2, "prefill_8192", ProgramKind::Prefill, 8192),
+        ];
+        let mut costs = CostCatalog::new(DEFAULT_ESTIMATE_TTL_NS);
+        for p in &catalog {
+            costs.register(p.cost_key);
+        }
+        // Cold start: TerminalPrefill(256) alone must NOT cap Prefill to 2048 (which would wipe out 4096 & 8192).
+        assert_eq!(watchdog_max_prefill_cap(&catalog, &costs, 1_000), None);
+
+        // Even if TerminalPrefill(256) is fast (200 ms) and Prefill(4096) exceeds 3200 ms (4000 ms),
+        // watchdog cap must floor at the smallest chunkable Prefill bucket (4096), never 256!
+        costs.observe_with_fill(catalog[0].cost_key, 200_000_000, 0, 256, 1_000);
+        costs.observe_with_fill(catalog[1].cost_key, 4_000_000_000, 0, 4096, 1_000);
+        assert_eq!(watchdog_max_prefill_cap(&catalog, &costs, 2_000), Some(4096));
     }
 }

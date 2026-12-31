@@ -267,7 +267,7 @@ fn apply_kv(cfg: &mut SuperalloyConfig, key: &str, raw_val: &str) -> Result<(), 
             }
             cfg.scheduler_checkpoint_extra_work_fraction = Some(v);
         }
-        "scheduler.max_prefill_chunk" | "max_prefill_chunk" => {
+        "scheduler.max_prefill_chunk" | "scheduler_max_prefill_chunk" | "max_prefill_chunk" => {
             let v = parse_toml_u64(raw_val)?;
             let v = usize::try_from(v).map_err(|_| "max_prefill_chunk overflow")?;
             if v == 0 {
