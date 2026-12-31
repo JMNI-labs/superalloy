@@ -79,6 +79,7 @@ pub struct SessionConfig {
     pub scheduler_terminal_value: Option<f64>,
     pub scheduler_terminal_age_price: Option<f64>,
     pub scheduler_checkpoint_extra_work_fraction: Option<f64>,
+    pub max_prefill_chunk: Option<usize>,
     pub mtp_draft_tokens: Option<usize>,
     pub mtp_adaptive_verification: Option<bool>,
     pub mtp_adaptive_verification_alpha: Option<f64>,
@@ -132,6 +133,7 @@ impl SessionConfig {
             scheduler_terminal_value: None,
             scheduler_terminal_age_price: None,
             scheduler_checkpoint_extra_work_fraction: None,
+            max_prefill_chunk: None,
             mtp_draft_tokens: None,
             mtp_adaptive_verification: None,
             mtp_adaptive_verification_alpha: None,
@@ -251,6 +253,11 @@ pub fn stage_cluster_ingot(cfg: &SessionConfig) -> Result<StagingReport, Superal
 impl ServingSession {
     /// Open, cryptographically verify, load zero-JIT onto Metal 4, and start the P-core worker.
     pub fn start(cfg: SessionConfig) -> Result<Self, SuperalloyError> {
+        if cfg.max_prefill_chunk == Some(0) {
+            return Err(SuperalloyError::Config(
+                "max_prefill_chunk must be >= 1".to_string(),
+            ));
+        }
         // Resolve & validate Tier 2 embedding table runtime configuration upfront.
         let embedding_cfg = cfg.embedding_table_config()?;
 
@@ -626,6 +633,7 @@ impl ServingSession {
             cfg.mtp_draft_tokens,
             cfg.mtp_adaptive_verification,
             cfg.mtp_adaptive_verification_alpha,
+            cfg.max_prefill_chunk,
         );
 
         let (dist_coord, dist_transport) = match distributed_runtime {

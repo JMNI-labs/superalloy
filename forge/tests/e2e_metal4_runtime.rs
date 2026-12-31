@@ -3670,7 +3670,8 @@ async fn e2e_metal4_prompt_opened_think_and_multiturn_prefix_cache_hit() {
         EngineConfig {
             // This E2E test uses a compact ~180-token prompt with only `prefill_64` +
             // `terminal_prefill_256` to exercise page-aligned UMA snapshot/restore across turns.
-            policy: PolicyConfig::balanced().with_overrides(None, None, Some(1.0), None, None, None),
+            policy: PolicyConfig::balanced()
+                .with_overrides(None, None, Some(1.0), None, None, None, None),
             ..EngineConfig::default()
         },
     )

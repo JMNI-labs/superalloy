@@ -403,12 +403,43 @@ impl UsefulWorkScheduler {
         policy: PolicyConfig,
         host_store: Option<Box<dyn HostStore>>,
     ) -> Result<Self, ForgeError> {
+        let max_prefill_chunk = match policy.max_prefill_chunk {
+            Some(0) => {
+                return Err(ForgeError::InvalidRequest(
+                    "max_prefill_chunk must be >= 1".to_string(),
+                ));
+            }
+            other => other,
+        };
+        let original_has_prefill = graphs
+            .iter()
+            .any(|g| ProgramKind::try_from(g.kind) == Ok(ProgramKind::Prefill));
+        let original_has_terminal_prefill = graphs
+            .iter()
+            .any(|g| ProgramKind::try_from(g.kind) == Ok(ProgramKind::TerminalPrefill));
+        let smallest_bucket_cap = |wanted: ProgramKind| -> Option<u64> {
+            graphs
+                .iter()
+                .filter(|g| ProgramKind::try_from(g.kind) == Ok(wanted))
+                .map(|g| g.token_capacity)
+                .min()
+        };
         let mut costs = CostCatalog::new(policy.estimate_ttl_ns);
         let mut catalog = Vec::with_capacity(graphs.len());
         let mut has_spec = false;
         let mut max_decode_step_tokens = 1usize;
         for (idx, g) in graphs.iter().enumerate() {
             let kind = ProgramKind::try_from(g.kind).unwrap_or(ProgramKind::Unspecified);
+            if matches!(
+                kind,
+                ProgramKind::Prefill | ProgramKind::TerminalPrefill | ProgramKind::ScoredPrefill
+            ) {
+                if let Some(cap) = max_prefill_chunk {
+                    if g.token_capacity as usize > cap {
+                        continue;
+                    }
+                }
+            }
             if kind == ProgramKind::Speculative && policy.mtp_draft_tokens != Some(0) {
                 has_spec = true;
                 let mut step_w = g
@@ -431,6 +462,23 @@ impl UsefulWorkScheduler {
                 contract: g.clone(),
                 cost_key: key,
             });
+        }
+
+        if let Some(cap) = max_prefill_chunk {
+            if original_has_prefill && !catalog.iter().any(|c| c.kind == ProgramKind::Prefill) {
+                let smallest = smallest_bucket_cap(ProgramKind::Prefill).unwrap_or(0);
+                return Err(ForgeError::Contract(format!(
+                    "max_prefill_chunk={cap} eliminates all Prefill programs; smallest available Prefill bucket is {smallest} tokens"
+                )));
+            }
+            if original_has_terminal_prefill
+                && !catalog.iter().any(|c| c.kind == ProgramKind::TerminalPrefill)
+            {
+                let smallest = smallest_bucket_cap(ProgramKind::TerminalPrefill).unwrap_or(0);
+                return Err(ForgeError::Contract(format!(
+                    "max_prefill_chunk={cap} eliminates all TerminalPrefill programs; smallest available TerminalPrefill bucket is {smallest} tokens"
+                )));
+            }
         }
 
         let state_mode = if has_spec {
@@ -2829,6 +2877,100 @@ mod tests {
             verification_width: 1,
             tokens: vec![tok],
         }
+    }
+
+    #[test]
+    fn max_prefill_chunk_caps_catalog_and_rejects_impossible_cap() {
+        let mk = |name: &str, kind: ProgramKind, cap: u64| GraphContract {
+            name: name.to_string(),
+            kind: kind as i32,
+            batch_capacity: 1,
+            token_capacity: cap,
+            prefill_capacity: if matches!(
+                kind,
+                ProgramKind::Prefill | ProgramKind::TerminalPrefill | ProgramKind::ScoredPrefill
+            ) {
+                cap
+            } else {
+                0
+            },
+            packed_token_capacity: cap,
+            state_rows_per_request: 1,
+            ..GraphContract::default()
+        };
+        let graphs = vec![
+            mk("prefill_512", ProgramKind::Prefill, 512),
+            mk("prefill_2048", ProgramKind::Prefill, 2048),
+            mk("prefill_8192", ProgramKind::Prefill, 8192),
+            mk("decode_b1", ProgramKind::Decode, 1),
+        ];
+        let build = |max_prefill_chunk: Option<usize>| {
+            let mut policy = PolicyConfig::balanced();
+            policy.max_prefill_chunk = max_prefill_chunk;
+            UsefulWorkScheduler::new(
+                "test-max-prefill-chunk",
+                &graphs,
+                1,
+                16_384,
+                64,
+                1024,
+                256,
+                256,
+                1,
+                1,
+                8,
+                policy,
+                None,
+            )
+            .map(|sched| sched.with_prefix_cache_enabled(false))
+        };
+        let ready = |sched: &mut UsefulWorkScheduler| {
+            // Seed fast observed prefill timings so the watchdog ceiling allows 8192.
+            for prog in &sched.catalog {
+                if matches!(
+                    prog.kind,
+                    ProgramKind::Prefill | ProgramKind::TerminalPrefill | ProgramKind::ScoredPrefill
+                ) {
+                    let key = prog.cost_key;
+                    sched.costs.observe(key, 10_000_000, 0, 1_000);
+                }
+            }
+            sched
+                .enqueue_request(make_req(1, vec![7; 8252]))
+                .unwrap();
+            sched.advance_to(1_000).unwrap();
+            sched.plan().unwrap()
+        };
+
+        // Default (`None`) preserves full catalog and picks the 8192 bucket.
+        let mut full = build(None).unwrap();
+        assert_eq!(full.catalog.len(), 4);
+        let plan = ready(&mut full);
+        assert_eq!(plan.program_name, "prefill_8192");
+        assert_eq!(plan.program_index, 2);
+
+        // `Some(2048)` filters larger prefill buckets while preserving original program_index.
+        let mut capped = build(Some(2048)).unwrap();
+        assert_eq!(capped.catalog.len(), 3);
+        let plan = ready(&mut capped);
+        assert_eq!(plan.program_name, "prefill_2048");
+        assert_eq!(plan.program_index, 1);
+
+        // `Some(128)` leaves zero Prefill buckets -> contract error naming smallest bucket (512).
+        let err = build(Some(128)).err().expect("cap 128 must error");
+        match err {
+            ForgeError::Contract(msg) => {
+                assert!(
+                    msg.contains("512"),
+                    "contract error must name smallest available bucket: {msg}"
+                );
+            }
+            other => panic!("expected ForgeError::Contract, got {other:?}"),
+        }
+
+        // `Some(0)` is rejected up front.
+        let err = build(Some(0)).err().expect("cap 0 must error");
+        assert!(matches!(err, ForgeError::InvalidRequest(_)));
     }
 
     #[test]

@@ -415,6 +415,10 @@ struct RunArgs {
     )]
     scheduler_checkpoint_extra_work_fraction: Option<f64>,
 
+    /// Limit maximum prefill graph capacity in tokens while preserving full context window
+    #[arg(long, value_name = "N", help_heading = "Scheduler options")]
+    max_prefill_chunk: Option<usize>,
+
     /// Maximum drafts per round; `0` disables speculation at runtime [default: core setting].
     #[arg(long, value_name = "N", help_heading = "Speculation options")]
     mtp_draft_tokens: Option<usize>,
@@ -946,6 +950,7 @@ fn resolve_run_config(
     cfg.scheduler_checkpoint_extra_work_fraction = args
         .scheduler_checkpoint_extra_work_fraction
         .or(file_cfg.scheduler_checkpoint_extra_work_fraction);
+    cfg.max_prefill_chunk = args.max_prefill_chunk.or(file_cfg.max_prefill_chunk);
 
     cfg.mtp_draft_tokens = args.mtp_draft_tokens.or(file_cfg.mtp_draft_tokens);
     cfg.mtp_adaptive_verification = if args.mtp_adaptive_verification {
@@ -3782,5 +3787,45 @@ mKWh3zQg9EjZZ4j+WC61fNr/h7UEeA==
         assert!(hub_url.is_none());
         assert!(token_file.is_none());
         assert!(!json);
+    }
+
+    #[test]
+    fn max_prefill_chunk_parses_from_cli_and_toml() {
+        let toml = "[scheduler]\nmax_prefill_chunk = 4096\n";
+        let file_cfg = SuperalloyConfig::parse_toml(toml).expect("parse TOML max_prefill_chunk");
+        assert_eq!(file_cfg.max_prefill_chunk, Some(4096));
+        assert!(
+            SuperalloyConfig::parse_toml("[scheduler]\nmax_prefill_chunk = 0\n").is_err(),
+            "TOML max_prefill_chunk = 0 must be rejected"
+        );
+
+        // TOML value is used when the CLI flag is omitted.
+        let cli = Cli::try_parse_from([
+            "superalloy",
+            "run",
+            "/tmp/core.safetensors",
+        ])
+        .expect("parse run command");
+        let Command::Run(run) = cli.command else {
+            panic!("expected Run");
+        };
+        let (cfg, _) = resolve_run_config(&run, &file_cfg, PublisherTrustStore::new()).unwrap();
+        assert_eq!(cfg.max_prefill_chunk, Some(4096));
+
+        // Explicit CLI flag overrides TOML.
+        let cli = Cli::try_parse_from([
+            "superalloy",
+            "run",
+            "/tmp/core.safetensors",
+            "--max-prefill-chunk",
+            "2048",
+        ])
+        .expect("parse run command with --max-prefill-chunk");
+        let Command::Run(run) = cli.command else {
+            panic!("expected Run");
+        };
+        assert_eq!(run.max_prefill_chunk, Some(2048));
+        let (cfg, _) = resolve_run_config(&run, &file_cfg, PublisherTrustStore::new()).unwrap();
+        assert_eq!(cfg.max_prefill_chunk, Some(2048));
     }
 }
