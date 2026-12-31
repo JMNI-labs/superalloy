@@ -626,15 +626,15 @@ impl ServingSession {
             None
         };
 
-        let mut policy = PolicyConfig::for_preset(cfg.scheduler_policy).with_overrides(
+        let policy = PolicyConfig::for_preset(cfg.scheduler_policy).with_overrides(
             cfg.scheduler_terminal_value,
             cfg.scheduler_terminal_age_price,
             cfg.scheduler_checkpoint_extra_work_fraction,
             cfg.mtp_draft_tokens,
             cfg.mtp_adaptive_verification,
             cfg.mtp_adaptive_verification_alpha,
+            cfg.max_prefill_chunk,
         );
-        policy.max_prefill_chunk = cfg.max_prefill_chunk;
 
         let (dist_coord, dist_transport) = match distributed_runtime {
             Some((coord, transport, _)) => (Some(coord), Some(transport)),

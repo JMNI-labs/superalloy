@@ -13,8 +13,8 @@ use superalloy_ingot::proto::{ProgramKind, ValueSource};
 use superalloy_lattice::{CollectiveTransport, RegisteredRegionId};
 use superalloy_quench::ffi::QuenchStatus;
 use superalloy_quench::{
-    ticks_to_us, Buffer, CommandAllocator, CommandBuffer, CounterHeap, Program, ResidencySet,
-    SharedEvent,
+    ticks_to_us, Buffer, CommandAllocator, CommandBuffer, CounterHeap, Program, QuenchError,
+    ResidencySet, SharedEvent,
 };
 
 use crate::error::ForgeError;
@@ -521,7 +521,6 @@ pub struct ProgramExecutor {
 
 struct AsyncErrorContext {
     poison: Arc<PoisonState>,
-    shared_event: Arc<SharedEvent>,
 }
 
 extern "C" fn metal_commit_error_cb(status: QuenchStatus, msg: *const c_char, ctx: *mut c_void) {
@@ -538,9 +537,61 @@ extern "C" fn metal_commit_error_cb(status: QuenchStatus, msg: *const c_char, ct
     // SAFETY: `async_err_ctx` outlives all committed command buffers (or is leaked on failed drain).
     let ctx_ref = unsafe { &*(ctx as *const AsyncErrorContext) };
     ctx_ref.poison.poison(detail);
-    // Wake any blocked `wait_next_completion` immediately so the real Metal error surfaces
-    // instead of waiting out the full fence timeout.
-    let _ = ctx_ref.shared_event.signal(u64::MAX);
+    // NOTE: deliberately NEVER signals `shared_event` so `shutdown_drain`'s
+    // `signaled_value() >= target` confirmed-drain invariant stays strictly GPU-signaled.
+    // Blocked fence waits observe the poison via sliced `wait_fence_or_poison` polling.
+}
+
+#[inline]
+fn poison_error(poison: &PoisonState) -> ForgeError {
+    ForgeError::Poisoned(
+        poison
+            .reason()
+            .unwrap_or_else(|| "executor poisoned".to_string()),
+    )
+}
+
+/// Wait for `event` to reach `fence`, polling in `<= 100 ms` slices so a Metal 4 async commit
+/// error poisoning `poison` surfaces promptly without ever mutating `event`'s GPU-signaled value.
+fn wait_fence_or_poison(
+    event: &SharedEvent,
+    poison: &PoisonState,
+    fence: u64,
+    timeout_ms: u64,
+) -> Result<(), ForgeError> {
+    if poison.is_poisoned() {
+        return Err(poison_error(poison));
+    }
+    let started = Instant::now();
+    let mut remaining_ms = timeout_ms;
+    loop {
+        let slice_ms = remaining_ms.min(100);
+        match event.wait(fence, slice_ms) {
+            Ok(()) => {
+                if poison.is_poisoned() {
+                    return Err(poison_error(poison));
+                }
+                return Ok(());
+            }
+            Err(e @ QuenchError::Timeout(_)) => {
+                if poison.is_poisoned() {
+                    return Err(poison_error(poison));
+                }
+                let elapsed_ms = started.elapsed().as_millis() as u64;
+                if elapsed_ms >= timeout_ms {
+                    let msg = format!("GPU fence {fence} wait failed: {e}");
+                    poison.poison(&msg);
+                    return Err(ForgeError::Poisoned(msg));
+                }
+                remaining_ms = timeout_ms.saturating_sub(elapsed_ms);
+            }
+            Err(e) => {
+                let msg = format!("GPU fence {fence} wait failed: {e}");
+                poison.poison(&msg);
+                return Err(ForgeError::Poisoned(msg));
+            }
+        }
+    }
 }
 
 // SAFETY: ProgramExecutor is moved once onto the dedicated P-core model thread.
@@ -644,7 +695,6 @@ impl ProgramExecutor {
 
         let async_err_ctx = Box::new(AsyncErrorContext {
             poison: Arc::clone(&poison),
-            shared_event: Arc::clone(&shared_event),
         });
 
         Ok(Self {
@@ -2435,11 +2485,7 @@ impl ProgramExecutor {
             return Ok(None);
         };
 
-        if let Err(e) = self.shared_event.wait(entry.fence, timeout_ms) {
-            self.poison
-                .poison(format!("GPU fence {} wait failed: {e}", entry.fence));
-            return Err(ForgeError::Poisoned(e.to_string()));
-        }
+        wait_fence_or_poison(&self.shared_event, &self.poison, entry.fence, timeout_ms)?;
 
         // Check if Metal async commit feedback handler observed a GPU error.
         self.check_not_poisoned()?;
@@ -2576,8 +2622,14 @@ impl ProgramExecutor {
     /// handles until OS process exit so no in-flight GPU work can ever touch freed buffers.
     pub fn shutdown_drain(mut self, timeout: Duration) -> bool {
         let target_fence = self.next_fence;
-        let confirmed = if target_fence == 0 || self.shared_event.signaled_value() >= target_fence {
+        let confirmed = if target_fence == 0
+            || self.shared_event.signaled_value() >= target_fence
+        {
             true
+        } else if self.poison.is_poisoned() {
+            // Poisoned with an un-signaled GPU fence: `metal_commit_error_cb` never signals
+            // `shared_event`, so drain MUST remain unconfirmed to retain Metal resources.
+            false
         } else {
             self.shared_event
                 .wait(target_fence, timeout.as_millis().max(1) as u64)
@@ -2792,5 +2844,56 @@ fn execute_collective_stage(
             _ => return run_staged(src_slice, dst_slice),
         };
         res.map_err(|e| ForgeError::Poisoned(format!("lattice collective {:?} failed: {e}", stage.kind)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn metal_commit_error_cb_wakes_wait_fence_or_poison_fast_without_signaling_shared_event() {
+        let device = superalloy_quench::Device::open(0).expect("Metal 4 device required");
+        let event = device.create_shared_event(0).expect("create shared event");
+        let poison = PoisonState::new();
+        let ctx = Box::new(AsyncErrorContext {
+            poison: Arc::clone(&poison),
+        });
+        let ctx_ptr = (&*ctx as *const AsyncErrorContext) as *mut c_void;
+        let ctx_addr = ctx_ptr as usize;
+        let waiter = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            metal_commit_error_cb(
+                QuenchStatus::Timeout,
+                b"MTL4CommandQueueErrorTimeout\0".as_ptr() as *const c_char,
+                ctx_addr as *mut c_void,
+            );
+        });
+
+        let started = Instant::now();
+        let err = wait_fence_or_poison(&event, &poison, 1, 10_000)
+            .expect_err("poisoned wait must return the Metal async commit error");
+        let elapsed = started.elapsed();
+        waiter.join().expect("callback thread");
+
+        match err {
+            ForgeError::Poisoned(msg) => {
+                assert!(
+                    msg.contains("MTL4CommandQueueErrorTimeout"),
+                    "expected real Metal error in poison message, got {msg:?}"
+                );
+            }
+            other => panic!("expected ForgeError::Poisoned, got {other:?}"),
+        }
+        assert!(
+            elapsed < Duration::from_millis(1_000),
+            "wait must wake fast on Metal commit error, took {elapsed:?}"
+        );
+        assert!(
+            event.signaled_value() < 1,
+            "metal_commit_error_cb must NEVER signal shared_event, signaled_value={}",
+            event.signaled_value()
+        );
+        assert_eq!(event.signaled_value(), 0);
     }
 }

@@ -307,6 +307,7 @@ impl EngineHandle {
             config.mtp_draft_tokens,
             config.mtp_adaptive_verification,
             config.mtp_adaptive_verification_alpha,
+            None,
         );
         let effective_drain_timeout = config
             .prefix_cache_drain_on_shutdown
