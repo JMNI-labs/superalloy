@@ -828,11 +828,7 @@ impl ProgramExecutor {
             )
         })?;
         if self.next_fence > self.completed_fence {
-            if let Err(e) = self.shared_event.wait(self.next_fence, 60_000) {
-                self.poison
-                    .poison(format!("GPU drain before allocation broadcast failed: {e}"));
-                return Err(ForgeError::Poisoned(e.to_string()));
-            }
+            wait_fence_or_poison(&self.shared_event, &self.poison, self.next_fence, 60_000)?;
             self.completed_fence = self.next_fence;
         }
         let end = offset.checked_add(len).ok_or_else(|| {
@@ -1322,13 +1318,12 @@ impl ProgramExecutor {
         timeout_ms: u64,
     ) -> Result<u64, ForgeError> {
         self.aux_inflight = false;
-        if let Err(e) = self.shared_event.wait(submission.aux_fence, timeout_ms) {
-            self.poison.poison(format!(
-                "GPU auxiliary fence {} wait failed: {e}",
-                submission.aux_fence
-            ));
-            return Err(ForgeError::Poisoned(e.to_string()));
-        }
+        wait_fence_or_poison(
+            &self.shared_event,
+            &self.poison,
+            submission.aux_fence,
+            timeout_ms,
+        )?;
 
         // Check if Metal async commit feedback handler observed a GPU error.
         self.check_not_poisoned()?;
@@ -1928,11 +1923,7 @@ impl ProgramExecutor {
         // (wait for GPU idle first if an earlier frame is still in flight so CPU fill never races).
         if poison_scratch {
             if !was_isolated && prev_fence > 0 {
-                if let Err(e) = self.shared_event.wait(prev_fence, 60_000) {
-                    self.poison
-                        .poison(format!("GPU wait before scratch poison failed: {e}"));
-                    return Err(ForgeError::Poisoned(e.to_string()));
-                }
+                wait_fence_or_poison(&self.shared_event, &self.poison, prev_fence, 60_000)?;
             }
             self.model_mut().poison_scratch_arenas();
         }
@@ -2086,12 +2077,12 @@ impl ProgramExecutor {
         // frame to finish before mutating shared buffers so frames never alias.
         let was_isolated = self.inflight.is_empty();
         if !was_isolated && self.next_fence > self.completed_fence {
-            if let Err(e) = self.shared_event.wait(self.next_fence, 60_000) {
+            if let Err(e) =
+                wait_fence_or_poison(&self.shared_event, &self.poison, self.next_fence, 60_000)
+            {
                 self.pending_copies.clear();
                 self.staging_cursor = 0;
-                self.poison
-                    .poison(format!("GPU drain before collective step failed: {e}"));
-                return Err(ForgeError::Poisoned(e.to_string()));
+                return Err(e);
             }
             self.completed_fence = self.next_fence;
         }
