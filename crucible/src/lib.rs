@@ -905,26 +905,37 @@ impl PyPleShardWriter {
 
 /// Write a 16 KiB-aligned `SUPLE002` compressed `.ple` shard directly via `F_NOCACHE`
 /// (`DirectFile`) from pre-encoded LUT, `u64` little-endian `block_offsets`, and compressed slab.
+/// Parse `block_offsets` from either a bytes-like buffer (`bytes`, `bytearray`, `memoryview` of
+/// little-endian `u64` entries) or a Python sequence of integers (`list[int]`, `tuple[int, ...]`).
+///
+/// Buffer-protocol objects MUST be checked before `extract::<Vec<u64>>()`, because PyO3 iterates
+/// `bytes`/`bytearray`/`memoryview` as sequences of single-byte `u8` integers.
 fn parse_u64_offsets(py: Python<'_>, block_offsets: &Bound<'_, PyAny>) -> PyResult<Vec<u64>> {
-    if let Ok(v) = block_offsets.extract::<Vec<u64>>() {
+    if let Ok(buf) = PyBuffer::<u8>::get(block_offsets) {
+        let len = buf.len_bytes();
+        if len % 8 != 0 {
+            return Err(CrucibleError::InvalidArg(
+                "block_offsets bytes length must be a multiple of 8".to_string(),
+            )
+            .into());
+        }
+        let mut raw = vec![0u8; len];
+        buf.copy_to_slice(py, &mut raw).map_err(|e| {
+            CrucibleError::InvalidArg(format!("failed to read block_offsets buffer: {e}"))
+        })?;
+        let v: Vec<u64> = raw
+            .chunks_exact(8)
+            .map(|c| u64::from_le_bytes(c.try_into().unwrap()))
+            .collect();
         return Ok(v);
     }
-    let mut pinned_off: Option<PyBuffer<u8>> = None;
-    let off_data = pin_single_py_bytes(py, block_offsets, &mut pinned_off)?;
-    // SAFETY: `pinned_off` stays alive for the duration of this copy.
-    let cow = unsafe { off_data.as_cow() };
-    if cow.len() % 8 != 0 {
-        return Err(CrucibleError::InvalidArg(
-            "block_offsets bytes length must be a multiple of 8".to_string(),
+    block_offsets.extract::<Vec<u64>>().map_err(|_| {
+        CrucibleError::InvalidArg(
+            "block_offsets must be a bytes-like LE u64 buffer or a sequence of u64 integers"
+                .to_string(),
         )
-        .into());
-    }
-    let v: Vec<u64> = cow
-        .chunks_exact(8)
-        .map(|c| u64::from_le_bytes(c.try_into().unwrap()))
-        .collect();
-    drop(pinned_off);
-    Ok(v)
+        .into()
+    })
 }
 
 #[pyfunction]

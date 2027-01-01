@@ -1052,13 +1052,13 @@ impl Suple002Histogram {
     }
 
     /// Finalize the observed statistics into an immutable [`Suple002EncoderModel`].
-    pub fn build_model(self) -> Result<Suple002EncoderModel, IngotError> {
+    pub fn build_model(&self) -> Result<Suple002EncoderModel, IngotError> {
         if self.blocks_observed == 0 && self.codec.is_compressed() {
             return Err(IngotError::ContractValidation(
                 "SUPLE002 build_model requires at least 1 observed block".to_string(),
             ));
         }
-        let (lut_bytes, inner) = match self.state {
+        let (lut_bytes, inner) = match &self.state {
             HistogramState::Raw => (Vec::new(), EncoderModelInner::Raw),
             HistogramState::Bf16Tans { exp_hist } => {
                 let mut ranked: Vec<(u64, u8)> =
@@ -1141,7 +1141,7 @@ impl Suple002Histogram {
                     }
                 }
 
-                let cc = build_length_limited_huffman(&pair_freq, PLE_PAIRHUFF_MAX_LEN);
+                let cc = build_length_limited_huffman(pair_freq.as_slice(), PLE_PAIRHUFF_MAX_LEN);
                 let mut lut = vec![0u32; PLE_PAIRHUFF_LUT_SIZE];
                 for psym in 0..BF16_PH_NUM_SYMS {
                     let l = cc.len[psym];
@@ -1170,7 +1170,8 @@ impl Suple002Histogram {
                     },
                 )
             }
-            HistogramState::Fp8Tans { mut exp_hist } => {
+            HistogramState::Fp8Tans { exp_hist } => {
+                let mut exp_hist = *exp_hist;
                 for c in &mut exp_hist {
                     if *c == 0 {
                         *c = 1;
@@ -1192,7 +1193,7 @@ impl Suple002Histogram {
                     }
                 }
 
-                let cc = build_length_limited_huffman(&pair_freq, PLE_PAIRHUFF_MAX_LEN);
+                let cc = build_length_limited_huffman(pair_freq.as_slice(), PLE_PAIRHUFF_MAX_LEN);
                 let mut lut = vec![0u16; PLE_PAIRHUFF_LUT_SIZE];
                 for psym in 0..FP8_PH_NUM_SYMS {
                     let l = cc.len[psym];

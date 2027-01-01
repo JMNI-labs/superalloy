@@ -328,3 +328,52 @@ def test_suple002_streaming_encoder_and_transcode_crucible_parity(tmp_path: Path
     assert thdr.sha256 == ref_d["sha256"]
     assert trans_path.read_bytes() == ref_bytes
     assert read_ple_header(trans_path) == thdr
+
+    # Regression test (R1-SF1): crucible parse_u64_offsets handles bytes/bytearray/memoryview
+    # as LE u64 arrays (not per-byte ints) alongside list[int], matching pure Python bit-for-bit.
+    raw_rows = bytes(range(256)) * 2  # 4 rows x 128 B
+    off_list = [0, 128, 256, 384, 512]
+    off_bytes = struct.pack(f"<{len(off_list)}Q", *off_list)
+    py_ref_path = tmp_path / "off_py_ref.ple"
+    py_ref_hdr = write_suple002_shard(
+        py_ref_path,
+        codec=Suple002Codec.RAW,
+        num_rows=4,
+        row_elems=64,
+        rows_per_block=1,
+        row_bytes=128,
+        lut=b"",
+        block_offsets=off_bytes,
+        payload=raw_rows,
+        use_crucible=False,
+    )
+    py_ref_bytes = py_ref_path.read_bytes()
+    for tag, off_arg in (
+        ("bytes", off_bytes),
+        ("bytearray", bytearray(off_bytes)),
+        ("memoryview", memoryview(off_bytes)),
+        ("list", off_list),
+    ):
+        p = tmp_path / f"off_crucible_{tag}.ple"
+        hdr = write_suple002_shard(
+            p,
+            codec=Suple002Codec.RAW,
+            num_rows=4,
+            row_elems=64,
+            rows_per_block=1,
+            row_bytes=128,
+            lut=b"",
+            block_offsets=off_arg,
+            payload=raw_rows,
+            use_crucible=True,
+        )
+        assert hdr == py_ref_hdr
+        assert p.read_bytes() == py_ref_bytes
+
+        # Also exercise Suple002ShardWriter.write_encoded_chunk with bytes-like local offsets
+        pw = tmp_path / f"off_chunk_{tag}.ple"
+        w = crucible.Suple002ShardWriter(str(pw), int(Suple002Codec.RAW), 4, 64, 1, 128, b"")
+        w.write_encoded_chunk(raw_rows, off_arg)
+        wd = w.finish()
+        assert wd["sha256"] == py_ref_hdr.sha256
+        assert pw.read_bytes() == py_ref_bytes

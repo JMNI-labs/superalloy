@@ -391,12 +391,7 @@ def write_suple002_shard(
     Uses ``superalloy_crucible.write_suple002_shard`` (``F_NOCACHE`` direct I/O) when available
     and ``use_crucible=True``, falling back to a byte-for-byte identical pure-Python writer.
     """
-    if isinstance(codec, Suple002Codec):
-        codec_enum = codec
-    elif isinstance(codec, str):
-        codec_enum = Suple002Codec.from_name(codec)
-    else:
-        codec_enum = Suple002Codec(int(codec))
+    codec_enum = _coerce_codec(codec)
 
     if use_crucible:
         try:
@@ -419,23 +414,7 @@ def write_suple002_shard(
                     offsets_arg,
                     payload,
                 )
-                return Suple002Header(
-                    version=int(d["version"]),
-                    codec=Suple002Codec(int(d["codec_id"])),
-                    num_rows=int(d["num_rows"]),
-                    row_elems=int(d["row_elems"]),
-                    rows_per_block=int(d["rows_per_block"]),
-                    row_bytes=int(d["row_bytes"]),
-                    num_blocks=int(d["num_blocks"]),
-                    lut_offset=int(d["lut_offset"]),
-                    lut_bytes=int(d["lut_bytes"]),
-                    offsets_offset=int(d["offsets_offset"]),
-                    data_offset=int(d["data_offset"]),
-                    payload_bytes=int(d["payload_bytes"]),
-                    flags=int(d["flags"]),
-                    max_block_bytes=int(d["max_block_bytes"]),
-                    sha256=str(d["sha256"]),
-                )
+                return _header_from_crucible_dict(d)
         except ImportError:
             pass
 

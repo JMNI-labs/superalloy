@@ -1574,44 +1574,40 @@ impl Suple002StreamingEncoder {
     /// parity with [`write_suple002_compressed`]) or a non-empty sampled Pass 1 (`rows_observed > 0`).
     pub fn begin_writing(&mut self, path: impl AsRef<Path>) -> Result<(), IngotError> {
         let block_uncomp = self.block_uncomp_bytes;
-        let placeholder = StreamingEncoderPhase::Observing {
-            hist: Box::new(Suple002Histogram::new(Suple002Codec::Raw, 1, 1)?),
-            carry: Vec::new(),
-            rows_observed: 0,
+        let (model, writer) = {
+            let StreamingEncoderPhase::Observing {
+                hist,
+                carry,
+                rows_observed,
+            } = &mut self.phase
+            else {
+                return Err(IngotError::ContractValidation(
+                    "SUPLE002 begin_writing already called".to_string(),
+                ));
+            };
+            if self.codec.is_compressed() && *rows_observed == 0 {
+                return Err(IngotError::ContractValidation(
+                    "SUPLE002 begin_writing requires at least 1 observed row for compressed codecs"
+                        .to_string(),
+                ));
+            }
+            if !carry.is_empty() {
+                carry.resize(block_uncomp, 0);
+                hist.observe_blocks(carry)?;
+                carry.clear();
+            }
+            let model = hist.build_model()?;
+            let writer = Suple002Writer::create(
+                path,
+                self.codec,
+                self.num_rows,
+                self.row_elems,
+                self.rows_per_block,
+                self.row_bytes as u64,
+                model.lut_bytes(),
+            )?;
+            (model, writer)
         };
-        let prev = std::mem::replace(&mut self.phase, placeholder);
-        let StreamingEncoderPhase::Observing {
-            mut hist,
-            mut carry,
-            rows_observed,
-        } = prev
-        else {
-            self.phase = prev;
-            return Err(IngotError::ContractValidation(
-                "SUPLE002 begin_writing already called".to_string(),
-            ));
-        };
-        if self.codec.is_compressed() && rows_observed == 0 {
-            return Err(IngotError::ContractValidation(
-                "SUPLE002 begin_writing requires at least 1 observed row for compressed codecs"
-                    .to_string(),
-            ));
-        }
-        if !carry.is_empty() {
-            carry.resize(block_uncomp, 0);
-            hist.observe_blocks(&carry)?;
-            carry.clear();
-        }
-        let model = hist.build_model()?;
-        let writer = Suple002Writer::create(
-            path,
-            self.codec,
-            self.num_rows,
-            self.row_elems,
-            self.rows_per_block,
-            self.row_bytes as u64,
-            model.lut_bytes(),
-        )?;
         self.phase = StreamingEncoderPhase::Writing {
             model: Box::new(model),
             writer: Box::new(writer),
@@ -2866,12 +2862,105 @@ mod tests {
         assert!(e1.observe_rows(&raw[..row_bytes - 1]).is_err());
         assert!(e1.observe_rows(&raw[..5 * row_bytes]).is_err());
         e1.observe_rows(&raw[..4 * row_bytes]).unwrap();
+        // Error in begin_writing (parent path is a regular file) preserves Pass-1 histogram so retry succeeds.
+        assert!(e1.begin_writing(p_sampled.join("out.ple")).is_err());
+        assert_eq!(e1.rows_observed(), 4);
         e1.begin_writing(dir.join("incomplete.ple")).unwrap();
         assert!(e1.observe_rows(&raw[..row_bytes]).is_err());
         assert!(e1.write_rows(&raw[..row_bytes - 1]).is_err());
         assert!(e1.write_rows(&raw[..5 * row_bytes]).is_err());
         e1.write_rows(&raw[..2 * row_bytes]).unwrap();
         assert!(e1.finish().is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn suple002_parallel_histogram_merge_parity() {
+        // Exercises `observe_blocks_parallel` worker spawning + `Suple002Histogram::merge`
+        // (threshold >= 64 blocks in one chunk) across all 4 codec families, including odd-K BF16 PairHuff.
+        let dir = temp_dir("suple002_par_hist_merge");
+        let num_blocks = 256usize;
+
+        let make_bf16 = |rows: usize, k: usize| -> Vec<u8> {
+            let mut out = Vec::with_capacity(rows * k * 2);
+            let mut s = 0x517CC1B7_27220A95u64;
+            for r in 0..rows {
+                for c in 0..k {
+                    s = s
+                        .wrapping_mul(6364136223846793005)
+                        .wrapping_add(1442695040888963407);
+                    let u = ((s >> 32) & 0xFFFF) as u32;
+                    let exp: u16 = if u < 30000 {
+                        122 + ((u % 4) as u16)
+                    } else if u < 62000 {
+                        118 + ((u % 10) as u16)
+                    } else {
+                        ((u + r as u32 + c as u32) & 0xFF) as u16
+                    };
+                    let w = ((((s >> 63) & 1) as u16) << 15) | (exp << 7) | (((s >> 16) & 0x7F) as u16);
+                    out.extend_from_slice(&w.to_le_bytes());
+                }
+            }
+            out
+        };
+
+        let make_fp8 = |rows: usize, k: usize| -> Vec<u8> {
+            let mut out = Vec::with_capacity(rows * k);
+            let mut s = 0x9E3779B9_7F4A7C15u64;
+            for r in 0..rows {
+                for c in 0..k {
+                    s = s
+                        .wrapping_mul(6364136223846793005)
+                        .wrapping_add(1);
+                    let u = ((s >> 32) & 0xFFFF) as u32;
+                    let exp: u8 = if u < 45000 {
+                        4 + ((u % 4) as u8)
+                    } else {
+                        ((u + r as u32 + c as u32) & 0x0F) as u8
+                    };
+                    out.push(((((s >> 63) & 1) as u8) << 7) | (exp << 3) | (((s >> 20) & 0x07) as u8));
+                }
+            }
+            out
+        };
+
+        let bf16_even = make_bf16(num_blocks, 96);
+        let bf16_odd = make_bf16(num_blocks, 95);
+        let fp8_data = make_fp8(num_blocks, 128);
+
+        let cases: &[(&str, Suple002Codec, u32, usize, &[u8])] = &[
+            ("bf16_tans_4l", Suple002Codec::Bf16Tans4L, 96, 192, &bf16_even),
+            ("bf16_ph_even", Suple002Codec::Bf16PairHuff4L, 96, 192, &bf16_even),
+            ("bf16_ph_odd", Suple002Codec::Bf16PairHuff4L, 95, 190, &bf16_odd),
+            ("fp8_tans_4l", Suple002Codec::Fp8Tans4L, 128, 128, &fp8_data),
+            ("fp8_ph_4l", Suple002Codec::Fp8PairHuff4L, 128, 128, &fp8_data),
+        ];
+
+        for &(label, codec, k, row_bytes, raw) in cases {
+            let p1 = dir.join(format!("{label}_t1.ple"));
+            let p4 = dir.join(format!("{label}_t4.ple"));
+            let mut e1 =
+                Suple002StreamingEncoder::new(codec, num_blocks as u64, k, 1, row_bytes, 1).unwrap();
+            e1.observe_rows(raw).unwrap();
+            e1.begin_writing(&p1).unwrap();
+            e1.write_rows(raw).unwrap();
+            let h1 = e1.finish().unwrap();
+
+            let mut e4 =
+                Suple002StreamingEncoder::new(codec, num_blocks as u64, k, 1, row_bytes, 4).unwrap();
+            e4.observe_rows(raw).unwrap();
+            e4.begin_writing(&p4).unwrap();
+            e4.write_rows(raw).unwrap();
+            let h4 = e4.finish().unwrap();
+
+            assert_eq!(h4, h1, "header mismatch for {label}");
+            assert_eq!(
+                fs::read(&p4).unwrap(),
+                fs::read(&p1).unwrap(),
+                "parallel vs single-thread shard bytes diverged for {label}"
+            );
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }
