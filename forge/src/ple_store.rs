@@ -493,18 +493,42 @@ impl EmbeddingTableShard {
             .ok_or_else(|| ForgeError::Capacity("PLE payload size overflow".to_string()))
     }
 
+    /// Validate that `row_id` is within bounds for this shard (`SUPLE001`, `SUPLE002`, or `.safetensors`).
     #[inline]
-    pub fn row_offset(&self, row_id: u64) -> Result<u64, ForgeError> {
+    pub fn validate_row_id(&self, row_id: u64) -> Result<(), ForgeError> {
         if row_id >= self.desc.rows {
             return Err(ForgeError::InvalidRequest(format!(
                 "PLE row_id {row_id} out of bounds for table `{}` (rows={})",
                 self.desc.name, self.desc.rows
             )));
         }
-        if let Some(meta) = &self.suple002 {
-            let (block_id, _) = meta.resolve_row(row_id)?;
-            let (abs_off, _) = meta.block_file_span(block_id)?;
-            return Ok(abs_off);
+        Ok(())
+    }
+
+    /// Validate that `row_id` is within bounds and that this shard declares `scale_row_bytes > 0`.
+    #[inline]
+    pub fn validate_scale_row_id(&self, row_id: u64) -> Result<(), ForgeError> {
+        if self.scale_row_bytes == 0 {
+            return Err(ForgeError::Contract(format!(
+                "table `{}` does not declare scale_row_bytes",
+                self.desc.name
+            )));
+        }
+        self.validate_row_id(row_id)
+    }
+
+    /// Byte offset of fixed-stride row `row_id` (`SUPLE001` / `.safetensors` only).
+    ///
+    /// Returns `Err(ForgeError::Contract)` for `SUPLE002` compressed shards, which are
+    /// block-addressed via [`Suple002TableMeta::resolve_row`] + [`Suple002TableMeta::block_file_span`].
+    #[inline]
+    pub fn row_offset(&self, row_id: u64) -> Result<u64, ForgeError> {
+        self.validate_row_id(row_id)?;
+        if self.suple002.is_some() {
+            return Err(ForgeError::Contract(format!(
+                "SUPLE002 compressed table `{}` is block-addressed and has no fixed-stride row_offset",
+                self.desc.name
+            )));
         }
         let rel = row_id
             .checked_mul(self.row_bytes as u64)
@@ -514,18 +538,13 @@ impl EmbeddingTableShard {
             .ok_or_else(|| ForgeError::Capacity("PLE absolute offset overflow".to_string()))
     }
 
+    /// Byte offset of fixed-stride trailing scales for `row_id` (`SUPLE001` / `.safetensors` only).
+    ///
+    /// Returns `Err(ForgeError::Contract)` for `SUPLE002` compressed shards.
     #[inline]
     pub fn scale_offset(&self, row_id: u64) -> Result<u64, ForgeError> {
-        if self.scale_row_bytes == 0 {
-            return Err(ForgeError::Contract(format!(
-                "table `{}` does not declare scale_row_bytes",
-                self.desc.name
-            )));
-        }
+        self.validate_scale_row_id(row_id)?;
         let base = self.row_offset(row_id)?;
-        if self.suple002.is_some() {
-            return Ok(base);
-        }
         let data_bytes = (self.row_bytes - self.scale_row_bytes) as u64;
         base.checked_add(data_bytes)
             .ok_or_else(|| ForgeError::Capacity("PLE scale offset overflow".to_string()))
@@ -964,6 +983,18 @@ impl DisjointSlotWriter {
         debug_assert!(byte_off + elem_bytes <= self.len);
         unsafe { std::slice::from_raw_parts_mut(self.base.add(byte_off), elem_bytes) }
     }
+
+    /// Return a mutable slice at an arbitrary verified-disjoint `[byte_off..byte_off + byte_len)`.
+    ///
+    /// # Safety
+    /// Caller must guarantee exclusive ownership of `[byte_off..byte_off + byte_len)` among all
+    /// concurrent workers and that `byte_off + byte_len <= self.len`.
+    #[inline]
+    #[allow(clippy::mut_from_ref)]
+    unsafe fn slice_mut(&self, byte_off: usize, byte_len: usize) -> &mut [u8] {
+        debug_assert!(byte_off + byte_len <= self.len);
+        unsafe { std::slice::from_raw_parts_mut(self.base.add(byte_off), byte_len) }
+    }
 }
 
 /// Persistent 16 KiB-aligned (`#[repr(align(16384))]`) reusable DMA scratch buffer enabling
@@ -1298,26 +1329,129 @@ fn run_steal_loop(ctx: &StealBatchContext, io_buf: &mut [u8]) -> Result<(), Forg
     Ok(())
 }
 
-#[derive(Clone, Copy)]
-struct GatherStealJob {
-    ctx: *const StealBatchContext,
+/// Shared lock-free work-stealing batch state for `SUPLE002` compressed block reads
+/// (either reading raw compressed blocks into a packed GPU slab, or reading + CPU-decoding
+/// directly into disjoint uncompressed block slots on the persistent [`GatherWorkerPool`]).
+struct Suple002StealContext {
+    file: *const DirectFile,
+    file_len: u64,
+    meta: *const Suple002TableMeta,
+    jobs_ptr: *const (u64, u64, usize, usize),
+    jobs_len: usize,
+    stride: usize,
+    total_tiles: usize,
+    next_tile: AtomicUsize,
+    completion: BatchCompletion,
+    dst: DisjointSlotWriter,
+    /// When non-null, workers read raw compressed block bytes into `dst.slice_mut(slab_offsets[out_slot], comp_len)`.
+    /// When null, workers read + CPU-decode into `dst.slot_mut(out_slot, block_uncompressed_bytes)`.
+    slab_offsets_ptr: *const u64,
 }
 
-// SAFETY: `StealBatchContext` is `Sync` and kept alive by `BatchWaitGuard` until `finish_one()`.
+// SAFETY: All pointers reference immutable stack/shard memory kept alive by `BatchWaitGuard`
+// until every dispatched pool worker finishes; every `out_slot` is pairwise-distinct and in-bounds.
+unsafe impl Sync for Suple002StealContext {}
+
+fn run_suple002_steal_loop(
+    ctx: &Suple002StealContext,
+    io_buf: &mut [u8],
+) -> Result<(), ForgeError> {
+    // SAFETY: Caller keeps `file`, `meta`, `jobs`, and optional `slab_offsets` alive until join.
+    let file = unsafe { &*ctx.file };
+    let meta = unsafe { &*ctx.meta };
+    let jobs = unsafe { std::slice::from_raw_parts(ctx.jobs_ptr, ctx.jobs_len) };
+    let raw_into_slab = !ctx.slab_offsets_ptr.is_null();
+    let block_uncomp = meta.header.block_uncompressed_bytes();
+    let mut comp_buf = if raw_into_slab {
+        Vec::new()
+    } else {
+        vec![0u8; meta.header.max_block_bytes as usize]
+    };
+
+    loop {
+        let tile = ctx.next_tile.fetch_add(1, Ordering::Relaxed);
+        if tile >= ctx.total_tiles {
+            break;
+        }
+        let start = tile * ctx.stride;
+        let end = (start + ctx.stride).min(jobs.len());
+        for &(_bid, abs_off, comp_len, out_slot) in &jobs[start..end] {
+            if raw_into_slab {
+                // SAFETY: `slab_offsets_ptr` has `>= jobs.len() + 1` entries and each `out_slot`
+                // maps to a strictly disjoint `[dst_off..dst_off + comp_len)` range in `ctx.dst`.
+                let dst_off = unsafe { *ctx.slab_offsets_ptr.add(out_slot) } as usize;
+                let dst_slice = unsafe { ctx.dst.slice_mut(dst_off, comp_len) };
+                read_span_aligned_or_direct(file, ctx.file_len, abs_off, dst_slice, io_buf)?;
+            } else {
+                read_span_aligned_or_direct(
+                    file,
+                    ctx.file_len,
+                    abs_off,
+                    &mut comp_buf[..comp_len],
+                    io_buf,
+                )?;
+                // SAFETY: `out_slot` is pairwise-distinct and in-bounds for `block_uncomp`.
+                let dst_slot = unsafe { ctx.dst.slot_mut(out_slot, block_uncomp) };
+                meta.decode_block(&comp_buf[..comp_len], dst_slot)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+enum GatherStealJob {
+    RawFixed(*const StealBatchContext),
+    Suple002(*const Suple002StealContext),
+}
+
+impl GatherStealJob {
+    #[cfg(test)]
+    #[inline]
+    fn ctx_addr(self) -> usize {
+        match self {
+            Self::RawFixed(p) => p as usize,
+            Self::Suple002(p) => p as usize,
+        }
+    }
+}
+
+// SAFETY: Both batch contexts are `Sync` and kept alive by `BatchWaitGuard` until `finish_one()`.
 unsafe impl Send for GatherStealJob {}
 
 fn execute_gather_steal_job(job: GatherStealJob, io_buf: &mut [u8]) {
-    // SAFETY: Caller keeps `StealBatchContext` alive until `BatchCompletion::wait` returns.
-    let ctx = unsafe { &*job.ctx };
-    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_steal_loop(ctx, io_buf)));
-    match res {
-        Ok(Ok(())) => {}
-        Ok(Err(e)) => ctx.completion.record_error(e),
-        Err(_) => ctx.completion.record_error(ForgeError::Io(std::io::Error::other(
-            "PLE gather worker panicked",
-        ))),
+    match job {
+        GatherStealJob::RawFixed(ctx_ptr) => {
+            // SAFETY: Caller keeps `StealBatchContext` alive until `BatchCompletion::wait` returns.
+            let ctx = unsafe { &*ctx_ptr };
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                run_steal_loop(ctx, io_buf)
+            }));
+            match res {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => ctx.completion.record_error(e),
+                Err(_) => ctx.completion.record_error(ForgeError::Io(std::io::Error::other(
+                    "PLE gather worker panicked",
+                ))),
+            }
+            ctx.completion.finish_one();
+        }
+        GatherStealJob::Suple002(ctx_ptr) => {
+            // SAFETY: Caller keeps `Suple002StealContext` alive until `BatchCompletion::wait` returns.
+            let ctx = unsafe { &*ctx_ptr };
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                run_suple002_steal_loop(ctx, io_buf)
+            }));
+            match res {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => ctx.completion.record_error(e),
+                Err(_) => ctx.completion.record_error(ForgeError::Io(std::io::Error::other(
+                    "SUPLE002 gather worker panicked",
+                ))),
+            }
+            ctx.completion.finish_one();
+        }
     }
-    ctx.completion.finish_one();
 }
 
 struct PoolQueue {
@@ -1393,10 +1527,22 @@ impl GatherWorkerPool {
         helper_count: usize,
         high_priority: bool,
     ) {
+        self.dispatch_job(GatherStealJob::RawFixed(ctx), helper_count, high_priority);
+    }
+
+    fn dispatch_suple002_helpers(
+        &self,
+        ctx: *const Suple002StealContext,
+        helper_count: usize,
+        high_priority: bool,
+    ) {
+        self.dispatch_job(GatherStealJob::Suple002(ctx), helper_count, high_priority);
+    }
+
+    fn dispatch_job(&self, job: GatherStealJob, helper_count: usize, high_priority: bool) {
         if helper_count == 0 {
             return;
         }
-        let job = GatherStealJob { ctx };
         {
             let mut q = self.shared.queue.lock().unwrap_or_else(|e| e.into_inner());
             for _ in 0..helper_count {
@@ -1469,6 +1615,10 @@ const PLE_LOSSLESS_FLAG_IDENTITY_IDS: u32 = 0x1;
 /// Threadgroup size (4 simdgroups = 128 threads, multiple of 32) matching `ple_lossless_decode.metal`.
 const SUPLE002_GPU_TG_SIZE: u32 = 128;
 
+/// Maximum number of distinct `(table_id, shard_sha256)` LUT Metal buffers retained inside a
+/// single [`Suple002GpuDecoder`] (bounded wired UMA; LRU-evicted with residency rebuild on overflow).
+pub const MAX_GPU_DECODER_CACHED_LUTS: usize = 64;
+
 struct Suple002GpuDecoderInner {
     device: Arc<Device>,
     queue: Queue,
@@ -1479,8 +1629,10 @@ struct Suple002GpuDecoderInner {
     next_fence: u64,
     pipelines: HashMap<Suple002Codec, Pipeline>,
     /// Keyed by `(table_id, shard_sha256)` so a shared `Arc<Suple002GpuDecoder>` never aliases
-    /// LUTs across distinct stores that reuse `table_id = 0`.
-    lut_buffers: HashMap<(u32, [u8; 32]), Buffer>,
+    /// LUTs across distinct stores that reuse `table_id = 0`. Bounded by `max_cached_luts`.
+    lut_buffers: HashMap<(u32, [u8; 32]), (Buffer, u64)>,
+    lut_access_seq: u64,
+    max_cached_luts: usize,
     slab_buf: Option<Buffer>,
     offsets_buf: Option<Buffer>,
     row_ids_buf: Buffer,
@@ -1496,12 +1648,12 @@ impl Drop for Suple002GpuDecoderInner {
 
 impl Suple002GpuDecoderInner {
     /// Rebuild `residency` with ONLY currently live buffers, attach it to `queue`, and detach
-    /// the previous set so replaced scratch buffers are released cleanly from wired UMA memory.
+    /// the previous set so replaced scratch/evicted LUT buffers are released from wired UMA memory.
     fn rebuild_residency(&mut self) -> Result<(), ForgeError> {
         let mut live: Vec<&Buffer> = Vec::with_capacity(5 + self.lut_buffers.len());
         live.push(&self.row_ids_buf);
         live.push(&self.params_buf);
-        for lut in self.lut_buffers.values() {
+        for (lut, _) in self.lut_buffers.values() {
             live.push(lut);
         }
         if let Some(ref b) = self.slab_buf {
@@ -1522,6 +1674,23 @@ impl Suple002GpuDecoderInner {
         let old_res = std::mem::replace(&mut self.residency, new_res);
         let _ = self.queue.remove_residency_set(&old_res);
         Ok(())
+    }
+
+    fn allocated_bytes(&self) -> u64 {
+        let mut total = (self.row_ids_buf.len() as u64).saturating_add(self.params_buf.len() as u64);
+        for (lut, _) in self.lut_buffers.values() {
+            total = total.saturating_add(lut.len() as u64);
+        }
+        if let Some(ref b) = self.slab_buf {
+            total = total.saturating_add(b.len() as u64);
+        }
+        if let Some(ref b) = self.offsets_buf {
+            total = total.saturating_add(b.len() as u64);
+        }
+        if let Some(ref b) = self.out_buf {
+            total = total.saturating_add(b.len() as u64);
+        }
+        total
     }
 }
 
@@ -1547,6 +1716,17 @@ pub struct Suple002GpuDecoder {
 impl Suple002GpuDecoder {
     /// Load any available `ple_decode_*` PSOs from `archive` on `device`.
     pub fn from_archive(device: Arc<Device>, archive: &Archive) -> Result<Self, ForgeError> {
+        Self::from_archive_with_lut_cap(device, archive, MAX_GPU_DECODER_CACHED_LUTS)
+    }
+
+    /// Load any available `ple_decode_*` PSOs from `archive` on `device` with an explicit upper
+    /// bound (`>= 1`) on cached LUT Metal buffers (LRU-evicted with residency rebuild).
+    pub fn from_archive_with_lut_cap(
+        device: Arc<Device>,
+        archive: &Archive,
+        max_cached_luts: usize,
+    ) -> Result<Self, ForgeError> {
+        let max_cached_luts = max_cached_luts.max(1);
         let mut pipelines = HashMap::new();
         let mut supported_mask = 0u32;
         for codec in Suple002Codec::ALL_COMPRESSED {
@@ -1579,6 +1759,8 @@ impl Suple002GpuDecoder {
                 next_fence: 1,
                 pipelines,
                 lut_buffers: HashMap::new(),
+                lut_access_seq: 0,
+                max_cached_luts,
                 slab_buf: None,
                 offsets_buf: None,
                 row_ids_buf,
@@ -1587,6 +1769,23 @@ impl Suple002GpuDecoder {
             }),
             supported_mask,
         })
+    }
+
+    /// Total wired UMA Metal buffer bytes currently owned by this GPU decoder (scratch + LUTs).
+    pub fn memory_bytes(&self) -> u64 {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .allocated_bytes()
+    }
+
+    /// Current number of cached LUT Metal buffers retained by this GPU decoder.
+    pub fn cached_lut_count(&self) -> usize {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .lut_buffers
+            .len()
     }
 
     /// Returns `true` if a precompiled Metal 4 PSO is bound for `codec`.
@@ -1681,14 +1880,33 @@ impl Suple002GpuDecoder {
         let mut residency_dirty = false;
         let mut residency_replaced = false;
         let lut_key = (table_id, meta.header.sha256);
+        st.lut_access_seq = st.lut_access_seq.wrapping_add(1);
+        let access_seq = st.lut_access_seq;
 
-        if !st.lut_buffers.contains_key(&lut_key) {
+        if let Some((_, last_used)) = st.lut_buffers.get_mut(&lut_key) {
+            *last_used = access_seq;
+        } else {
+            while st.lut_buffers.len() >= st.max_cached_luts {
+                let victim_key = st
+                    .lut_buffers
+                    .iter()
+                    .min_by_key(|(_, (_, seq))| *seq)
+                    .map(|(&k, _)| k);
+                if let Some(vk) = victim_key {
+                    st.lut_buffers.remove(&vk);
+                    residency_replaced = true;
+                } else {
+                    break;
+                }
+            }
             let lut_alloc_len = align_up(meta.lut_raw.len().max(256), 256);
             let mut lut_buf = st.device.alloc_buffer(lut_alloc_len)?;
             lut_buf.as_bytes_mut()[..meta.lut_raw.len()].copy_from_slice(&meta.lut_raw);
-            st.residency.add_buffers(&[&lut_buf])?;
-            st.lut_buffers.insert(lut_key, lut_buf);
-            residency_dirty = true;
+            if !residency_replaced {
+                st.residency.add_buffers(&[&lut_buf])?;
+                residency_dirty = true;
+            }
+            st.lut_buffers.insert(lut_key, (lut_buf, access_seq));
         }
 
         let need_slab = slab_bytes
@@ -1781,7 +1999,7 @@ impl Suple002GpuDecoder {
 
         let slab_buf = st.slab_buf.as_ref().unwrap();
         let offsets_buf = st.offsets_buf.as_ref().unwrap();
-        let lut_buf = st.lut_buffers.get(&lut_key).unwrap();
+        let (lut_buf, _) = st.lut_buffers.get(&lut_key).unwrap();
         let out_buf = st.out_buf.as_ref().unwrap();
         let pso = st.pipelines.get(&codec).unwrap();
 
@@ -1876,6 +2094,85 @@ impl StoreTables {
     #[inline]
     pub fn cpu_blocks_decoded(&self) -> u64 {
         self.cpu_blocks_decoded.load(Ordering::Relaxed)
+    }
+
+    /// Execute `SUPLE002` disk read/decode jobs on the persistent [`GatherWorkerPool`] (zero
+    /// per-step OS thread spawns). When `slab_offsets` is `Some`, workers read raw compressed
+    /// block bytes into disjoint `packed_slab` slices via `DisjointSlotWriter::slice_mut`; when
+    /// `None`, workers read + CPU-decode directly into disjoint uncompressed block slots.
+    fn dispatch_suple002_pool_jobs(
+        &self,
+        shard: &EmbeddingTableShard,
+        meta: &Suple002TableMeta,
+        jobs: &[(u64, u64, usize, usize)],
+        dst: DisjointSlotWriter,
+        slab_offsets: Option<&[u64]>,
+        high_priority: bool,
+    ) -> Result<(), ForgeError> {
+        if jobs.is_empty() {
+            return Ok(());
+        }
+        let slab_offsets_ptr = slab_offsets.map_or(std::ptr::null(), |s| s.as_ptr());
+
+        // Single-worker or single-job fast path: execute strictly inline with zero pool wake.
+        if self.worker_threads <= 1 || jobs.len() == 1 {
+            let ctx = Suple002StealContext {
+                file: &shard.file as *const DirectFile,
+                file_len: shard.file_len,
+                meta: meta as *const Suple002TableMeta,
+                jobs_ptr: jobs.as_ptr(),
+                jobs_len: jobs.len(),
+                stride: jobs.len(),
+                total_tiles: 1,
+                next_tile: AtomicUsize::new(0),
+                completion: BatchCompletion::new(0),
+                dst,
+                slab_offsets_ptr,
+            };
+            return with_caller_io_scratch(|io_buf| run_suple002_steal_loop(&ctx, io_buf));
+        }
+
+        let pool = self.get_or_init_worker_pool();
+        let max_helpers = if pool.workers.is_empty() {
+            0
+        } else if high_priority {
+            pool.workers.len()
+        } else {
+            (pool.workers.len() / 2).max(1)
+        };
+        let n_threads = (max_helpers + 1)
+            .min(jobs.len())
+            .min(self.worker_threads.max(1))
+            .min(MAX_GATHER_POOL_THREADS + 1);
+        let stride = (jobs.len() / (n_threads * 4)).clamp(1, WORK_STEAL_MICRO_BATCH);
+        let total_tiles = jobs.len().div_ceil(stride);
+        let helper_count = n_threads.saturating_sub(1).min(total_tiles.saturating_sub(1));
+
+        let ctx = Suple002StealContext {
+            file: &shard.file as *const DirectFile,
+            file_len: shard.file_len,
+            meta: meta as *const Suple002TableMeta,
+            jobs_ptr: jobs.as_ptr(),
+            jobs_len: jobs.len(),
+            stride,
+            total_tiles,
+            next_tile: AtomicUsize::new(0),
+            completion: BatchCompletion::new(helper_count),
+            dst,
+            slab_offsets_ptr,
+        };
+        let ctx_ptr: *const Suple002StealContext = &ctx;
+        let mut guard = BatchWaitGuard::new(&ctx.completion);
+        if helper_count > 0 {
+            pool.dispatch_suple002_helpers(ctx_ptr, helper_count, high_priority);
+        }
+        let local_res = with_caller_io_scratch(|io_buf| run_suple002_steal_loop(&ctx, io_buf));
+        guard.wait_now();
+        local_res?;
+        if let Some(e) = ctx.completion.take_error() {
+            return Err(e);
+        }
+        Ok(())
     }
 
     /// Decode a deduplicated list of `SUPLE002` `unique_blocks` for `table_id` into `block_out`
@@ -2011,7 +2308,7 @@ impl StoreTables {
         self.compressed_bytes_read
             .fetch_add(total_comp_bytes, Ordering::Relaxed);
 
-        // Sub-path B1: GPU decode via precompiled Metal 4 PSO.
+        // Sub-path B1: GPU decode via precompiled Metal 4 PSO (persistent GatherWorkerPool reads).
         if use_gpu {
             let align = codec.block_align() as usize;
             let mut slab_offsets = Vec::with_capacity(unique_blocks.len() + 1);
@@ -2023,57 +2320,15 @@ impl StoreTables {
             }
             slab_offsets.push(cur as u64);
             let mut packed_slab = vec![0u8; cur];
-
-            let slab_ptr = packed_slab.as_mut_ptr() as usize;
-            let slab_len = packed_slab.len();
-            let read_one_into_slab =
-                |abs_off: u64, comp_len: usize, out_slot: usize, io_buf: &mut [u8]| -> Result<(), ForgeError> {
-                    let dst_off = slab_offsets[out_slot] as usize;
-                    debug_assert!(dst_off + comp_len <= slab_len);
-                    // SAFETY: each `out_slot` maps to a strictly disjoint `[dst_off..dst_off+comp_len)` slice.
-                    let dst_slice = unsafe {
-                        std::slice::from_raw_parts_mut((slab_ptr as *mut u8).add(dst_off), comp_len)
-                    };
-                    read_span_aligned_or_direct(&shard.file, shard.file_len, abs_off, dst_slice, io_buf)
-                };
-
-            let n_threads = self.worker_threads.min(jobs.len()).max(1);
-            if n_threads > 1 {
-                let chunk_sz = jobs.len().div_ceil(n_threads);
-                let first_err: Mutex<Option<ForgeError>> = Mutex::new(None);
-                thread::scope(|scope| {
-                    for chunk in jobs.chunks(chunk_sz) {
-                        let err_ref = &first_err;
-                        scope.spawn(move || {
-                            let mut io_scratch = AlignedIoScratch::new();
-                            for &(_bid, abs_off, comp_len, out_slot) in chunk {
-                                if let Err(err) = read_one_into_slab(
-                                    abs_off,
-                                    comp_len,
-                                    out_slot,
-                                    io_scratch.as_mut_slice(),
-                                ) {
-                                    let mut g = err_ref.lock().unwrap_or_else(|x| x.into_inner());
-                                    if g.is_none() {
-                                        *g = Some(err);
-                                    }
-                                    return;
-                                }
-                            }
-                        });
-                    }
-                });
-                if let Some(err) = first_err.into_inner().unwrap() {
-                    return Err(err);
-                }
-            } else {
-                with_caller_io_scratch(|io_buf| {
-                    for &(_bid, abs_off, comp_len, out_slot) in &jobs {
-                        read_one_into_slab(abs_off, comp_len, out_slot, io_buf)?;
-                    }
-                    Ok::<(), ForgeError>(())
-                })?;
-            }
+            let slab_writer = DisjointSlotWriter::from_slice(&mut packed_slab);
+            self.dispatch_suple002_pool_jobs(
+                shard,
+                meta,
+                &jobs,
+                slab_writer,
+                Some(&slab_offsets),
+                true,
+            )?;
 
             if self.gpu_decoder.as_ref().unwrap().decode_blocks(
                 table_id,
@@ -2088,83 +2343,31 @@ impl StoreTables {
             }
         }
 
-        // Sub-path B2: Bit-exact CPU decode (parallelized across worker threads).
+        // Sub-path B2: Bit-exact CPU decode on persistent GatherWorkerPool (zero OS thread spawns).
         let writer = DisjointSlotWriter::from_slice(block_out);
-        let max_blk = meta.header.max_block_bytes as usize;
-        let n_threads = self.worker_threads.min(jobs.len()).max(1);
-        if n_threads > 1 {
-            let chunk_sz = jobs.len().div_ceil(n_threads);
-            let first_err: Mutex<Option<ForgeError>> = Mutex::new(None);
-            thread::scope(|scope| {
-                for chunk in jobs.chunks(chunk_sz) {
-                    let err_ref = &first_err;
-                    scope.spawn(move || {
-                        let mut io_scratch = AlignedIoScratch::new();
-                        let mut comp_buf = vec![0u8; max_blk];
-                        for &(_bid, abs_off, comp_len, out_slot) in chunk {
-                            if let Err(err) = read_span_aligned_or_direct(
-                                &shard.file,
-                                shard.file_len,
-                                abs_off,
-                                &mut comp_buf[..comp_len],
-                                io_scratch.as_mut_slice(),
-                            ) {
-                                let mut g = err_ref.lock().unwrap_or_else(|x| x.into_inner());
-                                if g.is_none() {
-                                    *g = Some(err);
-                                }
-                                return;
-                            }
-                            // SAFETY: `out_slot` is pairwise-distinct across all `jobs` and in-bounds.
-                            let dst_slot = unsafe { writer.slot_mut(out_slot, block_uncomp) };
-                            if let Err(err) = meta.decode_block(&comp_buf[..comp_len], dst_slot) {
-                                let mut g = err_ref.lock().unwrap_or_else(|x| x.into_inner());
-                                if g.is_none() {
-                                    *g = Some(err.into());
-                                }
-                                return;
-                            }
-                        }
-                    });
-                }
-            });
-            if let Some(err) = first_err.into_inner().unwrap() {
-                return Err(err);
-            }
-        } else {
-            let mut comp_buf = vec![0u8; max_blk];
-            with_caller_io_scratch(|io_buf| {
-                for &(_bid, abs_off, comp_len, out_slot) in &jobs {
-                    read_span_aligned_or_direct(
-                        &shard.file,
-                        shard.file_len,
-                        abs_off,
-                        &mut comp_buf[..comp_len],
-                        io_buf,
-                    )?;
-                    // SAFETY: `out_slot` is unique and in-bounds.
-                    let dst_slot = unsafe { writer.slot_mut(out_slot, block_uncomp) };
-                    meta.decode_block(&comp_buf[..comp_len], dst_slot)?;
-                }
-                Ok::<(), ForgeError>(())
-            })?;
-        }
+        self.dispatch_suple002_pool_jobs(shard, meta, &jobs, writer, None, true)?;
         self.cpu_blocks_decoded
             .fetch_add(unique_blocks.len() as u64, Ordering::Relaxed);
         Ok(())
     }
 
-    /// Gather rows from a `SUPLE002` shard into `dst` (with `RowCache`, block dedup, and GPU/CPU decode).
-    fn gather_suple002_rows_into(
+    /// Phase 1 + Phase 2 gather for a `SUPLE002` shard: probes `RowCache`, decodes unique block
+    /// misses via `GatherWorkerPool` / GPU PSO, and scatters all rows into `dst` WITHOUT yet
+    /// inserting misses into `RowCache`. Returns `(total_bytes, deferred_cache_inserts)` so
+    /// [`Self::gather_multi_into_with_ready_hook`] can fire `on_ready()` BEFORE cache insertion.
+    fn gather_suple002_rows_deferred_cache(
         &self,
         table_id: u32,
         shard: &EmbeddingTableShard,
         meta: &Suple002TableMeta,
         row_ids: &[u64],
         dst: &mut [u8],
-    ) -> Result<usize, ForgeError> {
+    ) -> Result<(usize, Vec<(usize, u64)>), ForgeError> {
         let row_bytes = shard.row_bytes;
-        let total_bytes = row_ids.len() * row_bytes;
+        let total_bytes = row_ids
+            .len()
+            .checked_mul(row_bytes)
+            .ok_or_else(|| ForgeError::Capacity("PLE gather byte count overflow".to_string()))?;
         let dst = &mut dst[..total_bytes];
 
         let mut unique_blocks: Vec<u64> = Vec::new();
@@ -2200,7 +2403,7 @@ impl StoreTables {
         }
 
         if misses.is_empty() {
-            return Ok(total_bytes);
+            return Ok((total_bytes, Vec::new()));
         }
 
         let block_uncomp = meta.header.block_uncompressed_bytes();
@@ -2213,17 +2416,39 @@ impl StoreTables {
         let mut block_buf = vec![0u8; block_buf_len];
         self.decode_suple002_blocks_into(table_id, shard, meta, &unique_blocks, &mut block_buf)?;
 
-        for &(dst_idx, u_idx, local_row, _rid) in &misses {
+        let mut deferred = if has_cache {
+            Vec::with_capacity(misses.len())
+        } else {
+            Vec::new()
+        };
+        for &(dst_idx, u_idx, local_row, rid) in &misses {
             let src_off = u_idx * block_uncomp + local_row * row_bytes;
             let dst_off = dst_idx * row_bytes;
             dst[dst_off..dst_off + row_bytes]
                 .copy_from_slice(&block_buf[src_off..src_off + row_bytes]);
+            if has_cache {
+                deferred.push((dst_idx, rid));
+            }
         }
+        Ok((total_bytes, deferred))
+    }
 
-        if has_cache {
+    /// Gather rows from a `SUPLE002` shard into `dst` (with `RowCache`, block dedup, and GPU/CPU decode).
+    fn gather_suple002_rows_into(
+        &self,
+        table_id: u32,
+        shard: &EmbeddingTableShard,
+        meta: &Suple002TableMeta,
+        row_ids: &[u64],
+        dst: &mut [u8],
+    ) -> Result<usize, ForgeError> {
+        let (total_bytes, deferred) =
+            self.gather_suple002_rows_deferred_cache(table_id, shard, meta, row_ids, dst)?;
+        if !deferred.is_empty() {
+            let row_bytes = shard.row_bytes;
             if let Some(rc_mutex) = self.row_caches.get(&table_id) {
                 let mut rc = rc_mutex.lock().unwrap_or_else(|e| e.into_inner());
-                for &(dst_idx, _u_idx, _local_row, rid) in &misses {
+                for (dst_idx, rid) in deferred {
                     let src_off = dst_idx * row_bytes;
                     rc.insert(table_id, rid, &dst[src_off..src_off + row_bytes]);
                 }
@@ -2835,7 +3060,7 @@ impl StoreTables {
         }
 
         for &rid in row_ids {
-            let _ = shard.row_offset(rid)?;
+            shard.validate_row_id(rid)?;
         }
 
         if let Some(meta) = shard.suple002_meta() {
@@ -2947,7 +3172,7 @@ impl StoreTables {
 
         // Validate every row_id upfront before issuing any memory copy or I/O.
         for &rid in row_ids {
-            let _ = shard.row_offset(rid)?;
+            shard.validate_row_id(rid)?;
         }
 
         if let Some(meta) = shard.suple002_meta() {
@@ -3151,7 +3376,7 @@ impl StoreTables {
         }
 
         for &rid in row_ids {
-            let _ = shard.scale_offset(rid)?;
+            shard.validate_scale_row_id(rid)?;
         }
 
         let dst = &mut dst[..total_bytes];
@@ -3264,46 +3489,215 @@ impl StoreTables {
             return Ok(());
         }
 
-        // If any requested table is backed by `SUPLE002`, handle all tables cleanly (parallelized
-        // across tables when > 1), firing `on_ready()` immediately once every `req.dst` is ready.
+        // If any requested table is backed by `SUPLE002`, run all tables through the persistent
+        // `GatherWorkerPool` (zero per-table OS thread spawns), fire `on_ready()` IMMEDIATELY once
+        // every `req.dst` is populated, and ONLY THEN insert missed rows into `RowCache` (Phase 3).
         let any_suple002 = reqs.iter().any(|r| {
             self.shards
                 .get(&r.table_id)
                 .is_some_and(EmbeddingTableShard::is_suple002)
         });
         if any_suple002 {
-            if reqs.len() > 1 {
-                let first_err: Mutex<Option<ForgeError>> = Mutex::new(None);
-                thread::scope(|scope| {
-                    for req in reqs.iter_mut() {
-                        let err_ref = &first_err;
-                        scope.spawn(move || {
-                            let res = if req.is_scales {
-                                self.gather_scales_into(req.table_id, req.row_ids, req.dst)
+            struct DeferredCacheBatch {
+                req_idx: usize,
+                table_id: u32,
+                row_bytes: usize,
+                inserts: Vec<(usize, u64)>,
+            }
+            let mut deferred_caches: Vec<DeferredCacheBatch> = Vec::new();
+            for (req_idx, req) in reqs.iter_mut().enumerate() {
+                let table_id = req.table_id;
+                let shard = self.shards.get(&table_id).ok_or_else(|| {
+                    ForgeError::Contract(format!("unknown PLE embedding table id {table_id}"))
+                })?;
+                if let Some(meta) = shard.suple002_meta() {
+                    if req.is_scales {
+                        let scale_bytes = shard.scale_row_bytes;
+                        if scale_bytes == 0 {
+                            return Err(ForgeError::Contract(format!(
+                                "embedding table `{}` has scale_row_bytes == 0",
+                                shard.desc.name
+                            )));
+                        }
+                        let total_bytes = req
+                            .row_ids
+                            .len()
+                            .checked_mul(scale_bytes)
+                            .ok_or_else(|| ForgeError::Capacity("PLE scale gather overflow".to_string()))?;
+                        if total_bytes > req.dst.len() {
+                            return Err(ForgeError::Capacity(format!(
+                                "PLE scale gather requires {total_bytes} B > destination capacity {} B",
+                                req.dst.len()
+                            )));
+                        }
+                        if !req.row_ids.is_empty() {
+                            for &rid in req.row_ids {
+                                shard.validate_scale_row_id(rid)?;
+                            }
+                            if let Some(scales) = self.resident_scales.get(&table_id) {
+                                let dst = &mut req.dst[..total_bytes];
+                                for (idx, &rid) in req.row_ids.iter().enumerate() {
+                                    let src_off = (rid as usize) * scale_bytes;
+                                    let dst_off = idx * scale_bytes;
+                                    dst[dst_off..dst_off + scale_bytes]
+                                        .copy_from_slice(&scales[src_off..src_off + scale_bytes]);
+                                }
                             } else {
-                                self.gather_rows_into(req.table_id, req.row_ids, req.dst)
-                            };
-                            if let Err(e) = res {
-                                let mut g = err_ref.lock().unwrap_or_else(|x| x.into_inner());
-                                if g.is_none() {
-                                    *g = Some(e);
+                                self.gather_suple002_scales_into(
+                                    table_id,
+                                    shard,
+                                    meta,
+                                    req.row_ids,
+                                    req.dst,
+                                )?;
+                            }
+                        }
+                    } else {
+                        let row_bytes = shard.row_bytes;
+                        let total_bytes = req
+                            .row_ids
+                            .len()
+                            .checked_mul(row_bytes)
+                            .ok_or_else(|| {
+                                ForgeError::Capacity("PLE gather byte count overflow".to_string())
+                            })?;
+                        if total_bytes > req.dst.len() {
+                            return Err(ForgeError::Capacity(format!(
+                                "PLE gather requires {total_bytes} B > destination capacity {} B",
+                                req.dst.len()
+                            )));
+                        }
+                        if !req.row_ids.is_empty() {
+                            for &rid in req.row_ids {
+                                shard.validate_row_id(rid)?;
+                            }
+                            let (_written, deferred) = self.gather_suple002_rows_deferred_cache(
+                                table_id,
+                                shard,
+                                meta,
+                                req.row_ids,
+                                req.dst,
+                            )?;
+                            if !deferred.is_empty() {
+                                deferred_caches.push(DeferredCacheBatch {
+                                    req_idx,
+                                    table_id,
+                                    row_bytes,
+                                    inserts: deferred,
+                                });
+                            }
+                        }
+                    }
+                } else if req.is_scales {
+                    self.gather_scales_into(table_id, req.row_ids, req.dst)?;
+                } else {
+                    // V1 table mixed with SUPLE002: populate `req.dst` and defer RowCache insert
+                    // until after `on_ready()` using the same deferred-insert path.
+                    let row_bytes = shard.row_bytes;
+                    let total_bytes = req
+                        .row_ids
+                        .len()
+                        .checked_mul(row_bytes)
+                        .ok_or_else(|| {
+                            ForgeError::Capacity("PLE gather byte count overflow".to_string())
+                        })?;
+                    if total_bytes > req.dst.len() {
+                        return Err(ForgeError::Capacity(format!(
+                            "PLE gather requires {total_bytes} B > destination capacity {} B",
+                            req.dst.len()
+                        )));
+                    }
+                    if !req.row_ids.is_empty() {
+                        for &rid in req.row_ids {
+                            shard.validate_row_id(rid)?;
+                        }
+                        if let Some(ram) = self.ram_tables.get(&table_id) {
+                            let dst = &mut req.dst[..total_bytes];
+                            for (idx, &rid) in req.row_ids.iter().enumerate() {
+                                let src_off = (rid as usize) * row_bytes;
+                                let dst_off = idx * row_bytes;
+                                dst[dst_off..dst_off + row_bytes]
+                                    .copy_from_slice(&ram[src_off..src_off + row_bytes]);
+                            }
+                        } else {
+                            let dst = &mut req.dst[..total_bytes];
+                            let mut unique_misses: Vec<(u64, u64, usize)> = Vec::new();
+                            let mut dup_scatter: Vec<(usize, usize)> = Vec::new();
+                            let mut miss_dedup: FxHashMap<u64, usize> = FxHashMap::default();
+                            let has_cache = self.row_caches.contains_key(&table_id);
+                            if let Some(rc_mutex) = self.row_caches.get(&table_id) {
+                                let mut rc = rc_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                                for (idx, &rid) in req.row_ids.iter().enumerate() {
+                                    let slot = &mut dst[idx * row_bytes..(idx + 1) * row_bytes];
+                                    if !rc.get(table_id, rid, slot) {
+                                        if let Some(&first_slot) = miss_dedup.get(&rid) {
+                                            dup_scatter.push((idx, first_slot));
+                                        } else {
+                                            let off = shard.data_offset + rid * (row_bytes as u64);
+                                            miss_dedup.insert(rid, idx);
+                                            unique_misses.push((rid, off, idx));
+                                        }
+                                    }
+                                }
+                            } else {
+                                for (idx, &rid) in req.row_ids.iter().enumerate() {
+                                    if let Some(&first_slot) = miss_dedup.get(&rid) {
+                                        dup_scatter.push((idx, first_slot));
+                                    } else {
+                                        let off = shard.data_offset + rid * (row_bytes as u64);
+                                        miss_dedup.insert(rid, idx);
+                                        unique_misses.push((rid, off, idx));
+                                    }
                                 }
                             }
-                        });
+                            if !unique_misses.is_empty() {
+                                self.parallel_direct_read_miss_slots(
+                                    &shard.file,
+                                    shard.file_len,
+                                    &mut unique_misses,
+                                    row_bytes,
+                                    dst,
+                                    true,
+                                )?;
+                                self.disk_reads
+                                    .fetch_add(unique_misses.len() as u64, Ordering::Relaxed);
+                                for &(dst_slot, src_slot) in &dup_scatter {
+                                    let src_off = src_slot * row_bytes;
+                                    let dst_off = dst_slot * row_bytes;
+                                    dst.copy_within(src_off..src_off + row_bytes, dst_off);
+                                }
+                                if has_cache {
+                                    let inserts: Vec<(usize, u64)> = unique_misses
+                                        .iter()
+                                        .map(|&(rid, _off, first_slot)| (first_slot, rid))
+                                        .collect();
+                                    deferred_caches.push(DeferredCacheBatch {
+                                        req_idx,
+                                        table_id,
+                                        row_bytes,
+                                        inserts,
+                                    });
+                                }
+                            }
+                        }
                     }
-                });
-                if let Some(err) = first_err.into_inner().unwrap() {
-                    return Err(err);
-                }
-            } else {
-                let req = &mut reqs[0];
-                if req.is_scales {
-                    self.gather_scales_into(req.table_id, req.row_ids, req.dst)?;
-                } else {
-                    self.gather_rows_into(req.table_id, req.row_ids, req.dst)?;
                 }
             }
+
+            // Fire `on_ready()` IMMEDIATELY once all destinations are populated, BEFORE RowCache puts!
             on_ready()?;
+
+            // Phase 3 (deferred off GPU critical path): insert missed rows into RowCache.
+            for batch in deferred_caches {
+                if let Some(rc_mutex) = self.row_caches.get(&batch.table_id) {
+                    let dst = &reqs[batch.req_idx].dst;
+                    let mut rc = rc_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                    for (dst_idx, rid) in batch.inserts {
+                        let src_off = dst_idx * batch.row_bytes;
+                        rc.insert(batch.table_id, rid, &dst[src_off..src_off + batch.row_bytes]);
+                    }
+                }
+            }
             return Ok(());
         }
 
@@ -4473,6 +4867,11 @@ impl EmbeddingTableStore {
             .values()
             .map(|s| s.metadata_ram_bytes() as u64)
             .sum();
+        let gpu_decoder_bytes: u64 = self
+            .tables
+            .gpu_decoder
+            .as_ref()
+            .map_or(0, |g| g.memory_bytes());
         let lut_bytes: u64 = self
             .tables
             .canonical_luts
@@ -4485,6 +4884,7 @@ impl EmbeddingTableStore {
             .saturating_add(ram_table_bytes)
             .saturating_add(ram_compressed_bytes)
             .saturating_add(shard_meta_bytes)
+            .saturating_add(gpu_decoder_bytes)
             .saturating_add(lut_bytes)
             .saturating_add(staging_bytes)
     }
@@ -6732,7 +7132,7 @@ mod tests {
         pool.dispatch_helpers(fg_ctx, 2, true);
         {
             let q = shared.queue.lock().unwrap();
-            let order: Vec<usize> = q.jobs.iter().map(|j| j.ctx as usize).collect();
+            let order: Vec<usize> = q.jobs.iter().map(|j| j.ctx_addr()).collect();
             let expected = vec![
                 fg_ctx as usize,
                 fg_ctx as usize,
@@ -7225,5 +7625,93 @@ mod tests {
         bytes[hdr.data_offset as usize] ^= 0x40;
         fs::write(&path, &bytes).unwrap();
         assert!(EmbeddingTableStore::open_explicit(vec![(good_desc, path)], 4096, true).is_err());
+    }
+
+    #[test]
+    fn suple002_row_offset_explicitly_rejected_and_ready_hook_fires_before_cache_insert() {
+        let dir = temp_dir("suple002_ready_hook");
+        let _c = Cleanup(dir.clone());
+
+        let rows = 32usize;
+        let k = 256usize;
+        let rb = k * 2;
+        let raw = make_skewed_bf16_table(rows, k);
+        let path = dir.join("hook_bf16.ple");
+        let hdr = write_suple002_compressed(
+            &path,
+            Suple002Codec::Bf16Tans4L,
+            rows as u64,
+            k as u32,
+            1,
+            rb,
+            &raw,
+        )
+        .unwrap();
+        let desc = EmbeddingTableDesc {
+            id: 0,
+            name: "hook_bf16".to_string(),
+            rows: rows as u64,
+            embedding_width: k as u32,
+            row_bytes: rb as u32,
+            shard_filename: "hook_bf16.ple".to_string(),
+            shard_sha256: hdr.sha256.to_vec(),
+            ..EmbeddingTableDesc::default()
+        };
+
+        let store = EmbeddingTableStore::open_from_dir(&[desc], &dir, 64 * 1024, true)
+            .unwrap()
+            .with_runtime_config(EmbeddingTableRuntimeConfig {
+                storage: EmbeddingTableStorage::Disk,
+                cache_size_bytes: 256 * 1024,
+                resident_scales: false,
+                worker_threads: 4,
+            })
+            .unwrap();
+
+        // R1-SF4: SUPLE002 shards explicitly reject fixed-stride row_offset/scale_offset while
+        // `validate_row_id` enforces bounds cleanly.
+        let shard = store.shard(0).unwrap();
+        assert!(shard.validate_row_id(0).is_ok());
+        assert!(shard.validate_row_id(rows as u64).is_err());
+        assert!(shard.row_offset(0).is_err());
+        assert!(shard.scale_offset(0).is_err());
+
+        // R1-SF1: `on_ready()` MUST fire BEFORE missed SUPLE002 rows are inserted into RowCache!
+        let ids = vec![1u64, 5, 11, 23];
+        let mut dst = vec![0u8; ids.len() * rb];
+        let mut probe_scratch = vec![0u8; rb];
+        let mut saw_uncached_in_hook = false;
+        {
+            let mut reqs = [MultiTableGatherRequest {
+                table_id: 0,
+                row_ids: &ids,
+                is_scales: false,
+                dst: &mut dst,
+            }];
+            store
+                .gather_multi_into_with_ready_hook(&mut reqs, || {
+                    let mut rc = store.row_cache(0).unwrap();
+                    let hit = rc.get(0, 5, &mut probe_scratch);
+                    saw_uncached_in_hook = !hit;
+                    Ok(())
+                })
+                .unwrap();
+        }
+        assert!(
+            saw_uncached_in_hook,
+            "on_ready() must fire BEFORE SUPLE002 misses are inserted into RowCache"
+        );
+        for (i, &r) in ids.iter().enumerate() {
+            assert_eq!(
+                &dst[i * rb..(i + 1) * rb],
+                &raw[(r as usize) * rb..(r as usize + 1) * rb]
+            );
+        }
+        // After gather returns, Phase 3 has inserted all misses -> 0 additional disk reads!
+        let reads_after = store.disk_reads();
+        let mut dst2 = vec![0u8; ids.len() * rb];
+        store.gather_rows_into(0, &ids, &mut dst2).unwrap();
+        assert_eq!(store.disk_reads(), reads_after);
+        assert_eq!(dst2, dst);
     }
 }

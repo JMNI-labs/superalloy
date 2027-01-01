@@ -44,8 +44,8 @@ pub use ple_store::{
     fast_range_index, write_ple_shard, write_suple002_compressed, write_suple002_from_encoded,
     EmbeddingTableRuntimeConfig, EmbeddingTableShard, EmbeddingTableStore, PleFile, PleFileHeader,
     PleHeader, PleShardWriter, RowCache, StoreTables, Suple002Codec, Suple002GpuDecoder,
-    Suple002Header, Suple002Lut, Suple002TableMeta, Suple002Writer, MAX_PLE_STAGING_BYTES,
-    PLE_ALIGNMENT_BYTES, PLE_FORMAT_VERSION, PLE_MAGIC, ROW_CACHE_SET_WAYS,
+    Suple002Header, Suple002Lut, Suple002TableMeta, Suple002Writer, MAX_GPU_DECODER_CACHED_LUTS,
+    MAX_PLE_STAGING_BYTES, PLE_ALIGNMENT_BYTES, PLE_FORMAT_VERSION, PLE_MAGIC, ROW_CACHE_SET_WAYS,
     SUPLE002_FORMAT_VERSION, SUPLE002_GUARD_BYTES, SUPLE002_MAGIC,
 };
 pub use model::{

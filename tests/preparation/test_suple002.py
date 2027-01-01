@@ -180,6 +180,34 @@ def test_suple002_fail_closed_validation(tmp_path: Path) -> None:
             payload=bytes(64),
             use_crucible=False,
         )
+    # Truncated compressed block (< min_block_bytes) rejected identically to Rust ingot
+    with pytest.raises(ValueError, match="minimum"):
+        write_suple002_shard(
+            tmp_path / "short_blk.ple",
+            codec="bf16_tans_4l",
+            num_rows=1,
+            row_elems=64,
+            rows_per_block=1,
+            row_bytes=128,
+            lut=_dummy_valid_lut(Suple002Codec.BF16_TANS_4L),
+            block_offsets=[0, 32],
+            payload=bytes(32),
+            use_crucible=False,
+        )
+    # Raw block with mismatched byte length rejected identically to Rust ingot
+    with pytest.raises(ValueError, match="block_uncompressed_bytes"):
+        write_suple002_shard(
+            tmp_path / "bad_raw.ple",
+            codec="raw",
+            num_rows=1,
+            row_elems=64,
+            rows_per_block=1,
+            row_bytes=128,
+            lut=b"",
+            block_offsets=[0, 140],
+            payload=bytes(140),
+            use_crucible=False,
+        )
     # Unknown magic / codec / non-zero flags rejected by decode_ple_header
     with pytest.raises(ValueError, match="magic"):
         decode_ple_header(b"SUPLE999" + bytes(SUPLE002_HEADER_BYTES))

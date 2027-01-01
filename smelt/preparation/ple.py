@@ -76,6 +76,20 @@ class Suple002Codec(IntEnum):
     def gpu_kernel_name(self) -> str | None:
         return _CODEC_GPU_KERNELS[self]
 
+    def min_block_bytes(self, block_elems: int, block_uncompressed_bytes: int) -> int:
+        """Minimum valid byte length for one encoded block, matching ``ingot::Suple002Codec::min_block_bytes``."""
+        nl = self.num_lanes
+        hdr_bytes = (nl * 10 + 7) >> 3
+        if self == Suple002Codec.RAW:
+            return block_uncompressed_bytes
+        if self in (Suple002Codec.BF16_TANS_4L, Suple002Codec.BF16_TANS_8L):
+            return _align_up(block_elems, 4) + hdr_bytes + nl
+        if self in (Suple002Codec.BF16_PAIRHUFF_4L, Suple002Codec.BF16_PAIRHUFF_32L):
+            return _align_up(block_elems, 4) + 1
+        if self == Suple002Codec.FP8_TANS_4L:
+            return ((block_elems + 1) // 2) + hdr_bytes + nl
+        return ((block_elems + 1) // 2) + 1
+
     @classmethod
     def from_name(cls, name: str) -> Suple002Codec:
         key = name.strip().lower()
@@ -451,6 +465,9 @@ def write_suple002_shard(
 
     max_block_bytes = 0
     align = codec_enum.block_align
+    block_elems = rows_per_block * row_elems
+    block_uncomp = rows_per_block * row_bytes
+    min_blk = codec_enum.min_block_bytes(block_elems, block_uncomp)
     for b in range(num_blocks):
         s, e = offsets_list[b], offsets_list[b + 1]
         if (s % align) != 0:
@@ -458,7 +475,15 @@ def write_suple002_shard(
         if e < s:
             raise ValueError(f"non-monotonic block_offsets at block {b}: {e} < {s}")
         blen = e - s
-        if blen <= 0 or blen > MAX_SUPLE002_BLOCK_BYTES:
+        if blen < min_blk:
+            raise ValueError(
+                f"block {b} length {blen} < minimum {min_blk} B for {codec_enum.codec_name}"
+            )
+        if codec_enum == Suple002Codec.RAW and blen != block_uncomp:
+            raise ValueError(
+                f"Raw block {b} length {blen} != block_uncompressed_bytes {block_uncomp}"
+            )
+        if blen > MAX_SUPLE002_BLOCK_BYTES:
             raise ValueError(f"block {b} length {blen} out of range 1..={MAX_SUPLE002_BLOCK_BYTES}")
         if blen > max_block_bytes:
             max_block_bytes = blen
