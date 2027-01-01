@@ -331,8 +331,12 @@ def test_smelt_plan_and_export_compact_json_and_text_serialization(
         recipes=recipes,
     )
     assert rc == 0
-    plan_json = json.loads(capsys.readouterr().out)
+    captured = capsys.readouterr()
+    assert captured.err == ""
+    plan_json = json.loads(captured.out)
     assert plan_json["compact"] == mode
+    assert plan_json["compact_supported"] is True
+    assert "compact_note" not in plan_json
     assert plan_json["inspection"]["compact_requested"] == mode
     assert received_calls[-1]["compact"] == mode
 
@@ -342,8 +346,11 @@ def test_smelt_plan_and_export_compact_json_and_text_serialization(
         recipes=recipes,
     )
     assert rc == 0
-    plan_text = capsys.readouterr().out
+    captured_text = capsys.readouterr()
+    assert captured_text.err == ""
+    plan_text = captured_text.out
     assert f"compact={mode}" in plan_text
+    assert "Compact Note:" not in plan_text
 
     # 3. export --json (directory)
     out_dir = tmp_path / f"ingot_{mode}"
@@ -422,15 +429,51 @@ def test_legacy_recipe_without_compact_parameter_is_backward_compatible(
 
     recipes = (LegacyRecipe(),)
 
-    # Plan and export must succeed with zero breakage even when --compact auto/max is passed.
+    # Plan succeeds with zero breakage on non-compact recipes and reports compact honesty:
+    # compact_supported=False, effective compact="off", plus warning + compact_note when != "off".
     for mode in ("off", "scales", "auto", "max"):
         rc_plan = smelt_cli.main(
             ["plan", "--recipe", "legacy_toy", "--arm", "bf16", "--compact", mode, "--json"],
             recipes=recipes,
         )
         assert rc_plan == 0
-        plan_payload = json.loads(capsys.readouterr().out)
-        assert plan_payload["compact"] == mode
+        captured = capsys.readouterr()
+        plan_payload = json.loads(captured.out)
+        assert plan_payload["compact"] == "off"
+        assert plan_payload["compact_supported"] is False
+        if mode == "off":
+            assert captured.err == ""
+            assert "compact_note" not in plan_payload
+            assert "compact_requested" not in plan_payload
+        else:
+            assert "does not yet support --compact" in captured.err
+            assert f"--compact {mode}" in captured.err
+            assert plan_payload["compact_requested"] == mode
+            assert "does not yet support --compact" in plan_payload["compact_note"]
+
+    # Text output also reports effective compact=off + Compact Note + stderr warning for non-off.
+    rc_plan_text = smelt_cli.main(
+        ["plan", "--recipe", "legacy_toy", "--arm", "bf16", "--compact", "auto"],
+        recipes=recipes,
+    )
+    assert rc_plan_text == 0
+    cap_text = capsys.readouterr()
+    assert "compact=off" in cap_text.out
+    assert "compact=auto" not in cap_text.out
+    assert "Compact Note:" in cap_text.out
+    assert "does not yet support --compact" in cap_text.out
+    assert "does not yet support --compact" in cap_text.err
+
+    # Text output with --compact off emits no warning and no Compact Note.
+    rc_plan_off_text = smelt_cli.main(
+        ["plan", "--recipe", "legacy_toy", "--arm", "bf16", "--compact", "off"],
+        recipes=recipes,
+    )
+    assert rc_plan_off_text == 0
+    cap_off_text = capsys.readouterr()
+    assert "compact=off" in cap_off_text.out
+    assert "Compact Note:" not in cap_off_text.out
+    assert cap_off_text.err == ""
 
     out_dir = tmp_path / "legacy_out"
     rc_exp = smelt_cli.main(
@@ -452,7 +495,7 @@ def test_legacy_recipe_without_compact_parameter_is_backward_compatible(
     exp_payload = json.loads(capsys.readouterr().out)
     assert exp_payload["compact"] == "max"
     assert exp_payload["stages"][0]["details"]["compact"] == "max"
-    assert len(legacy_invocations) == 5
+    assert len(legacy_invocations) == 7
 
     # Module-path recipe resolution also respects hook_accepts_compact.
     mod_received: list[dict[str, Any]] = []
@@ -509,7 +552,13 @@ def test_legacy_recipe_without_compact_parameter_is_backward_compatible(
         )
         == 0
     )
-    capsys.readouterr()
+    cap_mod_legacy = capsys.readouterr()
+    mod_legacy_payload = json.loads(cap_mod_legacy.out)
+    assert mod_legacy_payload["compact"] == "off"
+    assert mod_legacy_payload["compact_supported"] is False
+    assert mod_legacy_payload["compact_requested"] == "auto"
+    assert "does not yet support --compact" in mod_legacy_payload["compact_note"]
+    assert "does not yet support --compact" in cap_mod_legacy.err
     assert (
         smelt_cli.main(
             ["plan", "--recipe", "mod_modern", "--compact", "scales", "--json"],
@@ -517,7 +566,12 @@ def test_legacy_recipe_without_compact_parameter_is_backward_compatible(
         )
         == 0
     )
-    capsys.readouterr()
+    cap_mod_modern = capsys.readouterr()
+    mod_modern_payload = json.loads(cap_mod_modern.out)
+    assert mod_modern_payload["compact"] == "scales"
+    assert mod_modern_payload["compact_supported"] is True
+    assert "compact_note" not in mod_modern_payload
+    assert cap_mod_modern.err == ""
     assert mod_received == [
         {"kind": "legacy", "arm": "mxfp4"},
         {"kind": "modern", "arm": "mxfp4", "compact": "scales"},
