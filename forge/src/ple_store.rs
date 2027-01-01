@@ -1,12 +1,14 @@
 //! `F_NOCACHE` NVMe `EmbeddingTableStore` for zero-UMA-growth SSD Per-Layer Embedding (PLE)
 //! and multi-head n-gram embedding table streaming.
 //!
-//! Opens 16 KiB-aligned `.ple` (`SUPLE001`) or `.safetensors` embedding table shards declared in
+//! Opens 16 KiB-aligned `.ple` (`SUPLE001` uncompressed or `SUPLE002` bit-exact lossless
+//! compressed) or `.safetensors` embedding table shards declared in
 //! `ServingContract.embedding_tables` via `superalloy_flux::DirectFile` (`F_NOCACHE` +
 //! `F_RDAHEAD=0`), validates bounds/alignment/signed `shard_sha256`, supports `Disk` (with
-//! 3-phase parallel deduped `RowCache` and optional `resident_scales`) and `Ram` storage modes,
-//! provides recipe-free host unigram / multi-head XOR n-gram `compute_row_ids`, and reports
-//! exact committed `host_ram_bytes()` for UMA budget accounting.
+//! 3-phase parallel deduped `RowCache`, optional `resident_scales`, and optional zero-JIT
+//! Metal 4 GPU `ple_lossless_decode` dispatch with bit-exact CPU fallback) and `Ram` storage
+//! modes, provides recipe-free host unigram / multi-head XOR n-gram `compute_row_ids`, and
+//! reports exact committed `host_ram_bytes()` for UMA budget accounting.
 
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
@@ -22,6 +24,10 @@ use superalloy_ingot::proto::{
     Allocation, EmbeddingTableDesc, FrontendAsset, ServingContract, ValueSource,
 };
 use superalloy_ingot::SafetensorsFile;
+use superalloy_quench::{
+    Archive, ArgBinding, BarrierMode, Buffer, CommandAllocator, CommandBuffer, Device, Pipeline,
+    Program, Queue, ResidencySet, SharedEvent,
+};
 
 /// Fast non-cryptographic 64-bit hasher for `u64` row-ID deduplication (zero extra crate deps).
 #[derive(Default)]
@@ -102,7 +108,10 @@ impl FastModU64 {
 }
 
 pub use superalloy_ingot::ple::{
-    write_ple_shard, PleHeader, PleShardWriter, PLE_ALIGNMENT_BYTES, PLE_FORMAT_VERSION, PLE_MAGIC,
+    verify_suple002_sha256, write_ple_shard, write_suple002_compressed,
+    write_suple002_from_encoded, PleFile, PleFileHeader, PleHeader, PleShardWriter, Suple002Codec,
+    Suple002Header, Suple002Lut, Suple002TableMeta, Suple002Writer, PLE_ALIGNMENT_BYTES,
+    PLE_FORMAT_VERSION, PLE_MAGIC, SUPLE002_FORMAT_VERSION, SUPLE002_GUARD_BYTES, SUPLE002_MAGIC,
 };
 
 use crate::error::ForgeError;
@@ -176,11 +185,13 @@ pub struct EmbeddingTableShard {
     pub file_len: u64,
     pub sha256: Option<[u8; 32]>,
     head_fast_mods: Vec<FastModU64>,
+    suple002: Option<Arc<Suple002TableMeta>>,
     file: DirectFile,
 }
 
 impl EmbeddingTableShard {
-    /// Open and validate a `.ple` or `.safetensors` embedding shard with `F_NOCACHE` + `F_RDAHEAD=0`.
+    /// Open and validate a `.ple` (`SUPLE001` or `SUPLE002`) or `.safetensors` embedding shard
+    /// with `F_NOCACHE` + `F_RDAHEAD=0`.
     pub fn open(
         desc: EmbeddingTableDesc,
         path: impl AsRef<Path>,
@@ -217,34 +228,38 @@ impl EmbeddingTableShard {
 
         let mut hdr_buf = vec![0u8; PLE_ALIGNMENT_BYTES];
         file.pread_exact(0, &mut hdr_buf)?;
-        let hdr = PleHeader::decode(&hdr_buf)?;
-        if hdr.rows != desc.rows {
+        let parsed_hdr = PleFileHeader::decode(&hdr_buf)?;
+        let hdr_rows = parsed_hdr.rows();
+        let hdr_row_bytes = parsed_hdr.row_bytes();
+        let hdr_sha256 = parsed_hdr.sha256();
+
+        if hdr_rows != desc.rows {
             return Err(ForgeError::Contract(format!(
-                "PLE shard `{}` rows {} != contract rows {}",
-                desc.name, hdr.rows, desc.rows
+                "PLE shard `{}` rows {hdr_rows} != contract rows {}",
+                desc.name, desc.rows
             )));
         }
         if desc.row_bytes > 0 {
-            if hdr.row_bytes != u64::from(desc.row_bytes) {
+            if hdr_row_bytes != u64::from(desc.row_bytes) {
                 return Err(ForgeError::Contract(format!(
-                    "PLE shard `{}` row_bytes {} != contract row_bytes {}",
-                    desc.name, hdr.row_bytes, desc.row_bytes
+                    "PLE shard `{}` row_bytes {hdr_row_bytes} != contract row_bytes {}",
+                    desc.name, desc.row_bytes
                 )));
             }
         } else {
             let min_row_bytes = u64::from(desc.embedding_width);
-            if hdr.row_bytes < min_row_bytes {
+            if hdr_row_bytes < min_row_bytes {
                 return Err(ForgeError::Contract(format!(
-                    "PLE shard `{}` row_bytes {} < embedding_width {}",
-                    desc.name, hdr.row_bytes, desc.embedding_width
+                    "PLE shard `{}` row_bytes {hdr_row_bytes} < embedding_width {}",
+                    desc.name, desc.embedding_width
                 )));
             }
         }
         let scale_row_bytes = desc.scale_row_bytes as usize;
-        if scale_row_bytes > 0 && (scale_row_bytes as u64) >= hdr.row_bytes {
+        if scale_row_bytes > 0 && (scale_row_bytes as u64) >= hdr_row_bytes {
             return Err(ForgeError::Contract(format!(
-                "PLE shard `{}` scale_row_bytes {scale_row_bytes} >= row_bytes {}",
-                desc.name, hdr.row_bytes
+                "PLE shard `{}` scale_row_bytes {scale_row_bytes} >= row_bytes {hdr_row_bytes}",
+                desc.name
             )));
         }
 
@@ -257,31 +272,12 @@ impl EmbeddingTableShard {
                     desc.shard_sha256.len()
                 )));
             }
-            if hdr.sha256.as_slice() != desc.shard_sha256.as_slice() {
+            if hdr_sha256.as_slice() != desc.shard_sha256.as_slice() {
                 return Err(ForgeError::Contract(format!(
                     "PLE shard `{}` header SHA-256 does not match signed contract shard_sha256",
                     desc.name
                 )));
             }
-        }
-
-        let payload_bytes = hdr
-            .rows
-            .checked_mul(hdr.row_bytes)
-            .ok_or_else(|| ForgeError::Capacity("PLE table byte size overflow".to_string()))?;
-        let required_end = hdr
-            .data_offset
-            .checked_add(payload_bytes)
-            .ok_or_else(|| ForgeError::Capacity("PLE end offset overflow".to_string()))?;
-        if required_end > file_len {
-            return Err(ForgeError::Contract(format!(
-                "PLE shard `{}` data span [{}, {}) exceeds file length {file_len}",
-                desc.name, hdr.data_offset, required_end
-            )));
-        }
-
-        if verify_checksum {
-            verify_file_sha256(&file, hdr.data_offset, payload_bytes, &hdr.sha256, &desc.name)?;
         }
 
         let head_fast_mods: Vec<FastModU64> = desc
@@ -290,17 +286,63 @@ impl EmbeddingTableShard {
             .map(|&v| FastModU64::new(v))
             .collect();
 
-        Ok(Self {
-            desc,
-            path,
-            row_bytes: hdr.row_bytes as usize,
-            scale_row_bytes,
-            data_offset: hdr.data_offset,
-            file_len,
-            sha256: Some(hdr.sha256),
-            head_fast_mods,
-            file,
-        })
+        match parsed_hdr {
+            PleFileHeader::V1(hdr) => {
+                let payload_bytes = hdr
+                    .rows
+                    .checked_mul(hdr.row_bytes)
+                    .ok_or_else(|| ForgeError::Capacity("PLE table byte size overflow".to_string()))?;
+                let required_end = hdr
+                    .data_offset
+                    .checked_add(payload_bytes)
+                    .ok_or_else(|| ForgeError::Capacity("PLE end offset overflow".to_string()))?;
+                if required_end > file_len {
+                    return Err(ForgeError::Contract(format!(
+                        "PLE shard `{}` data span [{}, {}) exceeds file length {file_len}",
+                        desc.name, hdr.data_offset, required_end
+                    )));
+                }
+                if verify_checksum {
+                    verify_file_sha256(
+                        &file,
+                        hdr.data_offset,
+                        payload_bytes,
+                        &hdr.sha256,
+                        &desc.name,
+                    )?;
+                }
+                Ok(Self {
+                    desc,
+                    path,
+                    row_bytes: hdr.row_bytes as usize,
+                    scale_row_bytes,
+                    data_offset: hdr.data_offset,
+                    file_len,
+                    sha256: Some(hdr.sha256),
+                    head_fast_mods,
+                    suple002: None,
+                    file,
+                })
+            }
+            PleFileHeader::V2(hdr) => {
+                let meta = Suple002TableMeta::read_from_file(&file, file_len, hdr)?;
+                if verify_checksum {
+                    verify_suple002_sha256(&file, &meta)?;
+                }
+                Ok(Self {
+                    desc,
+                    path,
+                    row_bytes: hdr.row_bytes as usize,
+                    scale_row_bytes,
+                    data_offset: hdr.data_offset,
+                    file_len,
+                    sha256: Some(hdr.sha256),
+                    head_fast_mods,
+                    suple002: Some(Arc::new(meta)),
+                    file,
+                })
+            }
+        }
     }
 
     fn open_safetensors(
@@ -412,6 +454,7 @@ impl EmbeddingTableShard {
             file_len,
             sha256: expected_sha,
             head_fast_mods,
+            suple002: None,
             file,
         })
     }
@@ -422,19 +465,69 @@ impl EmbeddingTableShard {
     }
 
     #[inline]
+    pub fn is_suple002(&self) -> bool {
+        self.suple002.is_some()
+    }
+
+    #[inline]
+    pub fn suple002_meta(&self) -> Option<&Suple002TableMeta> {
+        self.suple002.as_deref()
+    }
+
+    #[inline]
+    pub fn metadata_ram_bytes(&self) -> usize {
+        self.suple002
+            .as_ref()
+            .map(|m| m.metadata_ram_bytes())
+            .unwrap_or(0)
+    }
+
+    #[inline]
     pub fn payload_bytes(&self) -> Result<u64, ForgeError> {
+        if let Some(meta) = &self.suple002 {
+            return Ok(meta.header.payload_bytes);
+        }
         self.desc
             .rows
             .checked_mul(self.row_bytes as u64)
             .ok_or_else(|| ForgeError::Capacity("PLE payload size overflow".to_string()))
     }
 
+    /// Validate that `row_id` is within bounds for this shard (`SUPLE001`, `SUPLE002`, or `.safetensors`).
     #[inline]
-    pub fn row_offset(&self, row_id: u64) -> Result<u64, ForgeError> {
+    pub fn validate_row_id(&self, row_id: u64) -> Result<(), ForgeError> {
         if row_id >= self.desc.rows {
             return Err(ForgeError::InvalidRequest(format!(
                 "PLE row_id {row_id} out of bounds for table `{}` (rows={})",
                 self.desc.name, self.desc.rows
+            )));
+        }
+        Ok(())
+    }
+
+    /// Validate that `row_id` is within bounds and that this shard declares `scale_row_bytes > 0`.
+    #[inline]
+    pub fn validate_scale_row_id(&self, row_id: u64) -> Result<(), ForgeError> {
+        if self.scale_row_bytes == 0 {
+            return Err(ForgeError::Contract(format!(
+                "table `{}` does not declare scale_row_bytes",
+                self.desc.name
+            )));
+        }
+        self.validate_row_id(row_id)
+    }
+
+    /// Byte offset of fixed-stride row `row_id` (`SUPLE001` / `.safetensors` only).
+    ///
+    /// Returns `Err(ForgeError::Contract)` for `SUPLE002` compressed shards, which are
+    /// block-addressed via [`Suple002TableMeta::resolve_row`] + [`Suple002TableMeta::block_file_span`].
+    #[inline]
+    pub fn row_offset(&self, row_id: u64) -> Result<u64, ForgeError> {
+        self.validate_row_id(row_id)?;
+        if self.suple002.is_some() {
+            return Err(ForgeError::Contract(format!(
+                "SUPLE002 compressed table `{}` is block-addressed and has no fixed-stride row_offset",
+                self.desc.name
             )));
         }
         let rel = row_id
@@ -445,14 +538,12 @@ impl EmbeddingTableShard {
             .ok_or_else(|| ForgeError::Capacity("PLE absolute offset overflow".to_string()))
     }
 
+    /// Byte offset of fixed-stride trailing scales for `row_id` (`SUPLE001` / `.safetensors` only).
+    ///
+    /// Returns `Err(ForgeError::Contract)` for `SUPLE002` compressed shards.
     #[inline]
     pub fn scale_offset(&self, row_id: u64) -> Result<u64, ForgeError> {
-        if self.scale_row_bytes == 0 {
-            return Err(ForgeError::Contract(format!(
-                "table `{}` does not declare scale_row_bytes",
-                self.desc.name
-            )));
-        }
+        self.validate_scale_row_id(row_id)?;
         let base = self.row_offset(row_id)?;
         let data_bytes = (self.row_bytes - self.scale_row_bytes) as u64;
         base.checked_add(data_bytes)
@@ -892,6 +983,18 @@ impl DisjointSlotWriter {
         debug_assert!(byte_off + elem_bytes <= self.len);
         unsafe { std::slice::from_raw_parts_mut(self.base.add(byte_off), elem_bytes) }
     }
+
+    /// Return a mutable slice at an arbitrary verified-disjoint `[byte_off..byte_off + byte_len)`.
+    ///
+    /// # Safety
+    /// Caller must guarantee exclusive ownership of `[byte_off..byte_off + byte_len)` among all
+    /// concurrent workers and that `byte_off + byte_len <= self.len`.
+    #[inline]
+    #[allow(clippy::mut_from_ref)]
+    unsafe fn slice_mut(&self, byte_off: usize, byte_len: usize) -> &mut [u8] {
+        debug_assert!(byte_off + byte_len <= self.len);
+        unsafe { std::slice::from_raw_parts_mut(self.base.add(byte_off), byte_len) }
+    }
 }
 
 /// Persistent 16 KiB-aligned (`#[repr(align(16384))]`) reusable DMA scratch buffer enabling
@@ -1226,26 +1329,167 @@ fn run_steal_loop(ctx: &StealBatchContext, io_buf: &mut [u8]) -> Result<(), Forg
     Ok(())
 }
 
+/// Source of compressed `SUPLE002` block bytes for a [`Suple002StealContext`] pool batch.
 #[derive(Clone, Copy)]
-struct GatherStealJob {
-    ctx: *const StealBatchContext,
+enum Suple002BlockSource {
+    /// Read compressed block spans from disk (`abs_off`, `comp_len`) via `DirectFile`.
+    Disk {
+        file: *const DirectFile,
+        file_len: u64,
+    },
+    /// Slice compressed block spans directly from an in-memory compressed slab (`rel_off`, `comp_len`).
+    RamSlab {
+        ptr: *const u8,
+        len: usize,
+    },
 }
 
-// SAFETY: `StealBatchContext` is `Sync` and kept alive by `BatchWaitGuard` until `finish_one()`.
+/// Shared lock-free work-stealing batch state for `SUPLE002` compressed block reads/decodes
+/// (either reading raw compressed blocks into a packed GPU slab, or reading/slicing + CPU-decoding
+/// directly into disjoint uncompressed block slots on the persistent [`GatherWorkerPool`]).
+struct Suple002StealContext {
+    source: Suple002BlockSource,
+    meta: *const Suple002TableMeta,
+    jobs_ptr: *const (u64, u64, usize, usize),
+    jobs_len: usize,
+    stride: usize,
+    total_tiles: usize,
+    next_tile: AtomicUsize,
+    completion: BatchCompletion,
+    dst: DisjointSlotWriter,
+    /// When non-null, workers place raw compressed block bytes into `dst.slice_mut(slab_offsets[out_slot], comp_len)`.
+    /// When null, workers decode directly into `dst.slot_mut(out_slot, block_uncompressed_bytes)`.
+    slab_offsets_ptr: *const u64,
+}
+
+// SAFETY: All pointers reference immutable stack/shard/RAM-slab memory kept alive by
+// `BatchWaitGuard` until every dispatched pool worker finishes; every `out_slot` is
+// pairwise-distinct and in-bounds.
+unsafe impl Sync for Suple002StealContext {}
+
+fn run_suple002_steal_loop(
+    ctx: &Suple002StealContext,
+    io_buf: &mut [u8],
+) -> Result<(), ForgeError> {
+    // SAFETY: Caller keeps `source`, `meta`, `jobs`, and optional `slab_offsets` alive until join.
+    let meta = unsafe { &*ctx.meta };
+    let jobs = unsafe { std::slice::from_raw_parts(ctx.jobs_ptr, ctx.jobs_len) };
+    let raw_into_slab = !ctx.slab_offsets_ptr.is_null();
+    let block_uncomp = meta.header.block_uncompressed_bytes();
+    let mut comp_buf = match ctx.source {
+        Suple002BlockSource::Disk { .. } if !raw_into_slab => {
+            vec![0u8; meta.header.max_block_bytes as usize]
+        }
+        _ => Vec::new(),
+    };
+
+    loop {
+        let tile = ctx.next_tile.fetch_add(1, Ordering::Relaxed);
+        if tile >= ctx.total_tiles {
+            break;
+        }
+        let start = tile * ctx.stride;
+        let end = (start + ctx.stride).min(jobs.len());
+        match ctx.source {
+            Suple002BlockSource::Disk { file, file_len } => {
+                // SAFETY: Caller keeps `DirectFile` alive until all workers complete.
+                let file = unsafe { &*file };
+                for &(_bid, abs_off, comp_len, out_slot) in &jobs[start..end] {
+                    if raw_into_slab {
+                        // SAFETY: `slab_offsets_ptr` has `>= jobs.len() + 1` entries and each
+                        // `out_slot` maps to a disjoint `[dst_off..dst_off + comp_len)` range.
+                        let dst_off = unsafe { *ctx.slab_offsets_ptr.add(out_slot) } as usize;
+                        let dst_slice = unsafe { ctx.dst.slice_mut(dst_off, comp_len) };
+                        read_span_aligned_or_direct(file, file_len, abs_off, dst_slice, io_buf)?;
+                    } else {
+                        read_span_aligned_or_direct(
+                            file,
+                            file_len,
+                            abs_off,
+                            &mut comp_buf[..comp_len],
+                            io_buf,
+                        )?;
+                        // SAFETY: `out_slot` is pairwise-distinct and in-bounds for `block_uncomp`.
+                        let dst_slot = unsafe { ctx.dst.slot_mut(out_slot, block_uncomp) };
+                        meta.decode_block(&comp_buf[..comp_len], dst_slot)?;
+                    }
+                }
+            }
+            Suple002BlockSource::RamSlab { ptr, len } => {
+                // SAFETY: Caller keeps `ram_slab` alive until all workers complete.
+                let ram_slab = unsafe { std::slice::from_raw_parts(ptr, len) };
+                for &(_bid, rel_off, comp_len, out_slot) in &jobs[start..end] {
+                    let s = rel_off as usize;
+                    let src = &ram_slab[s..s + comp_len];
+                    if raw_into_slab {
+                        let dst_off = unsafe { *ctx.slab_offsets_ptr.add(out_slot) } as usize;
+                        let dst_slice = unsafe { ctx.dst.slice_mut(dst_off, comp_len) };
+                        dst_slice.copy_from_slice(src);
+                    } else {
+                        // SAFETY: `out_slot` is pairwise-distinct and in-bounds for `block_uncomp`.
+                        let dst_slot = unsafe { ctx.dst.slot_mut(out_slot, block_uncomp) };
+                        meta.decode_block(src, dst_slot)?;
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+enum GatherStealJob {
+    RawFixed(*const StealBatchContext),
+    Suple002(*const Suple002StealContext),
+}
+
+impl GatherStealJob {
+    #[cfg(test)]
+    #[inline]
+    fn ctx_addr(self) -> usize {
+        match self {
+            Self::RawFixed(p) => p as usize,
+            Self::Suple002(p) => p as usize,
+        }
+    }
+}
+
+// SAFETY: Both batch contexts are `Sync` and kept alive by `BatchWaitGuard` until `finish_one()`.
 unsafe impl Send for GatherStealJob {}
 
 fn execute_gather_steal_job(job: GatherStealJob, io_buf: &mut [u8]) {
-    // SAFETY: Caller keeps `StealBatchContext` alive until `BatchCompletion::wait` returns.
-    let ctx = unsafe { &*job.ctx };
-    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_steal_loop(ctx, io_buf)));
-    match res {
-        Ok(Ok(())) => {}
-        Ok(Err(e)) => ctx.completion.record_error(e),
-        Err(_) => ctx.completion.record_error(ForgeError::Io(std::io::Error::other(
-            "PLE gather worker panicked",
-        ))),
+    match job {
+        GatherStealJob::RawFixed(ctx_ptr) => {
+            // SAFETY: Caller keeps `StealBatchContext` alive until `BatchCompletion::wait` returns.
+            let ctx = unsafe { &*ctx_ptr };
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                run_steal_loop(ctx, io_buf)
+            }));
+            match res {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => ctx.completion.record_error(e),
+                Err(_) => ctx.completion.record_error(ForgeError::Io(std::io::Error::other(
+                    "PLE gather worker panicked",
+                ))),
+            }
+            ctx.completion.finish_one();
+        }
+        GatherStealJob::Suple002(ctx_ptr) => {
+            // SAFETY: Caller keeps `Suple002StealContext` alive until `BatchCompletion::wait` returns.
+            let ctx = unsafe { &*ctx_ptr };
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                run_suple002_steal_loop(ctx, io_buf)
+            }));
+            match res {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => ctx.completion.record_error(e),
+                Err(_) => ctx.completion.record_error(ForgeError::Io(std::io::Error::other(
+                    "SUPLE002 gather worker panicked",
+                ))),
+            }
+            ctx.completion.finish_one();
+        }
     }
-    ctx.completion.finish_one();
 }
 
 struct PoolQueue {
@@ -1321,10 +1565,22 @@ impl GatherWorkerPool {
         helper_count: usize,
         high_priority: bool,
     ) {
+        self.dispatch_job(GatherStealJob::RawFixed(ctx), helper_count, high_priority);
+    }
+
+    fn dispatch_suple002_helpers(
+        &self,
+        ctx: *const Suple002StealContext,
+        helper_count: usize,
+        high_priority: bool,
+    ) {
+        self.dispatch_job(GatherStealJob::Suple002(ctx), helper_count, high_priority);
+    }
+
+    fn dispatch_job(&self, job: GatherStealJob, helper_count: usize, high_priority: bool) {
         if helper_count == 0 {
             return;
         }
-        let job = GatherStealJob { ctx };
         {
             let mut q = self.shared.queue.lock().unwrap_or_else(|e| e.into_inner());
             for _ in 0..helper_count {
@@ -1376,6 +1632,452 @@ struct MultiFileMissBatch<'a> {
     dst: DisjointSlotWriter,
 }
 
+/// Packed 32-byte `GrainPleLosslessParams` ABI struct matching `include/grain/abi/hybrid_sidecar.h`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+struct GrainPleLosslessParamsRaw {
+    b: u32,
+    k: u32,
+    out_stride: u32,
+    rows_per_sg: u32,
+    table_num_rows: u32,
+    flags: u32,
+    _pad0: u32,
+    _pad1: u32,
+}
+
+const _: () = assert!(std::mem::size_of::<GrainPleLosslessParamsRaw>() == 32);
+
+/// Flag bit 0 matching `GRAIN_PLE_LOSSLESS_FLAG_IDENTITY_IDS` (`decode contiguous blocks [0, B)`).
+const PLE_LOSSLESS_FLAG_IDENTITY_IDS: u32 = 0x1;
+/// Threadgroup size (4 simdgroups = 128 threads, multiple of 32) matching `ple_lossless_decode.metal`.
+const SUPLE002_GPU_TG_SIZE: u32 = 128;
+
+/// Maximum number of distinct `(table_id, shard_sha256)` LUT Metal buffers retained inside a
+/// single [`Suple002GpuDecoder`] (bounded wired UMA; LRU-evicted with residency rebuild on overflow).
+pub const MAX_GPU_DECODER_CACHED_LUTS: usize = 64;
+
+struct Suple002GpuDecoderInner {
+    device: Arc<Device>,
+    queue: Queue,
+    allocator: CommandAllocator,
+    cmd_buf: CommandBuffer,
+    fence_event: SharedEvent,
+    residency: ResidencySet,
+    next_fence: u64,
+    pipelines: HashMap<Suple002Codec, Pipeline>,
+    /// Keyed by `(table_id, shard_sha256)` so a shared `Arc<Suple002GpuDecoder>` never aliases
+    /// LUTs across distinct stores that reuse `table_id = 0`. Bounded by `max_cached_luts`.
+    lut_buffers: HashMap<(u32, [u8; 32]), (Buffer, u64)>,
+    lut_access_seq: u64,
+    max_cached_luts: usize,
+    slab_buf: Option<Buffer>,
+    offsets_buf: Option<Buffer>,
+    row_ids_buf: Buffer,
+    params_buf: Buffer,
+    out_buf: Option<Buffer>,
+}
+
+impl Drop for Suple002GpuDecoderInner {
+    fn drop(&mut self) {
+        let _ = self.queue.remove_residency_set(&self.residency);
+    }
+}
+
+impl Suple002GpuDecoderInner {
+    /// Rebuild `residency` with ONLY currently live buffers, attach it to `queue`, and detach
+    /// the previous set so replaced scratch/evicted LUT buffers are released from wired UMA memory.
+    fn rebuild_residency(&mut self) -> Result<(), ForgeError> {
+        let mut live: Vec<&Buffer> = Vec::with_capacity(5 + self.lut_buffers.len());
+        live.push(&self.row_ids_buf);
+        live.push(&self.params_buf);
+        for (lut, _) in self.lut_buffers.values() {
+            live.push(lut);
+        }
+        if let Some(ref b) = self.slab_buf {
+            live.push(b);
+        }
+        if let Some(ref b) = self.offsets_buf {
+            live.push(b);
+        }
+        if let Some(ref b) = self.out_buf {
+            live.push(b);
+        }
+        let new_res = self
+            .device
+            .create_residency_set(live.len().max(16) as u32, "suple002.residency")?;
+        new_res.add_buffers(&live)?;
+        new_res.commit()?;
+        self.queue.add_residency_set(&new_res)?;
+        let old_res = std::mem::replace(&mut self.residency, new_res);
+        let _ = self.queue.remove_residency_set(&old_res);
+        Ok(())
+    }
+
+    fn allocated_bytes(&self) -> u64 {
+        let mut total = (self.row_ids_buf.len() as u64).saturating_add(self.params_buf.len() as u64);
+        for (lut, _) in self.lut_buffers.values() {
+            total = total.saturating_add(lut.len() as u64);
+        }
+        if let Some(ref b) = self.slab_buf {
+            total = total.saturating_add(b.len() as u64);
+        }
+        if let Some(ref b) = self.offsets_buf {
+            total = total.saturating_add(b.len() as u64);
+        }
+        if let Some(ref b) = self.out_buf {
+            total = total.saturating_add(b.len() as u64);
+        }
+        total
+    }
+}
+
+#[inline]
+fn geometric_gpu_scratch_len(min_bytes: usize) -> Result<usize, ForgeError> {
+    let aligned = align_up(min_bytes.max(256), 256);
+    aligned.checked_next_power_of_two().ok_or_else(|| {
+        ForgeError::Capacity("SUPLE002 GPU scratch buffer size overflow".to_string())
+    })
+}
+
+/// Zero-JIT Metal 4 GPU decoder for `SUPLE002` compressed `.ple` blocks.
+///
+/// Loads precompiled `ple_decode_*` PSOs from a `.mtl4archive` via `Archive::load_pipeline`
+/// (zero runtime shader compilation) and dispatches the 6-buffer `GrainPleLosslessParams` ABI.
+/// Any codec whose PSO is absent from the archive falls back seamlessly to the bit-exact CPU
+/// decoder inside [`StoreTables`].
+pub struct Suple002GpuDecoder {
+    inner: Mutex<Suple002GpuDecoderInner>,
+    supported_mask: u32,
+}
+
+impl Suple002GpuDecoder {
+    /// Load any available `ple_decode_*` PSOs from `archive` on `device`.
+    pub fn from_archive(device: Arc<Device>, archive: &Archive) -> Result<Self, ForgeError> {
+        Self::from_archive_with_lut_cap(device, archive, MAX_GPU_DECODER_CACHED_LUTS)
+    }
+
+    /// Load any available `ple_decode_*` PSOs from `archive` on `device` with an explicit upper
+    /// bound (`>= 1`) on cached LUT Metal buffers (LRU-evicted with residency rebuild).
+    pub fn from_archive_with_lut_cap(
+        device: Arc<Device>,
+        archive: &Archive,
+        max_cached_luts: usize,
+    ) -> Result<Self, ForgeError> {
+        let max_cached_luts = max_cached_luts.max(1);
+        let mut pipelines = HashMap::new();
+        let mut supported_mask = 0u32;
+        for codec in Suple002Codec::ALL_COMPRESSED {
+            if let Some(kernel_name) = codec.gpu_kernel_name() {
+                if let Ok(pso) = archive.load_pipeline(kernel_name, kernel_name, 0, false) {
+                    supported_mask |= 1u32 << (codec as u32);
+                    pipelines.insert(codec, pso);
+                }
+            }
+        }
+        let queue = device.create_queue("suple002.decode")?;
+        let allocator = device.create_allocator("suple002.alloc")?;
+        let cmd_buf = device.create_command_buffer("suple002.cb")?;
+        let fence_event = device.create_shared_event(0)?;
+        let residency = device.create_residency_set(16, "suple002.residency")?;
+        let row_ids_buf = device.alloc_buffer(256)?;
+        let params_buf = device.alloc_buffer(256)?;
+        residency.add_buffers(&[&row_ids_buf, &params_buf])?;
+        residency.commit()?;
+        queue.add_residency_set(&residency)?;
+
+        Ok(Self {
+            inner: Mutex::new(Suple002GpuDecoderInner {
+                device,
+                queue,
+                allocator,
+                cmd_buf,
+                fence_event,
+                residency,
+                next_fence: 1,
+                pipelines,
+                lut_buffers: HashMap::new(),
+                lut_access_seq: 0,
+                max_cached_luts,
+                slab_buf: None,
+                offsets_buf: None,
+                row_ids_buf,
+                params_buf,
+                out_buf: None,
+            }),
+            supported_mask,
+        })
+    }
+
+    /// Total wired UMA Metal buffer bytes currently owned by this GPU decoder (scratch + LUTs).
+    pub fn memory_bytes(&self) -> u64 {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .allocated_bytes()
+    }
+
+    /// Current number of cached LUT Metal buffers retained by this GPU decoder.
+    pub fn cached_lut_count(&self) -> usize {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .lut_buffers
+            .len()
+    }
+
+    /// Returns `true` if a precompiled Metal 4 PSO is bound for `codec`.
+    #[inline]
+    pub fn supports_codec(&self, codec: Suple002Codec) -> bool {
+        (self.supported_mask & (1u32 << (codec as u32))) != 0
+    }
+
+    /// Return all codecs bound to precompiled Metal 4 PSOs in this decoder.
+    pub fn bound_codecs(&self) -> Vec<Suple002Codec> {
+        Suple002Codec::ALL_COMPRESSED
+            .into_iter()
+            .filter(|&c| self.supports_codec(c))
+            .collect()
+    }
+
+    /// Decode `num_blocks` packed compressed blocks from `slab_bytes` (with `block_offsets`)
+    /// into `out_blocks` using the precompiled Metal 4 `ple_decode_*` PSO.
+    ///
+    /// Returns `Ok(true)` if decoded on GPU, or `Ok(false)` if `meta.header.codec` has no bound
+    /// PSO (signaling the caller to use the bit-exact CPU fallback).
+    pub fn decode_blocks(
+        &self,
+        table_id: u32,
+        meta: &Suple002TableMeta,
+        slab_bytes: &[u8],
+        block_offsets: &[u64],
+        out_blocks: &mut [u8],
+    ) -> Result<bool, ForgeError> {
+        let codec = meta.header.codec;
+        if !self.supports_codec(codec) {
+            return Ok(false);
+        }
+        if block_offsets.is_empty() {
+            return Err(ForgeError::Contract(
+                "SUPLE002 GPU decode block_offsets must be non-empty".to_string(),
+            ));
+        }
+        if block_offsets[0] != 0 {
+            return Err(ForgeError::Contract(format!(
+                "SUPLE002 GPU decode block_offsets[0] must be 0 (got {})",
+                block_offsets[0]
+            )));
+        }
+        let num_blocks = block_offsets.len() - 1;
+        if num_blocks == 0 {
+            return Ok(true);
+        }
+        let num_blocks_u32 = u32::try_from(num_blocks).map_err(|_| {
+            ForgeError::Capacity("SUPLE002 GPU decode block count exceeds u32::MAX".to_string())
+        })?;
+        let expected_lut = codec.lut_bytes() as usize;
+        if meta.lut_raw.len() != expected_lut {
+            return Err(ForgeError::Contract(format!(
+                "SUPLE002 GPU decode LUT length {} != expected {expected_lut}",
+                meta.lut_raw.len()
+            )));
+        }
+        let block_align = u64::from(codec.block_align());
+        let slab_len_u64 = slab_bytes.len() as u64;
+        for (b, w) in block_offsets.windows(2).enumerate() {
+            let (s, e) = (w[0], w[1]);
+            if s % block_align != 0 {
+                return Err(ForgeError::Contract(format!(
+                    "SUPLE002 GPU decode block_offsets[{b}]={s} not {block_align}-byte aligned"
+                )));
+            }
+            if e < s {
+                return Err(ForgeError::Contract(format!(
+                    "SUPLE002 GPU decode non-monotonic block_offsets at block {b}: {e} < {s}"
+                )));
+            }
+            if e > slab_len_u64 {
+                return Err(ForgeError::Contract(format!(
+                    "SUPLE002 GPU decode block_offsets[{}]={e} exceeds slab_bytes len {slab_len_u64}",
+                    b + 1
+                )));
+            }
+        }
+        let block_uncomp = meta.header.block_uncompressed_bytes();
+        let expected_out = num_blocks.checked_mul(block_uncomp).ok_or_else(|| {
+            ForgeError::Capacity("SUPLE002 GPU decode output size overflow".to_string())
+        })?;
+        if out_blocks.len() != expected_out {
+            return Err(ForgeError::Contract(format!(
+                "SUPLE002 GPU decode out_blocks len {} != expected {expected_out}",
+                out_blocks.len()
+            )));
+        }
+
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut residency_dirty = false;
+        let mut residency_replaced = false;
+        let lut_key = (table_id, meta.header.sha256);
+        st.lut_access_seq = st.lut_access_seq.wrapping_add(1);
+        let access_seq = st.lut_access_seq;
+
+        if let Some((_, last_used)) = st.lut_buffers.get_mut(&lut_key) {
+            *last_used = access_seq;
+        } else {
+            while st.lut_buffers.len() >= st.max_cached_luts {
+                let victim_key = st
+                    .lut_buffers
+                    .iter()
+                    .min_by_key(|(_, (_, seq))| *seq)
+                    .map(|(&k, _)| k);
+                if let Some(vk) = victim_key {
+                    st.lut_buffers.remove(&vk);
+                    residency_replaced = true;
+                } else {
+                    break;
+                }
+            }
+            let lut_alloc_len = align_up(meta.lut_raw.len().max(256), 256);
+            let mut lut_buf = st.device.alloc_buffer(lut_alloc_len)?;
+            lut_buf.as_bytes_mut()[..meta.lut_raw.len()].copy_from_slice(&meta.lut_raw);
+            if !residency_replaced {
+                st.residency.add_buffers(&[&lut_buf])?;
+                residency_dirty = true;
+            }
+            st.lut_buffers.insert(lut_key, (lut_buf, access_seq));
+        }
+
+        let need_slab = slab_bytes
+            .len()
+            .checked_add(SUPLE002_GUARD_BYTES)
+            .ok_or_else(|| {
+                ForgeError::Capacity("SUPLE002 GPU decode slab buffer size overflow".to_string())
+            })?;
+        if st.slab_buf.as_ref().is_none_or(|b| b.len() < need_slab) {
+            let alloc_len = geometric_gpu_scratch_len(need_slab)?;
+            let buf = st.device.alloc_buffer(alloc_len)?;
+            let had_prev = st.slab_buf.replace(buf).is_some();
+            if had_prev {
+                residency_replaced = true;
+            } else {
+                st.residency
+                    .add_buffers(&[st.slab_buf.as_ref().unwrap()])?;
+                residency_dirty = true;
+            }
+        }
+
+        let need_offsets = block_offsets.len().checked_mul(8).ok_or_else(|| {
+            ForgeError::Capacity("SUPLE002 GPU decode offsets buffer size overflow".to_string())
+        })?;
+        if st
+            .offsets_buf
+            .as_ref()
+            .is_none_or(|b| b.len() < need_offsets)
+        {
+            let alloc_len = geometric_gpu_scratch_len(need_offsets)?;
+            let buf = st.device.alloc_buffer(alloc_len)?;
+            let had_prev = st.offsets_buf.replace(buf).is_some();
+            if had_prev {
+                residency_replaced = true;
+            } else {
+                st.residency
+                    .add_buffers(&[st.offsets_buf.as_ref().unwrap()])?;
+                residency_dirty = true;
+            }
+        }
+
+        let need_out = expected_out.max(256);
+        if st.out_buf.as_ref().is_none_or(|b| b.len() < need_out) {
+            let alloc_len = geometric_gpu_scratch_len(need_out)?;
+            let buf = st.device.alloc_buffer(alloc_len)?;
+            let had_prev = st.out_buf.replace(buf).is_some();
+            if had_prev {
+                residency_replaced = true;
+            } else {
+                st.residency
+                    .add_buffers(&[st.out_buf.as_ref().unwrap()])?;
+                residency_dirty = true;
+            }
+        }
+
+        if residency_replaced {
+            st.rebuild_residency()?;
+        } else if residency_dirty {
+            st.residency.commit()?;
+        }
+
+        // Upload compressed slab + trailing guard zeros, block offsets, and params.
+        {
+            let slab_buf = st.slab_buf.as_mut().unwrap();
+            let dst = slab_buf.as_bytes_mut();
+            dst[..slab_bytes.len()].copy_from_slice(slab_bytes);
+            dst[slab_bytes.len()..slab_bytes.len() + SUPLE002_GUARD_BYTES].fill(0);
+        }
+        st.offsets_buf.as_mut().unwrap().write_slice(block_offsets)?;
+        let params = GrainPleLosslessParamsRaw {
+            b: num_blocks_u32,
+            k: meta.header.block_elems(),
+            out_stride: meta.header.block_elems(),
+            rows_per_sg: 0,
+            table_num_rows: num_blocks_u32,
+            flags: PLE_LOSSLESS_FLAG_IDENTITY_IDS,
+            _pad0: 0,
+            _pad1: 0,
+        };
+        st.params_buf.write_slice(&[params])?;
+
+        let nl = codec.num_lanes();
+        let rps = 32 / nl;
+        let sgs_per_tg = SUPLE002_GPU_TG_SIZE / 32;
+        let rows_per_tg = sgs_per_tg * rps;
+        let grid_x = num_blocks_u32.div_ceil(rows_per_tg);
+
+        let fence = st.next_fence;
+        st.next_fence += 1;
+
+        let slab_buf = st.slab_buf.as_ref().unwrap();
+        let offsets_buf = st.offsets_buf.as_ref().unwrap();
+        let (lut_buf, _) = st.lut_buffers.get(&lut_key).unwrap();
+        let out_buf = st.out_buf.as_ref().unwrap();
+        let pso = st.pipelines.get(&codec).unwrap();
+
+        let mut prog = Program::with_capacity(1, 6);
+        let args = [
+            ArgBinding::buffer(0, slab_buf, 0),
+            ArgBinding::buffer(1, offsets_buf, 0),
+            ArgBinding::buffer(2, &st.row_ids_buf, 0),
+            ArgBinding::buffer(3, lut_buf, 0),
+            ArgBinding::buffer(4, out_buf, 0),
+            ArgBinding::buffer(5, &st.params_buf, 0),
+        ];
+        prog.push_dispatch(
+            0,
+            [grid_x, 1, 1],
+            [SUPLE002_GPU_TG_SIZE, 1, 1],
+            0,
+            BarrierMode::None,
+            &args,
+        );
+
+        st.allocator.reset()?;
+        st.queue.submit_program(
+            &st.allocator,
+            &[&st.cmd_buf],
+            0,
+            &[pso],
+            &prog,
+            None,
+            Some((&st.fence_event, fence)),
+            None,
+        )?;
+        st.fence_event.wait(fence, 30_000)?;
+
+        let gpu_out = &st.out_buf.as_ref().unwrap().as_bytes()[..expected_out];
+        out_blocks.copy_from_slice(gpu_out);
+        Ok(true)
+    }
+}
+
 /// Shared, thread-safe (`Sync`) table storage backing [`EmbeddingTableStore`] so multiple tables
 /// can be indexed, gathered, and asynchronously prefetched concurrently via `&self` / `Arc<Self>`
 /// without blocking disk I/O behind locks.
@@ -1383,9 +2085,14 @@ pub struct StoreTables {
     shards: HashMap<u32, EmbeddingTableShard>,
     row_caches: HashMap<u32, Mutex<RowCache>>,
     ram_tables: HashMap<u32, Vec<u8>>,
+    ram_compressed_slabs: HashMap<u32, Vec<u8>>,
     resident_scales: HashMap<u32, Vec<u8>>,
     canonical_luts: HashMap<u32, Vec<i32>>,
     disk_reads: AtomicU64,
+    compressed_bytes_read: AtomicU64,
+    gpu_decoder: Option<Arc<Suple002GpuDecoder>>,
+    gpu_blocks_decoded: AtomicU64,
+    cpu_blocks_decoded: AtomicU64,
     worker_threads: usize,
     worker_pool: OnceLock<GatherWorkerPool>,
 }
@@ -1403,10 +2110,509 @@ impl StoreTables {
         self.row_caches.contains_key(&table_id)
     }
 
-    /// Total number of unique row reads issued to disk across gathers and prefetches.
+    /// Total number of unique row/block reads issued to disk across gathers and prefetches.
     #[inline]
     pub fn disk_reads(&self) -> u64 {
         self.disk_reads.load(Ordering::Relaxed)
+    }
+
+    /// Total compressed bytes read from NVMe for `SUPLE002` blocks across gathers and prefetches.
+    #[inline]
+    pub fn compressed_bytes_read(&self) -> u64 {
+        self.compressed_bytes_read.load(Ordering::Relaxed)
+    }
+
+    /// Total `SUPLE002` blocks decoded via a bound Metal 4 GPU PSO.
+    #[inline]
+    pub fn gpu_blocks_decoded(&self) -> u64 {
+        self.gpu_blocks_decoded.load(Ordering::Relaxed)
+    }
+
+    /// Total `SUPLE002` blocks decoded via the bit-exact CPU fallback.
+    #[inline]
+    pub fn cpu_blocks_decoded(&self) -> u64 {
+        self.cpu_blocks_decoded.load(Ordering::Relaxed)
+    }
+
+    /// Execute `SUPLE002` disk or RAM-slab read/decode jobs on the persistent [`GatherWorkerPool`]
+    /// (zero per-step OS thread spawns). When `slab_offsets` is `Some`, workers write raw
+    /// compressed block bytes into disjoint `packed_slab` slices via `DisjointSlotWriter::slice_mut`;
+    /// when `None`, workers decode directly into disjoint uncompressed block slots.
+    fn dispatch_suple002_pool_jobs(
+        &self,
+        source: Suple002BlockSource,
+        meta: &Suple002TableMeta,
+        jobs: &[(u64, u64, usize, usize)],
+        dst: DisjointSlotWriter,
+        slab_offsets: Option<&[u64]>,
+        high_priority: bool,
+    ) -> Result<(), ForgeError> {
+        if jobs.is_empty() {
+            return Ok(());
+        }
+        let slab_offsets_ptr = slab_offsets.map_or(std::ptr::null(), |s| s.as_ptr());
+
+        // Single-worker or single-job fast path: execute strictly inline with zero pool wake.
+        if self.worker_threads <= 1 || jobs.len() == 1 {
+            let ctx = Suple002StealContext {
+                source,
+                meta: meta as *const Suple002TableMeta,
+                jobs_ptr: jobs.as_ptr(),
+                jobs_len: jobs.len(),
+                stride: jobs.len(),
+                total_tiles: 1,
+                next_tile: AtomicUsize::new(0),
+                completion: BatchCompletion::new(0),
+                dst,
+                slab_offsets_ptr,
+            };
+            return with_caller_io_scratch(|io_buf| run_suple002_steal_loop(&ctx, io_buf));
+        }
+
+        let pool = self.get_or_init_worker_pool();
+        let max_helpers = if pool.workers.is_empty() {
+            0
+        } else if high_priority {
+            pool.workers.len()
+        } else {
+            (pool.workers.len() / 2).max(1)
+        };
+        let n_threads = (max_helpers + 1)
+            .min(jobs.len())
+            .min(self.worker_threads.max(1))
+            .min(MAX_GATHER_POOL_THREADS + 1);
+        let stride = (jobs.len() / (n_threads * 4)).clamp(1, WORK_STEAL_MICRO_BATCH);
+        let total_tiles = jobs.len().div_ceil(stride);
+        let helper_count = n_threads.saturating_sub(1).min(total_tiles.saturating_sub(1));
+
+        let ctx = Suple002StealContext {
+            source,
+            meta: meta as *const Suple002TableMeta,
+            jobs_ptr: jobs.as_ptr(),
+            jobs_len: jobs.len(),
+            stride,
+            total_tiles,
+            next_tile: AtomicUsize::new(0),
+            completion: BatchCompletion::new(helper_count),
+            dst,
+            slab_offsets_ptr,
+        };
+        let ctx_ptr: *const Suple002StealContext = &ctx;
+        let mut guard = BatchWaitGuard::new(&ctx.completion);
+        if helper_count > 0 {
+            pool.dispatch_suple002_helpers(ctx_ptr, helper_count, high_priority);
+        }
+        let local_res = with_caller_io_scratch(|io_buf| run_suple002_steal_loop(&ctx, io_buf));
+        guard.wait_now();
+        local_res?;
+        if let Some(e) = ctx.completion.take_error() {
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    /// Decode a deduplicated list of `SUPLE002` `unique_blocks` for `table_id` into `block_out`
+    /// (`unique_blocks.len() * meta.header.block_uncompressed_bytes()`).
+    ///
+    /// Serves directly from `ram_compressed_slabs` when in `Ram` mode, or issues LBA-sorted
+    /// `F_NOCACHE` exact-span `pread`s in `Disk` mode, dispatching to [`Suple002GpuDecoder`]
+    /// when a matching Metal 4 PSO is bound and falling back cleanly to parallel CPU decode.
+    fn decode_suple002_blocks_into(
+        &self,
+        table_id: u32,
+        shard: &EmbeddingTableShard,
+        meta: &Suple002TableMeta,
+        unique_blocks: &[u64],
+        block_out: &mut [u8],
+    ) -> Result<(), ForgeError> {
+        if unique_blocks.is_empty() {
+            return Ok(());
+        }
+        let block_uncomp = meta.header.block_uncompressed_bytes();
+        let total_out = unique_blocks
+            .len()
+            .checked_mul(block_uncomp)
+            .ok_or_else(|| ForgeError::Capacity("SUPLE002 block output overflow".to_string()))?;
+        if block_out.len() < total_out {
+            return Err(ForgeError::Capacity(format!(
+                "SUPLE002 block_out ({} B) < required ({total_out} B)",
+                block_out.len()
+            )));
+        }
+        let block_out = &mut block_out[..total_out];
+        let codec = meta.header.codec;
+        let use_gpu = self
+            .gpu_decoder
+            .as_ref()
+            .is_some_and(|g| g.supports_codec(codec));
+
+        // Fast path A: compressed slab resident in RAM (`EmbeddingTableStorage::Ram`).
+        if let Some(ram_slab) = self.ram_compressed_slabs.get(&table_id) {
+            if use_gpu {
+                let align = codec.block_align() as usize;
+                let mut slab_offsets = Vec::with_capacity(unique_blocks.len() + 1);
+                let mut cur = 0usize;
+                for &bid in unique_blocks {
+                    slab_offsets.push(cur as u64);
+                    let bi = bid as usize;
+                    let len = (meta.block_offsets[bi + 1] - meta.block_offsets[bi]) as usize;
+                    cur += align_up(len, align);
+                }
+                slab_offsets.push(cur as u64);
+                let mut packed_slab = vec![0u8; cur];
+                for (i, &bid) in unique_blocks.iter().enumerate() {
+                    let bi = bid as usize;
+                    let src_s = meta.block_offsets[bi] as usize;
+                    let src_e = meta.block_offsets[bi + 1] as usize;
+                    let dst_s = slab_offsets[i] as usize;
+                    packed_slab[dst_s..dst_s + (src_e - src_s)]
+                        .copy_from_slice(&ram_slab[src_s..src_e]);
+                }
+                if self.gpu_decoder.as_ref().unwrap().decode_blocks(
+                    table_id,
+                    meta,
+                    &packed_slab,
+                    &slab_offsets,
+                    block_out,
+                )? {
+                    self.gpu_blocks_decoded
+                        .fetch_add(unique_blocks.len() as u64, Ordering::Relaxed);
+                    return Ok(());
+                }
+            }
+
+            // Decode directly from RAM compressed slab: inline for small batches or single worker,
+            // or across the persistent GatherWorkerPool (zero per-step OS thread spawns).
+            if self.worker_threads > 1 && unique_blocks.len() >= 8 {
+                let mut jobs: Vec<(u64, u64, usize, usize)> = Vec::with_capacity(unique_blocks.len());
+                for (out_slot, &bid) in unique_blocks.iter().enumerate() {
+                    let bi = bid as usize;
+                    let rel_off = meta.block_offsets[bi];
+                    let comp_len = (meta.block_offsets[bi + 1] - rel_off) as usize;
+                    jobs.push((bid, rel_off, comp_len, out_slot));
+                }
+                let writer = DisjointSlotWriter::from_slice(block_out);
+                self.dispatch_suple002_pool_jobs(
+                    Suple002BlockSource::RamSlab {
+                        ptr: ram_slab.as_ptr(),
+                        len: ram_slab.len(),
+                    },
+                    meta,
+                    &jobs,
+                    writer,
+                    None,
+                    true,
+                )?;
+            } else {
+                for (i, &bid) in unique_blocks.iter().enumerate() {
+                    let bi = bid as usize;
+                    let s = meta.block_offsets[bi] as usize;
+                    let e = meta.block_offsets[bi + 1] as usize;
+                    meta.decode_block(
+                        &ram_slab[s..e],
+                        &mut block_out[i * block_uncomp..(i + 1) * block_uncomp],
+                    )?;
+                }
+            }
+            self.cpu_blocks_decoded
+                .fetch_add(unique_blocks.len() as u64, Ordering::Relaxed);
+            return Ok(());
+        }
+
+        // Disk path (`F_NOCACHE` exact-block `pread`, LBA-sorted for NVMe efficiency).
+        let mut jobs: Vec<(u64, u64, usize, usize)> = Vec::with_capacity(unique_blocks.len());
+        let mut total_comp_bytes = 0u64;
+        for (out_slot, &bid) in unique_blocks.iter().enumerate() {
+            let (abs_off, comp_len) = meta.block_file_span(bid)?;
+            total_comp_bytes += comp_len as u64;
+            jobs.push((bid, abs_off, comp_len, out_slot));
+        }
+        if jobs.len() > 1 {
+            jobs.sort_unstable_by_key(|j| j.1);
+        }
+        self.disk_reads
+            .fetch_add(jobs.len() as u64, Ordering::Relaxed);
+        self.compressed_bytes_read
+            .fetch_add(total_comp_bytes, Ordering::Relaxed);
+
+        let disk_source = Suple002BlockSource::Disk {
+            file: &shard.file as *const DirectFile,
+            file_len: shard.file_len,
+        };
+
+        // Sub-path B1: GPU decode via precompiled Metal 4 PSO (persistent GatherWorkerPool reads).
+        if use_gpu {
+            let align = codec.block_align() as usize;
+            let mut slab_offsets = Vec::with_capacity(unique_blocks.len() + 1);
+            let mut cur = 0usize;
+            for &bid in unique_blocks {
+                slab_offsets.push(cur as u64);
+                let (_, comp_len) = meta.block_file_span(bid)?;
+                cur += align_up(comp_len, align);
+            }
+            slab_offsets.push(cur as u64);
+            let mut packed_slab = vec![0u8; cur];
+            let slab_writer = DisjointSlotWriter::from_slice(&mut packed_slab);
+            self.dispatch_suple002_pool_jobs(
+                disk_source,
+                meta,
+                &jobs,
+                slab_writer,
+                Some(&slab_offsets),
+                true,
+            )?;
+
+            if self.gpu_decoder.as_ref().unwrap().decode_blocks(
+                table_id,
+                meta,
+                &packed_slab,
+                &slab_offsets,
+                block_out,
+            )? {
+                self.gpu_blocks_decoded
+                    .fetch_add(unique_blocks.len() as u64, Ordering::Relaxed);
+                return Ok(());
+            }
+        }
+
+        // Sub-path B2: Bit-exact CPU decode on persistent GatherWorkerPool (zero OS thread spawns).
+        let writer = DisjointSlotWriter::from_slice(block_out);
+        self.dispatch_suple002_pool_jobs(disk_source, meta, &jobs, writer, None, true)?;
+        self.cpu_blocks_decoded
+            .fetch_add(unique_blocks.len() as u64, Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// Phase 1 + Phase 2 gather for a `SUPLE002` shard: probes `RowCache`, decodes unique block
+    /// misses via `GatherWorkerPool` / GPU PSO, and scatters all rows into `dst` WITHOUT yet
+    /// inserting misses into `RowCache`. Returns `(total_bytes, deferred_cache_inserts)` so
+    /// [`Self::gather_multi_into_with_ready_hook`] can fire `on_ready()` BEFORE cache insertion.
+    fn gather_suple002_rows_deferred_cache(
+        &self,
+        table_id: u32,
+        shard: &EmbeddingTableShard,
+        meta: &Suple002TableMeta,
+        row_ids: &[u64],
+        dst: &mut [u8],
+    ) -> Result<(usize, Vec<(usize, u64)>), ForgeError> {
+        let row_bytes = shard.row_bytes;
+        let total_bytes = row_ids
+            .len()
+            .checked_mul(row_bytes)
+            .ok_or_else(|| ForgeError::Capacity("PLE gather byte count overflow".to_string()))?;
+        let dst = &mut dst[..total_bytes];
+
+        let mut unique_blocks: Vec<u64> = Vec::new();
+        let mut block_map: FxHashMap<u64, usize> = FxHashMap::default();
+        // (dst_row_slot, unique_block_idx, local_row_in_block, row_id)
+        let mut misses: Vec<(usize, usize, usize, u64)> = Vec::new();
+        let has_cache = self.row_caches.contains_key(&table_id);
+
+        if let Some(rc_mutex) = self.row_caches.get(&table_id) {
+            let mut rc = rc_mutex.lock().unwrap_or_else(|e| e.into_inner());
+            for (idx, &rid) in row_ids.iter().enumerate() {
+                let slot = &mut dst[idx * row_bytes..(idx + 1) * row_bytes];
+                if !rc.get(table_id, rid, slot) {
+                    let (bid, local_row) = meta.resolve_row(rid)?;
+                    let u_idx = *block_map.entry(bid).or_insert_with(|| {
+                        let next = unique_blocks.len();
+                        unique_blocks.push(bid);
+                        next
+                    });
+                    misses.push((idx, u_idx, local_row, rid));
+                }
+            }
+        } else {
+            for (idx, &rid) in row_ids.iter().enumerate() {
+                let (bid, local_row) = meta.resolve_row(rid)?;
+                let u_idx = *block_map.entry(bid).or_insert_with(|| {
+                    let next = unique_blocks.len();
+                    unique_blocks.push(bid);
+                    next
+                });
+                misses.push((idx, u_idx, local_row, rid));
+            }
+        }
+
+        if misses.is_empty() {
+            return Ok((total_bytes, Vec::new()));
+        }
+
+        let block_uncomp = meta.header.block_uncompressed_bytes();
+        let block_buf_len = unique_blocks
+            .len()
+            .checked_mul(block_uncomp)
+            .ok_or_else(|| {
+                ForgeError::Capacity("SUPLE002 decoded block buffer size overflow".to_string())
+            })?;
+        let mut block_buf = vec![0u8; block_buf_len];
+        self.decode_suple002_blocks_into(table_id, shard, meta, &unique_blocks, &mut block_buf)?;
+
+        let mut deferred = if has_cache {
+            Vec::with_capacity(misses.len())
+        } else {
+            Vec::new()
+        };
+        for &(dst_idx, u_idx, local_row, rid) in &misses {
+            let src_off = u_idx * block_uncomp + local_row * row_bytes;
+            let dst_off = dst_idx * row_bytes;
+            dst[dst_off..dst_off + row_bytes]
+                .copy_from_slice(&block_buf[src_off..src_off + row_bytes]);
+            if has_cache {
+                deferred.push((dst_idx, rid));
+            }
+        }
+        Ok((total_bytes, deferred))
+    }
+
+    /// Gather rows from a `SUPLE002` shard into `dst` (with `RowCache`, block dedup, and GPU/CPU decode).
+    fn gather_suple002_rows_into(
+        &self,
+        table_id: u32,
+        shard: &EmbeddingTableShard,
+        meta: &Suple002TableMeta,
+        row_ids: &[u64],
+        dst: &mut [u8],
+    ) -> Result<usize, ForgeError> {
+        let (total_bytes, deferred) =
+            self.gather_suple002_rows_deferred_cache(table_id, shard, meta, row_ids, dst)?;
+        if !deferred.is_empty() {
+            let row_bytes = shard.row_bytes;
+            if let Some(rc_mutex) = self.row_caches.get(&table_id) {
+                let mut rc = rc_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                for (dst_idx, rid) in deferred {
+                    let src_off = dst_idx * row_bytes;
+                    rc.insert(table_id, rid, &dst[src_off..src_off + row_bytes]);
+                }
+            }
+        }
+        Ok(total_bytes)
+    }
+
+    /// Gather trailing per-row scales from a `SUPLE002` shard into `dst`.
+    fn gather_suple002_scales_into(
+        &self,
+        table_id: u32,
+        shard: &EmbeddingTableShard,
+        meta: &Suple002TableMeta,
+        row_ids: &[u64],
+        dst: &mut [u8],
+    ) -> Result<usize, ForgeError> {
+        let scale_bytes = shard.scale_row_bytes;
+        let row_bytes = shard.row_bytes;
+        let data_part = row_bytes - scale_bytes;
+        let total_bytes = row_ids.len() * scale_bytes;
+        let dst = &mut dst[..total_bytes];
+
+        let mut unique_blocks: Vec<u64> = Vec::new();
+        let mut block_map: FxHashMap<u64, usize> = FxHashMap::default();
+        let mut entries: Vec<(usize, usize, usize)> = Vec::with_capacity(row_ids.len());
+        for (idx, &rid) in row_ids.iter().enumerate() {
+            let (bid, local_row) = meta.resolve_row(rid)?;
+            let u_idx = *block_map.entry(bid).or_insert_with(|| {
+                let next = unique_blocks.len();
+                unique_blocks.push(bid);
+                next
+            });
+            entries.push((idx, u_idx, local_row));
+        }
+
+        let block_uncomp = meta.header.block_uncompressed_bytes();
+        let block_buf_len = unique_blocks
+            .len()
+            .checked_mul(block_uncomp)
+            .ok_or_else(|| {
+                ForgeError::Capacity("SUPLE002 decoded block buffer size overflow".to_string())
+            })?;
+        let mut block_buf = vec![0u8; block_buf_len];
+        self.decode_suple002_blocks_into(table_id, shard, meta, &unique_blocks, &mut block_buf)?;
+
+        for &(dst_idx, u_idx, local_row) in &entries {
+            let src_off = u_idx * block_uncomp + local_row * row_bytes + data_part;
+            let dst_off = dst_idx * scale_bytes;
+            dst[dst_off..dst_off + scale_bytes]
+                .copy_from_slice(&block_buf[src_off..src_off + scale_bytes]);
+        }
+        Ok(total_bytes)
+    }
+
+    /// Prefetch rows for a `SUPLE002` table into `RowCache` in bounded `PREFETCH_WAVE_BYTES` waves.
+    fn prefetch_suple002_rows(
+        &self,
+        table_id: u32,
+        shard: &EmbeddingTableShard,
+        meta: &Suple002TableMeta,
+        row_ids: &[u64],
+    ) -> Result<usize, ForgeError> {
+        let Some(rc_mutex) = self.row_caches.get(&table_id) else {
+            return Ok(0);
+        };
+        let mut miss_rids: Vec<u64> = Vec::new();
+        {
+            let mut rc = rc_mutex.lock().unwrap_or_else(|e| e.into_inner());
+            let max_rows = rc.capacity_rows();
+            if max_rows == 0 {
+                return Ok(0);
+            }
+            let mut seen: FxHashMap<u64, ()> = FxHashMap::default();
+            for &rid in row_ids {
+                if rc.contains_and_touch(table_id, rid) {
+                    continue;
+                }
+                if seen.insert(rid, ()).is_none() {
+                    miss_rids.push(rid);
+                    if miss_rids.len() >= max_rows {
+                        break;
+                    }
+                }
+            }
+        }
+        if miss_rids.is_empty() {
+            return Ok(0);
+        }
+
+        let row_bytes = shard.row_bytes;
+        let block_uncomp = meta.header.block_uncompressed_bytes();
+        let max_blocks_per_wave = (PREFETCH_WAVE_BYTES / block_uncomp).max(1);
+
+        // Group missed rows by unique block_id so each block is read & decoded at most once.
+        let mut unique_blocks: Vec<u64> = Vec::new();
+        let mut block_to_rows: Vec<Vec<(u64, usize)>> = Vec::new();
+        let mut bmap: FxHashMap<u64, usize> = FxHashMap::default();
+        for &rid in &miss_rids {
+            let (bid, local_row) = meta.resolve_row(rid)?;
+            let bi = *bmap.entry(bid).or_insert_with(|| {
+                let idx = unique_blocks.len();
+                unique_blocks.push(bid);
+                block_to_rows.push(Vec::new());
+                idx
+            });
+            block_to_rows[bi].push((rid, local_row));
+        }
+
+        let mut wave_buf = vec![0u8; unique_blocks.len().min(max_blocks_per_wave) * block_uncomp];
+        let mut total_cached = 0usize;
+        let mut cursor = 0usize;
+        while cursor < unique_blocks.len() {
+            let take = (unique_blocks.len() - cursor).min(max_blocks_per_wave);
+            let blk_slice = &unique_blocks[cursor..cursor + take];
+            let out_slice = &mut wave_buf[..take * block_uncomp];
+            self.decode_suple002_blocks_into(table_id, shard, meta, blk_slice, out_slice)?;
+
+            {
+                let mut rc = rc_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                for local_b in 0..take {
+                    let b_off = local_b * block_uncomp;
+                    for &(rid, local_row) in &block_to_rows[cursor + local_b] {
+                        let r_off = b_off + local_row * row_bytes;
+                        rc.insert_prefetch(table_id, rid, &out_slice[r_off..r_off + row_bytes]);
+                        total_cached += 1;
+                    }
+                }
+            }
+            cursor += take;
+        }
+        Ok(total_cached)
     }
 
     fn get_or_init_worker_pool(&self) -> &GatherWorkerPool {
@@ -1886,7 +3092,11 @@ impl StoreTables {
         }
 
         for &rid in row_ids {
-            let _ = shard.row_offset(rid)?;
+            shard.validate_row_id(rid)?;
+        }
+
+        if let Some(meta) = shard.suple002_meta() {
+            return self.prefetch_suple002_rows(table_id, shard, meta, row_ids);
         }
 
         let row_bytes = shard.row_bytes;
@@ -1994,7 +3204,11 @@ impl StoreTables {
 
         // Validate every row_id upfront before issuing any memory copy or I/O.
         for &rid in row_ids {
-            let _ = shard.row_offset(rid)?;
+            shard.validate_row_id(rid)?;
+        }
+
+        if let Some(meta) = shard.suple002_meta() {
+            return self.gather_suple002_rows_into(table_id, shard, meta, row_ids, dst);
         }
 
         let dst = &mut dst[..total_bytes];
@@ -2194,7 +3408,7 @@ impl StoreTables {
         }
 
         for &rid in row_ids {
-            let _ = shard.scale_offset(rid)?;
+            shard.validate_scale_row_id(rid)?;
         }
 
         let dst = &mut dst[..total_bytes];
@@ -2207,6 +3421,10 @@ impl StoreTables {
                     .copy_from_slice(&scales[src_off..src_off + scale_bytes]);
             }
             return Ok(total_bytes);
+        }
+
+        if let Some(meta) = shard.suple002_meta() {
+            return self.gather_suple002_scales_into(table_id, shard, meta, row_ids, dst);
         }
 
         if let Some(ram) = self.ram_tables.get(&table_id) {
@@ -2300,6 +3518,218 @@ impl StoreTables {
     {
         if reqs.is_empty() {
             on_ready()?;
+            return Ok(());
+        }
+
+        // If any requested table is backed by `SUPLE002`, run all tables through the persistent
+        // `GatherWorkerPool` (zero per-table OS thread spawns), fire `on_ready()` IMMEDIATELY once
+        // every `req.dst` is populated, and ONLY THEN insert missed rows into `RowCache` (Phase 3).
+        let any_suple002 = reqs.iter().any(|r| {
+            self.shards
+                .get(&r.table_id)
+                .is_some_and(EmbeddingTableShard::is_suple002)
+        });
+        if any_suple002 {
+            struct DeferredCacheBatch {
+                req_idx: usize,
+                table_id: u32,
+                row_bytes: usize,
+                inserts: Vec<(usize, u64)>,
+            }
+            let mut deferred_caches: Vec<DeferredCacheBatch> = Vec::new();
+            for (req_idx, req) in reqs.iter_mut().enumerate() {
+                let table_id = req.table_id;
+                let shard = self.shards.get(&table_id).ok_or_else(|| {
+                    ForgeError::Contract(format!("unknown PLE embedding table id {table_id}"))
+                })?;
+                if let Some(meta) = shard.suple002_meta() {
+                    if req.is_scales {
+                        let scale_bytes = shard.scale_row_bytes;
+                        if scale_bytes == 0 {
+                            return Err(ForgeError::Contract(format!(
+                                "embedding table `{}` has scale_row_bytes == 0",
+                                shard.desc.name
+                            )));
+                        }
+                        let total_bytes = req
+                            .row_ids
+                            .len()
+                            .checked_mul(scale_bytes)
+                            .ok_or_else(|| ForgeError::Capacity("PLE scale gather overflow".to_string()))?;
+                        if total_bytes > req.dst.len() {
+                            return Err(ForgeError::Capacity(format!(
+                                "PLE scale gather requires {total_bytes} B > destination capacity {} B",
+                                req.dst.len()
+                            )));
+                        }
+                        if !req.row_ids.is_empty() {
+                            for &rid in req.row_ids {
+                                shard.validate_scale_row_id(rid)?;
+                            }
+                            if let Some(scales) = self.resident_scales.get(&table_id) {
+                                let dst = &mut req.dst[..total_bytes];
+                                for (idx, &rid) in req.row_ids.iter().enumerate() {
+                                    let src_off = (rid as usize) * scale_bytes;
+                                    let dst_off = idx * scale_bytes;
+                                    dst[dst_off..dst_off + scale_bytes]
+                                        .copy_from_slice(&scales[src_off..src_off + scale_bytes]);
+                                }
+                            } else {
+                                self.gather_suple002_scales_into(
+                                    table_id,
+                                    shard,
+                                    meta,
+                                    req.row_ids,
+                                    req.dst,
+                                )?;
+                            }
+                        }
+                    } else {
+                        let row_bytes = shard.row_bytes;
+                        let total_bytes = req
+                            .row_ids
+                            .len()
+                            .checked_mul(row_bytes)
+                            .ok_or_else(|| {
+                                ForgeError::Capacity("PLE gather byte count overflow".to_string())
+                            })?;
+                        if total_bytes > req.dst.len() {
+                            return Err(ForgeError::Capacity(format!(
+                                "PLE gather requires {total_bytes} B > destination capacity {} B",
+                                req.dst.len()
+                            )));
+                        }
+                        if !req.row_ids.is_empty() {
+                            for &rid in req.row_ids {
+                                shard.validate_row_id(rid)?;
+                            }
+                            let (_written, deferred) = self.gather_suple002_rows_deferred_cache(
+                                table_id,
+                                shard,
+                                meta,
+                                req.row_ids,
+                                req.dst,
+                            )?;
+                            if !deferred.is_empty() {
+                                deferred_caches.push(DeferredCacheBatch {
+                                    req_idx,
+                                    table_id,
+                                    row_bytes,
+                                    inserts: deferred,
+                                });
+                            }
+                        }
+                    }
+                } else if req.is_scales {
+                    self.gather_scales_into(table_id, req.row_ids, req.dst)?;
+                } else {
+                    // V1 table mixed with SUPLE002: populate `req.dst` and defer RowCache insert
+                    // until after `on_ready()` using the same deferred-insert path.
+                    let row_bytes = shard.row_bytes;
+                    let total_bytes = req
+                        .row_ids
+                        .len()
+                        .checked_mul(row_bytes)
+                        .ok_or_else(|| {
+                            ForgeError::Capacity("PLE gather byte count overflow".to_string())
+                        })?;
+                    if total_bytes > req.dst.len() {
+                        return Err(ForgeError::Capacity(format!(
+                            "PLE gather requires {total_bytes} B > destination capacity {} B",
+                            req.dst.len()
+                        )));
+                    }
+                    if !req.row_ids.is_empty() {
+                        for &rid in req.row_ids {
+                            shard.validate_row_id(rid)?;
+                        }
+                        if let Some(ram) = self.ram_tables.get(&table_id) {
+                            let dst = &mut req.dst[..total_bytes];
+                            for (idx, &rid) in req.row_ids.iter().enumerate() {
+                                let src_off = (rid as usize) * row_bytes;
+                                let dst_off = idx * row_bytes;
+                                dst[dst_off..dst_off + row_bytes]
+                                    .copy_from_slice(&ram[src_off..src_off + row_bytes]);
+                            }
+                        } else {
+                            let dst = &mut req.dst[..total_bytes];
+                            let mut unique_misses: Vec<(u64, u64, usize)> = Vec::new();
+                            let mut dup_scatter: Vec<(usize, usize)> = Vec::new();
+                            let mut miss_dedup: FxHashMap<u64, usize> = FxHashMap::default();
+                            let has_cache = self.row_caches.contains_key(&table_id);
+                            if let Some(rc_mutex) = self.row_caches.get(&table_id) {
+                                let mut rc = rc_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                                for (idx, &rid) in req.row_ids.iter().enumerate() {
+                                    let slot = &mut dst[idx * row_bytes..(idx + 1) * row_bytes];
+                                    if !rc.get(table_id, rid, slot) {
+                                        if let Some(&first_slot) = miss_dedup.get(&rid) {
+                                            dup_scatter.push((idx, first_slot));
+                                        } else {
+                                            let off = shard.data_offset + rid * (row_bytes as u64);
+                                            miss_dedup.insert(rid, idx);
+                                            unique_misses.push((rid, off, idx));
+                                        }
+                                    }
+                                }
+                            } else {
+                                for (idx, &rid) in req.row_ids.iter().enumerate() {
+                                    if let Some(&first_slot) = miss_dedup.get(&rid) {
+                                        dup_scatter.push((idx, first_slot));
+                                    } else {
+                                        let off = shard.data_offset + rid * (row_bytes as u64);
+                                        miss_dedup.insert(rid, idx);
+                                        unique_misses.push((rid, off, idx));
+                                    }
+                                }
+                            }
+                            if !unique_misses.is_empty() {
+                                self.parallel_direct_read_miss_slots(
+                                    &shard.file,
+                                    shard.file_len,
+                                    &mut unique_misses,
+                                    row_bytes,
+                                    dst,
+                                    true,
+                                )?;
+                                self.disk_reads
+                                    .fetch_add(unique_misses.len() as u64, Ordering::Relaxed);
+                                for &(dst_slot, src_slot) in &dup_scatter {
+                                    let src_off = src_slot * row_bytes;
+                                    let dst_off = dst_slot * row_bytes;
+                                    dst.copy_within(src_off..src_off + row_bytes, dst_off);
+                                }
+                                if has_cache {
+                                    let inserts: Vec<(usize, u64)> = unique_misses
+                                        .iter()
+                                        .map(|&(rid, _off, first_slot)| (first_slot, rid))
+                                        .collect();
+                                    deferred_caches.push(DeferredCacheBatch {
+                                        req_idx,
+                                        table_id,
+                                        row_bytes,
+                                        inserts,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Fire `on_ready()` IMMEDIATELY once all destinations are populated, BEFORE RowCache puts!
+            on_ready()?;
+
+            // Phase 3 (deferred off GPU critical path): insert missed rows into RowCache.
+            for batch in deferred_caches {
+                if let Some(rc_mutex) = self.row_caches.get(&batch.table_id) {
+                    let dst = &reqs[batch.req_idx].dst;
+                    let mut rc = rc_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                    for (dst_idx, rid) in batch.inserts {
+                        let src_off = dst_idx * batch.row_bytes;
+                        rc.insert(batch.table_id, rid, &dst[src_off..src_off + batch.row_bytes]);
+                    }
+                }
+            }
             return Ok(());
         }
 
@@ -2703,6 +4133,19 @@ impl StoreTables {
         }
         if reqs.len() == 1 {
             return self.prefetch_rows_with_priority(reqs[0].0, reqs[0].1, high_priority);
+        }
+
+        let any_suple002 = reqs.iter().any(|&(tid, _)| {
+            self.shards
+                .get(&tid)
+                .is_some_and(EmbeddingTableShard::is_suple002)
+        });
+        if any_suple002 {
+            let mut total = 0usize;
+            for &(tid, row_ids) in reqs {
+                total += self.prefetch_rows_with_priority(tid, row_ids, high_priority)?;
+            }
+            return Ok(total);
         }
 
         struct PrefetchTablePlan<'a> {
@@ -3177,15 +4620,40 @@ impl EmbeddingTableStore {
                 shards,
                 row_caches: HashMap::new(),
                 ram_tables: HashMap::new(),
+                ram_compressed_slabs: HashMap::new(),
                 resident_scales: HashMap::new(),
                 canonical_luts: HashMap::new(),
                 disk_reads: AtomicU64::new(0),
+                compressed_bytes_read: AtomicU64::new(0),
+                gpu_decoder: None,
+                gpu_blocks_decoded: AtomicU64::new(0),
+                cpu_blocks_decoded: AtomicU64::new(0),
                 worker_threads: DEFAULT_PLE_WORKERS,
                 worker_pool: OnceLock::new(),
             }),
             staging: vec![0u8; staging_bytes],
             runtime_config: EmbeddingTableRuntimeConfig::default(),
         })
+    }
+
+    /// Bind a pre-built zero-JIT Metal 4 [`Suple002GpuDecoder`] to accelerate `SUPLE002` block
+    /// decoding whenever a matching `ple_decode_*` PSO is present in the bound archive.
+    pub fn with_suple002_gpu_decoder(mut self, decoder: Arc<Suple002GpuDecoder>) -> Self {
+        let tables = Arc::get_mut(&mut self.tables)
+            .expect("EmbeddingTableStore tables cannot be mutated while shared");
+        tables.gpu_decoder = Some(decoder);
+        self
+    }
+
+    /// Convenience helper loading any precompiled `ple_decode_*` PSOs from `archive` (zero JIT)
+    /// and binding them to this store for `SUPLE002` GPU decoding.
+    pub fn with_suple002_gpu_archive(
+        self,
+        device: Arc<Device>,
+        archive: &Archive,
+    ) -> Result<Self, ForgeError> {
+        let decoder = Arc::new(Suple002GpuDecoder::from_archive(device, archive)?);
+        Ok(self.with_suple002_gpu_decoder(decoder))
     }
 
     pub fn with_worker_threads(mut self, threads: usize) -> Self {
@@ -3222,6 +4690,7 @@ impl EmbeddingTableStore {
         self.runtime_config = cfg;
         tables.row_caches.clear();
         tables.ram_tables.clear();
+        tables.ram_compressed_slabs.clear();
         tables.resident_scales.clear();
 
         if tables.shards.is_empty() {
@@ -3231,18 +4700,36 @@ impl EmbeddingTableStore {
         match cfg.storage {
             EmbeddingTableStorage::Ram => {
                 // Load entire table payloads into host RAM via F_NOCACHE pread.
+                // For `SUPLE002` shards, retain the compact compressed slab in RAM (1.2x-1.5x
+                // less UMA) and decode on gather.
                 for (&id, shard) in &tables.shards {
-                    let payload_bytes = usize::try_from(shard.payload_bytes()?).map_err(|_| {
-                        ForgeError::Capacity(format!(
-                            "table `{}` exceeds host addressable RAM",
-                            shard.desc.name
-                        ))
-                    })?;
-                    let mut buf = vec![0u8; payload_bytes];
-                    if payload_bytes > 0 {
-                        shard.file.pread_exact(shard.data_offset, &mut buf)?;
+                    if let Some(meta) = shard.suple002_meta() {
+                        let comp_bytes = usize::try_from(meta.header.payload_bytes).map_err(|_| {
+                            ForgeError::Capacity(format!(
+                                "SUPLE002 table `{}` exceeds host addressable RAM",
+                                shard.desc.name
+                            ))
+                        })?;
+                        let mut slab = vec![0u8; comp_bytes + SUPLE002_GUARD_BYTES];
+                        if comp_bytes > 0 {
+                            shard
+                                .file
+                                .pread_exact(meta.header.data_offset, &mut slab[..comp_bytes])?;
+                        }
+                        tables.ram_compressed_slabs.insert(id, slab);
+                    } else {
+                        let payload_bytes = usize::try_from(shard.payload_bytes()?).map_err(|_| {
+                            ForgeError::Capacity(format!(
+                                "table `{}` exceeds host addressable RAM",
+                                shard.desc.name
+                            ))
+                        })?;
+                        let mut buf = vec![0u8; payload_bytes];
+                        if payload_bytes > 0 {
+                            shard.file.pread_exact(shard.data_offset, &mut buf)?;
+                        }
+                        tables.ram_tables.insert(id, buf);
                     }
-                    tables.ram_tables.insert(id, buf);
                 }
             }
             EmbeddingTableStorage::Disk => {
@@ -3280,25 +4767,48 @@ impl EmbeddingTableStore {
                             ForgeError::Capacity("resident_scales exceeds host usize".to_string())
                         })?;
                         let mut scales = vec![0u8; total_scale_bytes];
-                        let rows_per_chunk = (4 * 1024 * 1024 / shard.row_bytes).max(1);
-                        let mut chunk_buf = vec![0u8; rows_per_chunk * shard.row_bytes];
                         let data_part = shard.row_bytes - shard.scale_row_bytes;
                         let total_rows = shard.desc.rows as usize;
-                        let mut row_cursor = 0usize;
-                        while row_cursor < total_rows {
-                            let take = (total_rows - row_cursor).min(rows_per_chunk);
-                            let byte_len = take * shard.row_bytes;
-                            let off = shard.data_offset
-                                + (row_cursor as u64) * (shard.row_bytes as u64);
-                            shard.file.pread_exact(off, &mut chunk_buf[..byte_len])?;
-                            for r in 0..take {
-                                let src_off = r * shard.row_bytes + data_part;
-                                let dst_off = (row_cursor + r) * shard.scale_row_bytes;
-                                scales[dst_off..dst_off + shard.scale_row_bytes].copy_from_slice(
-                                    &chunk_buf[src_off..src_off + shard.scale_row_bytes],
-                                );
+                        if let Some(meta) = shard.suple002_meta() {
+                            let block_uncomp = meta.header.block_uncompressed_bytes();
+                            let rpb = meta.header.rows_per_block as usize;
+                            let mut comp_buf = vec![0u8; meta.header.max_block_bytes as usize];
+                            let mut block_buf = vec![0u8; block_uncomp];
+                            for bid in 0..meta.header.num_blocks {
+                                let (abs_off, comp_len) = meta.block_file_span(bid)?;
+                                shard.file.pread_exact(abs_off, &mut comp_buf[..comp_len])?;
+                                meta.decode_block(&comp_buf[..comp_len], &mut block_buf)?;
+                                let base_row = (bid as usize) * rpb;
+                                let take = rpb.min(total_rows.saturating_sub(base_row));
+                                for lr in 0..take {
+                                    let src_off = lr * shard.row_bytes + data_part;
+                                    let dst_off = (base_row + lr) * shard.scale_row_bytes;
+                                    scales[dst_off..dst_off + shard.scale_row_bytes]
+                                        .copy_from_slice(
+                                            &block_buf[src_off..src_off + shard.scale_row_bytes],
+                                        );
+                                }
                             }
-                            row_cursor += take;
+                        } else {
+                            let rows_per_chunk = (4 * 1024 * 1024 / shard.row_bytes).max(1);
+                            let mut chunk_buf = vec![0u8; rows_per_chunk * shard.row_bytes];
+                            let mut row_cursor = 0usize;
+                            while row_cursor < total_rows {
+                                let take = (total_rows - row_cursor).min(rows_per_chunk);
+                                let byte_len = take * shard.row_bytes;
+                                let off = shard.data_offset
+                                    + (row_cursor as u64) * (shard.row_bytes as u64);
+                                shard.file.pread_exact(off, &mut chunk_buf[..byte_len])?;
+                                for r in 0..take {
+                                    let src_off = r * shard.row_bytes + data_part;
+                                    let dst_off = (row_cursor + r) * shard.scale_row_bytes;
+                                    scales[dst_off..dst_off + shard.scale_row_bytes]
+                                        .copy_from_slice(
+                                            &chunk_buf[src_off..src_off + shard.scale_row_bytes],
+                                        );
+                                }
+                                row_cursor += take;
+                            }
                         }
                         tables.resident_scales.insert(id, scales);
                     }
@@ -3377,6 +4887,23 @@ impl EmbeddingTableStore {
             .values()
             .map(|v| v.len() as u64)
             .sum();
+        let ram_compressed_bytes: u64 = self
+            .tables
+            .ram_compressed_slabs
+            .values()
+            .map(|v| v.len() as u64)
+            .sum();
+        let shard_meta_bytes: u64 = self
+            .tables
+            .shards
+            .values()
+            .map(|s| s.metadata_ram_bytes() as u64)
+            .sum();
+        let gpu_decoder_bytes: u64 = self
+            .tables
+            .gpu_decoder
+            .as_ref()
+            .map_or(0, |g| g.memory_bytes());
         let lut_bytes: u64 = self
             .tables
             .canonical_luts
@@ -3387,14 +4914,35 @@ impl EmbeddingTableStore {
         rc_bytes
             .saturating_add(scales_bytes)
             .saturating_add(ram_table_bytes)
+            .saturating_add(ram_compressed_bytes)
+            .saturating_add(shard_meta_bytes)
+            .saturating_add(gpu_decoder_bytes)
             .saturating_add(lut_bytes)
             .saturating_add(staging_bytes)
     }
 
-    /// Total number of unique row reads issued to disk (for diagnostics & dedup verification).
+    /// Total number of unique row/block reads issued to disk (for diagnostics & dedup verification).
     #[inline]
     pub fn disk_reads(&self) -> u64 {
         self.tables.disk_reads.load(Ordering::Relaxed)
+    }
+
+    /// Total compressed bytes read from NVMe for `SUPLE002` blocks.
+    #[inline]
+    pub fn compressed_bytes_read(&self) -> u64 {
+        self.tables.compressed_bytes_read()
+    }
+
+    /// Total `SUPLE002` blocks decoded via a bound Metal 4 GPU PSO.
+    #[inline]
+    pub fn gpu_blocks_decoded(&self) -> u64 {
+        self.tables.gpu_blocks_decoded()
+    }
+
+    /// Total `SUPLE002` blocks decoded via the bit-exact CPU fallback.
+    #[inline]
+    pub fn cpu_blocks_decoded(&self) -> u64 {
+        self.tables.cpu_blocks_decoded()
     }
 
     pub fn row_cache(&self, table_id: u32) -> Option<MutexGuard<'_, RowCache>> {
@@ -5616,7 +7164,7 @@ mod tests {
         pool.dispatch_helpers(fg_ctx, 2, true);
         {
             let q = shared.queue.lock().unwrap();
-            let order: Vec<usize> = q.jobs.iter().map(|j| j.ctx as usize).collect();
+            let order: Vec<usize> = q.jobs.iter().map(|j| j.ctx_addr()).collect();
             let expected = vec![
                 fg_ctx as usize,
                 fg_ctx as usize,
@@ -5747,5 +7295,433 @@ mod tests {
             .join()
             .expect("prefetch thread must not panic/deadlock");
         assert_eq!(gathered, 4 * (48 + 48));
+    }
+
+    #[test]
+    fn suple002_ple_store_disk_rowcache_ram_and_block_packing_parity() {
+        use superalloy_ingot::ple_test_support::{make_skewed_bf16, make_skewed_fp8};
+
+        let dir = temp_dir("suple002_parity");
+        let _c = Cleanup(dir.clone());
+
+        // Table 0: Wide BF16 K=3072 (rows_per_block=1, bf16_tans_4l -> 1-sector NVMe cliff)
+        let t0_rows = 32usize;
+        let t0_k = 3072usize;
+        let t0_rb = t0_k * 2;
+        let t0_ref = make_skewed_bf16(t0_rows, t0_k, 0x0F1E_2D3C_4B5A_6978);
+        let t0_path = dir.join("wide_bf16.ple");
+        let t0_hdr = write_suple002_compressed(
+            &t0_path,
+            Suple002Codec::Bf16Tans4L,
+            t0_rows as u64,
+            t0_k as u32,
+            1,
+            t0_rb,
+            &t0_ref,
+        )
+        .unwrap();
+        let t0_desc = EmbeddingTableDesc {
+            id: 0,
+            name: "wide_bf16".to_string(),
+            rows: t0_rows as u64,
+            embedding_width: t0_k as u32,
+            row_bytes: t0_rb as u32,
+            shard_filename: "wide_bf16.ple".to_string(),
+            shard_sha256: t0_hdr.sha256.to_vec(),
+            ..EmbeddingTableDesc::default()
+        };
+
+        // Table 1: Narrow BF16 head-rows K=96 packed rows_per_block=32 -> K_block=3072 (non-divisible 75 rows)
+        let t1_rows = 75usize;
+        let t1_k = 96usize;
+        let t1_rb = t1_k * 2;
+        let t1_ref = make_skewed_bf16(t1_rows, t1_k, 0x0F1E_2D3C_4B5A_6978);
+        let t1_path = dir.join("narrow_heads.ple");
+        let t1_hdr = write_suple002_compressed(
+            &t1_path,
+            Suple002Codec::Bf16PairHuff32L,
+            t1_rows as u64,
+            t1_k as u32,
+            32,
+            t1_rb,
+            &t1_ref,
+        )
+        .unwrap();
+        let t1_desc = EmbeddingTableDesc {
+            id: 1,
+            name: "narrow_heads".to_string(),
+            rows: t1_rows as u64,
+            embedding_width: t1_k as u32,
+            row_bytes: t1_rb as u32,
+            shard_filename: "narrow_heads.ple".to_string(),
+            shard_sha256: t1_hdr.sha256.to_vec(),
+            ..EmbeddingTableDesc::default()
+        };
+
+        // Table 2: FP8 K=2048 (fp8_pairhuff_4l, rows_per_block=1)
+        let t2_rows = 40usize;
+        let t2_k = 2048usize;
+        let t2_rb = t2_k;
+        let t2_ref = make_skewed_fp8(t2_rows, t2_k, 0xA5A5_5A5A_1357_2468);
+        let t2_path = dir.join("fp8_ple.ple");
+        let t2_hdr = write_suple002_compressed(
+            &t2_path,
+            Suple002Codec::Fp8PairHuff4L,
+            t2_rows as u64,
+            t2_k as u32,
+            1,
+            t2_rb,
+            &t2_ref,
+        )
+        .unwrap();
+        let t2_desc = EmbeddingTableDesc {
+            id: 2,
+            name: "fp8_ple".to_string(),
+            rows: t2_rows as u64,
+            embedding_width: t2_k as u32,
+            row_bytes: t2_rb as u32,
+            shard_filename: "fp8_ple.ple".to_string(),
+            shard_sha256: t2_hdr.sha256.to_vec(),
+            ..EmbeddingTableDesc::default()
+        };
+
+        // Table 3: Legacy SUPLE001 table mixed in the exact same store!
+        let t3_rows = 32usize;
+        let t3_rb = 256usize;
+        let t3_ref = make_reference_table(t3_rows, t3_rb);
+        let t3_path = dir.join("legacy_v1.ple");
+        let t3_hdr = write_ple_shard(&t3_path, t3_rows as u64, t3_rb, &t3_ref).unwrap();
+        let t3_desc = EmbeddingTableDesc {
+            id: 3,
+            name: "legacy_v1".to_string(),
+            rows: t3_rows as u64,
+            embedding_width: 128,
+            row_bytes: t3_rb as u32,
+            shard_filename: "legacy_v1.ple".to_string(),
+            shard_sha256: t3_hdr.sha256.to_vec(),
+            ..EmbeddingTableDesc::default()
+        };
+
+        let descs = vec![t0_desc, t1_desc, t2_desc, t3_desc];
+
+        // 1. Disk mode with RowCache + prefetch_multi + mixed SUPLE001/SUPLE002 gather_multi_into
+        let mut store = EmbeddingTableStore::open_from_dir(&descs, &dir, 512 * 1024, true)
+            .expect("open_from_dir mixed SUPLE001/SUPLE002")
+            .with_runtime_config(EmbeddingTableRuntimeConfig {
+                storage: EmbeddingTableStorage::Disk,
+                cache_size_bytes: 2 * 1024 * 1024,
+                resident_scales: false,
+                worker_threads: 4,
+            })
+            .expect("apply disk config");
+
+        assert!(store.shard(0).unwrap().is_suple002());
+        assert!(store.shard(1).unwrap().is_suple002());
+        assert!(store.shard(2).unwrap().is_suple002());
+        assert!(!store.shard(3).unwrap().is_suple002());
+
+        // Gather Table 0 with duplicates -> verifies block dedup & compressed bytes < uncompressed bytes!
+        let ids0 = vec![31u64, 0, 15, 0, 31, 7];
+        let got0 = store.gather_rows(0, &ids0).unwrap();
+        for (i, &rid) in ids0.iter().enumerate() {
+            assert_eq!(
+                &got0[i * t0_rb..(i + 1) * t0_rb],
+                &t0_ref[(rid as usize) * t0_rb..(rid as usize + 1) * t0_rb]
+            );
+        }
+        // Only 4 unique blocks read, and compressed bytes read < 4 * 6144 B (and avg <= 4096 B)!
+        assert_eq!(store.disk_reads(), 4);
+        assert!(store.compressed_bytes_read() < (4 * t0_rb) as u64);
+        assert!(store.compressed_bytes_read() <= 4 * 4096);
+        assert_eq!(store.cpu_blocks_decoded(), 4);
+        assert_eq!(store.gpu_blocks_decoded(), 0);
+
+        // Repeat gather hits RowCache with ZERO additional disk reads!
+        let got0_cached = store.gather_rows(0, &ids0).unwrap();
+        assert_eq!(got0_cached.len(), ids0.len() * t0_rb);
+        assert_eq!(store.disk_reads(), 4);
+
+        // Gather Table 1 (rows_per_block=32): rows 0, 5, 31 share block 0; rows 64, 74 share tail block 2!
+        let reads_before = store.disk_reads();
+        let ids1 = vec![0u64, 5, 31, 64, 74, 32];
+        let got1 = store.gather_rows(1, &ids1).unwrap();
+        for (i, &rid) in ids1.iter().enumerate() {
+            assert_eq!(
+                &got1[i * t1_rb..(i + 1) * t1_rb],
+                &t1_ref[(rid as usize) * t1_rb..(rid as usize + 1) * t1_rb]
+            );
+        }
+        // 6 rows spanning only 3 blocks -> exactly 3 block reads!
+        assert_eq!(store.disk_reads() - reads_before, 3);
+
+        // Mixed multi-table gather (SUPLE002 + SUPLE001) + ready hook!
+        let m_ids0 = vec![1u64, 2, 3, 4];
+        let m_ids1 = vec![10u64, 40, 70];
+        let m_ids2 = vec![0u64, 19, 39, 19];
+        let m_ids3 = vec![5u64, 12, 31];
+        let mut b0 = vec![0u8; m_ids0.len() * t0_rb];
+        let mut b1 = vec![0u8; m_ids1.len() * t1_rb];
+        let mut b2 = vec![0u8; m_ids2.len() * t2_rb];
+        let mut b3 = vec![0u8; m_ids3.len() * t3_rb];
+        let mut hook_called = false;
+        {
+            let mut reqs = [
+                MultiTableGatherRequest {
+                    table_id: 0,
+                    row_ids: &m_ids0,
+                    is_scales: false,
+                    dst: &mut b0,
+                },
+                MultiTableGatherRequest {
+                    table_id: 1,
+                    row_ids: &m_ids1,
+                    is_scales: false,
+                    dst: &mut b1,
+                },
+                MultiTableGatherRequest {
+                    table_id: 2,
+                    row_ids: &m_ids2,
+                    is_scales: false,
+                    dst: &mut b2,
+                },
+                MultiTableGatherRequest {
+                    table_id: 3,
+                    row_ids: &m_ids3,
+                    is_scales: false,
+                    dst: &mut b3,
+                },
+            ];
+            store
+                .gather_multi_into_with_ready_hook(&mut reqs, || {
+                    hook_called = true;
+                    Ok(())
+                })
+                .unwrap();
+        }
+        assert!(hook_called);
+        for (i, &r) in m_ids0.iter().enumerate() {
+            assert_eq!(&b0[i * t0_rb..(i + 1) * t0_rb], &t0_ref[(r as usize) * t0_rb..(r as usize + 1) * t0_rb]);
+        }
+        for (i, &r) in m_ids1.iter().enumerate() {
+            assert_eq!(&b1[i * t1_rb..(i + 1) * t1_rb], &t1_ref[(r as usize) * t1_rb..(r as usize + 1) * t1_rb]);
+        }
+        for (i, &r) in m_ids2.iter().enumerate() {
+            assert_eq!(&b2[i * t2_rb..(i + 1) * t2_rb], &t2_ref[(r as usize) * t2_rb..(r as usize + 1) * t2_rb]);
+        }
+        for (i, &r) in m_ids3.iter().enumerate() {
+            assert_eq!(&b3[i * t3_rb..(i + 1) * t3_rb], &t3_ref[(r as usize) * t3_rb..(r as usize + 1) * t3_rb]);
+        }
+
+        // Prefetch multi across SUPLE002 + SUPLE001 warms RowCache with 0 misses afterward.
+        let pf_ids0 = vec![20u64, 21, 22];
+        let pf_ids2 = vec![10u64, 11, 12];
+        let pf_ids3 = vec![2u64, 3];
+        let prefetched = store
+            .prefetch_multi(&[(0, &pf_ids0), (2, &pf_ids2), (3, &pf_ids3)])
+            .unwrap();
+        assert_eq!(prefetched, 8);
+        let reads_after_pf = store.disk_reads();
+        let _ = store.gather_rows(0, &pf_ids0).unwrap();
+        let _ = store.gather_rows(2, &pf_ids2).unwrap();
+        let _ = store.gather_rows(3, &pf_ids3).unwrap();
+        assert_eq!(store.disk_reads(), reads_after_pf);
+
+        // 2. RAM mode retains compact compressed slabs (less RAM than uncompressed) with 0 disk reads!
+        let mut ram_store = EmbeddingTableStore::open_from_dir(&descs, &dir, 256 * 1024, true)
+            .unwrap()
+            .with_runtime_config(EmbeddingTableRuntimeConfig {
+                storage: EmbeddingTableStorage::Ram,
+                cache_size_bytes: 0,
+                resident_scales: false,
+                worker_threads: 4,
+            })
+            .unwrap();
+        let uncomp_total = (t0_ref.len() + t1_ref.len() + t2_ref.len() + t3_ref.len()) as u64;
+        assert!(
+            ram_store.host_ram_bytes() < uncomp_total + 256 * 1024,
+            "compressed RAM store should occupy less RAM than uncompressed + staging"
+        );
+        let ram_got0 = ram_store.gather_rows(0, &[0, 15, 31]).unwrap();
+        assert_eq!(&ram_got0[0..t0_rb], &t0_ref[0..t0_rb]);
+        assert_eq!(&ram_got0[t0_rb..2 * t0_rb], &t0_ref[15 * t0_rb..16 * t0_rb]);
+        assert_eq!(&ram_got0[2 * t0_rb..3 * t0_rb], &t0_ref[31 * t0_rb..32 * t0_rb]);
+        assert_eq!(ram_store.disk_reads(), 0);
+
+        // Parallel RAM-mode CPU decode (>= 8 unique blocks, worker_threads=4) runs on the
+        // persistent GatherWorkerPool with zero per-step OS thread spawns.
+        let ram_ids_many: Vec<u64> = (0..16).collect();
+        let ram_many_1 = ram_store.gather_rows(0, &ram_ids_many).unwrap().to_vec();
+        for (i, &rid) in ram_ids_many.iter().enumerate() {
+            assert_eq!(
+                &ram_many_1[i * t0_rb..(i + 1) * t0_rb],
+                &t0_ref[(rid as usize) * t0_rb..(rid as usize + 1) * t0_rb]
+            );
+        }
+        let pool_ptr_1 = ram_store
+            .tables
+            .worker_pool
+            .get()
+            .expect("parallel RAM-mode decode initializes persistent GatherWorkerPool")
+            as *const GatherWorkerPool;
+        let ram_many_2 = ram_store.gather_rows(0, &ram_ids_many).unwrap().to_vec();
+        assert_eq!(ram_many_2, ram_many_1);
+        let pool_ptr_2 = ram_store
+            .tables
+            .worker_pool
+            .get()
+            .expect("persistent GatherWorkerPool reused across steps")
+            as *const GatherWorkerPool;
+        assert_eq!(pool_ptr_1, pool_ptr_2);
+        assert_eq!(ram_store.disk_reads(), 0);
+    }
+
+    #[test]
+    fn suple002_ple_store_rejects_tampered_sha_and_oob_rows() {
+        let dir = temp_dir("suple002_errors");
+        let _c = Cleanup(dir.clone());
+
+        let rows = 16usize;
+        let k = 128usize;
+        let raw = superalloy_ingot::ple_test_support::make_skewed_fp8(
+            rows,
+            k,
+            0xA5A5_5A5A_1357_2468,
+        );
+        let path = dir.join("bad_fp8.ple");
+        let hdr = write_suple002_compressed(
+            &path,
+            Suple002Codec::Fp8Tans4L,
+            rows as u64,
+            k as u32,
+            1,
+            k,
+            &raw,
+        )
+        .unwrap();
+
+        let bad_sha_desc = EmbeddingTableDesc {
+            id: 0,
+            name: "bad_fp8".to_string(),
+            rows: rows as u64,
+            embedding_width: k as u32,
+            row_bytes: k as u32,
+            shard_filename: "bad_fp8.ple".to_string(),
+            shard_sha256: vec![0xEE; 32],
+            ..EmbeddingTableDesc::default()
+        };
+        assert!(EmbeddingTableStore::open_explicit(vec![(bad_sha_desc, path.clone())], 4096, false).is_err());
+
+        let good_desc = EmbeddingTableDesc {
+            id: 0,
+            name: "bad_fp8".to_string(),
+            rows: rows as u64,
+            embedding_width: k as u32,
+            row_bytes: k as u32,
+            shard_filename: "bad_fp8.ple".to_string(),
+            shard_sha256: hdr.sha256.to_vec(),
+            ..EmbeddingTableDesc::default()
+        };
+        let mut store =
+            EmbeddingTableStore::open_explicit(vec![(good_desc.clone(), path.clone())], 4096, true)
+                .unwrap();
+        assert!(store.gather_rows(0, &[rows as u64]).is_err());
+
+        // Corrupt 1 payload byte -> verify_checksum=true must reject!
+        let mut bytes = fs::read(&path).unwrap();
+        bytes[hdr.data_offset as usize] ^= 0x40;
+        fs::write(&path, &bytes).unwrap();
+        assert!(EmbeddingTableStore::open_explicit(vec![(good_desc, path)], 4096, true).is_err());
+    }
+
+    #[test]
+    fn suple002_row_offset_explicitly_rejected_and_ready_hook_fires_before_cache_insert() {
+        let dir = temp_dir("suple002_ready_hook");
+        let _c = Cleanup(dir.clone());
+
+        let rows = 32usize;
+        let k = 256usize;
+        let rb = k * 2;
+        let raw = superalloy_ingot::ple_test_support::make_skewed_bf16(
+            rows,
+            k,
+            0x0F1E_2D3C_4B5A_6978,
+        );
+        let path = dir.join("hook_bf16.ple");
+        let hdr = write_suple002_compressed(
+            &path,
+            Suple002Codec::Bf16Tans4L,
+            rows as u64,
+            k as u32,
+            1,
+            rb,
+            &raw,
+        )
+        .unwrap();
+        let desc = EmbeddingTableDesc {
+            id: 0,
+            name: "hook_bf16".to_string(),
+            rows: rows as u64,
+            embedding_width: k as u32,
+            row_bytes: rb as u32,
+            shard_filename: "hook_bf16.ple".to_string(),
+            shard_sha256: hdr.sha256.to_vec(),
+            ..EmbeddingTableDesc::default()
+        };
+
+        let store = EmbeddingTableStore::open_from_dir(&[desc], &dir, 64 * 1024, true)
+            .unwrap()
+            .with_runtime_config(EmbeddingTableRuntimeConfig {
+                storage: EmbeddingTableStorage::Disk,
+                cache_size_bytes: 256 * 1024,
+                resident_scales: false,
+                worker_threads: 4,
+            })
+            .unwrap();
+
+        // R1-SF4: SUPLE002 shards explicitly reject fixed-stride row_offset/scale_offset while
+        // `validate_row_id` enforces bounds cleanly.
+        let shard = store.shard(0).unwrap();
+        assert!(shard.validate_row_id(0).is_ok());
+        assert!(shard.validate_row_id(rows as u64).is_err());
+        assert!(shard.row_offset(0).is_err());
+        assert!(shard.scale_offset(0).is_err());
+
+        // R1-SF1: `on_ready()` MUST fire BEFORE missed SUPLE002 rows are inserted into RowCache!
+        let ids = vec![1u64, 5, 11, 23];
+        let mut dst = vec![0u8; ids.len() * rb];
+        let mut probe_scratch = vec![0u8; rb];
+        let mut saw_uncached_in_hook = false;
+        {
+            let mut reqs = [MultiTableGatherRequest {
+                table_id: 0,
+                row_ids: &ids,
+                is_scales: false,
+                dst: &mut dst,
+            }];
+            store
+                .gather_multi_into_with_ready_hook(&mut reqs, || {
+                    let mut rc = store.row_cache(0).unwrap();
+                    let hit = rc.get(0, 5, &mut probe_scratch);
+                    saw_uncached_in_hook = !hit;
+                    Ok(())
+                })
+                .unwrap();
+        }
+        assert!(
+            saw_uncached_in_hook,
+            "on_ready() must fire BEFORE SUPLE002 misses are inserted into RowCache"
+        );
+        for (i, &r) in ids.iter().enumerate() {
+            assert_eq!(
+                &dst[i * rb..(i + 1) * rb],
+                &raw[(r as usize) * rb..(r as usize + 1) * rb]
+            );
+        }
+        // After gather returns, Phase 3 has inserted all misses -> 0 additional disk reads!
+        let reads_after = store.disk_reads();
+        let mut dst2 = vec![0u8; ids.len() * rb];
+        store.gather_rows_into(0, &ids, &mut dst2).unwrap();
+        assert_eq!(store.disk_reads(), reads_after);
+        assert_eq!(dst2, dst);
     }
 }
