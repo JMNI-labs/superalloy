@@ -34,10 +34,8 @@ use superalloy_forge::{EmbeddingTableStorage, NativeModel};
 use superalloy_ingot::proto::*;
 use superalloy_quench::Device;
 
-/// Minimal Metal 4 serving fixture that folds gathered bytes from all 3 embedding tables
-/// (Table 0: 512 B, Table 1: 192 B, Table 2: 128 B) into an exact deterministic ASCII token
-/// so any 1-bit mismatch in `SUPLE002` vs `SUPLE001` immediately diverges the emitted output.
-const SUPLE002_E2E_SERVING_MSL: &str = r#"
+/// Shared Metal 4 prefill seed kernel used by both `SUPLE002` serving E2E fixtures.
+const PREFILL_EMIT_SEED_MSL: &str = r#"
 #include <metal_stdlib>
 using namespace metal;
 
@@ -73,7 +71,12 @@ kernel void prefill_emit_seed(
     completion_records[base + 16] = 65;
     for (uint k = 1; k < 8u; ++k) completion_records[base + 16 + k] = -1;
 }
+"#;
 
+/// Minimal Metal 4 decode kernel that folds gathered bytes from all 3 embedding tables
+/// (Table 0: 512 B, Table 1: 192 B, Table 2: 128 B) into an exact deterministic ASCII token
+/// so any 1-bit mismatch in `SUPLE002` vs `SUPLE001` immediately diverges the emitted output.
+const SUPLE002_E2E_SERVING_MSL: &str = r#"
 kernel void decode_fold_3tables(
     device const int* frame_index_buf [[buffer(0)]],
     device const long* submission_seq_buf [[buffer(1)]],
@@ -185,10 +188,11 @@ async fn e2e_metal4_suple002_serving_parity_vs_suple001() {
     let _c1 = TempCleanup(dir_v1.clone());
     let _c2 = TempCleanup(dir_v2.clone());
 
+    let serving_msl = format!("{PREFILL_EMIT_SEED_MSL}\n{SUPLE002_E2E_SERVING_MSL}");
     let archive_bytes = compile_test_mtl4_archive(
         &dir_v1,
         "suple002_srv.mtl4archive",
-        SUPLE002_E2E_SERVING_MSL,
+        &serving_msl,
         &["prefill_emit_seed", "decode_fold_3tables"],
     );
 
@@ -607,13 +611,10 @@ fn e2e_metal4_suple002_gpu_decoder_abi_fallback_accounting_luts_and_bounds() {
     assert!(shared_decoder.decode_blocks(0, meta0, &dummy_slab, &[0, 2048], &mut out_1).is_err());
 }
 
-/// Real bit-exact MSL 4.1 `ple_decode_fp8_pairhuff_1l` kernel + minimal serving kernels
-/// proving `NativeModel::load` wires `Suple002GpuDecoder` automatically when `ple_decode_*` PSOs
-/// are compiled into the ingot's `.mtl4archive` and produces bit-exact decoded rows and tokens.
+/// Real bit-exact MSL 4.1 `ple_decode_fp8_pairhuff_1l` kernel + 1-table decode kernel
+/// (paired with `PREFILL_EMIT_SEED_MSL`) proving `NativeModel::load` wires `Suple002GpuDecoder`
+/// automatically when `ple_decode_*` PSOs are compiled into the ingot's `.mtl4archive`.
 const SUPLE002_NATIVE_BOOT_GPU_MSL: &str = r#"
-#include <metal_stdlib>
-using namespace metal;
-
 struct GrainPleLosslessParams {
     uint B;
     uint K;
@@ -672,39 +673,6 @@ kernel void ple_decode_fp8_pairhuff_1l(
     }
 }
 
-kernel void prefill_emit_seed_1t(
-    device const int* frame_index_buf [[buffer(0)]],
-    device const long* submission_seq_buf [[buffer(1)]],
-    device const int* request_slots [[buffer(2)]],
-    device const long* request_gens [[buffer(3)]],
-    device long* completion_records [[buffer(4)]],
-    uint tid [[thread_position_in_grid]])
-{
-    if (tid != 0) return;
-    int frame = frame_index_buf[0] & 1;
-    long seq = submission_seq_buf[0];
-    uint base = uint(frame) * 2u * 24u;
-    for (uint i = 0; i < 48u; ++i) completion_records[base + i] = 0;
-    if (request_slots[0] <= 0) {
-        completion_records[base + 5] = 0;
-        completion_records[base + 12] = -1;
-        completion_records[base + 13] = -1;
-        return;
-    }
-    completion_records[base + 0] = request_gens[0];
-    completion_records[base + 1] = seq;
-    completion_records[base + 2] = 4;
-    completion_records[base + 3] = 1;
-    completion_records[base + 4] = 65;
-    completion_records[base + 5] = 1;
-    completion_records[base + 8] = 1;
-    completion_records[base + 12] = -1;
-    completion_records[base + 13] = -1;
-    completion_records[base + 15] = 1;
-    completion_records[base + 16] = 65;
-    for (uint k = 1; k < 8u; ++k) completion_records[base + 16 + k] = -1;
-}
-
 kernel void decode_fold_1table(
     device const int* frame_index_buf [[buffer(0)]],
     device const long* submission_seq_buf [[buffer(1)]],
@@ -752,13 +720,14 @@ async fn e2e_metal4_native_model_boot_wires_suple002_gpu_decoder_gracefully() {
     let _c2 = TempCleanup(dir_cpu.clone());
     let _c3 = TempCleanup(dir_v1.clone());
 
+    let boot_msl = format!("{PREFILL_EMIT_SEED_MSL}\n{SUPLE002_NATIVE_BOOT_GPU_MSL}");
     // Archive WITH `ple_decode_fp8_pairhuff_1l` alongside serving pipelines.
     let archive_with_ple = compile_test_mtl4_archive(
         &dir_gpu,
         "boot_with_ple.mtl4archive",
-        SUPLE002_NATIVE_BOOT_GPU_MSL,
+        &boot_msl,
         &[
-            "prefill_emit_seed_1t",
+            "prefill_emit_seed",
             "decode_fold_1table",
             "ple_decode_fp8_pairhuff_1l",
         ],
@@ -767,8 +736,8 @@ async fn e2e_metal4_native_model_boot_wires_suple002_gpu_decoder_gracefully() {
     let archive_no_ple = compile_test_mtl4_archive(
         &dir_cpu,
         "boot_no_ple.mtl4archive",
-        SUPLE002_NATIVE_BOOT_GPU_MSL,
-        &["prefill_emit_seed_1t", "decode_fold_1table"],
+        &boot_msl,
+        &["prefill_emit_seed", "decode_fold_1table"],
     );
 
     const ROWS: usize = 128;
@@ -801,8 +770,8 @@ async fn e2e_metal4_native_model_boot_wires_suple002_gpu_decoder_gracefully() {
         version: PROGRAM_BUNDLE_VERSION,
         pipelines: vec![
             PipelineSpec {
-                fn_name: "prefill_emit_seed_1t".to_string(),
-                archive_label: "prefill_emit_seed_1t".to_string(),
+                fn_name: "prefill_emit_seed".to_string(),
+                archive_label: "prefill_emit_seed".to_string(),
                 req_threads_x: 0,
                 support_icb: false,
             },
