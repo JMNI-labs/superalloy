@@ -20,8 +20,9 @@ use superalloy_flux::{align_up, DirectFile, PAGE_SIZE_BYTES};
 use crate::error::IngotError;
 pub use crate::ple_codec::{
     decode_suple002_block, encode_suple002_blocks, EncodedSuple002Blocks, Suple002Codec,
-    Suple002Lut, PLE_PAIRHUFF_LUT_MASK, PLE_PAIRHUFF_LUT_SIZE, PLE_PAIRHUFF_MAX_LEN, PLE_TANS_L,
-    PLE_TANS_LOG_L, PLE_TANS_MASK, SUPLE002_GUARD_BYTES,
+    Suple002EncoderModel, Suple002Histogram, Suple002Lut, PLE_PAIRHUFF_LUT_MASK,
+    PLE_PAIRHUFF_LUT_SIZE, PLE_PAIRHUFF_MAX_LEN, PLE_TANS_L, PLE_TANS_LOG_L, PLE_TANS_MASK,
+    SUPLE002_GUARD_BYTES,
 };
 
 /// Magic header for native 16 KiB-aligned `SUPLE001` uncompressed `.ple` shards.
@@ -1024,6 +1025,101 @@ impl Suple002Writer {
         Ok(())
     }
 
+    /// Append a contiguous batch of pre-aligned encoded blocks in a single `F_NOCACHE` `pwrite`
+    /// and a single SHA-256 update.
+    ///
+    /// `rel_offsets` must have length `chunk_blocks + 1`, start at `0`, end at `payload.len()`,
+    /// and satisfy all per-block alignment and length invariants.
+    pub fn write_encoded_chunk(
+        &mut self,
+        payload: &[u8],
+        rel_offsets: &[u64],
+    ) -> Result<(), IngotError> {
+        if rel_offsets.len() < 2 {
+            return Err(IngotError::ContractValidation(
+                "SUPLE002 write_encoded_chunk requires at least 1 block (rel_offsets.len() >= 2)"
+                    .to_string(),
+            ));
+        }
+        let chunk_blocks = (rel_offsets.len() - 1) as u64;
+        if self.blocks_written().saturating_add(chunk_blocks) > self.num_blocks {
+            return Err(IngotError::ContractValidation(format!(
+                "SUPLE002 write_encoded_chunk overflow: {} + {} > {}",
+                self.blocks_written(),
+                chunk_blocks,
+                self.num_blocks
+            )));
+        }
+        if rel_offsets[0] != 0 {
+            return Err(IngotError::ContractValidation(format!(
+                "SUPLE002 write_encoded_chunk rel_offsets[0] must be 0 (got {})",
+                rel_offsets[0]
+            )));
+        }
+        let chunk_payload_len = *rel_offsets.last().unwrap();
+        if chunk_payload_len != payload.len() as u64 {
+            return Err(IngotError::ContractValidation(format!(
+                "SUPLE002 write_encoded_chunk payload len {} != rel_offsets.last() {}",
+                payload.len(),
+                chunk_payload_len
+            )));
+        }
+        let block_elems = self.rows_per_block * self.row_elems;
+        let block_uncomp = u64::from(self.rows_per_block) * self.row_bytes;
+        let min_blk = self.codec.min_block_bytes(block_elems, block_uncomp);
+        let align = u64::from(self.codec.block_align());
+        let mut chunk_max = 0u32;
+        for (idx, w) in rel_offsets.windows(2).enumerate() {
+            let (s, e) = (w[0], w[1]);
+            if s % align != 0 || e % align != 0 {
+                return Err(IngotError::ContractValidation(format!(
+                    "SUPLE002 chunk block {idx} [{s}..{e}] not {align}-byte aligned"
+                )));
+            }
+            if e < s {
+                return Err(IngotError::ContractValidation(format!(
+                    "SUPLE002 chunk non-monotonic offsets at block {idx}: {e} < {s}"
+                )));
+            }
+            let len = e - s;
+            if len < min_blk {
+                return Err(IngotError::ContractValidation(format!(
+                    "SUPLE002 chunk block {idx} len {len} < minimum {min_blk} B for {}",
+                    self.codec.as_str()
+                )));
+            }
+            if self.codec == Suple002Codec::Raw && len != block_uncomp {
+                return Err(IngotError::ContractValidation(format!(
+                    "SUPLE002 chunk Raw block {idx} len {len} != expected {block_uncomp}"
+                )));
+            }
+            if len > u64::from(MAX_SUPLE002_BLOCK_BYTES) {
+                return Err(IngotError::ContractValidation(format!(
+                    "SUPLE002 chunk block {idx} len {len} > cap {MAX_SUPLE002_BLOCK_BYTES}"
+                )));
+            }
+            chunk_max = chunk_max.max(len as u32);
+        }
+
+        let base_payload = self.payload_written;
+        let file_off = self.data_offset.checked_add(base_payload).ok_or_else(|| {
+            IngotError::ContractValidation("SUPLE002 payload offset overflow".to_string())
+        })?;
+        self.file.pwrite_exact(file_off, payload)?;
+        self.hasher.update(payload);
+        for &rel_end in &rel_offsets[1..] {
+            let abs_end = base_payload.checked_add(rel_end).ok_or_else(|| {
+                IngotError::ContractValidation("SUPLE002 payload byte count overflow".to_string())
+            })?;
+            self.block_offsets.push(abs_end);
+        }
+        self.payload_written = base_payload.checked_add(chunk_payload_len).ok_or_else(|| {
+            IngotError::ContractValidation("SUPLE002 payload byte count overflow".to_string())
+        })?;
+        self.max_block_bytes = self.max_block_bytes.max(chunk_max);
+        Ok(())
+    }
+
     /// Finalize guard + 16 KiB tail padding, write the offsets table and 16 KiB header page,
     /// and `sync_data()`.
     pub fn finish(mut self) -> Result<Suple002Header, IngotError> {
@@ -1289,6 +1385,452 @@ pub fn write_suple002_compressed(
         &encoded.block_offsets,
         &encoded.payload,
     )
+}
+
+/// Default bounded I/O chunk size (`64 MiB`) for streaming `SUPLE002` transcoding.
+pub const DEFAULT_SUPLE002_STREAM_CHUNK_BYTES: usize = 64 * 1024 * 1024;
+
+#[derive(Debug)]
+enum StreamingEncoderPhase {
+    Observing {
+        hist: Box<Suple002Histogram>,
+        carry: Vec<u8>,
+        rows_observed: u64,
+    },
+    Writing {
+        model: Box<Suple002EncoderModel>,
+        writer: Box<Suple002Writer>,
+        carry: Vec<u8>,
+        rows_written: u64,
+    },
+}
+
+/// Two-pass `O(1)`-RAM multi-threaded streaming encoder for 16 KiB-aligned `SUPLE002` `.ple` shards.
+///
+/// Streams arbitrarily large tables (e.g., 4 × 29.5 GiB BF16 Engram or 19 GiB FP8 PLE) in bounded
+/// row-aligned chunks without materializing the table in RAM:
+/// 1. Pass 1 ([`Self::observe_rows`]): accumulates codec histograms across raw row chunks
+///    (handling arbitrary chunk boundaries, partial-block carryover, and final partial-block
+///    zero-padding identically to [`write_suple002_compressed`]).
+/// 2. [`Self::begin_writing`]: finalizes the single shared LUT and creates the `F_NOCACHE`
+///    [`Suple002Writer`] at `path`.
+/// 3. Pass 2 ([`Self::write_rows`]): encodes full blocks in parallel across `num_threads` workers
+///    and commits batched `F_NOCACHE` writes via [`Suple002Writer::write_encoded_chunk`].
+/// 4. [`Self::finish`]: verifies all `num_rows` were written and commits the signed header.
+#[derive(Debug)]
+pub struct Suple002StreamingEncoder {
+    codec: Suple002Codec,
+    num_rows: u64,
+    row_elems: u32,
+    rows_per_block: u32,
+    row_bytes: usize,
+    block_uncomp_bytes: usize,
+    num_threads: usize,
+    phase: StreamingEncoderPhase,
+}
+
+impl Suple002StreamingEncoder {
+    /// Create a new two-pass streaming `SUPLE002` encoder.
+    ///
+    /// Pass `num_threads == 0` to automatically use available CPU parallelism.
+    pub fn new(
+        codec: Suple002Codec,
+        num_rows: u64,
+        row_elems: u32,
+        rows_per_block: u32,
+        row_bytes: usize,
+        num_threads: usize,
+    ) -> Result<Self, IngotError> {
+        if num_rows == 0 || row_elems == 0 || rows_per_block == 0 || row_bytes == 0 {
+            return Err(IngotError::ContractValidation(
+                "SUPLE002 streaming encoder requires num_rows, row_elems, rows_per_block, row_bytes > 0"
+                    .to_string(),
+            ));
+        }
+        let block_elems = rows_per_block.checked_mul(row_elems).ok_or_else(|| {
+            IngotError::ContractValidation("SUPLE002 block_elems overflow".to_string())
+        })?;
+        let block_uncomp_bytes = (rows_per_block as usize)
+            .checked_mul(row_bytes)
+            .ok_or_else(|| {
+                IngotError::ContractValidation("SUPLE002 block_uncompressed_bytes overflow".to_string())
+            })?;
+        let num_blocks = num_rows.div_ceil(u64::from(rows_per_block));
+        let _ = compute_suple002_layout(codec, num_blocks)?;
+        let hist = Suple002Histogram::new(codec, block_elems, block_uncomp_bytes)?;
+        Ok(Self {
+            codec,
+            num_rows,
+            row_elems,
+            rows_per_block,
+            row_bytes,
+            block_uncomp_bytes,
+            num_threads,
+            phase: StreamingEncoderPhase::Observing {
+                hist: Box::new(hist),
+                carry: Vec::with_capacity(block_uncomp_bytes),
+                rows_observed: 0,
+            },
+        })
+    }
+
+    #[inline]
+    pub fn codec(&self) -> Suple002Codec {
+        self.codec
+    }
+
+    #[inline]
+    pub fn num_rows(&self) -> u64 {
+        self.num_rows
+    }
+
+    #[inline]
+    pub fn rows_observed(&self) -> u64 {
+        match &self.phase {
+            StreamingEncoderPhase::Observing { rows_observed, .. } => *rows_observed,
+            StreamingEncoderPhase::Writing { .. } => self.num_rows,
+        }
+    }
+
+    #[inline]
+    pub fn rows_written(&self) -> u64 {
+        match &self.phase {
+            StreamingEncoderPhase::Observing { .. } => 0,
+            StreamingEncoderPhase::Writing { rows_written, .. } => *rows_written,
+        }
+    }
+
+    /// Pass 1: observe a chunk of raw logical rows (`raw_rows.len()` must be a multiple of `row_bytes`).
+    pub fn observe_rows(&mut self, raw_rows: &[u8]) -> Result<(), IngotError> {
+        let row_bytes = self.row_bytes;
+        let block_uncomp = self.block_uncomp_bytes;
+        let num_rows = self.num_rows;
+        let num_threads = self.num_threads;
+
+        let StreamingEncoderPhase::Observing {
+            hist,
+            carry,
+            rows_observed,
+        } = &mut self.phase
+        else {
+            return Err(IngotError::ContractValidation(
+                "SUPLE002 observe_rows called after begin_writing".to_string(),
+            ));
+        };
+        if raw_rows.is_empty() {
+            return Ok(());
+        }
+        if raw_rows.len() % row_bytes != 0 {
+            return Err(IngotError::ContractValidation(format!(
+                "SUPLE002 observe_rows len {} is not a multiple of row_bytes {row_bytes}",
+                raw_rows.len()
+            )));
+        }
+        let chunk_rows = (raw_rows.len() / row_bytes) as u64;
+        let next_observed = rows_observed.checked_add(chunk_rows).ok_or_else(|| {
+            IngotError::ContractValidation("SUPLE002 rows_observed overflow".to_string())
+        })?;
+        if next_observed > num_rows {
+            return Err(IngotError::ContractValidation(format!(
+                "SUPLE002 observe_rows overflow: {next_observed} > num_rows {num_rows}"
+            )));
+        }
+
+        let mut slice = raw_rows;
+        if !carry.is_empty() {
+            let need = block_uncomp - carry.len();
+            if slice.len() >= need {
+                carry.extend_from_slice(&slice[..need]);
+                hist.observe_blocks(carry)?;
+                carry.clear();
+                slice = &slice[need..];
+            } else {
+                carry.extend_from_slice(slice);
+                slice = &[];
+            }
+        }
+        let full_bytes = (slice.len() / block_uncomp) * block_uncomp;
+        if full_bytes > 0 {
+            hist.observe_blocks_parallel(&slice[..full_bytes], num_threads)?;
+            slice = &slice[full_bytes..];
+        }
+        if !slice.is_empty() {
+            carry.extend_from_slice(slice);
+        }
+        *rows_observed = next_observed;
+
+        // If all num_rows have been observed and a trailing partial block remains, zero-pad and observe it.
+        if *rows_observed == num_rows && !carry.is_empty() {
+            carry.resize(block_uncomp, 0);
+            hist.observe_blocks(carry)?;
+            carry.clear();
+        }
+        Ok(())
+    }
+
+    /// Finalize Pass 1 into the shared codec LUT and open `path` for Pass-2 streaming writes.
+    ///
+    /// Allows either a full exact Pass 1 (`rows_observed == num_rows`, guaranteeing bit-exact
+    /// parity with [`write_suple002_compressed`]) or a non-empty sampled Pass 1 (`rows_observed > 0`).
+    pub fn begin_writing(&mut self, path: impl AsRef<Path>) -> Result<(), IngotError> {
+        let block_uncomp = self.block_uncomp_bytes;
+        let (model, writer) = {
+            let StreamingEncoderPhase::Observing {
+                hist,
+                carry,
+                rows_observed,
+            } = &mut self.phase
+            else {
+                return Err(IngotError::ContractValidation(
+                    "SUPLE002 begin_writing already called".to_string(),
+                ));
+            };
+            if self.codec.is_compressed() && *rows_observed == 0 {
+                return Err(IngotError::ContractValidation(
+                    "SUPLE002 begin_writing requires at least 1 observed row for compressed codecs"
+                        .to_string(),
+                ));
+            }
+            if !carry.is_empty() {
+                carry.resize(block_uncomp, 0);
+                hist.observe_blocks(carry)?;
+                carry.clear();
+            }
+            let model = hist.build_model()?;
+            let writer = Suple002Writer::create(
+                path,
+                self.codec,
+                self.num_rows,
+                self.row_elems,
+                self.rows_per_block,
+                self.row_bytes as u64,
+                model.lut_bytes(),
+            )?;
+            (model, writer)
+        };
+        self.phase = StreamingEncoderPhase::Writing {
+            model: Box::new(model),
+            writer: Box::new(writer),
+            carry: Vec::with_capacity(block_uncomp),
+            rows_written: 0,
+        };
+        Ok(())
+    }
+
+    /// Pass 2: encode and write a chunk of raw logical rows (`raw_rows.len()` must be a multiple
+    /// of `row_bytes`).
+    pub fn write_rows(&mut self, raw_rows: &[u8]) -> Result<(), IngotError> {
+        let row_bytes = self.row_bytes;
+        let block_uncomp = self.block_uncomp_bytes;
+        let num_rows = self.num_rows;
+        let num_threads = self.num_threads;
+
+        let StreamingEncoderPhase::Writing {
+            model,
+            writer,
+            carry,
+            rows_written,
+        } = &mut self.phase
+        else {
+            return Err(IngotError::ContractValidation(
+                "SUPLE002 write_rows called before begin_writing".to_string(),
+            ));
+        };
+        if raw_rows.is_empty() {
+            return Ok(());
+        }
+        if raw_rows.len() % row_bytes != 0 {
+            return Err(IngotError::ContractValidation(format!(
+                "SUPLE002 write_rows len {} is not a multiple of row_bytes {row_bytes}",
+                raw_rows.len()
+            )));
+        }
+        let chunk_rows = (raw_rows.len() / row_bytes) as u64;
+        let next_written = rows_written.checked_add(chunk_rows).ok_or_else(|| {
+            IngotError::ContractValidation("SUPLE002 rows_written overflow".to_string())
+        })?;
+        if next_written > num_rows {
+            return Err(IngotError::ContractValidation(format!(
+                "SUPLE002 write_rows overflow: {next_written} > num_rows {num_rows}"
+            )));
+        }
+
+        let mut slice = raw_rows;
+        if !carry.is_empty() {
+            let need = block_uncomp - carry.len();
+            if slice.len() >= need {
+                carry.extend_from_slice(&slice[..need]);
+                let enc = model.encode_blocks(carry, 1)?;
+                writer.write_encoded_chunk(&enc.payload, &enc.block_offsets)?;
+                carry.clear();
+                slice = &slice[need..];
+            } else {
+                carry.extend_from_slice(slice);
+                slice = &[];
+            }
+        }
+        let full_bytes = (slice.len() / block_uncomp) * block_uncomp;
+        if full_bytes > 0 {
+            let enc = model.encode_blocks(&slice[..full_bytes], num_threads)?;
+            writer.write_encoded_chunk(&enc.payload, &enc.block_offsets)?;
+            slice = &slice[full_bytes..];
+        }
+        if !slice.is_empty() {
+            carry.extend_from_slice(slice);
+        }
+        *rows_written = next_written;
+
+        if *rows_written == num_rows && !carry.is_empty() {
+            carry.resize(block_uncomp, 0);
+            let enc = model.encode_blocks(carry, 1)?;
+            writer.write_encoded_chunk(&enc.payload, &enc.block_offsets)?;
+            carry.clear();
+        }
+        Ok(())
+    }
+
+    /// Finalize the `SUPLE002` shard, validating all `num_rows` were written and committing the header.
+    pub fn finish(self) -> Result<Suple002Header, IngotError> {
+        let StreamingEncoderPhase::Writing {
+            writer,
+            rows_written,
+            ..
+        } = self.phase
+        else {
+            return Err(IngotError::ContractValidation(
+                "SUPLE002 finish called before begin_writing".to_string(),
+            ));
+        };
+        if rows_written != self.num_rows {
+            return Err(IngotError::ContractValidation(format!(
+                "SUPLE002 streaming shard incomplete: wrote {rows_written} rows != expected {}",
+                self.num_rows
+            )));
+        }
+        writer.finish()
+    }
+}
+
+/// Stream-transcode an existing `SUPLE001` `.ple` shard directly into a bit-exact `SUPLE002`
+/// `.ple` shard in bounded `O(chunk_bytes)` host RAM (`F_NOCACHE` direct read & write,
+/// multi-threaded histogram + encode).
+///
+/// Output bytes and SHA-256 are bit-for-bit identical to [`write_suple002_compressed`].
+pub fn transcode_suple001_to_suple002(
+    src_path: impl AsRef<Path>,
+    dst_path: impl AsRef<Path>,
+    codec: Suple002Codec,
+    rows_per_block: u32,
+    row_elems: Option<u32>,
+    chunk_bytes: usize,
+    num_threads: usize,
+) -> Result<Suple002Header, IngotError> {
+    if rows_per_block == 0 {
+        return Err(IngotError::ContractValidation(
+            "SUPLE002 transcode requires rows_per_block > 0".to_string(),
+        ));
+    }
+    let src_ple = PleFile::open(src_path.as_ref(), false)?;
+    let PleFileHeader::V1(v1_hdr) = src_ple.header() else {
+        return Err(IngotError::ContractValidation(
+            "transcode_suple001_to_suple002 requires a SUPLE001 source shard".to_string(),
+        ));
+    };
+    let num_rows = v1_hdr.rows;
+    let row_bytes = usize::try_from(v1_hdr.row_bytes).map_err(|_| {
+        IngotError::ContractValidation("SUPLE001 row_bytes exceeds usize::MAX".to_string())
+    })?;
+    let resolved_row_elems = match (row_elems, codec.elem_bytes()) {
+        (Some(re), Some(eb)) => {
+            if (re as usize).checked_mul(eb as usize) != Some(row_bytes) {
+                return Err(IngotError::ContractValidation(format!(
+                    "SUPLE002 {} row_elems={re} * elem_bytes={eb} != SUPLE001 row_bytes={row_bytes}",
+                    codec.as_str()
+                )));
+            }
+            re
+        }
+        (Some(re), None) => re,
+        (None, Some(eb)) => {
+            let eb_usize = eb as usize;
+            if row_bytes % eb_usize != 0 {
+                return Err(IngotError::ContractValidation(format!(
+                    "SUPLE001 row_bytes {row_bytes} is not divisible by {} elem_bytes {eb_usize}",
+                    codec.as_str()
+                )));
+            }
+            u32::try_from(row_bytes / eb_usize).map_err(|_| {
+                IngotError::ContractValidation("SUPLE002 row_elems exceeds u32::MAX".to_string())
+            })?
+        }
+        (None, None) => u32::try_from(row_bytes).map_err(|_| {
+            IngotError::ContractValidation("SUPLE002 Raw row_elems exceeds u32::MAX".to_string())
+        })?,
+    };
+
+    let block_uncomp = (rows_per_block as usize)
+        .checked_mul(row_bytes)
+        .ok_or_else(|| {
+            IngotError::ContractValidation("SUPLE002 block_uncompressed_bytes overflow".to_string())
+        })?;
+    let target_chunk = if chunk_bytes == 0 {
+        DEFAULT_SUPLE002_STREAM_CHUNK_BYTES
+    } else {
+        chunk_bytes
+    };
+    let blocks_per_chunk = (target_chunk / block_uncomp).max(1) as u64;
+    let rows_per_chunk = blocks_per_chunk
+        .checked_mul(u64::from(rows_per_block))
+        .ok_or_else(|| {
+            IngotError::ContractValidation("SUPLE002 rows_per_chunk overflow".to_string())
+        })?;
+    let buf_bytes = usize::try_from(
+        rows_per_chunk
+            .min(num_rows)
+            .checked_mul(v1_hdr.row_bytes)
+            .ok_or_else(|| {
+                IngotError::ContractValidation("SUPLE002 read buffer overflow".to_string())
+            })?,
+    )
+    .map_err(|_| IngotError::ContractValidation("SUPLE002 read buffer exceeds usize::MAX".to_string()))?;
+
+    let mut enc = Suple002StreamingEncoder::new(
+        codec,
+        num_rows,
+        resolved_row_elems,
+        rows_per_block,
+        row_bytes,
+        num_threads,
+    )?;
+    let mut buf = vec![0u8; buf_bytes];
+
+    // Pass 1: exact histogram over all rows (skipped automatically for Raw).
+    if codec.is_compressed() {
+        let mut r = 0u64;
+        while r < num_rows {
+            let take_rows = rows_per_chunk.min(num_rows - r);
+            let nbytes = (take_rows as usize) * row_bytes;
+            let file_off = v1_hdr.data_offset + r * v1_hdr.row_bytes;
+            src_ple.file.pread_exact(file_off, &mut buf[..nbytes])?;
+            enc.observe_rows(&buf[..nbytes])?;
+            r += take_rows;
+        }
+    }
+
+    enc.begin_writing(dst_path)?;
+
+    // Pass 2: parallel block encode + batched F_NOCACHE write.
+    let mut r = 0u64;
+    while r < num_rows {
+        let take_rows = rows_per_chunk.min(num_rows - r);
+        let nbytes = (take_rows as usize) * row_bytes;
+        let file_off = v1_hdr.data_offset + r * v1_hdr.row_bytes;
+        src_ple.file.pread_exact(file_off, &mut buf[..nbytes])?;
+        enc.write_rows(&buf[..nbytes])?;
+        r += take_rows;
+    }
+
+    enc.finish()
 }
 
 // ============================================================================
@@ -2071,6 +2613,353 @@ mod tests {
             let mut decoded = vec![0u8; fp8_raw.len()];
             pf.read_rows(&[0, 1, 2, 3, 4, 5], &mut decoded).unwrap();
             assert_eq!(decoded, fp8_raw);
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn suple002_streaming_encoder_and_transcode_bit_exact_all_codecs() {
+        let dir = temp_dir("suple002_stream_all");
+        let make_bf16 = |rows: usize, k: usize| -> Vec<u8> {
+            let mut out = Vec::with_capacity(rows * k * 2);
+            let mut st: u64 = 0x517C_C1B7_2722_0A95;
+            for r in 0..rows {
+                for c in 0..k {
+                    st = st.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                    let pick = ((st >> 40) % 1000) as u32;
+                    let exp: u16 = if pick < 995 {
+                        120 + ((pick % 11) as u16)
+                    } else {
+                        ((st >> 24) & 0xFF) as u16
+                    };
+                    let sign = (((r ^ c) & 1) as u16) << 15;
+                    let mant = ((st >> 16) & 0x7F) as u16;
+                    out.extend_from_slice(&(sign | (exp << 7) | mant).to_le_bytes());
+                }
+            }
+            out
+        };
+        let make_fp8 = |rows: usize, k: usize| -> Vec<u8> {
+            let mut out = Vec::with_capacity(rows * k);
+            let mut st: u64 = 0x9E37_79B9_7F4A_7C15;
+            for r in 0..rows {
+                for c in 0..k {
+                    st = st.wrapping_mul(6364136223846793005).wrapping_add(1);
+                    let exp = (4 + ((st >> 48) % 6)) as u8;
+                    let sign = (((r + c) & 1) as u8) << 7;
+                    let mant = ((st >> 12) & 0x07) as u8;
+                    out.push(sign | (exp << 3) | mant);
+                }
+            }
+            out
+        };
+
+        // Irregular row chunking that deliberately splits across block boundaries
+        let chunk_plan = [1usize, 7, 19, 31, 13, 36]; // sums to 107
+
+        // 1) BF16 codecs across both Hy4.1 packed (K=96, rpb=32, 107 rows -> 4 blocks with tail)
+        //    and odd-K (K=13, rpb=1, 107 rows)
+        for &(k, rpb) in &[(96u32, 32u32), (13u32, 1u32)] {
+            let n_rows = 107usize;
+            let row_bytes = (k as usize) * 2;
+            let raw = make_bf16(n_rows, k as usize);
+            let v1_path = dir.join(format!("src_bf16_k{k}_r{rpb}.ple"));
+            write_ple_shard(&v1_path, n_rows as u64, row_bytes, &raw).unwrap();
+
+            for &codec in &[
+                Suple002Codec::Raw,
+                Suple002Codec::Bf16Tans4L,
+                Suple002Codec::Bf16Tans8L,
+                Suple002Codec::Bf16PairHuff4L,
+                Suple002Codec::Bf16PairHuff32L,
+            ] {
+                let ref_path = dir.join(format!("ref_{}_k{k}_r{rpb}.ple", codec.as_str()));
+                let ref_hdr = write_suple002_compressed(
+                    &ref_path,
+                    codec,
+                    n_rows as u64,
+                    k,
+                    rpb,
+                    row_bytes,
+                    &raw,
+                )
+                .unwrap();
+                let ref_bytes = fs::read(&ref_path).unwrap();
+
+                for &threads in &[1usize, 4] {
+                    let stream_path =
+                        dir.join(format!("stream_{}_k{k}_r{rpb}_t{threads}.ple", codec.as_str()));
+                    let mut enc = Suple002StreamingEncoder::new(
+                        codec,
+                        n_rows as u64,
+                        k,
+                        rpb,
+                        row_bytes,
+                        threads,
+                    )
+                    .unwrap();
+                    let mut off = 0usize;
+                    for &crows in &chunk_plan {
+                        let end = off + crows * row_bytes;
+                        enc.observe_rows(&raw[off..end]).unwrap();
+                        off = end;
+                    }
+                    assert_eq!(enc.rows_observed(), n_rows as u64);
+                    enc.begin_writing(&stream_path).unwrap();
+                    let mut off = 0usize;
+                    for &crows in &chunk_plan {
+                        let end = off + crows * row_bytes;
+                        enc.write_rows(&raw[off..end]).unwrap();
+                        off = end;
+                    }
+                    assert_eq!(enc.rows_written(), n_rows as u64);
+                    let shdr = enc.finish().unwrap();
+                    assert_eq!(shdr, ref_hdr);
+                    assert_eq!(fs::read(&stream_path).unwrap(), ref_bytes);
+                }
+
+                let trans_path = dir.join(format!("trans_{}_k{k}_r{rpb}.ple", codec.as_str()));
+                let thdr = transcode_suple001_to_suple002(
+                    &v1_path,
+                    &trans_path,
+                    codec,
+                    rpb,
+                    Some(k),
+                    row_bytes * (rpb as usize) * 2,
+                    4,
+                )
+                .unwrap();
+                assert_eq!(thdr, ref_hdr);
+                assert_eq!(fs::read(&trans_path).unwrap(), ref_bytes);
+            }
+        }
+
+        // 2) FP8 codecs (K=128 rpb=1 and odd K=13 rpb=4, 107 rows)
+        for &(k, rpb) in &[(128u32, 1u32), (13u32, 4u32)] {
+            let n_rows = 107usize;
+            let row_bytes = k as usize;
+            let raw = make_fp8(n_rows, k as usize);
+            let v1_path = dir.join(format!("src_fp8_k{k}_r{rpb}.ple"));
+            write_ple_shard(&v1_path, n_rows as u64, row_bytes, &raw).unwrap();
+
+            for &codec in &[
+                Suple002Codec::Fp8Tans4L,
+                Suple002Codec::Fp8PairHuff1L,
+                Suple002Codec::Fp8PairHuff4L,
+                Suple002Codec::Fp8PairHuff32L,
+            ] {
+                let ref_path = dir.join(format!("ref_{}_k{k}_r{rpb}.ple", codec.as_str()));
+                let ref_hdr = write_suple002_compressed(
+                    &ref_path,
+                    codec,
+                    n_rows as u64,
+                    k,
+                    rpb,
+                    row_bytes,
+                    &raw,
+                )
+                .unwrap();
+                let ref_bytes = fs::read(&ref_path).unwrap();
+
+                let trans_path = dir.join(format!("trans_{}_k{k}_r{rpb}.ple", codec.as_str()));
+                let thdr = transcode_suple001_to_suple002(
+                    &v1_path,
+                    &trans_path,
+                    codec,
+                    rpb,
+                    None,
+                    row_bytes * (rpb as usize) * 3,
+                    4,
+                )
+                .unwrap();
+                assert_eq!(thdr, ref_hdr);
+                assert_eq!(fs::read(&trans_path).unwrap(), ref_bytes);
+            }
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn suple002_streaming_encoder_sampled_pass1_and_fail_closed() {
+        let dir = temp_dir("suple002_stream_edges");
+        let n_rows = 75usize;
+        let k = 96u32;
+        let row_bytes = (k as usize) * 2;
+        let mut raw = Vec::with_capacity(n_rows * row_bytes);
+        for r in 0..n_rows {
+            for c in 0..(k as usize) {
+                // Rows 0..35 use narrow exponents; rows 35..75 inject rare exponents to exercise escapes!
+                let exp: u16 = if r < 35 {
+                    124 + ((c % 3) as u16)
+                } else {
+                    ((r * 7 + c * 13) & 0xFF) as u16
+                };
+                let w = (exp << 7) | ((c & 0x7F) as u16);
+                raw.extend_from_slice(&w.to_le_bytes());
+            }
+        }
+
+        // Sampled Pass 1 (observe only 35/75 rows), then write all 75 rows -> bit-exact roundtrip
+        let p_sampled = dir.join("sampled.ple");
+        let mut enc = Suple002StreamingEncoder::new(
+            Suple002Codec::Bf16Tans4L,
+            n_rows as u64,
+            k,
+            32,
+            row_bytes,
+            4,
+        )
+        .unwrap();
+        enc.observe_rows(&raw[..35 * row_bytes]).unwrap();
+        enc.begin_writing(&p_sampled).unwrap();
+        enc.write_rows(&raw[..40 * row_bytes]).unwrap();
+        enc.write_rows(&raw[40 * row_bytes..]).unwrap();
+        let hdr = enc.finish().unwrap();
+        assert_eq!(hdr.num_rows, n_rows as u64);
+        let pf = PleFile::open(&p_sampled, true).unwrap();
+        let all_ids: Vec<u64> = (0..n_rows as u64).collect();
+        let mut decoded = vec![0u8; raw.len()];
+        pf.read_rows(&all_ids, &mut decoded).unwrap();
+        assert_eq!(decoded, raw);
+
+        // Fail-closed: transcode rejects SUPLE002 source
+        assert!(transcode_suple001_to_suple002(
+            &p_sampled,
+            dir.join("bad_trans.ple"),
+            Suple002Codec::Bf16Tans4L,
+            32,
+            Some(k),
+            65536,
+            2,
+        )
+        .is_err());
+
+        // Fail-closed: begin_writing with 0 observed rows for compressed codec
+        let mut e0 = Suple002StreamingEncoder::new(
+            Suple002Codec::Bf16Tans4L,
+            n_rows as u64,
+            k,
+            32,
+            row_bytes,
+            1,
+        )
+        .unwrap();
+        assert!(e0.write_rows(&raw[..row_bytes]).is_err());
+        assert!(e0.begin_writing(dir.join("empty.ple")).is_err());
+
+        // Fail-closed: stride mismatch, overflow, observe after begin_writing, incomplete finish
+        let mut e1 = Suple002StreamingEncoder::new(
+            Suple002Codec::Bf16Tans4L,
+            4,
+            k,
+            2,
+            row_bytes,
+            1,
+        )
+        .unwrap();
+        assert!(e1.observe_rows(&raw[..row_bytes - 1]).is_err());
+        assert!(e1.observe_rows(&raw[..5 * row_bytes]).is_err());
+        e1.observe_rows(&raw[..4 * row_bytes]).unwrap();
+        // Error in begin_writing (parent path is a regular file) preserves Pass-1 histogram so retry succeeds.
+        assert!(e1.begin_writing(p_sampled.join("out.ple")).is_err());
+        assert_eq!(e1.rows_observed(), 4);
+        e1.begin_writing(dir.join("incomplete.ple")).unwrap();
+        assert!(e1.observe_rows(&raw[..row_bytes]).is_err());
+        assert!(e1.write_rows(&raw[..row_bytes - 1]).is_err());
+        assert!(e1.write_rows(&raw[..5 * row_bytes]).is_err());
+        e1.write_rows(&raw[..2 * row_bytes]).unwrap();
+        assert!(e1.finish().is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn suple002_parallel_histogram_merge_parity() {
+        // Exercises `observe_blocks_parallel` worker spawning + `Suple002Histogram::merge`
+        // (threshold >= 64 blocks in one chunk) across all 4 codec families, including odd-K BF16 PairHuff.
+        let dir = temp_dir("suple002_par_hist_merge");
+        let num_blocks = 256usize;
+
+        let make_bf16 = |rows: usize, k: usize| -> Vec<u8> {
+            let mut out = Vec::with_capacity(rows * k * 2);
+            let mut s = 0x517CC1B7_27220A95u64;
+            for r in 0..rows {
+                for c in 0..k {
+                    s = s
+                        .wrapping_mul(6364136223846793005)
+                        .wrapping_add(1442695040888963407);
+                    let u = ((s >> 32) & 0xFFFF) as u32;
+                    let exp: u16 = if u < 30000 {
+                        122 + ((u % 4) as u16)
+                    } else if u < 62000 {
+                        118 + ((u % 10) as u16)
+                    } else {
+                        ((u + r as u32 + c as u32) & 0xFF) as u16
+                    };
+                    let w = ((((s >> 63) & 1) as u16) << 15) | (exp << 7) | (((s >> 16) & 0x7F) as u16);
+                    out.extend_from_slice(&w.to_le_bytes());
+                }
+            }
+            out
+        };
+
+        let make_fp8 = |rows: usize, k: usize| -> Vec<u8> {
+            let mut out = Vec::with_capacity(rows * k);
+            let mut s = 0x9E3779B9_7F4A7C15u64;
+            for r in 0..rows {
+                for c in 0..k {
+                    s = s
+                        .wrapping_mul(6364136223846793005)
+                        .wrapping_add(1);
+                    let u = ((s >> 32) & 0xFFFF) as u32;
+                    let exp: u8 = if u < 45000 {
+                        4 + ((u % 4) as u8)
+                    } else {
+                        ((u + r as u32 + c as u32) & 0x0F) as u8
+                    };
+                    out.push(((((s >> 63) & 1) as u8) << 7) | (exp << 3) | (((s >> 20) & 0x07) as u8));
+                }
+            }
+            out
+        };
+
+        let bf16_even = make_bf16(num_blocks, 96);
+        let bf16_odd = make_bf16(num_blocks, 95);
+        let fp8_data = make_fp8(num_blocks, 128);
+
+        let cases: &[(&str, Suple002Codec, u32, usize, &[u8])] = &[
+            ("bf16_tans_4l", Suple002Codec::Bf16Tans4L, 96, 192, &bf16_even),
+            ("bf16_ph_even", Suple002Codec::Bf16PairHuff4L, 96, 192, &bf16_even),
+            ("bf16_ph_odd", Suple002Codec::Bf16PairHuff4L, 95, 190, &bf16_odd),
+            ("fp8_tans_4l", Suple002Codec::Fp8Tans4L, 128, 128, &fp8_data),
+            ("fp8_ph_4l", Suple002Codec::Fp8PairHuff4L, 128, 128, &fp8_data),
+        ];
+
+        for &(label, codec, k, row_bytes, raw) in cases {
+            let p1 = dir.join(format!("{label}_t1.ple"));
+            let p4 = dir.join(format!("{label}_t4.ple"));
+            let mut e1 =
+                Suple002StreamingEncoder::new(codec, num_blocks as u64, k, 1, row_bytes, 1).unwrap();
+            e1.observe_rows(raw).unwrap();
+            e1.begin_writing(&p1).unwrap();
+            e1.write_rows(raw).unwrap();
+            let h1 = e1.finish().unwrap();
+
+            let mut e4 =
+                Suple002StreamingEncoder::new(codec, num_blocks as u64, k, 1, row_bytes, 4).unwrap();
+            e4.observe_rows(raw).unwrap();
+            e4.begin_writing(&p4).unwrap();
+            e4.write_rows(raw).unwrap();
+            let h4 = e4.finish().unwrap();
+
+            assert_eq!(h4, h1, "header mismatch for {label}");
+            assert_eq!(
+                fs::read(&p4).unwrap(),
+                fs::read(&p1).unwrap(),
+                "parallel vs single-thread shard bytes diverged for {label}"
+            );
         }
 
         let _ = fs::remove_dir_all(&dir);

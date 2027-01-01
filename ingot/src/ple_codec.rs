@@ -460,6 +460,7 @@ impl BitWriter8 {
 }
 
 /// Exact Larmore-Hirschberg Package-Merge length-limited canonical Huffman (`max_len = 11`).
+#[derive(Debug, Clone)]
 struct CanonicalCode {
     len: Vec<u8>,
     rev_code: Vec<u16>,
@@ -548,6 +549,7 @@ fn build_length_limited_huffman(raw_freqs: &[u64], max_len: u32) -> CanonicalCod
 }
 
 /// Generic `L = 1024` tANS model matching `grain::ple_lossless::detail::TansModel`.
+#[derive(Debug, Clone)]
 struct TansModel {
     freq: Vec<u32>,
     sub_start: Vec<u32>,
@@ -689,6 +691,709 @@ impl TansModel {
     }
 }
 
+/// Streaming Pass-1 frequency histogram for building a single shared `SUPLE002` codec LUT
+/// across arbitrarily large tables without materializing the entire table in RAM.
+#[derive(Debug, Clone)]
+pub struct Suple002Histogram {
+    codec: Suple002Codec,
+    block_elems: u32,
+    block_uncomp_bytes: usize,
+    blocks_observed: u64,
+    state: HistogramState,
+}
+
+#[derive(Debug, Clone)]
+enum HistogramState {
+    Raw,
+    Bf16Tans {
+        exp_hist: [u64; 256],
+    },
+    Bf16PairHuff {
+        exp_hist: Box<[u64; 256]>,
+        pair_hist: Vec<u64>,
+        odd_last_hist: Box<[u64; 256]>,
+    },
+    Fp8Tans {
+        exp_hist: [u64; FP8_NUM_EXPS],
+    },
+    Fp8PairHuff {
+        pair_freq: [u64; FP8_PH_NUM_SYMS],
+    },
+}
+
+/// Pre-built immutable `SUPLE002` encoder model (shared LUT + encoding tables) that encodes
+/// arbitrary chunks of blocks in parallel with bit-exact determinism across thread counts.
+#[derive(Debug, Clone)]
+pub struct Suple002EncoderModel {
+    codec: Suple002Codec,
+    block_elems: u32,
+    block_uncomp_bytes: usize,
+    lut_bytes: Vec<u8>,
+    inner: EncoderModelInner,
+}
+
+#[derive(Debug, Clone)]
+enum EncoderModelInner {
+    Raw,
+    Bf16Tans {
+        model: TansModel,
+    },
+    Bf16PairHuff {
+        exp_to_sym: [u8; 256],
+        pad_exp: u8,
+        cc: CanonicalCode,
+    },
+    Fp8Tans {
+        model: TansModel,
+    },
+    Fp8PairHuff {
+        pad_exp: u8,
+        cc: CanonicalCode,
+    },
+}
+
+fn resolve_suple002_threads(num_threads: usize) -> usize {
+    if num_threads == 0 {
+        std::thread::available_parallelism()
+            .map(std::num::NonZeroUsize::get)
+            .unwrap_or(1)
+    } else {
+        num_threads
+    }
+}
+
+fn validate_block_uncomp_bytes(
+    codec: Suple002Codec,
+    block_elems: u32,
+    block_uncompressed_bytes: usize,
+) -> Result<(), IngotError> {
+    if block_elems == 0 || block_uncompressed_bytes == 0 {
+        return Err(IngotError::ContractValidation(
+            "SUPLE002 requires block_elems > 0 and block_uncompressed_bytes > 0".to_string(),
+        ));
+    }
+    if let Some(eb) = codec.elem_bytes() {
+        let want = (block_elems as usize)
+            .checked_mul(eb as usize)
+            .ok_or_else(|| {
+                IngotError::ContractValidation("SUPLE002 block byte size overflow".to_string())
+            })?;
+        if block_uncompressed_bytes != want {
+            return Err(IngotError::ContractValidation(format!(
+                "SUPLE002 {} expects block_uncompressed_bytes={want} (got {block_uncompressed_bytes})",
+                codec.as_str()
+            )));
+        }
+    }
+    Ok(())
+}
+
+impl Suple002Histogram {
+    /// Create a new streaming Pass-1 histogram for `(codec, block_elems, block_uncompressed_bytes)`.
+    pub fn new(
+        codec: Suple002Codec,
+        block_elems: u32,
+        block_uncompressed_bytes: usize,
+    ) -> Result<Self, IngotError> {
+        validate_block_uncomp_bytes(codec, block_elems, block_uncompressed_bytes)?;
+        let state = match codec {
+            Suple002Codec::Raw => HistogramState::Raw,
+            Suple002Codec::Bf16Tans4L | Suple002Codec::Bf16Tans8L => HistogramState::Bf16Tans {
+                exp_hist: [0u64; 256],
+            },
+            Suple002Codec::Bf16PairHuff4L | Suple002Codec::Bf16PairHuff32L => {
+                HistogramState::Bf16PairHuff {
+                    exp_hist: Box::new([0u64; 256]),
+                    pair_hist: vec![0u64; 256 * 256],
+                    odd_last_hist: Box::new([0u64; 256]),
+                }
+            }
+            Suple002Codec::Fp8Tans4L => HistogramState::Fp8Tans {
+                exp_hist: [0u64; FP8_NUM_EXPS],
+            },
+            Suple002Codec::Fp8PairHuff1L
+            | Suple002Codec::Fp8PairHuff4L
+            | Suple002Codec::Fp8PairHuff32L => HistogramState::Fp8PairHuff {
+                pair_freq: [0u64; FP8_PH_NUM_SYMS],
+            },
+        };
+        Ok(Self {
+            codec,
+            block_elems,
+            block_uncomp_bytes: block_uncompressed_bytes,
+            blocks_observed: 0,
+            state,
+        })
+    }
+
+    #[inline]
+    pub fn codec(&self) -> Suple002Codec {
+        self.codec
+    }
+
+    #[inline]
+    pub fn block_elems(&self) -> u32 {
+        self.block_elems
+    }
+
+    #[inline]
+    pub fn block_uncompressed_bytes(&self) -> usize {
+        self.block_uncomp_bytes
+    }
+
+    #[inline]
+    pub fn blocks_observed(&self) -> u64 {
+        self.blocks_observed
+    }
+
+    /// Observe a contiguous slice of whole raw blocks (single-threaded).
+    pub fn observe_blocks(&mut self, blocks_raw: &[u8]) -> Result<u64, IngotError> {
+        if blocks_raw.is_empty() {
+            return Ok(0);
+        }
+        if blocks_raw.len() % self.block_uncomp_bytes != 0 {
+            return Err(IngotError::ContractValidation(format!(
+                "SUPLE002 observe_blocks len {} is not a multiple of block_uncompressed_bytes {}",
+                blocks_raw.len(),
+                self.block_uncomp_bytes
+            )));
+        }
+        let n_blocks = (blocks_raw.len() / self.block_uncomp_bytes) as u64;
+        let k = self.block_elems as usize;
+        match &mut self.state {
+            HistogramState::Raw => {}
+            HistogramState::Bf16Tans { exp_hist } => {
+                for c in blocks_raw.chunks_exact(2) {
+                    let w = u16::from_le_bytes([c[0], c[1]]);
+                    exp_hist[((w >> 7) & 0xFF) as usize] += 1;
+                }
+            }
+            HistogramState::Bf16PairHuff {
+                exp_hist,
+                pair_hist,
+                odd_last_hist,
+            } => {
+                let even_elems = k & !1;
+                for blk in blocks_raw.chunks_exact(self.block_uncomp_bytes) {
+                    let mut ki = 0usize;
+                    while ki < even_elems {
+                        let o = ki * 2;
+                        let w0 = u16::from_le_bytes([blk[o], blk[o + 1]]);
+                        let w1 = u16::from_le_bytes([blk[o + 2], blk[o + 3]]);
+                        let e0 = ((w0 >> 7) & 0xFF) as usize;
+                        let e1 = ((w1 >> 7) & 0xFF) as usize;
+                        exp_hist[e0] += 1;
+                        exp_hist[e1] += 1;
+                        pair_hist[(e0 << 8) | e1] += 1;
+                        ki += 2;
+                    }
+                    if even_elems < k {
+                        let o = even_elems * 2;
+                        let w0 = u16::from_le_bytes([blk[o], blk[o + 1]]);
+                        let e0 = ((w0 >> 7) & 0xFF) as usize;
+                        exp_hist[e0] += 1;
+                        odd_last_hist[e0] += 1;
+                    }
+                }
+            }
+            HistogramState::Fp8Tans { exp_hist } => {
+                for &b in blocks_raw {
+                    exp_hist[((b >> 3) & 0x0F) as usize] += 1;
+                }
+            }
+            HistogramState::Fp8PairHuff { pair_freq } => {
+                for blk in blocks_raw.chunks_exact(self.block_uncomp_bytes) {
+                    let mut ki = 0usize;
+                    while ki < k {
+                        let e0 = ((blk[ki] >> 3) & 0x0F) as usize;
+                        let e1 = if ki + 1 < k {
+                            ((blk[ki + 1] >> 3) & 0x0F) as usize
+                        } else {
+                            7usize
+                        };
+                        pair_freq[(e0 << 4) | e1] += 1;
+                        ki += 2;
+                    }
+                }
+            }
+        }
+        self.blocks_observed = self.blocks_observed.checked_add(n_blocks).ok_or_else(|| {
+            IngotError::ContractValidation("SUPLE002 blocks_observed overflow".to_string())
+        })?;
+        Ok(n_blocks)
+    }
+
+    /// Observe a contiguous slice of whole raw blocks across up to `num_threads` worker threads
+    /// (`0` = available CPU parallelism).
+    pub fn observe_blocks_parallel(
+        &mut self,
+        blocks_raw: &[u8],
+        num_threads: usize,
+    ) -> Result<u64, IngotError> {
+        if blocks_raw.is_empty() {
+            return Ok(0);
+        }
+        if blocks_raw.len() % self.block_uncomp_bytes != 0 {
+            return Err(IngotError::ContractValidation(format!(
+                "SUPLE002 observe_blocks len {} is not a multiple of block_uncompressed_bytes {}",
+                blocks_raw.len(),
+                self.block_uncomp_bytes
+            )));
+        }
+        let n_blocks = blocks_raw.len() / self.block_uncomp_bytes;
+        let threads = resolve_suple002_threads(num_threads).min(n_blocks);
+        if threads <= 1 || n_blocks < 64 || matches!(self.state, HistogramState::Raw) {
+            return self.observe_blocks(blocks_raw);
+        }
+        let codec = self.codec;
+        let block_elems = self.block_elems;
+        let block_uncomp = self.block_uncomp_bytes;
+        let per_worker = n_blocks.div_ceil(threads);
+
+        let locals: Result<Vec<Suple002Histogram>, IngotError> = std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(threads);
+            for t in 0..threads {
+                let b0 = t * per_worker;
+                if b0 >= n_blocks {
+                    break;
+                }
+                let b1 = (b0 + per_worker).min(n_blocks);
+                let slice = &blocks_raw[b0 * block_uncomp..b1 * block_uncomp];
+                handles.push(scope.spawn(move || {
+                    let mut local = Suple002Histogram::new(codec, block_elems, block_uncomp)?;
+                    local.observe_blocks(slice)?;
+                    Ok::<Suple002Histogram, IngotError>(local)
+                }));
+            }
+            let mut out = Vec::with_capacity(handles.len());
+            for h in handles {
+                let local = h.join().map_err(|_| {
+                    IngotError::ContractValidation(
+                        "SUPLE002 histogram worker thread panicked".to_string(),
+                    )
+                })??;
+                out.push(local);
+            }
+            Ok(out)
+        });
+        for local in locals? {
+            self.merge(&local)?;
+        }
+        Ok(n_blocks as u64)
+    }
+
+    /// Merge another compatible histogram into `self`.
+    pub fn merge(&mut self, other: &Self) -> Result<(), IngotError> {
+        if self.codec != other.codec
+            || self.block_elems != other.block_elems
+            || self.block_uncomp_bytes != other.block_uncomp_bytes
+        {
+            return Err(IngotError::ContractValidation(
+                "cannot merge incompatible SUPLE002 histograms".to_string(),
+            ));
+        }
+        match (&mut self.state, &other.state) {
+            (HistogramState::Raw, HistogramState::Raw) => {}
+            (
+                HistogramState::Bf16Tans { exp_hist: a },
+                HistogramState::Bf16Tans { exp_hist: b },
+            ) => {
+                for (dst, &src) in a.iter_mut().zip(b.iter()) {
+                    *dst += src;
+                }
+            }
+            (
+                HistogramState::Bf16PairHuff {
+                    exp_hist: ea,
+                    pair_hist: pa,
+                    odd_last_hist: oa,
+                },
+                HistogramState::Bf16PairHuff {
+                    exp_hist: eb,
+                    pair_hist: pb,
+                    odd_last_hist: ob,
+                },
+            ) => {
+                for (dst, &src) in ea.iter_mut().zip(eb.iter()) {
+                    *dst += src;
+                }
+                for (dst, &src) in pa.iter_mut().zip(pb.iter()) {
+                    *dst += src;
+                }
+                for (dst, &src) in oa.iter_mut().zip(ob.iter()) {
+                    *dst += src;
+                }
+            }
+            (
+                HistogramState::Fp8Tans { exp_hist: a },
+                HistogramState::Fp8Tans { exp_hist: b },
+            ) => {
+                for (dst, &src) in a.iter_mut().zip(b.iter()) {
+                    *dst += src;
+                }
+            }
+            (
+                HistogramState::Fp8PairHuff { pair_freq: a },
+                HistogramState::Fp8PairHuff { pair_freq: b },
+            ) => {
+                for (dst, &src) in a.iter_mut().zip(b.iter()) {
+                    *dst += src;
+                }
+            }
+            _ => unreachable!("matching codecs have matching histogram states"),
+        }
+        self.blocks_observed = self
+            .blocks_observed
+            .checked_add(other.blocks_observed)
+            .ok_or_else(|| {
+                IngotError::ContractValidation("SUPLE002 blocks_observed overflow".to_string())
+            })?;
+        Ok(())
+    }
+
+    /// Finalize the observed statistics into an immutable [`Suple002EncoderModel`].
+    pub fn build_model(&self) -> Result<Suple002EncoderModel, IngotError> {
+        if self.blocks_observed == 0 && self.codec.is_compressed() {
+            return Err(IngotError::ContractValidation(
+                "SUPLE002 build_model requires at least 1 observed block".to_string(),
+            ));
+        }
+        let (lut_bytes, inner) = match &self.state {
+            HistogramState::Raw => (Vec::new(), EncoderModelInner::Raw),
+            HistogramState::Bf16Tans { exp_hist } => {
+                let mut ranked: Vec<(u64, u8)> =
+                    (0..256u32).map(|e| (exp_hist[e as usize], e as u8)).collect();
+                ranked.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+
+                let total_elems: u64 = exp_hist.iter().sum();
+                let min_promote_p = 1.0 / (8.0 * (PLE_TANS_L as f64) * std::f64::consts::LN_2);
+                let min_promote_cnt = ((total_elems as f64) * min_promote_p).ceil() as u64;
+
+                let mut exp_to_sym = [BF16_TANS_ESC_SYM as u8; 256];
+                let mut sym_counts = [0u64; BF16_TANS_NUM_SYMS];
+                let mut sym_exp = [0u8; BF16_TANS_NUM_SYMS];
+                let mut esc_cnt = 0u64;
+
+                for i in 0..BF16_TANS_TOP_EXPS {
+                    let (cnt, exp_v) = ranked[i];
+                    if cnt > 0 && (i == 0 || cnt >= min_promote_cnt) {
+                        exp_to_sym[exp_v as usize] = i as u8;
+                        sym_counts[i] = cnt;
+                        sym_exp[i] = exp_v;
+                    } else {
+                        esc_cnt += cnt;
+                    }
+                }
+                for &(cnt, _) in &ranked[BF16_TANS_TOP_EXPS..] {
+                    esc_cnt += cnt;
+                }
+                sym_counts[BF16_TANS_ESC_SYM] = esc_cnt.max(1);
+                sym_exp[BF16_TANS_ESC_SYM] = 0;
+
+                let mut model = TansModel::build(&sym_counts, &sym_exp, BF16_TANS_ESC_SYM);
+                model.exp_to_sym = exp_to_sym;
+                let lut_bytes = Suple002Lut::TansU32(model.dec_lut.to_vec()).to_le_bytes();
+                (lut_bytes, EncoderModelInner::Bf16Tans { model })
+            }
+            HistogramState::Bf16PairHuff {
+                exp_hist,
+                pair_hist,
+                odd_last_hist,
+            } => {
+                let mut ranked: Vec<(u64, u8)> =
+                    (0..256u32).map(|e| (exp_hist[e as usize], e as u8)).collect();
+                ranked.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+
+                let mut top15_exp = [0u8; BF16_PH_TOP_EXPS];
+                let mut exp_to_sym = [BF16_PH_TOP_EXPS as u8; 256];
+                for i in 0..BF16_PH_TOP_EXPS {
+                    top15_exp[i] = ranked[i].1;
+                    exp_to_sym[ranked[i].1 as usize] = i as u8;
+                }
+                let pad_exp = top15_exp[0];
+
+                let mut pair_freq = [0u64; BF16_PH_NUM_SYMS];
+                for e0 in 0..256usize {
+                    let s0 = exp_to_sym[e0] as usize;
+                    let row_off = e0 << 8;
+                    for e1 in 0..256usize {
+                        let cnt = pair_hist[row_off | e1];
+                        if cnt == 0 {
+                            continue;
+                        }
+                        let s1 = exp_to_sym[e1] as usize;
+                        let psym = if s0 < BF16_PH_TOP_EXPS && s1 < BF16_PH_TOP_EXPS {
+                            s0 * BF16_PH_TOP_EXPS + s1
+                        } else {
+                            BF16_PH_ESC_SYM
+                        };
+                        pair_freq[psym] += cnt;
+                    }
+                    let odd_cnt = odd_last_hist[e0];
+                    if odd_cnt > 0 {
+                        // pad_exp == top15_exp[0] -> s1 == 0 < BF16_PH_TOP_EXPS
+                        let psym = if s0 < BF16_PH_TOP_EXPS {
+                            s0 * BF16_PH_TOP_EXPS
+                        } else {
+                            BF16_PH_ESC_SYM
+                        };
+                        pair_freq[psym] += odd_cnt;
+                    }
+                }
+
+                let cc = build_length_limited_huffman(pair_freq.as_slice(), PLE_PAIRHUFF_MAX_LEN);
+                let mut lut = vec![0u32; PLE_PAIRHUFF_LUT_SIZE];
+                for psym in 0..BF16_PH_NUM_SYMS {
+                    let l = cc.len[psym];
+                    let rc = cc.rev_code[psym] as usize;
+                    let entry = if psym < BF16_PH_ESC_SYM {
+                        let e0 = top15_exp[psym / BF16_PH_TOP_EXPS];
+                        let e1 = top15_exp[psym % BF16_PH_TOP_EXPS];
+                        (u32::from(e1) << 23) | (u32::from(e0) << 7) | u32::from(l)
+                    } else {
+                        0x8000_0000u32 | u32::from(l)
+                    };
+                    let step = 1usize << l;
+                    let mut idx = rc;
+                    while idx < PLE_PAIRHUFF_LUT_SIZE {
+                        lut[idx] = entry;
+                        idx += step;
+                    }
+                }
+                let lut_bytes = Suple002Lut::Bf16PairHuffU32(lut).to_le_bytes();
+                (
+                    lut_bytes,
+                    EncoderModelInner::Bf16PairHuff {
+                        exp_to_sym,
+                        pad_exp,
+                        cc,
+                    },
+                )
+            }
+            HistogramState::Fp8Tans { exp_hist } => {
+                let mut exp_hist = *exp_hist;
+                for c in &mut exp_hist {
+                    if *c == 0 {
+                        *c = 1;
+                    }
+                }
+                let sym_exp: [u8; FP8_NUM_EXPS] = std::array::from_fn(|e| e as u8);
+                let model = TansModel::build(&exp_hist, &sym_exp, FP8_NUM_EXPS);
+                let lut_bytes = Suple002Lut::TansU32(model.dec_lut.to_vec()).to_le_bytes();
+                (lut_bytes, EncoderModelInner::Fp8Tans { model })
+            }
+            HistogramState::Fp8PairHuff { pair_freq } => {
+                let mut pad_exp = 7u8;
+                let mut best_c = 0u64;
+                for e0 in 0..16usize {
+                    let c: u64 = (0..16usize).map(|e1| pair_freq[(e0 << 4) | e1]).sum();
+                    if c > best_c {
+                        best_c = c;
+                        pad_exp = e0 as u8;
+                    }
+                }
+
+                let cc = build_length_limited_huffman(pair_freq.as_slice(), PLE_PAIRHUFF_MAX_LEN);
+                let mut lut = vec![0u16; PLE_PAIRHUFF_LUT_SIZE];
+                for psym in 0..FP8_PH_NUM_SYMS {
+                    let l = cc.len[psym];
+                    let rc = cc.rev_code[psym] as usize;
+                    let e0 = (psym >> 4) & 0x0F;
+                    let e1 = psym & 0x0F;
+                    let entry = ((e1 as u16) << 11) | (u16::from(l) << 7) | ((e0 as u16) << 3);
+                    let step = 1usize << l;
+                    let mut idx = rc;
+                    while idx < PLE_PAIRHUFF_LUT_SIZE {
+                        lut[idx] = entry;
+                        idx += step;
+                    }
+                }
+                let lut_bytes = Suple002Lut::Fp8PairHuffU16(lut).to_le_bytes();
+                (
+                    lut_bytes,
+                    EncoderModelInner::Fp8PairHuff { pad_exp, cc },
+                )
+            }
+        };
+        Ok(Suple002EncoderModel {
+            codec: self.codec,
+            block_elems: self.block_elems,
+            block_uncomp_bytes: self.block_uncomp_bytes,
+            lut_bytes,
+            inner,
+        })
+    }
+}
+
+impl Suple002EncoderModel {
+    #[inline]
+    pub fn codec(&self) -> Suple002Codec {
+        self.codec
+    }
+
+    #[inline]
+    pub fn block_elems(&self) -> u32 {
+        self.block_elems
+    }
+
+    #[inline]
+    pub fn block_uncompressed_bytes(&self) -> usize {
+        self.block_uncomp_bytes
+    }
+
+    #[inline]
+    pub fn lut_bytes(&self) -> &[u8] {
+        &self.lut_bytes
+    }
+
+    /// Encode a contiguous slice of whole raw blocks using this shared LUT across up to
+    /// `num_threads` worker threads (`0` = available CPU parallelism).
+    ///
+    /// Output bytes and `block_offsets` are bit-for-bit identical regardless of `num_threads`.
+    pub fn encode_blocks(
+        &self,
+        blocks_raw: &[u8],
+        num_threads: usize,
+    ) -> Result<EncodedSuple002Blocks, IngotError> {
+        if blocks_raw.is_empty() {
+            return Err(IngotError::ContractValidation(
+                "SUPLE002 encode_blocks requires non-empty input".to_string(),
+            ));
+        }
+        if blocks_raw.len() % self.block_uncomp_bytes != 0 {
+            return Err(IngotError::ContractValidation(format!(
+                "SUPLE002 encode_blocks len {} is not a multiple of block_uncompressed_bytes {}",
+                blocks_raw.len(),
+                self.block_uncomp_bytes
+            )));
+        }
+        let num_blocks = blocks_raw.len() / self.block_uncomp_bytes;
+        let threads = resolve_suple002_threads(num_threads).min(num_blocks);
+
+        if threads <= 1 || num_blocks < 16 || matches!(self.inner, EncoderModelInner::Raw) {
+            let (payload, block_offsets, max_block_bytes) =
+                self.encode_blocks_single_thread(num_blocks, blocks_raw)?;
+            return Ok(EncodedSuple002Blocks {
+                codec: self.codec,
+                num_blocks: num_blocks as u64,
+                block_elems: self.block_elems,
+                lut_bytes: self.lut_bytes.clone(),
+                block_offsets,
+                payload,
+                max_block_bytes,
+            });
+        }
+
+        let per_worker = num_blocks.div_ceil(threads);
+        let block_uncomp = self.block_uncomp_bytes;
+        type EncodedBlockSlice = (Vec<u8>, Vec<u64>, u32);
+        let parts: Result<Vec<EncodedBlockSlice>, IngotError> = std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(threads);
+            for t in 0..threads {
+                let b0 = t * per_worker;
+                if b0 >= num_blocks {
+                    break;
+                }
+                let b1 = (b0 + per_worker).min(num_blocks);
+                let slice = &blocks_raw[b0 * block_uncomp..b1 * block_uncomp];
+                let count = b1 - b0;
+                handles.push(scope.spawn(move || self.encode_blocks_single_thread(count, slice)));
+            }
+            let mut out = Vec::with_capacity(handles.len());
+            for h in handles {
+                let part = h.join().map_err(|_| {
+                    IngotError::ContractValidation(
+                        "SUPLE002 encode worker thread panicked".to_string(),
+                    )
+                })??;
+                out.push(part);
+            }
+            Ok(out)
+        });
+        let parts = parts?;
+        let total_payload: usize = parts.iter().map(|(p, _, _)| p.len()).sum();
+        let mut payload = Vec::with_capacity(total_payload);
+        let mut block_offsets = Vec::with_capacity(num_blocks + 1);
+        let mut max_block_bytes = 0u32;
+        for (part_payload, part_offsets, part_max) in parts {
+            let base = payload.len() as u64;
+            for &off in &part_offsets[..part_offsets.len() - 1] {
+                block_offsets.push(base + off);
+            }
+            payload.extend_from_slice(&part_payload);
+            max_block_bytes = max_block_bytes.max(part_max);
+        }
+        block_offsets.push(payload.len() as u64);
+
+        Ok(EncodedSuple002Blocks {
+            codec: self.codec,
+            num_blocks: num_blocks as u64,
+            block_elems: self.block_elems,
+            lut_bytes: self.lut_bytes.clone(),
+            block_offsets,
+            payload,
+            max_block_bytes,
+        })
+    }
+
+    fn encode_blocks_single_thread(
+        &self,
+        num_blocks: usize,
+        blocks_raw: &[u8],
+    ) -> Result<(Vec<u8>, Vec<u64>, u32), IngotError> {
+        match &self.inner {
+            EncoderModelInner::Raw => {
+                let mut offsets = Vec::with_capacity(num_blocks + 1);
+                let mut cur = 0u64;
+                for _ in 0..num_blocks {
+                    offsets.push(cur);
+                    cur += self.block_uncomp_bytes as u64;
+                }
+                offsets.push(cur);
+                let max_block_bytes = u32::try_from(self.block_uncomp_bytes).map_err(|_| {
+                    IngotError::ContractValidation("SUPLE002 Raw block exceeds u32::MAX".to_string())
+                })?;
+                Ok((blocks_raw.to_vec(), offsets, max_block_bytes))
+            }
+            EncoderModelInner::Bf16Tans { model } => encode_bf16_tans_blocks_with_model(
+                self.codec,
+                model,
+                num_blocks,
+                self.block_elems,
+                blocks_raw,
+            ),
+            EncoderModelInner::Bf16PairHuff {
+                exp_to_sym,
+                pad_exp,
+                cc,
+            } => encode_bf16_pairhuff_blocks_with_model(
+                self.codec,
+                exp_to_sym,
+                *pad_exp,
+                cc,
+                num_blocks,
+                self.block_elems,
+                blocks_raw,
+            ),
+            EncoderModelInner::Fp8Tans { model } => encode_fp8_tans_blocks_with_model(
+                self.codec,
+                model,
+                num_blocks,
+                self.block_elems,
+                blocks_raw,
+            ),
+            EncoderModelInner::Fp8PairHuff { pad_exp, cc } => encode_fp8_pairhuff_blocks_with_model(
+                self.codec,
+                *pad_exp,
+                cc,
+                num_blocks,
+                self.block_elems,
+                blocks_raw,
+            ),
+        }
+    }
+}
+
 /// Encode `num_blocks` uniform logical blocks of `block_elems` elements each into `SUPLE002` format.
 ///
 /// `blocks_raw` must have exact length `num_blocks * block_uncompressed_bytes`.
@@ -714,102 +1419,20 @@ pub fn encode_suple002_blocks(
             blocks_raw.len()
         )));
     }
-    if let Some(eb) = codec.elem_bytes() {
-        let want = (block_elems as usize)
-            .checked_mul(eb as usize)
-            .ok_or_else(|| {
-                IngotError::ContractValidation("SUPLE002 block byte size overflow".to_string())
-            })?;
-        if block_uncompressed_bytes != want {
-            return Err(IngotError::ContractValidation(format!(
-                "SUPLE002 {} expects block_uncompressed_bytes={want} (got {block_uncompressed_bytes})",
-                codec.as_str()
-            )));
-        }
-    }
-
-    match codec {
-        Suple002Codec::Raw => {
-            let mut offsets = Vec::with_capacity(num_blocks as usize + 1);
-            let mut cur = 0u64;
-            for _ in 0..num_blocks {
-                offsets.push(cur);
-                cur += block_uncompressed_bytes as u64;
-            }
-            offsets.push(cur);
-            let max_block_bytes = u32::try_from(block_uncompressed_bytes).map_err(|_| {
-                IngotError::ContractValidation("SUPLE002 Raw block exceeds u32::MAX".to_string())
-            })?;
-            Ok(EncodedSuple002Blocks {
-                codec,
-                num_blocks,
-                block_elems,
-                lut_bytes: Vec::new(),
-                block_offsets: offsets,
-                payload: blocks_raw.to_vec(),
-                max_block_bytes,
-            })
-        }
-        Suple002Codec::Bf16Tans4L | Suple002Codec::Bf16Tans8L => {
-            encode_bf16_tans_blocks(codec, num_blocks as usize, block_elems, blocks_raw)
-        }
-        Suple002Codec::Bf16PairHuff4L | Suple002Codec::Bf16PairHuff32L => {
-            encode_bf16_pairhuff_blocks(codec, num_blocks as usize, block_elems, blocks_raw)
-        }
-        Suple002Codec::Fp8Tans4L => {
-            encode_fp8_tans_blocks(codec, num_blocks as usize, block_elems, blocks_raw)
-        }
-        Suple002Codec::Fp8PairHuff1L
-        | Suple002Codec::Fp8PairHuff4L
-        | Suple002Codec::Fp8PairHuff32L => {
-            encode_fp8_pairhuff_blocks(codec, num_blocks as usize, block_elems, blocks_raw)
-        }
-    }
+    let mut hist = Suple002Histogram::new(codec, block_elems, block_uncompressed_bytes)?;
+    hist.observe_blocks(blocks_raw)?;
+    let model = hist.build_model()?;
+    model.encode_blocks(blocks_raw, 1)
 }
 
-fn encode_bf16_tans_blocks(
+fn encode_bf16_tans_blocks_with_model(
     codec: Suple002Codec,
+    model: &TansModel,
     num_blocks: usize,
     k: u32,
     blocks_raw: &[u8],
-) -> Result<EncodedSuple002Blocks, IngotError> {
+) -> Result<(Vec<u8>, Vec<u64>, u32), IngotError> {
     let nl = codec.num_lanes() as usize;
-    let mut exp_hist = [0u64; 256];
-    for c in blocks_raw.chunks_exact(2) {
-        let w = u16::from_le_bytes([c[0], c[1]]);
-        exp_hist[((w >> 7) & 0xFF) as usize] += 1;
-    }
-
-    let mut ranked: Vec<(u64, u8)> = (0..256u32).map(|e| (exp_hist[e as usize], e as u8)).collect();
-    ranked.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-
-    let total_elems: u64 = exp_hist.iter().sum();
-    let min_promote_p = 1.0 / (8.0 * (PLE_TANS_L as f64) * std::f64::consts::LN_2);
-    let min_promote_cnt = ((total_elems as f64) * min_promote_p).ceil() as u64;
-
-    let mut exp_to_sym = [BF16_TANS_ESC_SYM as u8; 256];
-    let mut sym_counts = [0u64; BF16_TANS_NUM_SYMS];
-    let mut sym_exp = [0u8; BF16_TANS_NUM_SYMS];
-    let mut esc_cnt = 0u64;
-
-    for i in 0..BF16_TANS_TOP_EXPS {
-        let (cnt, exp_v) = ranked[i];
-        if cnt > 0 && (i == 0 || cnt >= min_promote_cnt) {
-            exp_to_sym[exp_v as usize] = i as u8;
-            sym_counts[i] = cnt;
-            sym_exp[i] = exp_v;
-        } else {
-            esc_cnt += cnt;
-        }
-    }
-    for &(cnt, _) in &ranked[BF16_TANS_TOP_EXPS..] {
-        esc_cnt += cnt;
-    }
-    sym_counts[BF16_TANS_ESC_SYM] = esc_cnt.max(1);
-    sym_exp[BF16_TANS_ESC_SYM] = 0;
-
-    let mut model = TansModel::build(&sym_counts, &sym_exp, BF16_TANS_ESC_SYM);
-    model.exp_to_sym = exp_to_sym;
 
     let w_sm_bytes = align_up_u32_to_usize(k, 4)?;
     let hdr_bytes = (nl * 10 + 7) >> 3;
@@ -1019,89 +1642,20 @@ fn encode_bf16_tans_blocks(
         max_block_bytes = max_block_bytes.max(aligned_sz as u32);
     }
     block_offsets.push(payload.len() as u64);
-
-    let lut_bytes = Suple002Lut::TansU32(model.dec_lut.to_vec()).to_le_bytes();
-    Ok(EncodedSuple002Blocks {
-        codec,
-        num_blocks: num_blocks as u64,
-        block_elems: k,
-        lut_bytes,
-        block_offsets,
-        payload,
-        max_block_bytes,
-    })
+    Ok((payload, block_offsets, max_block_bytes))
 }
 
-fn encode_bf16_pairhuff_blocks(
+fn encode_bf16_pairhuff_blocks_with_model(
     codec: Suple002Codec,
+    exp_to_sym: &[u8; 256],
+    pad_exp: u8,
+    cc: &CanonicalCode,
     num_blocks: usize,
     k: u32,
     blocks_raw: &[u8],
-) -> Result<EncodedSuple002Blocks, IngotError> {
+) -> Result<(Vec<u8>, Vec<u64>, u32), IngotError> {
     let nl = codec.num_lanes() as usize;
-    let mut exp_hist = [0u64; 256];
-    for c in blocks_raw.chunks_exact(2) {
-        let w = u16::from_le_bytes([c[0], c[1]]);
-        exp_hist[((w >> 7) & 0xFF) as usize] += 1;
-    }
-
-    let mut ranked: Vec<(u64, u8)> = (0..256u32).map(|e| (exp_hist[e as usize], e as u8)).collect();
-    ranked.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-
-    let mut top15_exp = [0u8; BF16_PH_TOP_EXPS];
-    let mut exp_to_sym = [BF16_PH_TOP_EXPS as u8; 256];
-    for i in 0..BF16_PH_TOP_EXPS {
-        top15_exp[i] = ranked[i].1;
-        exp_to_sym[ranked[i].1 as usize] = i as u8;
-    }
-    let pad_exp = top15_exp[0];
-
-    let mut pair_freq = [0u64; BF16_PH_NUM_SYMS];
     let mut row_u16 = vec![0u16; k as usize];
-    for b in 0..num_blocks {
-        let raw_slice = &blocks_raw[b * (k as usize) * 2..(b + 1) * (k as usize) * 2];
-        for (dst, c) in row_u16.iter_mut().zip(raw_slice.chunks_exact(2)) {
-            *dst = u16::from_le_bytes([c[0], c[1]]);
-        }
-        let mut ki = 0usize;
-        while ki < k as usize {
-            let e0 = ((row_u16[ki] >> 7) & 0xFF) as u8;
-            let e1 = if ki + 1 < k as usize {
-                ((row_u16[ki + 1] >> 7) & 0xFF) as u8
-            } else {
-                pad_exp
-            };
-            let s0 = exp_to_sym[e0 as usize] as usize;
-            let s1 = exp_to_sym[e1 as usize] as usize;
-            let psym = if s0 < BF16_PH_TOP_EXPS && s1 < BF16_PH_TOP_EXPS {
-                s0 * BF16_PH_TOP_EXPS + s1
-            } else {
-                BF16_PH_ESC_SYM
-            };
-            pair_freq[psym] += 1;
-            ki += 2;
-        }
-    }
-
-    let cc = build_length_limited_huffman(&pair_freq, PLE_PAIRHUFF_MAX_LEN);
-    let mut lut = vec![0u32; PLE_PAIRHUFF_LUT_SIZE];
-    for psym in 0..BF16_PH_NUM_SYMS {
-        let l = cc.len[psym];
-        let rc = cc.rev_code[psym] as usize;
-        let entry = if psym < BF16_PH_ESC_SYM {
-            let e0 = top15_exp[psym / BF16_PH_TOP_EXPS];
-            let e1 = top15_exp[psym % BF16_PH_TOP_EXPS];
-            (u32::from(e1) << 23) | (u32::from(e0) << 7) | u32::from(l)
-        } else {
-            0x8000_0000u32 | u32::from(l)
-        };
-        let step = 1usize << l;
-        let mut idx = rc;
-        while idx < PLE_PAIRHUFF_LUT_SIZE {
-            lut[idx] = entry;
-            idx += step;
-        }
-    }
 
     let w_sm_bytes = align_up_u32_to_usize(k, 4)?;
     let blk_span = (nl as u32) * 4;
@@ -1289,37 +1843,17 @@ fn encode_bf16_pairhuff_blocks(
         max_block_bytes = max_block_bytes.max(aligned_sz as u32);
     }
     block_offsets.push(payload.len() as u64);
-
-    let lut_bytes = Suple002Lut::Bf16PairHuffU32(lut).to_le_bytes();
-    Ok(EncodedSuple002Blocks {
-        codec,
-        num_blocks: num_blocks as u64,
-        block_elems: k,
-        lut_bytes,
-        block_offsets,
-        payload,
-        max_block_bytes,
-    })
+    Ok((payload, block_offsets, max_block_bytes))
 }
 
-fn encode_fp8_tans_blocks(
+fn encode_fp8_tans_blocks_with_model(
     codec: Suple002Codec,
+    model: &TansModel,
     num_blocks: usize,
     k: u32,
     blocks_raw: &[u8],
-) -> Result<EncodedSuple002Blocks, IngotError> {
+) -> Result<(Vec<u8>, Vec<u64>, u32), IngotError> {
     let nl = codec.num_lanes() as usize;
-    let mut exp_hist = [0u64; FP8_NUM_EXPS];
-    for &b in blocks_raw {
-        exp_hist[((b >> 3) & 0x0F) as usize] += 1;
-    }
-    for c in &mut exp_hist {
-        if *c == 0 {
-            *c = 1;
-        }
-    }
-    let sym_exp: [u8; FP8_NUM_EXPS] = std::array::from_fn(|e| e as u8);
-    let model = TansModel::build(&exp_hist, &sym_exp, FP8_NUM_EXPS);
 
     let w_sm_bytes = ((k as usize) + 1) >> 1;
     let hdr_bytes = (nl * 10 + 7) >> 3;
@@ -1480,67 +2014,18 @@ fn encode_fp8_tans_blocks(
         max_block_bytes = max_block_bytes.max(raw_sz as u32);
     }
     block_offsets.push(payload.len() as u64);
-
-    let lut_bytes = Suple002Lut::TansU32(model.dec_lut.to_vec()).to_le_bytes();
-    Ok(EncodedSuple002Blocks {
-        codec,
-        num_blocks: num_blocks as u64,
-        block_elems: k,
-        lut_bytes,
-        block_offsets,
-        payload,
-        max_block_bytes,
-    })
+    Ok((payload, block_offsets, max_block_bytes))
 }
 
-fn encode_fp8_pairhuff_blocks(
+fn encode_fp8_pairhuff_blocks_with_model(
     codec: Suple002Codec,
+    pad_exp: u8,
+    cc: &CanonicalCode,
     num_blocks: usize,
     k: u32,
     blocks_raw: &[u8],
-) -> Result<EncodedSuple002Blocks, IngotError> {
+) -> Result<(Vec<u8>, Vec<u64>, u32), IngotError> {
     let nl = codec.num_lanes() as usize;
-    let mut pair_freq = [0u64; FP8_PH_NUM_SYMS];
-    for b in 0..num_blocks {
-        let row = &blocks_raw[b * (k as usize)..(b + 1) * (k as usize)];
-        let mut ki = 0usize;
-        while ki < k as usize {
-            let e0 = ((row[ki] >> 3) & 0x0F) as usize;
-            let e1 = if ki + 1 < k as usize {
-                ((row[ki + 1] >> 3) & 0x0F) as usize
-            } else {
-                7usize
-            };
-            pair_freq[(e0 << 4) | e1] += 1;
-            ki += 2;
-        }
-    }
-
-    let mut pad_exp = 7u8;
-    let mut best_c = 0u64;
-    for e0 in 0..16usize {
-        let c: u64 = (0..16usize).map(|e1| pair_freq[(e0 << 4) | e1]).sum();
-        if c > best_c {
-            best_c = c;
-            pad_exp = e0 as u8;
-        }
-    }
-
-    let cc = build_length_limited_huffman(&pair_freq, PLE_PAIRHUFF_MAX_LEN);
-    let mut lut = vec![0u16; PLE_PAIRHUFF_LUT_SIZE];
-    for psym in 0..FP8_PH_NUM_SYMS {
-        let l = cc.len[psym];
-        let rc = cc.rev_code[psym] as usize;
-        let e0 = (psym >> 4) & 0x0F;
-        let e1 = psym & 0x0F;
-        let entry = ((e1 as u16) << 11) | (u16::from(l) << 7) | ((e0 as u16) << 3);
-        let step = 1usize << l;
-        let mut idx = rc;
-        while idx < PLE_PAIRHUFF_LUT_SIZE {
-            lut[idx] = entry;
-            idx += step;
-        }
-    }
 
     let w_sm_bytes = ((k as usize) + 1) >> 1;
     let blk_span = (nl as u32) * 4;
@@ -1669,17 +2154,7 @@ fn encode_fp8_pairhuff_blocks(
         max_block_bytes = max_block_bytes.max(raw_sz as u32);
     }
     block_offsets.push(payload.len() as u64);
-
-    let lut_bytes = Suple002Lut::Fp8PairHuffU16(lut).to_le_bytes();
-    Ok(EncodedSuple002Blocks {
-        codec,
-        num_blocks: num_blocks as u64,
-        block_elems: k,
-        lut_bytes,
-        block_offsets,
-        payload,
-        max_block_bytes,
-    })
+    Ok((payload, block_offsets, max_block_bytes))
 }
 
 /// Bit-exact CPU decoder for a single `SUPLE002` block into `dst`.

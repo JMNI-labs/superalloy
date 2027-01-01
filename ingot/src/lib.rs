@@ -38,10 +38,12 @@ pub use inspect::{
 pub use ple::ple_test_support;
 pub use ple::{
     compute_suple002_layout, decode_suple002_block, encode_suple002_blocks,
-    validate_suple002_block_offsets, verify_suple002_sha256, write_ple_shard,
-    write_suple002_compressed, write_suple002_from_encoded, EncodedSuple002Blocks, PleFile,
-    PleFileHeader, PleHeader, PleShardWriter, Suple002Codec, Suple002Header, Suple002Lut,
-    Suple002TableMeta, Suple002Writer, MAX_SUPLE002_BLOCK_BYTES, MAX_SUPLE002_OFFSETS_BYTES,
+    transcode_suple001_to_suple002, validate_suple002_block_offsets, verify_suple002_sha256,
+    write_ple_shard, write_suple002_compressed, write_suple002_from_encoded,
+    EncodedSuple002Blocks, PleFile, PleFileHeader, PleHeader, PleShardWriter, Suple002Codec,
+    Suple002EncoderModel, Suple002Header, Suple002Histogram, Suple002Lut,
+    Suple002StreamingEncoder, Suple002TableMeta, Suple002Writer,
+    DEFAULT_SUPLE002_STREAM_CHUNK_BYTES, MAX_SUPLE002_BLOCK_BYTES, MAX_SUPLE002_OFFSETS_BYTES,
     PLE_ALIGNMENT_BYTES, PLE_FORMAT_VERSION, PLE_MAGIC, SUPLE002_FORMAT_VERSION,
     SUPLE002_GUARD_BYTES, SUPLE002_HEADER_BYTES, SUPLE002_MAGIC, SUPLE002_META_ALIGN_BYTES,
 };

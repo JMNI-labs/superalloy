@@ -391,12 +391,7 @@ def write_suple002_shard(
     Uses ``superalloy_crucible.write_suple002_shard`` (``F_NOCACHE`` direct I/O) when available
     and ``use_crucible=True``, falling back to a byte-for-byte identical pure-Python writer.
     """
-    if isinstance(codec, Suple002Codec):
-        codec_enum = codec
-    elif isinstance(codec, str):
-        codec_enum = Suple002Codec.from_name(codec)
-    else:
-        codec_enum = Suple002Codec(int(codec))
+    codec_enum = _coerce_codec(codec)
 
     if use_crucible:
         try:
@@ -419,23 +414,7 @@ def write_suple002_shard(
                     offsets_arg,
                     payload,
                 )
-                return Suple002Header(
-                    version=int(d["version"]),
-                    codec=Suple002Codec(int(d["codec_id"])),
-                    num_rows=int(d["num_rows"]),
-                    row_elems=int(d["row_elems"]),
-                    rows_per_block=int(d["rows_per_block"]),
-                    row_bytes=int(d["row_bytes"]),
-                    num_blocks=int(d["num_blocks"]),
-                    lut_offset=int(d["lut_offset"]),
-                    lut_bytes=int(d["lut_bytes"]),
-                    offsets_offset=int(d["offsets_offset"]),
-                    data_offset=int(d["data_offset"]),
-                    payload_bytes=int(d["payload_bytes"]),
-                    flags=int(d["flags"]),
-                    max_block_bytes=int(d["max_block_bytes"]),
-                    sha256=str(d["sha256"]),
-                )
+                return _header_from_crucible_dict(d)
         except ImportError:
             pass
 
@@ -599,6 +578,130 @@ def write_suple002_from_grain(
     )
 
 
+def _header_from_crucible_dict(d: dict[str, Any]) -> Suple002Header:
+    return Suple002Header(
+        version=int(d["version"]),
+        codec=Suple002Codec(int(d["codec_id"])),
+        num_rows=int(d["num_rows"]),
+        row_elems=int(d["row_elems"]),
+        rows_per_block=int(d["rows_per_block"]),
+        row_bytes=int(d["row_bytes"]),
+        num_blocks=int(d["num_blocks"]),
+        lut_offset=int(d["lut_offset"]),
+        lut_bytes=int(d["lut_bytes"]),
+        offsets_offset=int(d["offsets_offset"]),
+        data_offset=int(d["data_offset"]),
+        payload_bytes=int(d["payload_bytes"]),
+        flags=int(d["flags"]),
+        max_block_bytes=int(d["max_block_bytes"]),
+        sha256=str(d["sha256"]),
+    )
+
+
+def _coerce_codec(codec: Suple002Codec | str | int) -> Suple002Codec:
+    if isinstance(codec, Suple002Codec):
+        return codec
+    if isinstance(codec, str):
+        return Suple002Codec.from_name(codec)
+    return Suple002Codec(int(codec))
+
+
+class Suple002StreamingEncoder:
+    """Two-pass O(1)-RAM multi-threaded streaming encoder for ``SUPLE002`` `.ple` shards.
+
+    Backed by ``superalloy_crucible.Suple002StreamingEncoder`` (native Rust + ``F_NOCACHE``).
+    """
+
+    def __init__(
+        self,
+        *,
+        codec: Suple002Codec | str | int,
+        num_rows: int,
+        row_elems: int,
+        rows_per_block: int,
+        row_bytes: int,
+        num_threads: int = 0,
+    ) -> None:
+        codec_enum = _coerce_codec(codec)
+        try:
+            import superalloy_crucible  # type: ignore[import-not-found]
+        except ImportError as exc:
+            raise RuntimeError(
+                "Suple002StreamingEncoder requires the compiled superalloy_crucible extension"
+            ) from exc
+        if not hasattr(superalloy_crucible, "Suple002StreamingEncoder"):
+            raise RuntimeError(
+                "installed superalloy_crucible lacks Suple002StreamingEncoder; rebuild crucible"
+            )
+        self._codec = codec_enum
+        self._inner = superalloy_crucible.Suple002StreamingEncoder(
+            int(codec_enum),
+            int(num_rows),
+            int(row_elems),
+            int(rows_per_block),
+            int(row_bytes),
+            int(num_threads),
+        )
+
+    @property
+    def codec(self) -> Suple002Codec:
+        return self._codec
+
+    def observe_rows(self, raw_rows: bytes | bytearray | memoryview) -> None:
+        self._inner.observe_rows(raw_rows)
+
+    def begin_writing(self, path: str | Path) -> None:
+        self._inner.begin_writing(str(path))
+
+    def write_rows(self, raw_rows: bytes | bytearray | memoryview) -> None:
+        self._inner.write_rows(raw_rows)
+
+    @property
+    def rows_observed(self) -> int:
+        return int(self._inner.rows_observed())
+
+    @property
+    def rows_written(self) -> int:
+        return int(self._inner.rows_written())
+
+    def finish(self) -> Suple002Header:
+        return _header_from_crucible_dict(self._inner.finish())
+
+
+def transcode_suple001_to_suple002(
+    src_path: str | Path,
+    dst_path: str | Path,
+    *,
+    codec: Suple002Codec | str | int,
+    rows_per_block: int = 1,
+    row_elems: int | None = None,
+    chunk_bytes: int = 64 * 1024 * 1024,
+    num_threads: int = 0,
+) -> Suple002Header:
+    """Stream-transcode a ``SUPLE001`` `.ple` shard into a bit-exact ``SUPLE002`` `.ple` shard."""
+    codec_enum = _coerce_codec(codec)
+    try:
+        import superalloy_crucible  # type: ignore[import-not-found]
+    except ImportError as exc:
+        raise RuntimeError(
+            "transcode_suple001_to_suple002 requires the compiled superalloy_crucible extension"
+        ) from exc
+    if not hasattr(superalloy_crucible, "transcode_suple001_to_suple002"):
+        raise RuntimeError(
+            "installed superalloy_crucible lacks transcode_suple001_to_suple002; rebuild crucible"
+        )
+    d = superalloy_crucible.transcode_suple001_to_suple002(
+        str(src_path),
+        str(dst_path),
+        int(codec_enum),
+        int(rows_per_block),
+        None if row_elems is None else int(row_elems),
+        int(chunk_bytes),
+        int(num_threads),
+    )
+    return _header_from_crucible_dict(d)
+
+
 __all__ = [
     "MAX_SUPLE002_BLOCK_BYTES",
     "MAX_SUPLE002_OFFSETS_BYTES",
@@ -613,9 +716,11 @@ __all__ = [
     "SUPLE002_META_ALIGN_BYTES",
     "Suple002Codec",
     "Suple002Header",
+    "Suple002StreamingEncoder",
     "compute_suple002_layout",
     "decode_ple_header",
     "read_ple_header",
+    "transcode_suple001_to_suple002",
     "write_suple002_from_grain",
     "write_suple002_shard",
 ]
