@@ -268,3 +268,63 @@ def test_suple002_real_grain_ple_lossless_roundtrip_if_available(tmp_path: Path)
         assert hdr.codec == expected_codec
         assert hdr.num_rows == rows
         assert hdr.row_elems == fp8_k
+
+
+def test_suple002_streaming_encoder_and_transcode_crucible_parity(tmp_path: Path) -> None:
+    crucible = pytest.importorskip("superalloy_crucible")
+    if not hasattr(crucible, "Suple002StreamingEncoder"):
+        pytest.skip("superalloy_crucible build predates Suple002StreamingEncoder")
+
+    from smelt.preparation.ple import Suple002StreamingEncoder, transcode_suple001_to_suple002
+
+    num_rows = 75
+    row_elems = 96
+    rows_per_block = 32
+    row_bytes = row_elems * 2
+    vals = [((122 + ((i * 7) % 5)) << 7) | (i & 0x7F) for i in range(num_rows * row_elems)]
+    raw = struct.pack(f"<{num_rows * row_elems}H", *vals)
+
+    ref_path = tmp_path / "ref_oneshot.ple"
+    ref_d = crucible.write_suple002_compressed_shard(
+        str(ref_path), "bf16_tans_4l", num_rows, row_elems, rows_per_block, row_bytes, raw
+    )
+    ref_bytes = ref_path.read_bytes()
+
+    # Two-pass streaming encoder with irregular chunk boundaries
+    stream_path = tmp_path / "stream.ple"
+    enc = Suple002StreamingEncoder(
+        codec="bf16_tans_4l",
+        num_rows=num_rows,
+        row_elems=row_elems,
+        rows_per_block=rows_per_block,
+        row_bytes=row_bytes,
+        num_threads=4,
+    )
+    chunks = [raw[: 11 * row_bytes], raw[11 * row_bytes : 47 * row_bytes], raw[47 * row_bytes :]]
+    for c in chunks:
+        enc.observe_rows(c)
+    assert enc.rows_observed == num_rows
+    enc.begin_writing(stream_path)
+    for c in chunks:
+        enc.write_rows(c)
+    assert enc.rows_written == num_rows
+    shdr = enc.finish()
+    assert shdr.sha256 == ref_d["sha256"]
+    assert stream_path.read_bytes() == ref_bytes
+
+    # Direct SUPLE001 -> SUPLE002 streaming transcode
+    v1_path = tmp_path / "src_v1.ple"
+    crucible.write_ple_shard(str(v1_path), num_rows, row_bytes, raw)
+    trans_path = tmp_path / "trans_v2.ple"
+    thdr = transcode_suple001_to_suple002(
+        v1_path,
+        trans_path,
+        codec=Suple002Codec.BF16_TANS_4L,
+        rows_per_block=rows_per_block,
+        row_elems=row_elems,
+        chunk_bytes=row_bytes * rows_per_block * 2,
+        num_threads=4,
+    )
+    assert thdr.sha256 == ref_d["sha256"]
+    assert trans_path.read_bytes() == ref_bytes
+    assert read_ple_header(trans_path) == thdr
