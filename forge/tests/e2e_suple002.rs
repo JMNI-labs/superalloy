@@ -18,9 +18,10 @@ use std::sync::Arc;
 
 use common::{
     base_wave6_allocations, base_wave6_serving_contract, compile_test_mtl4_archive,
-    make_retained_alloc, make_skewed_bf16, make_skewed_fp8, run_wave6_engine_prompt,
-    sign_and_write_test_ingot, temp_dir, wave6_disk_load_config, TempCleanup,
+    make_retained_alloc, run_wave6_engine_prompt, sign_and_write_test_ingot, temp_dir,
+    wave6_disk_load_config, TempCleanup,
 };
+use superalloy_ingot::ple_test_support::{make_skewed_bf16, make_skewed_fp8};
 use superalloy_forge::ple_store::{
     write_ple_shard, write_suple002_compressed, EmbeddingTableRuntimeConfig, EmbeddingTableStore,
     Suple002Codec, Suple002GpuDecoder,

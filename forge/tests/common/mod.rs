@@ -30,8 +30,8 @@ use superalloy_quench::Device;
 #[allow(unused_imports)]
 pub use wave6_test_helpers::{
     base_wave6_allocations, base_wave6_serving_contract, compile_test_mtl4_archive,
-    make_retained_alloc, make_skewed_bf16, make_skewed_fp8, run_wave6_engine_prompt,
-    sign_and_write_test_ingot, wave6_disk_load_config, write_test_ple_table,
+    make_retained_alloc, run_wave6_engine_prompt, sign_and_write_test_ingot,
+    wave6_disk_load_config, write_test_ple_table,
 };
 
 static SEQ: AtomicU64 = AtomicU64::new(0);
@@ -1315,67 +1315,6 @@ pub mod wave6_test_helpers {
             ..EmbeddingTableDesc::default()
         };
         (desc, table_data)
-    }
-
-    /// Deterministic skewed BF16 weights for lossless PLE integration tests.
-    pub fn make_skewed_bf16(rows: usize, k: usize, seed: u64) -> Vec<u8> {
-        let mut out = Vec::with_capacity(rows * k * 2);
-        let mut s = seed;
-        for r in 0..rows {
-            for c in 0..k {
-                s = s
-                    .wrapping_mul(6364136223846793005)
-                    .wrapping_add(1442695040888963407);
-                let u = ((s >> 32) & 0xFFFF) as u32;
-                let exp: u16 = if u < 21000 {
-                    122
-                } else if u < 39000 {
-                    123
-                } else if u < 52000 {
-                    121
-                } else if u < 59000 {
-                    124
-                } else if u < 63500 {
-                    120
-                } else if u < 65000 {
-                    119
-                } else {
-                    ((u + r as u32 + c as u32) & 0xFF) as u16
-                };
-                let sign = ((s >> 63) & 1) as u16;
-                let mant = ((s >> 16) & 0x7F) as u16;
-                let w = (sign << 15) | (exp << 7) | mant;
-                out.extend_from_slice(&w.to_le_bytes());
-            }
-        }
-        out
-    }
-
-    /// Deterministic skewed FP8 E4M3 weights for lossless PLE integration tests.
-    pub fn make_skewed_fp8(rows: usize, k: usize, seed: u64) -> Vec<u8> {
-        let mut out = Vec::with_capacity(rows * k);
-        let mut s = seed;
-        for r in 0..rows {
-            for c in 0..k {
-                s = s.wrapping_mul(6364136223846793005).wrapping_add(1);
-                let u = ((s >> 32) & 0xFFFF) as u32;
-                let exp: u8 = if u < 25000 {
-                    5
-                } else if u < 44000 {
-                    6
-                } else if u < 55000 {
-                    4
-                } else if u < 61000 {
-                    7
-                } else {
-                    ((u + r as u32 + c as u32) & 0x0F) as u8
-                };
-                let sign = ((s >> 63) & 1) as u8;
-                let mant = ((s >> 20) & 0x07) as u8;
-                out.push((sign << 7) | (exp << 3) | mant);
-            }
-        }
-        out
     }
 
     pub fn make_retained_alloc(id: u32, name: &str, nbytes: u64) -> Allocation {

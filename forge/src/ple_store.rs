@@ -1329,12 +1329,26 @@ fn run_steal_loop(ctx: &StealBatchContext, io_buf: &mut [u8]) -> Result<(), Forg
     Ok(())
 }
 
-/// Shared lock-free work-stealing batch state for `SUPLE002` compressed block reads
-/// (either reading raw compressed blocks into a packed GPU slab, or reading + CPU-decoding
+/// Source of compressed `SUPLE002` block bytes for a [`Suple002StealContext`] pool batch.
+#[derive(Clone, Copy)]
+enum Suple002BlockSource {
+    /// Read compressed block spans from disk (`abs_off`, `comp_len`) via `DirectFile`.
+    Disk {
+        file: *const DirectFile,
+        file_len: u64,
+    },
+    /// Slice compressed block spans directly from an in-memory compressed slab (`rel_off`, `comp_len`).
+    RamSlab {
+        ptr: *const u8,
+        len: usize,
+    },
+}
+
+/// Shared lock-free work-stealing batch state for `SUPLE002` compressed block reads/decodes
+/// (either reading raw compressed blocks into a packed GPU slab, or reading/slicing + CPU-decoding
 /// directly into disjoint uncompressed block slots on the persistent [`GatherWorkerPool`]).
 struct Suple002StealContext {
-    file: *const DirectFile,
-    file_len: u64,
+    source: Suple002BlockSource,
     meta: *const Suple002TableMeta,
     jobs_ptr: *const (u64, u64, usize, usize),
     jobs_len: usize,
@@ -1343,29 +1357,30 @@ struct Suple002StealContext {
     next_tile: AtomicUsize,
     completion: BatchCompletion,
     dst: DisjointSlotWriter,
-    /// When non-null, workers read raw compressed block bytes into `dst.slice_mut(slab_offsets[out_slot], comp_len)`.
-    /// When null, workers read + CPU-decode into `dst.slot_mut(out_slot, block_uncompressed_bytes)`.
+    /// When non-null, workers place raw compressed block bytes into `dst.slice_mut(slab_offsets[out_slot], comp_len)`.
+    /// When null, workers decode directly into `dst.slot_mut(out_slot, block_uncompressed_bytes)`.
     slab_offsets_ptr: *const u64,
 }
 
-// SAFETY: All pointers reference immutable stack/shard memory kept alive by `BatchWaitGuard`
-// until every dispatched pool worker finishes; every `out_slot` is pairwise-distinct and in-bounds.
+// SAFETY: All pointers reference immutable stack/shard/RAM-slab memory kept alive by
+// `BatchWaitGuard` until every dispatched pool worker finishes; every `out_slot` is
+// pairwise-distinct and in-bounds.
 unsafe impl Sync for Suple002StealContext {}
 
 fn run_suple002_steal_loop(
     ctx: &Suple002StealContext,
     io_buf: &mut [u8],
 ) -> Result<(), ForgeError> {
-    // SAFETY: Caller keeps `file`, `meta`, `jobs`, and optional `slab_offsets` alive until join.
-    let file = unsafe { &*ctx.file };
+    // SAFETY: Caller keeps `source`, `meta`, `jobs`, and optional `slab_offsets` alive until join.
     let meta = unsafe { &*ctx.meta };
     let jobs = unsafe { std::slice::from_raw_parts(ctx.jobs_ptr, ctx.jobs_len) };
     let raw_into_slab = !ctx.slab_offsets_ptr.is_null();
     let block_uncomp = meta.header.block_uncompressed_bytes();
-    let mut comp_buf = if raw_into_slab {
-        Vec::new()
-    } else {
-        vec![0u8; meta.header.max_block_bytes as usize]
+    let mut comp_buf = match ctx.source {
+        Suple002BlockSource::Disk { .. } if !raw_into_slab => {
+            vec![0u8; meta.header.max_block_bytes as usize]
+        }
+        _ => Vec::new(),
     };
 
     loop {
@@ -1375,24 +1390,47 @@ fn run_suple002_steal_loop(
         }
         let start = tile * ctx.stride;
         let end = (start + ctx.stride).min(jobs.len());
-        for &(_bid, abs_off, comp_len, out_slot) in &jobs[start..end] {
-            if raw_into_slab {
-                // SAFETY: `slab_offsets_ptr` has `>= jobs.len() + 1` entries and each `out_slot`
-                // maps to a strictly disjoint `[dst_off..dst_off + comp_len)` range in `ctx.dst`.
-                let dst_off = unsafe { *ctx.slab_offsets_ptr.add(out_slot) } as usize;
-                let dst_slice = unsafe { ctx.dst.slice_mut(dst_off, comp_len) };
-                read_span_aligned_or_direct(file, ctx.file_len, abs_off, dst_slice, io_buf)?;
-            } else {
-                read_span_aligned_or_direct(
-                    file,
-                    ctx.file_len,
-                    abs_off,
-                    &mut comp_buf[..comp_len],
-                    io_buf,
-                )?;
-                // SAFETY: `out_slot` is pairwise-distinct and in-bounds for `block_uncomp`.
-                let dst_slot = unsafe { ctx.dst.slot_mut(out_slot, block_uncomp) };
-                meta.decode_block(&comp_buf[..comp_len], dst_slot)?;
+        match ctx.source {
+            Suple002BlockSource::Disk { file, file_len } => {
+                // SAFETY: Caller keeps `DirectFile` alive until all workers complete.
+                let file = unsafe { &*file };
+                for &(_bid, abs_off, comp_len, out_slot) in &jobs[start..end] {
+                    if raw_into_slab {
+                        // SAFETY: `slab_offsets_ptr` has `>= jobs.len() + 1` entries and each
+                        // `out_slot` maps to a disjoint `[dst_off..dst_off + comp_len)` range.
+                        let dst_off = unsafe { *ctx.slab_offsets_ptr.add(out_slot) } as usize;
+                        let dst_slice = unsafe { ctx.dst.slice_mut(dst_off, comp_len) };
+                        read_span_aligned_or_direct(file, file_len, abs_off, dst_slice, io_buf)?;
+                    } else {
+                        read_span_aligned_or_direct(
+                            file,
+                            file_len,
+                            abs_off,
+                            &mut comp_buf[..comp_len],
+                            io_buf,
+                        )?;
+                        // SAFETY: `out_slot` is pairwise-distinct and in-bounds for `block_uncomp`.
+                        let dst_slot = unsafe { ctx.dst.slot_mut(out_slot, block_uncomp) };
+                        meta.decode_block(&comp_buf[..comp_len], dst_slot)?;
+                    }
+                }
+            }
+            Suple002BlockSource::RamSlab { ptr, len } => {
+                // SAFETY: Caller keeps `ram_slab` alive until all workers complete.
+                let ram_slab = unsafe { std::slice::from_raw_parts(ptr, len) };
+                for &(_bid, rel_off, comp_len, out_slot) in &jobs[start..end] {
+                    let s = rel_off as usize;
+                    let src = &ram_slab[s..s + comp_len];
+                    if raw_into_slab {
+                        let dst_off = unsafe { *ctx.slab_offsets_ptr.add(out_slot) } as usize;
+                        let dst_slice = unsafe { ctx.dst.slice_mut(dst_off, comp_len) };
+                        dst_slice.copy_from_slice(src);
+                    } else {
+                        // SAFETY: `out_slot` is pairwise-distinct and in-bounds for `block_uncomp`.
+                        let dst_slot = unsafe { ctx.dst.slot_mut(out_slot, block_uncomp) };
+                        meta.decode_block(src, dst_slot)?;
+                    }
+                }
             }
         }
     }
@@ -2096,13 +2134,13 @@ impl StoreTables {
         self.cpu_blocks_decoded.load(Ordering::Relaxed)
     }
 
-    /// Execute `SUPLE002` disk read/decode jobs on the persistent [`GatherWorkerPool`] (zero
-    /// per-step OS thread spawns). When `slab_offsets` is `Some`, workers read raw compressed
-    /// block bytes into disjoint `packed_slab` slices via `DisjointSlotWriter::slice_mut`; when
-    /// `None`, workers read + CPU-decode directly into disjoint uncompressed block slots.
+    /// Execute `SUPLE002` disk or RAM-slab read/decode jobs on the persistent [`GatherWorkerPool`]
+    /// (zero per-step OS thread spawns). When `slab_offsets` is `Some`, workers write raw
+    /// compressed block bytes into disjoint `packed_slab` slices via `DisjointSlotWriter::slice_mut`;
+    /// when `None`, workers decode directly into disjoint uncompressed block slots.
     fn dispatch_suple002_pool_jobs(
         &self,
-        shard: &EmbeddingTableShard,
+        source: Suple002BlockSource,
         meta: &Suple002TableMeta,
         jobs: &[(u64, u64, usize, usize)],
         dst: DisjointSlotWriter,
@@ -2117,8 +2155,7 @@ impl StoreTables {
         // Single-worker or single-job fast path: execute strictly inline with zero pool wake.
         if self.worker_threads <= 1 || jobs.len() == 1 {
             let ctx = Suple002StealContext {
-                file: &shard.file as *const DirectFile,
-                file_len: shard.file_len,
+                source,
                 meta: meta as *const Suple002TableMeta,
                 jobs_ptr: jobs.as_ptr(),
                 jobs_len: jobs.len(),
@@ -2149,8 +2186,7 @@ impl StoreTables {
         let helper_count = n_threads.saturating_sub(1).min(total_tiles.saturating_sub(1));
 
         let ctx = Suple002StealContext {
-            file: &shard.file as *const DirectFile,
-            file_len: shard.file_len,
+            source,
             meta: meta as *const Suple002TableMeta,
             jobs_ptr: jobs.as_ptr(),
             jobs_len: jobs.len(),
@@ -2245,37 +2281,28 @@ impl StoreTables {
                 }
             }
 
-            // Parallel or inline CPU decode directly from RAM compressed slab.
-            let n_threads = self.worker_threads.min(unique_blocks.len()).max(1);
-            if n_threads > 1 && unique_blocks.len() >= 8 {
-                let chunk_sz = unique_blocks.len().div_ceil(n_threads);
-                let first_err: Mutex<Option<ForgeError>> = Mutex::new(None);
-                thread::scope(|scope| {
-                    for (bi_chunk, out_chunk) in unique_blocks
-                        .chunks(chunk_sz)
-                        .zip(block_out.chunks_mut(chunk_sz * block_uncomp))
-                    {
-                        let err_ref = &first_err;
-                        scope.spawn(move || {
-                            for (i, &bid) in bi_chunk.iter().enumerate() {
-                                let bi = bid as usize;
-                                let s = meta.block_offsets[bi] as usize;
-                                let e = meta.block_offsets[bi + 1] as usize;
-                                let dst_slot = &mut out_chunk[i * block_uncomp..(i + 1) * block_uncomp];
-                                if let Err(err) = meta.decode_block(&ram_slab[s..e], dst_slot) {
-                                    let mut g = err_ref.lock().unwrap_or_else(|x| x.into_inner());
-                                    if g.is_none() {
-                                        *g = Some(err.into());
-                                    }
-                                    return;
-                                }
-                            }
-                        });
-                    }
-                });
-                if let Some(err) = first_err.into_inner().unwrap() {
-                    return Err(err);
+            // Decode directly from RAM compressed slab: inline for small batches or single worker,
+            // or across the persistent GatherWorkerPool (zero per-step OS thread spawns).
+            if self.worker_threads > 1 && unique_blocks.len() >= 8 {
+                let mut jobs: Vec<(u64, u64, usize, usize)> = Vec::with_capacity(unique_blocks.len());
+                for (out_slot, &bid) in unique_blocks.iter().enumerate() {
+                    let bi = bid as usize;
+                    let rel_off = meta.block_offsets[bi];
+                    let comp_len = (meta.block_offsets[bi + 1] - rel_off) as usize;
+                    jobs.push((bid, rel_off, comp_len, out_slot));
                 }
+                let writer = DisjointSlotWriter::from_slice(block_out);
+                self.dispatch_suple002_pool_jobs(
+                    Suple002BlockSource::RamSlab {
+                        ptr: ram_slab.as_ptr(),
+                        len: ram_slab.len(),
+                    },
+                    meta,
+                    &jobs,
+                    writer,
+                    None,
+                    true,
+                )?;
             } else {
                 for (i, &bid) in unique_blocks.iter().enumerate() {
                     let bi = bid as usize;
@@ -2308,6 +2335,11 @@ impl StoreTables {
         self.compressed_bytes_read
             .fetch_add(total_comp_bytes, Ordering::Relaxed);
 
+        let disk_source = Suple002BlockSource::Disk {
+            file: &shard.file as *const DirectFile,
+            file_len: shard.file_len,
+        };
+
         // Sub-path B1: GPU decode via precompiled Metal 4 PSO (persistent GatherWorkerPool reads).
         if use_gpu {
             let align = codec.block_align() as usize;
@@ -2322,7 +2354,7 @@ impl StoreTables {
             let mut packed_slab = vec![0u8; cur];
             let slab_writer = DisjointSlotWriter::from_slice(&mut packed_slab);
             self.dispatch_suple002_pool_jobs(
-                shard,
+                disk_source,
                 meta,
                 &jobs,
                 slab_writer,
@@ -2345,7 +2377,7 @@ impl StoreTables {
 
         // Sub-path B2: Bit-exact CPU decode on persistent GatherWorkerPool (zero OS thread spawns).
         let writer = DisjointSlotWriter::from_slice(block_out);
-        self.dispatch_suple002_pool_jobs(shard, meta, &jobs, writer, None, true)?;
+        self.dispatch_suple002_pool_jobs(disk_source, meta, &jobs, writer, None, true)?;
         self.cpu_blocks_decoded
             .fetch_add(unique_blocks.len() as u64, Ordering::Relaxed);
         Ok(())
@@ -7265,67 +7297,10 @@ mod tests {
         assert_eq!(gathered, 4 * (48 + 48));
     }
 
-    fn make_skewed_bf16_table(rows: usize, k: usize) -> Vec<u8> {
-        let mut out = Vec::with_capacity(rows * k * 2);
-        let mut s = 0x0F1E_2D3C_4B5A_6978u64;
-        for r in 0..rows {
-            for c in 0..k {
-                s = s
-                    .wrapping_mul(6364136223846793005)
-                    .wrapping_add(1442695040888963407);
-                let u = ((s >> 32) & 0xFFFF) as u32;
-                let exp: u16 = if u < 21000 {
-                    122
-                } else if u < 39000 {
-                    123
-                } else if u < 52000 {
-                    121
-                } else if u < 59000 {
-                    124
-                } else if u < 63500 {
-                    120
-                } else if u < 65000 {
-                    119
-                } else {
-                    ((u + r as u32 + c as u32) & 0xFF) as u16
-                };
-                let sign = ((s >> 63) & 1) as u16;
-                let mant = ((s >> 16) & 0x7F) as u16;
-                let w = (sign << 15) | (exp << 7) | mant;
-                out.extend_from_slice(&w.to_le_bytes());
-            }
-        }
-        out
-    }
-
-    fn make_skewed_fp8_table(rows: usize, k: usize) -> Vec<u8> {
-        let mut out = Vec::with_capacity(rows * k);
-        let mut s = 0xA5A5_5A5A_1357_2468u64;
-        for r in 0..rows {
-            for c in 0..k {
-                s = s.wrapping_mul(6364136223846793005).wrapping_add(1);
-                let u = ((s >> 32) & 0xFFFF) as u32;
-                let exp: u8 = if u < 25000 {
-                    5
-                } else if u < 44000 {
-                    6
-                } else if u < 55000 {
-                    4
-                } else if u < 61000 {
-                    7
-                } else {
-                    ((u + r as u32 + c as u32) & 0x0F) as u8
-                };
-                let sign = ((s >> 63) & 1) as u8;
-                let mant = ((s >> 20) & 0x07) as u8;
-                out.push((sign << 7) | (exp << 3) | mant);
-            }
-        }
-        out
-    }
-
     #[test]
     fn suple002_ple_store_disk_rowcache_ram_and_block_packing_parity() {
+        use superalloy_ingot::ple_test_support::{make_skewed_bf16, make_skewed_fp8};
+
         let dir = temp_dir("suple002_parity");
         let _c = Cleanup(dir.clone());
 
@@ -7333,7 +7308,7 @@ mod tests {
         let t0_rows = 32usize;
         let t0_k = 3072usize;
         let t0_rb = t0_k * 2;
-        let t0_ref = make_skewed_bf16_table(t0_rows, t0_k);
+        let t0_ref = make_skewed_bf16(t0_rows, t0_k, 0x0F1E_2D3C_4B5A_6978);
         let t0_path = dir.join("wide_bf16.ple");
         let t0_hdr = write_suple002_compressed(
             &t0_path,
@@ -7360,7 +7335,7 @@ mod tests {
         let t1_rows = 75usize;
         let t1_k = 96usize;
         let t1_rb = t1_k * 2;
-        let t1_ref = make_skewed_bf16_table(t1_rows, t1_k);
+        let t1_ref = make_skewed_bf16(t1_rows, t1_k, 0x0F1E_2D3C_4B5A_6978);
         let t1_path = dir.join("narrow_heads.ple");
         let t1_hdr = write_suple002_compressed(
             &t1_path,
@@ -7387,7 +7362,7 @@ mod tests {
         let t2_rows = 40usize;
         let t2_k = 2048usize;
         let t2_rb = t2_k;
-        let t2_ref = make_skewed_fp8_table(t2_rows, t2_k);
+        let t2_ref = make_skewed_fp8(t2_rows, t2_k, 0xA5A5_5A5A_1357_2468);
         let t2_path = dir.join("fp8_ple.ple");
         let t2_hdr = write_suple002_compressed(
             &t2_path,
@@ -7571,6 +7546,33 @@ mod tests {
         assert_eq!(&ram_got0[t0_rb..2 * t0_rb], &t0_ref[15 * t0_rb..16 * t0_rb]);
         assert_eq!(&ram_got0[2 * t0_rb..3 * t0_rb], &t0_ref[31 * t0_rb..32 * t0_rb]);
         assert_eq!(ram_store.disk_reads(), 0);
+
+        // Parallel RAM-mode CPU decode (>= 8 unique blocks, worker_threads=4) runs on the
+        // persistent GatherWorkerPool with zero per-step OS thread spawns.
+        let ram_ids_many: Vec<u64> = (0..16).collect();
+        let ram_many_1 = ram_store.gather_rows(0, &ram_ids_many).unwrap().to_vec();
+        for (i, &rid) in ram_ids_many.iter().enumerate() {
+            assert_eq!(
+                &ram_many_1[i * t0_rb..(i + 1) * t0_rb],
+                &t0_ref[(rid as usize) * t0_rb..(rid as usize + 1) * t0_rb]
+            );
+        }
+        let pool_ptr_1 = ram_store
+            .tables
+            .worker_pool
+            .get()
+            .expect("parallel RAM-mode decode initializes persistent GatherWorkerPool")
+            as *const GatherWorkerPool;
+        let ram_many_2 = ram_store.gather_rows(0, &ram_ids_many).unwrap().to_vec();
+        assert_eq!(ram_many_2, ram_many_1);
+        let pool_ptr_2 = ram_store
+            .tables
+            .worker_pool
+            .get()
+            .expect("persistent GatherWorkerPool reused across steps")
+            as *const GatherWorkerPool;
+        assert_eq!(pool_ptr_1, pool_ptr_2);
+        assert_eq!(ram_store.disk_reads(), 0);
     }
 
     #[test]
@@ -7580,7 +7582,11 @@ mod tests {
 
         let rows = 16usize;
         let k = 128usize;
-        let raw = make_skewed_fp8_table(rows, k);
+        let raw = superalloy_ingot::ple_test_support::make_skewed_fp8(
+            rows,
+            k,
+            0xA5A5_5A5A_1357_2468,
+        );
         let path = dir.join("bad_fp8.ple");
         let hdr = write_suple002_compressed(
             &path,
@@ -7635,7 +7641,11 @@ mod tests {
         let rows = 32usize;
         let k = 256usize;
         let rb = k * 2;
-        let raw = make_skewed_bf16_table(rows, k);
+        let raw = superalloy_ingot::ple_test_support::make_skewed_bf16(
+            rows,
+            k,
+            0x0F1E_2D3C_4B5A_6978,
+        );
         let path = dir.join("hook_bf16.ple");
         let hdr = write_suple002_compressed(
             &path,

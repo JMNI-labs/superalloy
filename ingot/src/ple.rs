@@ -1536,34 +1536,18 @@ impl PleFile {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    static SEQ: AtomicU64 = AtomicU64::new(0);
-
-    fn temp_dir(tag: &str) -> std::path::PathBuf {
-        let id = SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "superalloy_ingot_ple_test_{}_{}_{}",
-            std::process::id(),
-            tag,
-            id
-        ));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        dir
-    }
-
+#[doc(hidden)]
+pub mod ple_test_support {
     /// Deterministic skewed BF16 weights mimicking real LLM exponent concentration
-    /// (top-6 exponents ~94%, plus rare tail exponents exercising escape paths).
-    fn synthetic_bf16_rows(num_rows: usize, k: usize) -> Vec<u8> {
-        let mut out = Vec::with_capacity(num_rows * k * 2);
-        let mut state = 0x1234_5678_9ABC_DEF0u64;
-        for r in 0..num_rows {
+    /// (top-7 exponents + rare outlier tail exercising escape paths in BF16 tANS & PairHuff).
+    pub fn make_skewed_bf16(rows: usize, k: usize, seed: u64) -> Vec<u8> {
+        let mut out = Vec::with_capacity(rows * k * 2);
+        let mut state = seed;
+        for r in 0..rows {
             for c in 0..k {
-                state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                state = state
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
                 let u = ((state >> 32) & 0xFFFF) as u32;
                 let exp: u16 = if u < 20000 {
                     122
@@ -1593,10 +1577,10 @@ mod tests {
     }
 
     /// Deterministic skewed FP8 E4M3 weights covering all 16 exponents.
-    fn synthetic_fp8_rows(num_rows: usize, k: usize) -> Vec<u8> {
-        let mut out = Vec::with_capacity(num_rows * k);
-        let mut state = 0xCAFE_BABE_DEAD_BEEFu64;
-        for r in 0..num_rows {
+    pub fn make_skewed_fp8(rows: usize, k: usize, seed: u64) -> Vec<u8> {
+        let mut out = Vec::with_capacity(rows * k);
+        let mut state = seed;
+        for r in 0..rows {
             for c in 0..k {
                 state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
                 let u = ((state >> 32) & 0xFFFF) as u32;
@@ -1619,6 +1603,28 @@ mod tests {
             }
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ple_test_support::{make_skewed_bf16, make_skewed_fp8};
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+
+    fn temp_dir(tag: &str) -> std::path::PathBuf {
+        let id = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "superalloy_ingot_ple_test_{}_{}_{}",
+            std::process::id(),
+            tag,
+            id
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
     }
 
     #[test]
@@ -1681,7 +1687,7 @@ mod tests {
         // 1. Wide rows_per_block=1 (K=3072 -> <= 4 KiB 1-sector cliff for bf16_tans_4l!)
         let wide_rows = 16usize;
         let wide_k = 3072usize;
-        let wide_raw = synthetic_bf16_rows(wide_rows, wide_k);
+        let wide_raw = make_skewed_bf16(wide_rows, wide_k, 0x1234_5678_9ABC_DEF0);
         let wide_rb = wide_k * 2;
 
         for codec in [
@@ -1730,7 +1736,7 @@ mod tests {
         // 2. Narrow head-rows (K=96, rows_per_block=32 -> K_block=3072) with NON-divisible num_rows=75!
         let narrow_rows = 75usize;
         let narrow_k = 96usize;
-        let narrow_raw = synthetic_bf16_rows(narrow_rows, narrow_k);
+        let narrow_raw = make_skewed_bf16(narrow_rows, narrow_k, 0x1234_5678_9ABC_DEF0);
         let narrow_rb = narrow_k * 2;
         for codec in [
             Suple002Codec::Raw,
@@ -1770,7 +1776,7 @@ mod tests {
         // 3. Odd/non-multiple-of-4 K edge cases (K=13, K=1, K=65)
         for &odd_k in &[1usize, 13, 65] {
             let rows = 5usize;
-            let raw = synthetic_bf16_rows(rows, odd_k);
+            let raw = make_skewed_bf16(rows, odd_k, 0x1234_5678_9ABC_DEF0);
             for codec in [
                 Suple002Codec::Bf16Tans4L,
                 Suple002Codec::Bf16Tans8L,
@@ -1797,7 +1803,7 @@ mod tests {
 
         for &(rows, k, rpb) in &[(12usize, 2048usize, 1u32), (25, 128, 1), (50, 128, 16), (7, 13, 1)]
         {
-            let raw = synthetic_fp8_rows(rows, k);
+            let raw = make_skewed_fp8(rows, k, 0xCAFE_BABE_DEAD_BEEF);
             for codec in [
                 Suple002Codec::Fp8Tans4L,
                 Suple002Codec::Fp8PairHuff1L,
@@ -1851,7 +1857,7 @@ mod tests {
         let dir = temp_dir("v2_corrupt");
         let rows = 8usize;
         let k = 256usize;
-        let raw = synthetic_bf16_rows(rows, k);
+        let raw = make_skewed_bf16(rows, k, 0x1234_5678_9ABC_DEF0);
         let good_path = dir.join("good.ple");
         let hdr = write_suple002_compressed(
             &good_path,

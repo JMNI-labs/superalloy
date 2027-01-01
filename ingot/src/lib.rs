@@ -34,6 +34,8 @@ pub use inspect::{
     inspect_json_with_options, AllocationInspect, DeploymentInspect, FrontendInspect,
     GraphInspect, InspectOptions, InspectReport, RankInspect, SpeculativeInspect, TensorInspect,
 };
+#[doc(hidden)]
+pub use ple::ple_test_support;
 pub use ple::{
     compute_suple002_layout, decode_suple002_block, encode_suple002_blocks,
     validate_suple002_block_offsets, verify_suple002_sha256, write_ple_shard,
