@@ -62,20 +62,8 @@ def _find_recipe(recipes: Sequence[Any], name: str) -> Any:
     raise KeyError(f"Unknown recipe {name!r} (registered: {available})")
 
 
-def _resolve_recipe_artifacts(
-    recipe: Any,
-    *,
-    arm_name: str,
-    device: DeviceProfile,
-    context_limit: int | None = None,
-    max_active: int | None = None,
-    snapshot_rows: int | None = None,
-    checkpoint_path: str | Path | None = None,
-    reproduction_args: tuple[str, ...] = (),
-    compact: str | CompactMode = DEFAULT_COMPACT_MODE,
-) -> PreparedBuildArtifacts:
-    """Invoke a caller-provided recipe's explicit preparation hook (zero plugin discovery)."""
-    compact_mode = validate_compact_mode(compact)
+def _resolve_recipe_hook(recipe: Any) -> Any:
+    """Resolve the explicit ``build_prepared_artifacts`` hook for an implemented recipe."""
     is_impl = getattr(recipe, "is_implemented", True)
     if not is_impl:
         raise NotImplementedError(
@@ -97,6 +85,24 @@ def _resolve_recipe_artifacts(
             raise RuntimeError(
                 f"Recipe module {mod_path!r} does not export `build_prepared_artifacts`"
             )
+    return hook
+
+
+def _resolve_recipe_artifacts(
+    recipe: Any,
+    *,
+    arm_name: str,
+    device: DeviceProfile,
+    context_limit: int | None = None,
+    max_active: int | None = None,
+    snapshot_rows: int | None = None,
+    checkpoint_path: str | Path | None = None,
+    reproduction_args: tuple[str, ...] = (),
+    compact: str | CompactMode = DEFAULT_COMPACT_MODE,
+) -> PreparedBuildArtifacts:
+    """Invoke a caller-provided recipe's explicit preparation hook (zero plugin discovery)."""
+    compact_mode = validate_compact_mode(compact)
+    hook = _resolve_recipe_hook(recipe)
 
     call_kwargs: dict[str, Any] = {
         "arm_name": arm_name,
@@ -119,6 +125,7 @@ def _format_plan_text(
     artifacts: PreparedBuildArtifacts,
     device: DeviceProfile,
     compact: str = DEFAULT_COMPACT_MODE.value,
+    compact_note: str | None = None,
 ) -> str:
     storage = artifacts.storage
     catalog = artifacts.catalog
@@ -135,6 +142,8 @@ def _format_plan_text(
         f"Hardware Profile: {device.name} ({device.hw_model}, {device.gpu_family}, "
         f"{device.msl_version}, submit={device.submission.mode})"
     )
+    if compact_note:
+        lines.append(f"Compact Note: {compact_note}")
     lines.append("")
 
     # Section 1: Memory Plan
@@ -557,6 +566,18 @@ def main(
 
     if parsed.command == "plan":
         compact_mode = validate_compact_mode(parsed.compact)
+        hook = _resolve_recipe_hook(recipe)
+        compact_supported = hook_accepts_compact(hook)
+        effective_compact = (
+            compact_mode.value if compact_supported else CompactMode.OFF.value
+        )
+        compact_note: str | None = None
+        if not compact_supported and compact_mode != CompactMode.OFF:
+            compact_note = (
+                f"recipe {parsed.recipe!r} does not yet support --compact; "
+                f"requested --compact {compact_mode.value} ignored (effective compact=off)"
+            )
+            print(f"smelt plan: warning: {compact_note}", file=sys.stderr)
         artifacts = _resolve_recipe_artifacts(
             recipe,
             arm_name=parsed.arm,
@@ -565,14 +586,15 @@ def main(
             max_active=parsed.max_active,
             snapshot_rows=parsed.snapshot_rows,
             reproduction_args=tuple(args_list),
-            compact=compact_mode.value,
+            compact=effective_compact,
         )
         artifacts.contract.validate(artifacts.storage)
         if parsed.json:
             payload = {
                 "recipe": parsed.recipe,
                 "arm": parsed.arm,
-                "compact": compact_mode.value,
+                "compact": effective_compact,
+                "compact_supported": compact_supported,
                 "device": device.to_dict(),
                 "storage_summary": artifacts.storage.summary().to_dict(),
                 "inspection": dict(artifacts.inspection_summary),
@@ -591,6 +613,9 @@ def main(
                 ],
                 "kernel_dispatch_breakdown": artifacts.catalog.kernel_dispatch_breakdown(),
             }
+            if compact_note is not None:
+                payload["compact_requested"] = compact_mode.value
+                payload["compact_note"] = compact_note
             print(json.dumps(payload, indent=2, sort_keys=True))
         else:
             print(
@@ -599,7 +624,8 @@ def main(
                     arm_name=parsed.arm,
                     artifacts=artifacts,
                     device=device,
-                    compact=compact_mode.value,
+                    compact=effective_compact,
+                    compact_note=compact_note,
                 )
             )
         return 0

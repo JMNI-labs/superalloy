@@ -1752,19 +1752,7 @@ pub struct Suple002GpuDecoder {
 }
 
 impl Suple002GpuDecoder {
-    /// Load any available `ple_decode_*` PSOs from `archive` on `device`.
-    pub fn from_archive(device: Arc<Device>, archive: &Archive) -> Result<Self, ForgeError> {
-        Self::from_archive_with_lut_cap(device, archive, MAX_GPU_DECODER_CACHED_LUTS)
-    }
-
-    /// Load any available `ple_decode_*` PSOs from `archive` on `device` with an explicit upper
-    /// bound (`>= 1`) on cached LUT Metal buffers (LRU-evicted with residency rebuild).
-    pub fn from_archive_with_lut_cap(
-        device: Arc<Device>,
-        archive: &Archive,
-        max_cached_luts: usize,
-    ) -> Result<Self, ForgeError> {
-        let max_cached_luts = max_cached_luts.max(1);
+    fn load_pipelines_from_archive(archive: &Archive) -> (HashMap<Suple002Codec, Pipeline>, u32) {
         let mut pipelines = HashMap::new();
         let mut supported_mask = 0u32;
         for codec in Suple002Codec::ALL_COMPRESSED {
@@ -1775,6 +1763,16 @@ impl Suple002GpuDecoder {
                 }
             }
         }
+        (pipelines, supported_mask)
+    }
+
+    fn from_pipelines(
+        device: Arc<Device>,
+        pipelines: HashMap<Suple002Codec, Pipeline>,
+        supported_mask: u32,
+        max_cached_luts: usize,
+    ) -> Result<Self, ForgeError> {
+        let max_cached_luts = max_cached_luts.max(1);
         let queue = device.create_queue("suple002.decode")?;
         let allocator = device.create_allocator("suple002.alloc")?;
         let cmd_buf = device.create_command_buffer("suple002.cb")?;
@@ -1807,6 +1805,46 @@ impl Suple002GpuDecoder {
             }),
             supported_mask,
         })
+    }
+
+    /// Load any available `ple_decode_*` PSOs from `archive` on `device`.
+    pub fn from_archive(device: Arc<Device>, archive: &Archive) -> Result<Self, ForgeError> {
+        Self::from_archive_with_lut_cap(device, archive, MAX_GPU_DECODER_CACHED_LUTS)
+    }
+
+    /// Load any available `ple_decode_*` PSOs from `archive` on `device` with an explicit upper
+    /// bound (`>= 1`) on cached LUT Metal buffers (LRU-evicted with residency rebuild).
+    pub fn from_archive_with_lut_cap(
+        device: Arc<Device>,
+        archive: &Archive,
+        max_cached_luts: usize,
+    ) -> Result<Self, ForgeError> {
+        let (pipelines, supported_mask) = Self::load_pipelines_from_archive(archive);
+        Self::from_pipelines(device, pipelines, supported_mask, max_cached_luts)
+    }
+
+    /// Probe `archive` for precompiled `ple_decode_*` PSOs and build a decoder only when at least
+    /// one matching PSO is present; returns `Ok(None)` without allocating Metal resources when
+    /// none exist.
+    pub fn try_from_archive(
+        device: Arc<Device>,
+        archive: &Archive,
+    ) -> Result<Option<Self>, ForgeError> {
+        Self::try_from_archive_with_lut_cap(device, archive, MAX_GPU_DECODER_CACHED_LUTS)
+    }
+
+    /// Probe `archive` for precompiled `ple_decode_*` PSOs with an explicit LUT cache cap (`>= 1`),
+    /// returning `Ok(None)` without allocating Metal resources when zero PSOs are present.
+    pub fn try_from_archive_with_lut_cap(
+        device: Arc<Device>,
+        archive: &Archive,
+        max_cached_luts: usize,
+    ) -> Result<Option<Self>, ForgeError> {
+        let (pipelines, supported_mask) = Self::load_pipelines_from_archive(archive);
+        if supported_mask == 0 {
+            return Ok(None);
+        }
+        Self::from_pipelines(device, pipelines, supported_mask, max_cached_luts).map(Some)
     }
 
     /// Total wired UMA Metal buffer bytes currently owned by this GPU decoder (scratch + LUTs).
@@ -4636,6 +4674,21 @@ impl EmbeddingTableStore {
         })
     }
 
+    /// Returns `true` if at least one opened embedding table uses the `SUPLE002` compressed format.
+    #[inline]
+    pub fn has_suple002_tables(&self) -> bool {
+        self.tables
+            .shards
+            .values()
+            .any(|s| s.suple002_meta().is_some())
+    }
+
+    /// Return the bound Metal 4 [`Suple002GpuDecoder`], if any.
+    #[inline]
+    pub fn suple002_gpu_decoder(&self) -> Option<&Arc<Suple002GpuDecoder>> {
+        self.tables.gpu_decoder.as_ref()
+    }
+
     /// Bind a pre-built zero-JIT Metal 4 [`Suple002GpuDecoder`] to accelerate `SUPLE002` block
     /// decoding whenever a matching `ple_decode_*` PSO is present in the bound archive.
     pub fn with_suple002_gpu_decoder(mut self, decoder: Arc<Suple002GpuDecoder>) -> Self {
@@ -4647,13 +4700,18 @@ impl EmbeddingTableStore {
 
     /// Convenience helper loading any precompiled `ple_decode_*` PSOs from `archive` (zero JIT)
     /// and binding them to this store for `SUPLE002` GPU decoding.
+    ///
+    /// Leaves `gpu_decoder` unset (`None`) without allocating Metal resources when `archive`
+    /// contains no `ple_decode_*` PSOs.
     pub fn with_suple002_gpu_archive(
         self,
         device: Arc<Device>,
         archive: &Archive,
     ) -> Result<Self, ForgeError> {
-        let decoder = Arc::new(Suple002GpuDecoder::from_archive(device, archive)?);
-        Ok(self.with_suple002_gpu_decoder(decoder))
+        match Suple002GpuDecoder::try_from_archive(device, archive)? {
+            Some(decoder) => Ok(self.with_suple002_gpu_decoder(Arc::new(decoder))),
+            None => Ok(self),
+        }
     }
 
     pub fn with_worker_threads(mut self, threads: usize) -> Self {

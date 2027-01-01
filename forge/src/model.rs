@@ -6,6 +6,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use superalloy_flux::{align_up, PAGE_SIZE_BYTES};
 use superalloy_ingot::proto::{
@@ -219,7 +220,7 @@ pub struct TransportLayout {
 ///
 /// Zero `MTLBuffer`/`MTLHeap` allocations occur after [`NativeModel::load`] returns.
 pub struct NativeModel {
-    pub device: Device,
+    pub device: Arc<Device>,
     pub device_info: DeviceInfo,
     pub queue: Queue,
     pub contract: PreparedContract,
@@ -325,7 +326,7 @@ impl NativeModel {
         }
 
         // 2. Open Metal 4 device & command queue.
-        let device = Device::open(config.device_ordinal)?;
+        let device = Arc::new(Device::open(config.device_ordinal)?);
         let device_info = device.info()?;
         if !device_info.supports_metal4 {
             return Err(ForgeError::Capacity(format!(
@@ -432,8 +433,24 @@ impl NativeModel {
                 &allocations,
                 authorized,
                 &config,
+                &device,
+                archive_opt.as_ref(),
             )?
         };
+        if embedding_store
+            .as_ref()
+            .is_some_and(|s| s.suple002_gpu_decoder().is_some())
+        {
+            if let Some(archive) = archive_opt.as_ref() {
+                if let Err(err) = archive.flush_fallback_cache() {
+                    if fallback_cache_warning.is_none() {
+                        fallback_cache_warning = Some(format!(
+                            "failed to persist air64 fallback cache (continuing with in-memory pipelines): {err}"
+                        ));
+                    }
+                }
+            }
+        }
         let embedding_host_ram_bytes = embedding_store
             .as_ref()
             .map(EmbeddingTableStore::host_ram_bytes)
@@ -2101,6 +2118,8 @@ fn open_embedding_store_if_configured(
     allocations: &HashMap<u32, LiveAllocation>,
     authorized: &AuthorizedCore,
     config: &ModelLoadConfig,
+    device: &Arc<Device>,
+    archive: Option<&Archive>,
 ) -> Result<Option<EmbeddingTableStore>, ForgeError> {
     if serving.embedding_tables.is_empty() {
         return Ok(None);
@@ -2170,6 +2189,15 @@ fn open_embedding_store_if_configured(
             })?;
         let bytes = read_verified_asset(authorized, asset)?;
         store.set_canonical_lut_from_bytes(desc.id, &bytes)?;
+    }
+
+    // Wire zero-JIT Metal 4 `Suple002GpuDecoder` whenever at least one opened table uses
+    // `SUPLE002` and the model archive embeds precompiled `ple_decode_*` PSO(s).
+    // Leaves `gpu_decoder = None` gracefully with zero Metal allocation if absent.
+    if store.has_suple002_tables() {
+        if let Some(archive) = archive {
+            store = store.with_suple002_gpu_archive(Arc::clone(device), archive)?;
+        }
     }
 
     Ok(Some(store))
