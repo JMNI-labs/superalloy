@@ -9,6 +9,7 @@ pub mod error;
 pub mod executable;
 pub mod inspect;
 pub mod ple;
+pub mod ple_codec;
 pub mod proto;
 pub mod safetensors;
 pub mod signing;
@@ -34,7 +35,13 @@ pub use inspect::{
     GraphInspect, InspectOptions, InspectReport, RankInspect, SpeculativeInspect, TensorInspect,
 };
 pub use ple::{
-    write_ple_shard, PleHeader, PleShardWriter, PLE_ALIGNMENT_BYTES, PLE_FORMAT_VERSION, PLE_MAGIC,
+    compute_suple002_layout, decode_suple002_block, encode_suple002_blocks,
+    validate_suple002_block_offsets, verify_suple002_sha256, write_ple_shard,
+    write_suple002_compressed, write_suple002_from_encoded, EncodedSuple002Blocks, PleFile,
+    PleFileHeader, PleHeader, PleShardWriter, Suple002Codec, Suple002Header, Suple002Lut,
+    Suple002TableMeta, Suple002Writer, MAX_SUPLE002_BLOCK_BYTES, MAX_SUPLE002_OFFSETS_BYTES,
+    PLE_ALIGNMENT_BYTES, PLE_FORMAT_VERSION, PLE_MAGIC, SUPLE002_FORMAT_VERSION,
+    SUPLE002_GUARD_BYTES, SUPLE002_HEADER_BYTES, SUPLE002_MAGIC, SUPLE002_META_ALIGN_BYTES,
 };
 pub use safetensors::{
     materialize_allocation, materialize_allocation_into, write_aligned_safetensors,

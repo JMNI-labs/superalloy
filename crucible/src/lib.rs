@@ -754,6 +754,45 @@ fn ple_header_to_py(
     Ok(dict.into_any().unbind())
 }
 
+fn suple002_header_to_py(
+    py: Python<'_>,
+    hdr: &superalloy_ingot::Suple002Header,
+) -> PyResult<Py<PyAny>> {
+    let dict = PyDict::new(py);
+    dict.set_item("version", hdr.version)?;
+    dict.set_item("codec_id", hdr.codec as u32)?;
+    dict.set_item("codec", hdr.codec.as_str())?;
+    dict.set_item("num_rows", hdr.num_rows)?;
+    dict.set_item("row_elems", hdr.row_elems)?;
+    dict.set_item("rows_per_block", hdr.rows_per_block)?;
+    dict.set_item("row_bytes", hdr.row_bytes)?;
+    dict.set_item("num_blocks", hdr.num_blocks)?;
+    dict.set_item("lut_offset", hdr.lut_offset)?;
+    dict.set_item("lut_bytes", hdr.lut_bytes)?;
+    dict.set_item("offsets_offset", hdr.offsets_offset)?;
+    dict.set_item("data_offset", hdr.data_offset)?;
+    dict.set_item("payload_bytes", hdr.payload_bytes)?;
+    dict.set_item("flags", hdr.flags)?;
+    dict.set_item("max_block_bytes", hdr.max_block_bytes)?;
+    dict.set_item("sha256", hex::encode(hdr.sha256))?;
+    Ok(dict.into_any().unbind())
+}
+
+fn parse_suple002_codec_arg(codec: &Bound<'_, PyAny>) -> PyResult<superalloy_ingot::Suple002Codec> {
+    if let Ok(raw_id) = codec.extract::<u32>() {
+        return superalloy_ingot::Suple002Codec::from_u32(raw_id)
+            .map_err(|e| CrucibleError::from(e).into());
+    }
+    if let Ok(name) = codec.extract::<String>() {
+        return superalloy_ingot::Suple002Codec::from_name(&name)
+            .map_err(|e| CrucibleError::from(e).into());
+    }
+    Err(CrucibleError::InvalidArg(
+        "SUPLE002 codec must be an integer codec_id (0..=8) or codec name string".to_string(),
+    )
+    .into())
+}
+
 fn pin_single_py_bytes(
     py: Python<'_>,
     obj: &Bound<'_, PyAny>,
@@ -861,6 +900,192 @@ impl PyPleShardWriter {
         })?;
         let hdr = py.detach(|| writer.finish().map_err(CrucibleError::from))?;
         ple_header_to_py(py, &hdr)
+    }
+}
+
+/// Write a 16 KiB-aligned `SUPLE002` compressed `.ple` shard directly via `F_NOCACHE`
+/// (`DirectFile`) from pre-encoded LUT, `u64` little-endian `block_offsets`, and compressed slab.
+#[pyfunction]
+#[allow(clippy::too_many_arguments)]
+fn write_suple002_shard(
+    py: Python<'_>,
+    path: String,
+    codec: &Bound<'_, PyAny>,
+    num_rows: u64,
+    row_elems: u32,
+    rows_per_block: u32,
+    row_bytes: u64,
+    lut: &Bound<'_, PyAny>,
+    block_offsets: &Bound<'_, PyAny>,
+    payload: &Bound<'_, PyAny>,
+) -> PyResult<Py<PyAny>> {
+    let codec_enum = parse_suple002_codec_arg(codec)?;
+    let mut pinned_lut: Option<PyBuffer<u8>> = None;
+    let mut pinned_pay: Option<PyBuffer<u8>> = None;
+    let lut_data = pin_single_py_bytes(py, lut, &mut pinned_lut)?;
+    let pay_data = pin_single_py_bytes(py, payload, &mut pinned_pay)?;
+    let offsets_vec: Vec<u64> = if let Ok(v) = block_offsets.extract::<Vec<u64>>() {
+        v
+    } else {
+        let mut pinned_off: Option<PyBuffer<u8>> = None;
+        let off_data = pin_single_py_bytes(py, block_offsets, &mut pinned_off)?;
+        // SAFETY: `pinned_off` stays alive for the duration of this copy.
+        let cow = unsafe { off_data.as_cow() };
+        if cow.len() % 8 != 0 {
+            return Err(CrucibleError::InvalidArg(
+                "block_offsets bytes length must be a multiple of 8".to_string(),
+            )
+            .into());
+        }
+        let v: Vec<u64> = cow
+            .chunks_exact(8)
+            .map(|c| u64::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        drop(pinned_off);
+        v
+    };
+    let path_buf = PathBuf::from(path);
+    let hdr = py.detach(|| {
+        // SAFETY: `pinned_lut` and `pinned_pay` stay alive until after `py.detach` returns.
+        let lut_cow = unsafe { lut_data.as_cow() };
+        let pay_cow = unsafe { pay_data.as_cow() };
+        superalloy_ingot::write_suple002_from_encoded(
+            &path_buf,
+            codec_enum,
+            num_rows,
+            row_elems,
+            rows_per_block,
+            row_bytes,
+            lut_cow.as_ref(),
+            &offsets_vec,
+            pay_cow.as_ref(),
+        )
+        .map_err(CrucibleError::from)
+    })?;
+    drop(pinned_lut);
+    drop(pinned_pay);
+    suple002_header_to_py(py, &hdr)
+}
+
+/// Encode raw logical rows (`num_rows * row_bytes`) using a `SUPLE002` lossless codec and write
+/// a 16 KiB-aligned `SUPLE002` `.ple` shard directly via `F_NOCACHE`.
+#[pyfunction]
+fn write_suple002_compressed_shard(
+    py: Python<'_>,
+    path: String,
+    codec: &Bound<'_, PyAny>,
+    num_rows: u64,
+    row_elems: u32,
+    rows_per_block: u32,
+    row_bytes: usize,
+    raw_rows: &Bound<'_, PyAny>,
+) -> PyResult<Py<PyAny>> {
+    let codec_enum = parse_suple002_codec_arg(codec)?;
+    let mut pinned: Option<PyBuffer<u8>> = None;
+    let data = pin_single_py_bytes(py, raw_rows, &mut pinned)?;
+    let path_buf = PathBuf::from(path);
+    let hdr = py.detach(|| {
+        // SAFETY: `pinned` stays alive until after `py.detach` returns.
+        let cow = unsafe { data.as_cow() };
+        superalloy_ingot::write_suple002_compressed(
+            &path_buf,
+            codec_enum,
+            num_rows,
+            row_elems,
+            rows_per_block,
+            row_bytes,
+            cow.as_ref(),
+        )
+        .map_err(CrucibleError::from)
+    })?;
+    drop(pinned);
+    suple002_header_to_py(py, &hdr)
+}
+
+/// Streaming O(1)-RAM block-by-block writer for 16 KiB-aligned `SUPLE002` `.ple` shards.
+#[pyclass(name = "Suple002ShardWriter")]
+pub struct PySuple002ShardWriter {
+    inner: Option<superalloy_ingot::Suple002Writer>,
+}
+
+#[pymethods]
+impl PySuple002ShardWriter {
+    #[new]
+    fn new(
+        py: Python<'_>,
+        path: String,
+        codec: &Bound<'_, PyAny>,
+        num_rows: u64,
+        row_elems: u32,
+        rows_per_block: u32,
+        row_bytes: u64,
+        lut: &Bound<'_, PyAny>,
+    ) -> PyResult<Self> {
+        let codec_enum = parse_suple002_codec_arg(codec)?;
+        let mut pinned_lut: Option<PyBuffer<u8>> = None;
+        let lut_data = pin_single_py_bytes(py, lut, &mut pinned_lut)?;
+        let writer = py.detach(|| {
+            // SAFETY: `pinned_lut` stays alive until after `py.detach` returns.
+            let cow = unsafe { lut_data.as_cow() };
+            superalloy_ingot::Suple002Writer::create(
+                path,
+                codec_enum,
+                num_rows,
+                row_elems,
+                rows_per_block,
+                row_bytes,
+                cow.as_ref(),
+            )
+            .map_err(CrucibleError::from)
+        })?;
+        drop(pinned_lut);
+        Ok(Self {
+            inner: Some(writer),
+        })
+    }
+
+    fn write_block(&mut self, py: Python<'_>, block_bytes: &Bound<'_, PyAny>) -> PyResult<()> {
+        let mut pinned: Option<PyBuffer<u8>> = None;
+        let data = pin_single_py_bytes(py, block_bytes, &mut pinned)?;
+        let writer = self.inner.as_mut().ok_or_else(|| {
+            CrucibleError::InvalidArg("Suple002ShardWriter already finished".to_string())
+        })?;
+        py.detach(|| {
+            // SAFETY: `pinned` stays alive until after `py.detach` returns.
+            let cow = unsafe { data.as_cow() };
+            writer.write_block(cow.as_ref()).map_err(CrucibleError::from)
+        })?;
+        drop(pinned);
+        Ok(())
+    }
+
+    fn blocks_written(&self) -> PyResult<u64> {
+        let writer = self.inner.as_ref().ok_or_else(|| {
+            CrucibleError::InvalidArg("Suple002ShardWriter already finished".to_string())
+        })?;
+        Ok(writer.blocks_written())
+    }
+
+    fn num_blocks(&self) -> PyResult<u64> {
+        let writer = self.inner.as_ref().ok_or_else(|| {
+            CrucibleError::InvalidArg("Suple002ShardWriter already finished".to_string())
+        })?;
+        Ok(writer.num_blocks())
+    }
+
+    fn payload_bytes_written(&self) -> PyResult<u64> {
+        let writer = self.inner.as_ref().ok_or_else(|| {
+            CrucibleError::InvalidArg("Suple002ShardWriter already finished".to_string())
+        })?;
+        Ok(writer.payload_bytes_written())
+    }
+
+    fn finish(&mut self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        let writer = self.inner.take().ok_or_else(|| {
+            CrucibleError::InvalidArg("Suple002ShardWriter already finished".to_string())
+        })?;
+        let hdr = py.detach(|| writer.finish().map_err(CrucibleError::from))?;
+        suple002_header_to_py(py, &hdr)
     }
 }
 
@@ -1151,7 +1376,10 @@ fn superalloy_crucible(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(generate_ed25519_keypair, m)?)?;
     m.add_function(wrap_pyfunction!(release_page_cache, m)?)?;
     m.add_function(wrap_pyfunction!(write_ple_shard, m)?)?;
+    m.add_function(wrap_pyfunction!(write_suple002_shard, m)?)?;
+    m.add_function(wrap_pyfunction!(write_suple002_compressed_shard, m)?)?;
     m.add_class::<PyPleShardWriter>()?;
+    m.add_class::<PySuple002ShardWriter>()?;
     m.add_class::<PreparationArena>()?;
     #[cfg(feature = "qualification")]
     m.add_class::<QualificationReplay>()?;
