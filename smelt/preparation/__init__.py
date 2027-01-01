@@ -1,5 +1,13 @@
 """Recipe-free Metal 4 preparation engine for superalloy."""
 
+from smelt.preparation.compact import (
+    COMPACT_CLI_HELP,
+    COMPACT_MODES,
+    DEFAULT_COMPACT_MODE,
+    CompactMode,
+    hook_accepts_compact,
+    validate_compact_mode,
+)
 from smelt.preparation.contract import (
     EXECUTION_ABI_VERSION,
     MODEL_CONTRACT_VERSION,
@@ -182,7 +190,11 @@ __all__ = [
     "CheckpointContractError",
     "CheckpointOverlayLoader",
     "CheckpointOverlaySpec",
+    "COMPACT_CLI_HELP",
+    "COMPACT_MODES",
+    "CompactMode",
     "CoreStorage",
+    "DEFAULT_COMPACT_MODE",
     "DEFAULT_DFLASH2_SOFTCAP",
     "DEFAULT_OPS_PER_CB_SPLIT",
     "DEFAULT_RING_ENTRIES",
@@ -296,6 +308,7 @@ __all__ = [
     "compute_kernel_source_hash",
     "dtype_nbytes",
     "encode_serving_contract_pb",
+    "hook_accepts_compact",
     "is_aligned",
     "is_weight_container",
     "iter_weight_handles",
@@ -307,6 +320,7 @@ __all__ = [
     "persistent_zeros",
     "plan_catalog_scratch",
     "total_weight_bytes",
+    "validate_compact_mode",
     "validate_program_kind",
     "validate_quant_contract_shapes",
     "validate_sidecar_format",
