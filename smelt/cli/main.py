@@ -27,6 +27,14 @@ from pathlib import Path
 from typing import Any
 
 from smelt.direct.runner import DirectRequest, DirectRunner
+from smelt.preparation.compact import (
+    COMPACT_CLI_HELP,
+    COMPACT_MODES,
+    DEFAULT_COMPACT_MODE,
+    CompactMode,
+    hook_accepts_compact,
+    validate_compact_mode,
+)
 from smelt.preparation.rebuild import (
     PreparedWeightImporter,
 )
@@ -64,8 +72,10 @@ def _resolve_recipe_artifacts(
     snapshot_rows: int | None = None,
     checkpoint_path: str | Path | None = None,
     reproduction_args: tuple[str, ...] = (),
+    compact: str | CompactMode = DEFAULT_COMPACT_MODE,
 ) -> PreparedBuildArtifacts:
     """Invoke a caller-provided recipe's explicit preparation hook (zero plugin discovery)."""
+    compact_mode = validate_compact_mode(compact)
     is_impl = getattr(recipe, "is_implemented", True)
     if not is_impl:
         raise NotImplementedError(
@@ -88,15 +98,18 @@ def _resolve_recipe_artifacts(
                 f"Recipe module {mod_path!r} does not export `build_prepared_artifacts`"
             )
 
-    return hook(
-        arm_name=arm_name,
-        device=device,
-        context_limit=context_limit,
-        max_active=max_active,
-        snapshot_rows=snapshot_rows,
-        checkpoint_path=checkpoint_path,
-        reproduction_args=reproduction_args,
-    )
+    call_kwargs: dict[str, Any] = {
+        "arm_name": arm_name,
+        "device": device,
+        "context_limit": context_limit,
+        "max_active": max_active,
+        "snapshot_rows": snapshot_rows,
+        "checkpoint_path": checkpoint_path,
+        "reproduction_args": reproduction_args,
+    }
+    if hook_accepts_compact(hook):
+        call_kwargs["compact"] = compact_mode.value
+    return hook(**call_kwargs)
 
 
 def _format_plan_text(
@@ -105,6 +118,7 @@ def _format_plan_text(
     arm_name: str,
     artifacts: PreparedBuildArtifacts,
     device: DeviceProfile,
+    compact: str = DEFAULT_COMPACT_MODE.value,
 ) -> str:
     storage = artifacts.storage
     catalog = artifacts.catalog
@@ -113,7 +127,10 @@ def _format_plan_text(
     breakdown = catalog.kernel_dispatch_breakdown()
 
     lines: list[str] = []
-    lines.append(f"superalloy plan :: recipe={recipe_name}  arm={arm_name}  model={contract.model_id}")
+    lines.append(
+        f"superalloy plan :: recipe={recipe_name}  arm={arm_name}  "
+        f"compact={compact}  model={contract.model_id}"
+    )
     lines.append(
         f"Hardware Profile: {device.name} ({device.hw_model}, {device.gpu_family}, "
         f"{device.msl_version}, submit={device.submission.mode})"
@@ -345,6 +362,12 @@ def _build_parser() -> argparse.ArgumentParser:
     p_plan.add_argument("--context-limit", type=int, default=None, help="Override context token limit.")
     p_plan.add_argument("--max-active", type=int, default=None, help="Override max concurrent requests.")
     p_plan.add_argument("--snapshot-rows", type=int, default=None, help="Override ContinuationPool snapshot rows.")
+    p_plan.add_argument(
+        "--compact",
+        choices=COMPACT_MODES,
+        default=DEFAULT_COMPACT_MODE.value,
+        help=COMPACT_CLI_HELP,
+    )
     p_plan.add_argument("--json", action="store_true", help="Emit machine-readable JSON.")
 
     # export
@@ -376,6 +399,12 @@ def _build_parser() -> argparse.ArgumentParser:
         "--passphrase-file",
         default=None,
         help="Optional file containing passphrase for an encrypted --signing-key PEM.",
+    )
+    p_exp.add_argument(
+        "--compact",
+        choices=COMPACT_MODES,
+        default=DEFAULT_COMPACT_MODE.value,
+        help=COMPACT_CLI_HELP,
     )
     p_exp.add_argument("--json", action="store_true", help="Emit machine-readable JSON.")
 
@@ -451,6 +480,12 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Skip streaming payload SHA-256 verification during catalog inspection.",
     )
+    p_reb.add_argument(
+        "--compact",
+        choices=COMPACT_MODES,
+        default=DEFAULT_COMPACT_MODE.value,
+        help=COMPACT_CLI_HELP,
+    )
     p_reb.add_argument("--dry-run", action="store_true", help="Validate and plan without materializing weights.")
     p_reb.add_argument("--json", action="store_true", help="Emit machine-readable JSON.")
 
@@ -470,6 +505,7 @@ def main(
 
     if parsed.command == "rebuild":
         try:
+            compact_mode = validate_compact_mode(parsed.compact)
             importer = PreparedWeightImporter.open(
                 parsed.ingot,
                 trust_store_path=parsed.trust_store,
@@ -483,6 +519,7 @@ def main(
                 target_prefill_buckets=parsed.prefill_buckets,
                 target_decode_buckets=parsed.decode_buckets,
                 target_kv_budget_override=parsed.kv_budget_override,
+                compact=compact_mode.value,
                 dry_run=parsed.dry_run,
                 verify_weights=not parsed.skip_payload_hashes,
             )
@@ -501,7 +538,7 @@ def main(
             )
             print(
                 f"  target: max_active={max_active}, prefill_chunk_size={prefill}, "
-                f"dry_run={plan.dry_run}"
+                f"compact={plan.compact}, dry_run={plan.dry_run}"
             )
             print(
                 f"  reused weights: {plan.weight_count} allocations, "
@@ -519,6 +556,7 @@ def main(
         return 2
 
     if parsed.command == "plan":
+        compact_mode = validate_compact_mode(parsed.compact)
         artifacts = _resolve_recipe_artifacts(
             recipe,
             arm_name=parsed.arm,
@@ -527,12 +565,14 @@ def main(
             max_active=parsed.max_active,
             snapshot_rows=parsed.snapshot_rows,
             reproduction_args=tuple(args_list),
+            compact=compact_mode.value,
         )
         artifacts.contract.validate(artifacts.storage)
         if parsed.json:
             payload = {
                 "recipe": parsed.recipe,
                 "arm": parsed.arm,
+                "compact": compact_mode.value,
                 "device": device.to_dict(),
                 "storage_summary": artifacts.storage.summary().to_dict(),
                 "inspection": dict(artifacts.inspection_summary),
@@ -559,11 +599,13 @@ def main(
                     arm_name=parsed.arm,
                     artifacts=artifacts,
                     device=device,
+                    compact=compact_mode.value,
                 )
             )
         return 0
 
     if parsed.command == "export":
+        compact_mode = validate_compact_mode(parsed.compact)
         try:
             signing_key_hex, deferred_encrypted_key = _resolve_signing_args(
                 parsed.signing_key,
@@ -602,6 +644,7 @@ def main(
                 max_active=parsed.max_active,
                 checkpoint_path=parsed.checkpoint,
                 reproduction_args=tuple(args_list),
+                compact=compact_mode.value,
             )
 
         result = exporter.export(
@@ -613,6 +656,7 @@ def main(
             checkpoint_path=parsed.checkpoint,
             signing_key_hex=signing_key_hex,
             publisher_id=parsed.publisher_id,
+            compact=compact_mode.value,
         )
         if deferred_encrypted_key is not None:
             try:
@@ -647,8 +691,10 @@ def main(
         if parsed.json:
             print(json.dumps(result.to_dict(), indent=2, sort_keys=True))
         else:
+            compact_val = getattr(result, "compact", compact_mode.value)
             print(
-                f"Exported {parsed.recipe} ({parsed.arm}) -> {result.output_path} "
+                f"Exported {parsed.recipe} ({parsed.arm}, compact={compact_val}) "
+                f"-> {result.output_path} "
                 f"[{result.output_format.value}, {result.program_count} programs, "
                 f"scratch={_mib(result.scratch_peak_bytes):.2f} MiB, "
                 f"contract_sha256={result.contract_sha256[:16]}...]"

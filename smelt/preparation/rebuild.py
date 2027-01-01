@@ -27,6 +27,12 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from smelt.preparation.compact import (
+    DEFAULT_COMPACT_MODE,
+    CompactMode,
+    validate_compact_mode,
+)
+
 INGOT_ALIGNMENT_BYTES: int = 16_384
 _HASH_CHUNK_BYTES: int = 4 * 1024 * 1024
 
@@ -446,6 +452,7 @@ def _strip_managed_rebuild_args(args: Sequence[str]) -> list[str]:
         "--prefill-buckets",
         "--decode-buckets",
         "--kv-budget-override",
+        "--compact",
     }
     out: list[str] = []
     idx = 0
@@ -467,6 +474,8 @@ def _strip_managed_rebuild_args(args: Sequence[str]) -> list[str]:
 def _build_reproduction_args(
     importer: PreparedWeightImporter,
     profile: Mapping[str, Any],
+    *,
+    compact: CompactMode = DEFAULT_COMPACT_MODE,
 ) -> tuple[str, ...]:
     base = _strip_managed_rebuild_args(importer.reproduction_args)
     if not base:
@@ -496,6 +505,8 @@ def _build_reproduction_args(
     kv_budget_override = profile.get("kv_budget_override")
     if kv_budget_override is not None:
         base.extend(["--kv-budget-override", str(int(kv_budget_override))])
+    if compact is not CompactMode.OFF:
+        base.extend(["--compact", compact.value])
     return tuple(base)
 
 
@@ -524,6 +535,7 @@ class RebuildPlan:
     dry_run: bool
     signature_verified: bool
     payload_hashes_verified: bool
+    compact: str = DEFAULT_COMPACT_MODE.value
 
     @property
     def weight_count(self) -> int:
@@ -548,6 +560,7 @@ class RebuildPlan:
             "dry_run": self.dry_run,
             "signature_verified": self.signature_verified,
             "payload_hashes_verified": self.payload_hashes_verified,
+            "compact": self.compact,
         }
 
 
@@ -721,9 +734,11 @@ class PreparedWeightImporter:
         target_prefill_buckets: Sequence[int] | None = None,
         target_decode_buckets: Sequence[int] | None = None,
         target_kv_budget_override: int | None = None,
+        compact: str | CompactMode = DEFAULT_COMPACT_MODE,
         dry_run: bool = False,
         verify_weights: bool = True,
     ) -> RebuildPlan:
+        compact_mode = validate_compact_mode(compact)
         profile = copy.deepcopy(self.source_profile)
         if "max_active_requests" not in profile and "max_active" in profile:
             profile["max_active_requests"] = profile["max_active"]
@@ -760,7 +775,9 @@ class PreparedWeightImporter:
             self.verify_weights()
             verified_now = True
 
-        reproduction_args = _build_reproduction_args(self, profile)
+        reproduction_args = _build_reproduction_args(
+            self, profile, compact=compact_mode
+        )
         return RebuildPlan(
             source_ingot=self.ingot_path,
             core_id_hex=self.core_id_hex,
@@ -773,6 +790,7 @@ class PreparedWeightImporter:
             dry_run=bool(dry_run),
             signature_verified=self.signature_verified,
             payload_hashes_verified=verified_now,
+            compact=compact_mode.value,
         )
 
 

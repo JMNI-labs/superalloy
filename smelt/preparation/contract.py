@@ -31,6 +31,7 @@ from smelt.components.capacity import (
 )
 from smelt.components.sampling import DefaultSamplingParameters
 from smelt.components.state import ContinuationPoolLayout
+from smelt.preparation.compact import DEFAULT_COMPACT_MODE, validate_compact_mode
 from smelt.preparation.core_storage import STATE_ALIGN_BYTES, CoreStorage
 from smelt.preparation.programs import (
     ArgBindingKind,
@@ -580,12 +581,14 @@ class RebuildManifest:
     smelt_version: str = "0.1.0"
     grain_version: str = "0.1.0"
     msl_version: str = "4.1"
+    compact: str = DEFAULT_COMPACT_MODE.value
 
     def validate(self) -> None:
         if not self.recipe_name or not self.arm_name or not self.model_id:
             raise ValueError("RebuildManifest requires recipe_name, arm_name, and model_id")
         if not self.hardware_identity:
             raise ValueError("RebuildManifest requires hardware_identity")
+        validate_compact_mode(self.compact)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -597,6 +600,7 @@ class RebuildManifest:
             "smelt_version": self.smelt_version,
             "grain_version": self.grain_version,
             "msl_version": self.msl_version,
+            "compact": validate_compact_mode(self.compact).value,
         }
 
 

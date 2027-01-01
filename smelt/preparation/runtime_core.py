@@ -28,6 +28,11 @@ from enum import StrEnum
 from pathlib import Path
 from typing import Any
 
+from smelt.preparation.compact import (
+    DEFAULT_COMPACT_MODE,
+    CompactMode,
+    validate_compact_mode,
+)
 from smelt.preparation.contract import ServingContractSpec
 from smelt.preparation.core_storage import (
     INGOT_PAGE_ALIGN_BYTES,
@@ -112,6 +117,7 @@ class ExportResult:
     program_count: int
     emitted_files: tuple[str, ...]
     used_crucible: bool
+    compact: str = DEFAULT_COMPACT_MODE.value
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -124,6 +130,7 @@ class ExportResult:
             "program_count": self.program_count,
             "emitted_files": list(self.emitted_files),
             "used_crucible": self.used_crucible,
+            "compact": self.compact,
         }
 
 
@@ -290,8 +297,10 @@ class RuntimeCoreExporter:
         signing_key_hex: str | None = None,
         publisher_id: str | None = None,
         use_crucible: bool | None = None,
+        compact: str | CompactMode = DEFAULT_COMPACT_MODE,
     ) -> ExportResult:
         """Execute all 9 stages in exact order and emit the validated ``ingot``."""
+        compact_mode = validate_compact_mode(compact)
         out_path = Path(output_path)
         stages: list[StageReport] = []
 
@@ -306,6 +315,7 @@ class RuntimeCoreExporter:
                 details={
                     "recipe": recipe_name,
                     "arm": arm_name,
+                    "compact": compact_mode.value,
                     "device": self.device.hardware_identity,
                     "submission_mode": self.device.submission.mode,
                 },
@@ -722,6 +732,7 @@ class RuntimeCoreExporter:
             program_count=len(catalog),
             emitted_files=tuple(emitted),
             used_crucible=used_crucible,
+            compact=compact_mode.value,
         )
 
 
