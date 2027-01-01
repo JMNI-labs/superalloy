@@ -324,13 +324,15 @@ pub struct EncodedSuple002Blocks {
 }
 
 #[inline]
-const fn align_up_u32(v: u32, align: u32) -> u32 {
+const fn align_up_u64(v: u64, align: u64) -> u64 {
     (v + align - 1) & !(align - 1)
 }
 
 #[inline]
-const fn align_up_u64(v: u64, align: u64) -> u64 {
-    (v + align - 1) & !(align - 1)
+fn align_up_u32_to_usize(v: u32, align: u64) -> Result<usize, IngotError> {
+    let aligned = align_up_u64(u64::from(v), align);
+    usize::try_from(aligned)
+        .map_err(|_| IngotError::ContractValidation("SUPLE002 aligned size overflow".to_string()))
 }
 
 #[inline]
@@ -809,7 +811,7 @@ fn encode_bf16_tans_blocks(
     let mut model = TansModel::build(&sym_counts, &sym_exp, BF16_TANS_ESC_SYM);
     model.exp_to_sym = exp_to_sym;
 
-    let w_sm_bytes = align_up_u32(k, 4) as usize;
+    let w_sm_bytes = align_up_u32_to_usize(k, 4)?;
     let hdr_bytes = (nl * 10 + 7) >> 3;
     let blk_span = (nl as u32) * 4;
     let num_blks = k.div_ceil(blk_span);
@@ -1012,7 +1014,7 @@ fn encode_bf16_tans_blocks(
         }
 
         let raw_sz = last_real_len - row_start;
-        let aligned_sz = align_up_u32(raw_sz as u32, row_align as u32) as usize;
+        let aligned_sz = align_up_u64(raw_sz as u64, row_align as u64) as usize;
         payload.resize(row_start + aligned_sz, 0);
         max_block_bytes = max_block_bytes.max(aligned_sz as u32);
     }
@@ -1101,7 +1103,7 @@ fn encode_bf16_pairhuff_blocks(
         }
     }
 
-    let w_sm_bytes = align_up_u32(k, 4) as usize;
+    let w_sm_bytes = align_up_u32_to_usize(k, 4)?;
     let blk_span = (nl as u32) * 4;
     let num_blks = k.div_ceil(blk_span);
     let row_align = codec.block_align() as usize;
@@ -1282,7 +1284,7 @@ fn encode_bf16_pairhuff_blocks(
         }
 
         let raw_sz = last_real_len - row_start;
-        let aligned_sz = align_up_u32(raw_sz as u32, row_align as u32) as usize;
+        let aligned_sz = align_up_u64(raw_sz as u64, row_align as u64) as usize;
         payload.resize(row_start + aligned_sz, 0);
         max_block_bytes = max_block_bytes.max(aligned_sz as u32);
     }
@@ -1790,14 +1792,16 @@ fn decode_bf16_tans_block(
     dst: &mut [u8],
 ) -> Result<(), IngotError> {
     let k_usize = k as usize;
-    if dst.len() != k_usize * 2 {
+    let expected_dst = k_usize.checked_mul(2).ok_or_else(|| {
+        IngotError::ContractValidation("SUPLE002 BF16 decode dst size overflow".to_string())
+    })?;
+    if dst.len() != expected_dst {
         return Err(IngotError::ContractValidation(format!(
-            "SUPLE002 BF16 decode dst len {} != {}",
-            dst.len(),
-            k_usize * 2
+            "SUPLE002 BF16 decode dst len {} != {expected_dst}",
+            dst.len()
         )));
     }
-    let w_sm_bytes = align_up_u32(k, 4) as usize;
+    let w_sm_bytes = align_up_u32_to_usize(k, 4)?;
     let hdr_bytes = (nl * 10 + 7) >> 3;
     if compressed.len() < w_sm_bytes + hdr_bytes + nl {
         return Err(IngotError::ContractValidation(
@@ -1931,14 +1935,18 @@ fn decode_bf16_pairhuff_block(
     dst: &mut [u8],
 ) -> Result<(), IngotError> {
     let k_usize = k as usize;
-    if dst.len() != k_usize * 2 {
+    let expected_dst = k_usize.checked_mul(2).ok_or_else(|| {
+        IngotError::ContractValidation(
+            "SUPLE002 BF16 PairHuff decode dst size overflow".to_string(),
+        )
+    })?;
+    if dst.len() != expected_dst {
         return Err(IngotError::ContractValidation(format!(
-            "SUPLE002 BF16 PairHuff decode dst len {} != {}",
-            dst.len(),
-            k_usize * 2
+            "SUPLE002 BF16 PairHuff decode dst len {} != {expected_dst}",
+            dst.len()
         )));
     }
-    let w_sm_bytes = align_up_u32(k, 4) as usize;
+    let w_sm_bytes = align_up_u32_to_usize(k, 4)?;
     if compressed.len() < w_sm_bytes + 1 {
         return Err(IngotError::ContractValidation(
             "SUPLE002 BF16 PairHuff block truncated".to_string(),

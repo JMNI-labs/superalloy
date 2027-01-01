@@ -989,3 +989,134 @@ fn e2e_metal4_suple002_real_grain_all_8_psos_if_present() {
         assert_eq!(store.cpu_blocks_decoded(), 0);
     }
 }
+
+#[test]
+fn e2e_metal4_suple002_shared_decoder_distinct_luts_growth_and_invalid_offsets() {
+    let dir_a = temp_dir("suple002_shared_a");
+    let dir_b = temp_dir("suple002_shared_b");
+    let _ca = TempCleanup(dir_a.clone());
+    let _cb = TempCleanup(dir_b.clone());
+
+    let archive_bytes = compile_test_mtl4_archive(
+        &dir_a,
+        "shared_dec.mtl4archive",
+        SUPLE002_GPU_DECODE_FIXTURE_MSL,
+        &["ple_decode_bf16_tans_4l", "ple_decode_fp8_pairhuff_4l"],
+    );
+    let archive_path = dir_a.join("shared_dec_loaded.mtl4archive");
+    fs::write(&archive_path, &archive_bytes).unwrap();
+
+    let dev = Arc::new(Device::open(0).expect("Metal 4 device"));
+    let archive = dev.open_archive(&archive_path).expect("open archive");
+    let shared_decoder = Arc::new(
+        superalloy_forge::Suple002GpuDecoder::from_archive(Arc::clone(&dev), &archive).unwrap(),
+    );
+
+    // Two completely distinct tables BOTH using `table_id = 0` with different exponent
+    // distributions (hence distinct tANS LUTs!) sharing one `Arc<Suple002GpuDecoder>`.
+    let rows = 20usize;
+    let k = 256usize;
+    let raw_a = make_skewed_bf16(rows, k, 0xAAAA_1111_2222_3333);
+    // Shift every BF16 exponent in Table B by +16 so its tANS LUT is guaranteed distinct.
+    let mut raw_b = make_skewed_bf16(rows, k, 0xBBBB_4444_5555_6666);
+    for c in raw_b.chunks_exact_mut(2) {
+        let w = u16::from_le_bytes([c[0], c[1]]);
+        let exp = (((w >> 7) & 0xFF) + 16) & 0xFF;
+        let shifted = (w & 0x807F) | (exp << 7);
+        c.copy_from_slice(&shifted.to_le_bytes());
+    }
+
+    let hdr_a = write_suple002_compressed(
+        dir_a.join("t0.ple"),
+        Suple002Codec::Bf16Tans4L,
+        rows as u64,
+        k as u32,
+        1,
+        k * 2,
+        &raw_a,
+    )
+    .unwrap();
+    let hdr_b = write_suple002_compressed(
+        dir_b.join("t0.ple"),
+        Suple002Codec::Bf16Tans4L,
+        rows as u64,
+        k as u32,
+        1,
+        k * 2,
+        &raw_b,
+    )
+    .unwrap();
+    assert_ne!(hdr_a.sha256, hdr_b.sha256);
+
+    let desc_a = EmbeddingTableDesc {
+        id: 0,
+        name: "t0".to_string(),
+        rows: rows as u64,
+        embedding_width: k as u32,
+        row_bytes: (k * 2) as u32,
+        shard_filename: "t0.ple".to_string(),
+        shard_sha256: hdr_a.sha256.to_vec(),
+        ..Default::default()
+    };
+    let desc_b = EmbeddingTableDesc {
+        id: 0,
+        name: "t0".to_string(),
+        rows: rows as u64,
+        embedding_width: k as u32,
+        row_bytes: (k * 2) as u32,
+        shard_filename: "t0.ple".to_string(),
+        shard_sha256: hdr_b.sha256.to_vec(),
+        ..Default::default()
+    };
+
+    let mut store_a = EmbeddingTableStore::open_from_dir(&[desc_a], &dir_a, 256 * 1024, true)
+        .unwrap()
+        .with_suple002_gpu_decoder(Arc::clone(&shared_decoder))
+        .with_runtime_config(EmbeddingTableRuntimeConfig {
+            storage: EmbeddingTableStorage::Disk,
+            cache_size_bytes: 0,
+            resident_scales: false,
+            worker_threads: 2,
+        })
+        .unwrap();
+    let mut store_b = EmbeddingTableStore::open_from_dir(&[desc_b], &dir_b, 256 * 1024, true)
+        .unwrap()
+        .with_suple002_gpu_decoder(Arc::clone(&shared_decoder))
+        .with_runtime_config(EmbeddingTableRuntimeConfig {
+            storage: EmbeddingTableStorage::Disk,
+            cache_size_bytes: 0,
+            resident_scales: false,
+            worker_threads: 2,
+        })
+        .unwrap();
+
+    // Exercise growing batch sizes (1 -> 4 -> 16 blocks) to trigger geometric scratch growth &
+    // residency-set rebuild while interleaving store A and store B on the same `table_id = 0`.
+    for batch_len in [1usize, 4, 16] {
+        let ids: Vec<u64> = (0..batch_len as u64).collect();
+        let got_a = store_a.gather_rows(0, &ids).unwrap();
+        assert_eq!(got_a, &raw_a[..batch_len * k * 2], "store A LUT/growth mismatch at B={batch_len}");
+        let got_b = store_b.gather_rows(0, &ids).unwrap();
+        assert_eq!(got_b, &raw_b[..batch_len * k * 2], "store B LUT/growth mismatch at B={batch_len}");
+    }
+    assert_eq!(store_a.gpu_blocks_decoded(), 1 + 4 + 16);
+    assert_eq!(store_b.gpu_blocks_decoded(), 1 + 4 + 16);
+    assert_eq!(store_a.cpu_blocks_decoded(), 0);
+    assert_eq!(store_b.cpu_blocks_decoded(), 0);
+
+    // Direct `decode_blocks` fail-closed validation on invalid `block_offsets`:
+    let meta_a = store_a.shard(0).unwrap().suple002_meta().unwrap();
+    let mut out_1 = vec![0u8; k * 2];
+    let dummy_slab = vec![0u8; 1024];
+    // Empty offsets rejected
+    assert!(shared_decoder.decode_blocks(0, meta_a, &dummy_slab, &[], &mut []).is_err());
+    // Non-zero first offset rejected
+    assert!(shared_decoder.decode_blocks(0, meta_a, &dummy_slab, &[4, 400], &mut out_1).is_err());
+    // Non-monotonic offsets rejected
+    let mut out_2 = vec![0u8; 2 * k * 2];
+    assert!(shared_decoder.decode_blocks(0, meta_a, &dummy_slab, &[0, 400, 300], &mut out_2).is_err());
+    // Misaligned block start (not 4-byte aligned for BF16) rejected
+    assert!(shared_decoder.decode_blocks(0, meta_a, &dummy_slab, &[0, 399, 800], &mut out_2).is_err());
+    // OOB end offset (> slab.len()) rejected
+    assert!(shared_decoder.decode_blocks(0, meta_a, &dummy_slab, &[0, 2048], &mut out_1).is_err());
+}

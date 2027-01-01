@@ -1478,12 +1478,59 @@ struct Suple002GpuDecoderInner {
     residency: ResidencySet,
     next_fence: u64,
     pipelines: HashMap<Suple002Codec, Pipeline>,
-    lut_buffers: HashMap<u32, Buffer>,
+    /// Keyed by `(table_id, shard_sha256)` so a shared `Arc<Suple002GpuDecoder>` never aliases
+    /// LUTs across distinct stores that reuse `table_id = 0`.
+    lut_buffers: HashMap<(u32, [u8; 32]), Buffer>,
     slab_buf: Option<Buffer>,
     offsets_buf: Option<Buffer>,
     row_ids_buf: Buffer,
     params_buf: Buffer,
     out_buf: Option<Buffer>,
+}
+
+impl Drop for Suple002GpuDecoderInner {
+    fn drop(&mut self) {
+        let _ = self.queue.remove_residency_set(&self.residency);
+    }
+}
+
+impl Suple002GpuDecoderInner {
+    /// Rebuild `residency` with ONLY currently live buffers, attach it to `queue`, and detach
+    /// the previous set so replaced scratch buffers are released cleanly from wired UMA memory.
+    fn rebuild_residency(&mut self) -> Result<(), ForgeError> {
+        let mut live: Vec<&Buffer> = Vec::with_capacity(5 + self.lut_buffers.len());
+        live.push(&self.row_ids_buf);
+        live.push(&self.params_buf);
+        for lut in self.lut_buffers.values() {
+            live.push(lut);
+        }
+        if let Some(ref b) = self.slab_buf {
+            live.push(b);
+        }
+        if let Some(ref b) = self.offsets_buf {
+            live.push(b);
+        }
+        if let Some(ref b) = self.out_buf {
+            live.push(b);
+        }
+        let new_res = self
+            .device
+            .create_residency_set(live.len().max(16) as u32, "suple002.residency")?;
+        new_res.add_buffers(&live)?;
+        new_res.commit()?;
+        self.queue.add_residency_set(&new_res)?;
+        let old_res = std::mem::replace(&mut self.residency, new_res);
+        let _ = self.queue.remove_residency_set(&old_res);
+        Ok(())
+    }
+}
+
+#[inline]
+fn geometric_gpu_scratch_len(min_bytes: usize) -> Result<usize, ForgeError> {
+    let aligned = align_up(min_bytes.max(256), 256);
+    aligned.checked_next_power_of_two().ok_or_else(|| {
+        ForgeError::Capacity("SUPLE002 GPU scratch buffer size overflow".to_string())
+    })
 }
 
 /// Zero-JIT Metal 4 GPU decoder for `SUPLE002` compressed `.ple` blocks.
@@ -1573,9 +1620,51 @@ impl Suple002GpuDecoder {
         if !self.supports_codec(codec) {
             return Ok(false);
         }
-        let num_blocks = block_offsets.len().saturating_sub(1);
+        if block_offsets.is_empty() {
+            return Err(ForgeError::Contract(
+                "SUPLE002 GPU decode block_offsets must be non-empty".to_string(),
+            ));
+        }
+        if block_offsets[0] != 0 {
+            return Err(ForgeError::Contract(format!(
+                "SUPLE002 GPU decode block_offsets[0] must be 0 (got {})",
+                block_offsets[0]
+            )));
+        }
+        let num_blocks = block_offsets.len() - 1;
         if num_blocks == 0 {
             return Ok(true);
+        }
+        let num_blocks_u32 = u32::try_from(num_blocks).map_err(|_| {
+            ForgeError::Capacity("SUPLE002 GPU decode block count exceeds u32::MAX".to_string())
+        })?;
+        let expected_lut = codec.lut_bytes() as usize;
+        if meta.lut_raw.len() != expected_lut {
+            return Err(ForgeError::Contract(format!(
+                "SUPLE002 GPU decode LUT length {} != expected {expected_lut}",
+                meta.lut_raw.len()
+            )));
+        }
+        let block_align = u64::from(codec.block_align());
+        let slab_len_u64 = slab_bytes.len() as u64;
+        for (b, w) in block_offsets.windows(2).enumerate() {
+            let (s, e) = (w[0], w[1]);
+            if s % block_align != 0 {
+                return Err(ForgeError::Contract(format!(
+                    "SUPLE002 GPU decode block_offsets[{b}]={s} not {block_align}-byte aligned"
+                )));
+            }
+            if e < s {
+                return Err(ForgeError::Contract(format!(
+                    "SUPLE002 GPU decode non-monotonic block_offsets at block {b}: {e} < {s}"
+                )));
+            }
+            if e > slab_len_u64 {
+                return Err(ForgeError::Contract(format!(
+                    "SUPLE002 GPU decode block_offsets[{}]={e} exceeds slab_bytes len {slab_len_u64}",
+                    b + 1
+                )));
+            }
         }
         let block_uncomp = meta.header.block_uncompressed_bytes();
         let expected_out = num_blocks.checked_mul(block_uncomp).ok_or_else(|| {
@@ -1590,45 +1679,74 @@ impl Suple002GpuDecoder {
 
         let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let mut residency_dirty = false;
+        let mut residency_replaced = false;
+        let lut_key = (table_id, meta.header.sha256);
 
-        if !st.lut_buffers.contains_key(&table_id) {
+        if !st.lut_buffers.contains_key(&lut_key) {
             let lut_alloc_len = align_up(meta.lut_raw.len().max(256), 256);
             let mut lut_buf = st.device.alloc_buffer(lut_alloc_len)?;
             lut_buf.as_bytes_mut()[..meta.lut_raw.len()].copy_from_slice(&meta.lut_raw);
             st.residency.add_buffers(&[&lut_buf])?;
-            st.lut_buffers.insert(table_id, lut_buf);
+            st.lut_buffers.insert(lut_key, lut_buf);
             residency_dirty = true;
         }
 
-        let need_slab = align_up(slab_bytes.len().saturating_add(SUPLE002_GUARD_BYTES), 256);
+        let need_slab = slab_bytes
+            .len()
+            .checked_add(SUPLE002_GUARD_BYTES)
+            .ok_or_else(|| {
+                ForgeError::Capacity("SUPLE002 GPU decode slab buffer size overflow".to_string())
+            })?;
         if st.slab_buf.as_ref().is_none_or(|b| b.len() < need_slab) {
-            let buf = st.device.alloc_buffer(need_slab)?;
-            st.residency.add_buffers(&[&buf])?;
-            st.slab_buf = Some(buf);
-            residency_dirty = true;
+            let alloc_len = geometric_gpu_scratch_len(need_slab)?;
+            let buf = st.device.alloc_buffer(alloc_len)?;
+            let had_prev = st.slab_buf.replace(buf).is_some();
+            if had_prev {
+                residency_replaced = true;
+            } else {
+                st.residency
+                    .add_buffers(&[st.slab_buf.as_ref().unwrap()])?;
+                residency_dirty = true;
+            }
         }
 
-        let need_offsets = align_up(block_offsets.len() * 8, 256);
+        let need_offsets = block_offsets.len().checked_mul(8).ok_or_else(|| {
+            ForgeError::Capacity("SUPLE002 GPU decode offsets buffer size overflow".to_string())
+        })?;
         if st
             .offsets_buf
             .as_ref()
             .is_none_or(|b| b.len() < need_offsets)
         {
-            let buf = st.device.alloc_buffer(need_offsets)?;
-            st.residency.add_buffers(&[&buf])?;
-            st.offsets_buf = Some(buf);
-            residency_dirty = true;
+            let alloc_len = geometric_gpu_scratch_len(need_offsets)?;
+            let buf = st.device.alloc_buffer(alloc_len)?;
+            let had_prev = st.offsets_buf.replace(buf).is_some();
+            if had_prev {
+                residency_replaced = true;
+            } else {
+                st.residency
+                    .add_buffers(&[st.offsets_buf.as_ref().unwrap()])?;
+                residency_dirty = true;
+            }
         }
 
-        let need_out = align_up(expected_out.max(256), 256);
+        let need_out = expected_out.max(256);
         if st.out_buf.as_ref().is_none_or(|b| b.len() < need_out) {
-            let buf = st.device.alloc_buffer(need_out)?;
-            st.residency.add_buffers(&[&buf])?;
-            st.out_buf = Some(buf);
-            residency_dirty = true;
+            let alloc_len = geometric_gpu_scratch_len(need_out)?;
+            let buf = st.device.alloc_buffer(alloc_len)?;
+            let had_prev = st.out_buf.replace(buf).is_some();
+            if had_prev {
+                residency_replaced = true;
+            } else {
+                st.residency
+                    .add_buffers(&[st.out_buf.as_ref().unwrap()])?;
+                residency_dirty = true;
+            }
         }
 
-        if residency_dirty {
+        if residency_replaced {
+            st.rebuild_residency()?;
+        } else if residency_dirty {
             st.residency.commit()?;
         }
 
@@ -1641,11 +1759,11 @@ impl Suple002GpuDecoder {
         }
         st.offsets_buf.as_mut().unwrap().write_slice(block_offsets)?;
         let params = GrainPleLosslessParamsRaw {
-            b: num_blocks as u32,
+            b: num_blocks_u32,
             k: meta.header.block_elems(),
             out_stride: meta.header.block_elems(),
             rows_per_sg: 0,
-            table_num_rows: num_blocks as u32,
+            table_num_rows: num_blocks_u32,
             flags: PLE_LOSSLESS_FLAG_IDENTITY_IDS,
             _pad0: 0,
             _pad1: 0,
@@ -1656,14 +1774,14 @@ impl Suple002GpuDecoder {
         let rps = 32 / nl;
         let sgs_per_tg = SUPLE002_GPU_TG_SIZE / 32;
         let rows_per_tg = sgs_per_tg * rps;
-        let grid_x = (num_blocks as u32).div_ceil(rows_per_tg);
+        let grid_x = num_blocks_u32.div_ceil(rows_per_tg);
 
         let fence = st.next_fence;
         st.next_fence += 1;
 
         let slab_buf = st.slab_buf.as_ref().unwrap();
         let offsets_buf = st.offsets_buf.as_ref().unwrap();
-        let lut_buf = st.lut_buffers.get(&table_id).unwrap();
+        let lut_buf = st.lut_buffers.get(&lut_key).unwrap();
         let out_buf = st.out_buf.as_ref().unwrap();
         let pso = st.pipelines.get(&codec).unwrap();
 
@@ -2086,7 +2204,13 @@ impl StoreTables {
         }
 
         let block_uncomp = meta.header.block_uncompressed_bytes();
-        let mut block_buf = vec![0u8; unique_blocks.len() * block_uncomp];
+        let block_buf_len = unique_blocks
+            .len()
+            .checked_mul(block_uncomp)
+            .ok_or_else(|| {
+                ForgeError::Capacity("SUPLE002 decoded block buffer size overflow".to_string())
+            })?;
+        let mut block_buf = vec![0u8; block_buf_len];
         self.decode_suple002_blocks_into(table_id, shard, meta, &unique_blocks, &mut block_buf)?;
 
         for &(dst_idx, u_idx, local_row, _rid) in &misses {
@@ -2137,7 +2261,13 @@ impl StoreTables {
         }
 
         let block_uncomp = meta.header.block_uncompressed_bytes();
-        let mut block_buf = vec![0u8; unique_blocks.len() * block_uncomp];
+        let block_buf_len = unique_blocks
+            .len()
+            .checked_mul(block_uncomp)
+            .ok_or_else(|| {
+                ForgeError::Capacity("SUPLE002 decoded block buffer size overflow".to_string())
+            })?;
+        let mut block_buf = vec![0u8; block_buf_len];
         self.decode_suple002_blocks_into(table_id, shard, meta, &unique_blocks, &mut block_buf)?;
 
         for &(dst_idx, u_idx, local_row) in &entries {

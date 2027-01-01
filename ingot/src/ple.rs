@@ -793,6 +793,15 @@ pub fn verify_suple002_sha256(
     Ok(())
 }
 
+#[inline]
+fn checked_align_up_u64(v: u64, align: u64) -> Result<u64, IngotError> {
+    debug_assert!(align.is_power_of_two());
+    let mask = align - 1;
+    v.checked_add(mask)
+        .map(|s| s & !mask)
+        .ok_or_else(|| IngotError::ContractValidation("SUPLE002 u64 alignment overflow".to_string()))
+}
+
 /// Compute layout offsets `(lut_offset, offsets_offset, data_offset)` for a `SUPLE002` file.
 pub fn compute_suple002_layout(
     codec: Suple002Codec,
@@ -816,7 +825,7 @@ pub fn compute_suple002_layout(
         let lut_end = lut_off.checked_add(lut_bytes).ok_or_else(|| {
             IngotError::ContractValidation("SUPLE002 lut_end overflow".to_string())
         })?;
-        let off_off = align_up(lut_end as usize, SUPLE002_META_ALIGN_BYTES as usize) as u64;
+        let off_off = checked_align_up_u64(lut_end, SUPLE002_META_ALIGN_BYTES)?;
         (lut_off, off_off)
     } else {
         (0u64, page)
@@ -824,7 +833,7 @@ pub fn compute_suple002_layout(
     let offsets_end = offsets_offset.checked_add(offsets_bytes).ok_or_else(|| {
         IngotError::ContractValidation("SUPLE002 offsets_end overflow".to_string())
     })?;
-    let data_offset = align_up(offsets_end as usize, PLE_ALIGNMENT_BYTES) as u64;
+    let data_offset = checked_align_up_u64(offsets_end, page)?;
     Ok((lut_offset, offsets_offset, data_offset))
 }
 
@@ -1026,17 +1035,26 @@ impl Suple002Writer {
             )));
         }
         let guard = if self.codec.is_compressed() {
-            SUPLE002_GUARD_BYTES
+            SUPLE002_GUARD_BYTES as u64
         } else {
             0
         };
-        let end_with_guard = self.data_offset + self.payload_written + (guard as u64);
-        let aligned_file_end = align_up(end_with_guard as usize, PLE_ALIGNMENT_BYTES) as u64;
-        let tail_pad = (aligned_file_end - (self.data_offset + self.payload_written)) as usize;
+        let payload_end = self
+            .data_offset
+            .checked_add(self.payload_written)
+            .ok_or_else(|| {
+                IngotError::ContractValidation("SUPLE002 payload_end overflow".to_string())
+            })?;
+        let end_with_guard = payload_end.checked_add(guard).ok_or_else(|| {
+            IngotError::ContractValidation("SUPLE002 end_with_guard overflow".to_string())
+        })?;
+        let aligned_file_end = checked_align_up_u64(end_with_guard, PLE_ALIGNMENT_BYTES as u64)?;
+        let tail_pad = usize::try_from(aligned_file_end - payload_end).map_err(|_| {
+            IngotError::ContractValidation("SUPLE002 tail_pad overflow".to_string())
+        })?;
         if tail_pad > 0 {
             let zeros = vec![0u8; tail_pad];
-            self.file
-                .pwrite_exact(self.data_offset + self.payload_written, &zeros)?;
+            self.file.pwrite_exact(payload_end, &zeros)?;
         }
 
         let mut offsets_raw = Vec::with_capacity(self.block_offsets.len() * 8);
@@ -1193,12 +1211,19 @@ pub fn write_suple002_from_encoded(
     } else {
         0
     };
-    let end_with_guard = data_offset + payload_bytes + guard;
-    let aligned_end = align_up(end_with_guard as usize, PLE_ALIGNMENT_BYTES) as u64;
-    let tail_pad = (aligned_end - (data_offset + payload_bytes)) as usize;
+    let payload_end = data_offset.checked_add(payload_bytes).ok_or_else(|| {
+        IngotError::ContractValidation("SUPLE002 payload_end overflow".to_string())
+    })?;
+    let end_with_guard = payload_end.checked_add(guard).ok_or_else(|| {
+        IngotError::ContractValidation("SUPLE002 end_with_guard overflow".to_string())
+    })?;
+    let aligned_end = checked_align_up_u64(end_with_guard, PLE_ALIGNMENT_BYTES as u64)?;
+    let tail_pad = usize::try_from(aligned_end - payload_end).map_err(|_| {
+        IngotError::ContractValidation("SUPLE002 tail_pad overflow".to_string())
+    })?;
     if tail_pad > 0 {
         let pad_buf = vec![0u8; tail_pad];
-        file.pwrite_exact(data_offset + payload_bytes, &pad_buf)?;
+        file.pwrite_exact(payload_end, &pad_buf)?;
     }
     file.sync_data()?;
     Ok(header)
