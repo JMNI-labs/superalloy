@@ -1,8 +1,9 @@
 # Contributing to `superalloy`
 
 Thank you for contributing to `superalloy`. Dependencies flow strictly one way:
-`grain` ← `superalloy` ← `alloys`. Core `smelt` never imports `alloys`, and
-`forge` contains zero Python and zero model-family branches.
+`grain` ← `superalloy` ← `alloys` (and `grain` ← `superalloy` ← `diffusion-alloys`).
+Core `smelt` never imports `alloys` or `diffusion-alloys`, and `forge` contains
+zero Python and zero model-family branches.
 
 ## Workflow
 
@@ -14,17 +15,24 @@ Thank you for contributing to `superalloy`. Dependencies flow strictly one way:
   such as `feat(forge): ...`, `fix(smelt): ...`, or `docs(quickstart): ...`.
 - **Cross-repo DAG order:** Link upstream dependencies (`Depends on
   JMNI-labs/grain#N`) and merge strictly bottom-up: `grain` → `superalloy` →
-  `alloys`.
+  `alloys` / `diffusion-alloys`.
+- **Prohibited AI Models:** Contributions authored, generated, or assisted by
+  **Anthropic / Claude models or tools** (including Claude Code, Claude API,
+  Claude.ai, or any Claude model) are **prohibited** across all JMNI Labs
+  repositories. PRs or commits using Claude models or carrying Claude/Anthropic
+  attribution (such as `Co-Authored-By: Claude` or `Generated with Claude Code`)
+  will be rejected.
 - **License & CLA Sign-off:** This repository is dual-licensed under
   `AGPL-3.0-or-later` and a Commercial License from JMNI Labs LLC (see
   [LICENSE](LICENSE), [COMMERCIAL_LICENSE.md](COMMERCIAL_LICENSE.md), and
   [CLA.md](CLA.md); `clink/` remains Apache-2.0). External contributors must
-  include the following in their PR description (or first PR comment) before
-  merge:
+  include a `Signed-off-by:` line in their PR description (or first PR comment)
+  before merge — a name, GitHub handle, or permitted AI model name is fine (no
+  email or contact info required; `Discord:` is optional):
 
   ```text
-  Signed-off-by: Your Name <you@example.com> (agreeing to CLA.md)
-  Discord: your_discord_handle
+  Signed-off-by: your_name_or_model (agreeing to CLA.md)
+  Discord: optional
   ```
 
   Maintainers commit as `Nero <7368070+nero-@users.noreply.github.com>`.

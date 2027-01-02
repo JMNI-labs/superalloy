@@ -1,7 +1,8 @@
 # Contributor License Agreement (CLA) — JMNI Labs LLC
 
 Thank you for contributing to the Superalloy project (`grain`, `superalloy`,
-and `alloys`), maintained by **JMNI Labs LLC** (<https://superalloy.dev>).
+`alloys`, `diffusion-alloys`, and `sinter`), maintained by **JMNI Labs LLC**
+(<https://superalloy.dev>).
 
 To allow **JMNI Labs LLC** to maintain both open-source (`AGPL-3.0-or-later`)
 and commercial licensing for the project, every contributor agrees to the
@@ -34,6 +35,11 @@ following terms before their pull request is merged:
 
 ## How to Sign
 
-When opening a pull request, sign the CLA prompt (or include
-`Signed-off-by: Your Name <your-email>` acknowledging this CLA in your commit
-message). For corporate CLA arrangements, contact `licensing@superalloy.dev`.
+When opening a pull request, include
+`Signed-off-by: your_name_or_model (agreeing to CLA.md)` in your pull request
+description or first comment (a name, GitHub handle, or permitted AI model name
+is fine; no email or contact info required; Anthropic/Claude models are
+prohibited). The GitHub account holder submitting the pull request is the
+contracting party ("You") under this CLA, even when `Signed-off-by:` names a
+handle or permitted AI model. For corporate CLA arrangements, contact
+`licensing@superalloy.dev`.

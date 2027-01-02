@@ -2,11 +2,12 @@
 
 `superalloy` is a native Metal 4 inference engine for Apple silicon built around a materials-engineering taxonomy, strict ownership boundaries, and static prepared contracts.
 
-## Architecture (3-Repo Acyclic DAG: `grain` ← `superalloy` ← `alloys`)
+## Architecture (Acyclic DAG: `grain` ← `superalloy` ← `alloys` / `diffusion-alloys`)
 
 - **`superalloy`** (`superalloy/`, `superalloy-cli/`) — Rust app library and `superalloy` CLI.
 - **`smelt`** (`smelt/`) — Recipe-free Python preparation, checkpoint loaders, and export.
 - **`alloys`** ([`JMNI-labs/alloys`](https://github.com/JMNI-labs/alloys)) — Python model recipes, reusable operator compositions, FP64 references, and qualification drivers.
+- **`diffusion-alloys`** ([`JMNI-labs/diffusion-alloys`](https://github.com/JMNI-labs/diffusion-alloys)) — Diffusion/video/image model recipes built on `grain` and `superalloy`.
 - **`crucible`** (`crucible/`) — Rust PyO3 zero-copy prep bridge, deterministic allocator, LCM assembler, and signer.
 - **`ingot`** (`ingot/`) — Signed 16 KiB-aligned `.safetensors` runtime core + Protobuf `PreparedContract` + embedded `MTL4Archive` (`runtime_core`).
 - **`forge`** (`forge/`) — Pure Rust, zero-Python serving runtime: useful-work scheduler, `ContinuationPool`, GDSF-clock prefix cache, replay loop, streaming parser, HTTP/SSE frontend.
@@ -22,7 +23,7 @@
 
 - **Single trunk (`main`), PR-only:** Never commit directly to `main`. Keep clean read-only `main` checkouts in `~/Code/superalloy-inference/{grain,superalloy,alloys}` and do all work in a linked worktree folder (e.g. `~/worktrees/<task>/{grain,superalloy,alloys}`) on a focused branch (`feat/<scope>-<slug>`, `fix/<scope>-<slug>`, `perf/<scope>-<slug>`, `docs/<scope>-<slug>`).
 - **Squash-merge & Conventional Commits:** All PRs target `main`, squash-merge linearly, and auto-delete their head branch. Use Conventional Commit titles (`feat(forge): ...`, `fix(smelt): ...`, `perf(temper): ...`, `docs(research): ...`).
-- **Cross-repo DAG order:** When a change spans multiple repos, open one focused PR per repo, link upstream dependencies (`Depends on JMNI-labs/grain#N`, `Depends on JMNI-labs/superalloy#M`), and merge strictly bottom-up: **`JMNI-labs/grain` → `JMNI-labs/superalloy` → `JMNI-labs/alloys`**.
+- **Cross-repo DAG order:** When a change spans multiple repos, open one focused PR per repo, link upstream dependencies (`Depends on JMNI-labs/grain#N`, `Depends on JMNI-labs/superalloy#M`), and merge strictly bottom-up: **`JMNI-labs/grain` → `JMNI-labs/superalloy` → `JMNI-labs/alloys` / `JMNI-labs/diffusion-alloys`**.
 - **Labels (prepared for `alloy-bot`):** Apply type (`bug`, `enhancement`, `performance`, `documentation`, `experimental`), priority (`priority:P1|P2`), `area:*` (`area:forge`, `area:smelt`, `area:ingot`, `area:temper`, `area:quench`, `area:flux`, `area:lattice`, `area:control`, `area:api`, `area:clink`, `area:scheduling`, `area:caching`), `model:*` when applicable, and lifecycle `triage:*` (`investigate`, `design-review`, `review`, `validation`, `integration`, `verify-for-closure`).
 - **Git identity:** Commits use `Nero <7368070+nero-@users.noreply.github.com>`. Agents never self-merge unless explicitly asked by the user.
 
@@ -57,7 +58,7 @@ Every PR description must stand on its own without the diff or conversation and 
 
 ## Non-negotiable architectural invariants
 
-- **Strict acyclic 3-repo DAG:** `grain` (leaf) ← `superalloy` (core) ← `alloys` (recipes), enforced by `tests/preparation/test_core_boundary.py`. `smelt/components/` holds strictly the 13 `forge`-ABI modules and NEVER imports `alloys`.
+- **Strict acyclic repo DAG:** `grain` (leaf) ← `superalloy` (core) ← `alloys` / `diffusion-alloys` (recipes), enforced by `tests/preparation/test_core_boundary.py`. `smelt/components/` holds strictly the 13 `forge`-ABI modules and NEVER imports `alloys` or `diffusion-alloys`.
 - **Zero Python & zero model-family names in `forge`:** `otool -L` on `superalloy` must show zero `libpython`; `forge`, `ingot`, `temper`, `flux`, `quench`, `lattice`, and `clink` must never contain model-family names (`qwen`, `gemma`, `mistral5`, `nemochonk`, `tekken`, `pixtral`, `deepseek`, `inkling`, `glimmer`, etc.). Express all model behavior through declarative `PreparedContract` data.
 - **Zero runtime shader JIT in `forge`:** All kernels compile offline at `MTLLanguageVersion4_1` into fat `[air64 + applegpu]` `MTL4Archive` binaries (`MTL4PipelineDataSetSerializerConfigurationCaptureBinaries` only; works under Command Line Tools without Xcode).
 - **Zero-copy / low-RAM I/O:** `crucible::export_ingot` borrows Python buffers zero-copy (`PyBuffer<u8>` + `Cow::Borrowed`); `ingot` writes with `DirectFile` (`F_NOCACHE`) and hashes in 4 MiB chunks; `flux` chunks `pread`/`pwrite` at ≤ 128 MiB (Darwin `EINVAL` guard); `forge::model` materializes directly into `MTLBuffer`; large exports call `crucible.release_page_cache(...)`.
