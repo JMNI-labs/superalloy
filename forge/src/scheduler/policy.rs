@@ -1398,10 +1398,12 @@ pub fn select_plan(
             ProgramKind::Vision
             | ProgramKind::StartupTuning
             | ProgramKind::SpeculativeDraft
-            // `Encode` is a stateless non-autoregressive program handled outside the
-            // autoregressive decode/prefill scheduler; encode-only cores will be rejected
-            // at `model.rs` load time in `r2-fix-pr21`.
+            // `Encode` and `Diffusion*` are non-autoregressive programs handled outside the
+            // autoregressive decode/prefill scheduler.
             | ProgramKind::Encode
+            | ProgramKind::DiffusionEncode
+            | ProgramKind::DiffusionDenoise
+            | ProgramKind::DiffusionDecode
             | ProgramKind::Unspecified => {}
         }
     }
@@ -1972,6 +1974,7 @@ mod tests {
             embedding_tables: vec![],
             tuned_bindings: vec![],
             arg_bindings: vec![],
+            media_bucket_index: None,
         };
         let cost_key = GraphCostKey::from_contract(&contract);
         CatalogProgram {
@@ -2125,6 +2128,7 @@ mod tests {
             embedding_tables: vec![],
             tuned_bindings: vec![],
             arg_bindings: vec![],
+            media_bucket_index: None,
         };
         let cost_key = GraphCostKey::from_contract(&contract);
         CatalogProgram {
@@ -2515,6 +2519,7 @@ mod tests {
             embedding_tables: vec![],
             tuned_bindings: vec![],
             arg_bindings: vec![],
+            media_bucket_index: None,
         };
         let mixed_p = CatalogProgram {
             program_index: 0,
@@ -2919,6 +2924,7 @@ mod tests {
             embedding_tables: vec![],
             tuned_bindings: vec![],
             arg_bindings: vec![],
+            media_bucket_index: None,
         };
         let cost_key = GraphCostKey::from_contract(&contract);
         CatalogProgram {

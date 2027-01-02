@@ -182,6 +182,7 @@ fn sample_serving_contract() -> ServingContract {
                         target: Some(ArgBindingTarget::TensorDescId(10)),
                     },
                 ],
+                media_bucket_index: None,
             },
             GraphContract {
                 name: "mixed_b2_p128".to_string(),
@@ -199,6 +200,7 @@ fn sample_serving_contract() -> ServingContract {
                 embedding_tables: vec![],
                 tuned_bindings: vec![],
                 arg_bindings: vec![],
+                media_bucket_index: None,
             },
         ],
         startup_tuning: vec![StartupTuningProgram {
@@ -225,6 +227,7 @@ fn sample_serving_contract() -> ServingContract {
         }],
         core_parameters: vec![],
         speculative: None,
+        diffusion: None,
     }
 }
 
@@ -440,8 +443,8 @@ fn prepared_contract_validation_and_error_paths() {
         .validate()
         .expect("unrecognized execution_abi must NOT block loading");
 
-    // Bad model_contract_version (0 or 4) rejected.
-    for bad_ver in [0, 4] {
+    // Bad model_contract_version (0 or 5) rejected (1..=4 accepted).
+    for bad_ver in [0, 5] {
         let mut s = base_serving.clone();
         s.model_contract_version = bad_ver;
         assert!(PreparedContract::new(s, base_allocs.clone(), vec![]).validate().is_err());
@@ -1078,6 +1081,7 @@ fn core_parameter_spec_validation_and_protobuf_roundtrip() {
         embedding_tables: vec![],
         tuned_bindings: vec![],
         arg_bindings: vec![],
+        media_bucket_index: None,
     });
     assert!(legacy.core_parameters.is_empty());
     PreparedContract::from_serving_contract(legacy, sample_allocations(), vec![])
@@ -1126,6 +1130,7 @@ fn resume_graph_missing_core_parameter_binding_rejected() {
         embedding_tables: vec![],
         tuned_bindings: vec![],
         arg_bindings: vec![],
+        media_bucket_index: None,
     });
 
     // Resume graph missing the declared CoreParameter binding MUST be rejected!
@@ -1145,6 +1150,7 @@ fn resume_graph_missing_core_parameter_binding_rejected() {
         embedding_tables: vec![],
         tuned_bindings: vec![],
         arg_bindings: vec![],
+        media_bucket_index: None,
     });
 
     let err = PreparedContract::from_serving_contract(s.clone(), sample_allocations(), vec![])

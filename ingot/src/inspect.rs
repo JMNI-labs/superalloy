@@ -7,9 +7,9 @@ use serde::Serialize;
 use crate::contract::{cache_geometry_fingerprint_for_ranks, resolve_completion_token_capacity};
 use crate::error::IngotError;
 use crate::proto::{
-    CoreParameterSpec, DefaultSamplingParameters, DynamicCapacityGroup, EmbeddingTableDesc,
-    FrontendContract, ProgramKind, SpeculativeContract, StorageClass, TensorDType, VisionCapacity,
-    VocabContract,
+    AudioPcmFormat, CoreParameterSpec, DefaultSamplingParameters, DiffusionContract,
+    DynamicCapacityGroup, EmbeddingTableDesc, FrontendContract, MediaModality, MediaPixelFormat,
+    ProgramKind, SpeculativeContract, StorageClass, TensorDType, VisionCapacity, VocabContract,
 };
 use crate::safetensors::ContainerForm;
 use crate::signing::{CoreClaim, VerifiedCore};
@@ -82,6 +82,104 @@ impl SpeculativeInspect {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct IterationBoundsInspect {
+    pub min_steps: u32,
+    pub default_steps: u32,
+    pub max_steps: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct MediaBucketInspect {
+    pub bucket_index: u32,
+    pub label: String,
+    pub width: u32,
+    pub height: u32,
+    pub frames: u32,
+    pub fps_numerator: u32,
+    pub fps_denominator: u32,
+    pub audio_sample_rate_hz: u32,
+    pub audio_channels: u32,
+    pub audio_samples: u64,
+    pub visual_output_bytes: u64,
+    pub audio_output_bytes: u64,
+    pub required_state_row_bytes: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DiffusionInspect {
+    pub modality: String,
+    pub pixel_format: String,
+    pub audio_format: String,
+    pub iteration_bounds: Option<IterationBoundsInspect>,
+    pub default_bucket_index: u32,
+    pub buckets: Vec<MediaBucketInspect>,
+    pub max_batch_outputs: u32,
+    pub supports_edits: bool,
+    pub supports_mask: bool,
+    pub supports_negative_prompt: bool,
+    pub max_reference_media: u32,
+    pub max_reference_media_bytes: u64,
+    pub requires_text_encoder: bool,
+    pub supported_output_formats: Vec<String>,
+    pub default_output_format: String,
+}
+
+impl DiffusionInspect {
+    pub fn from_contract(diff: &DiffusionContract) -> Self {
+        let modality = MediaModality::try_from(diff.modality)
+            .map(|m| format!("{m:?}"))
+            .unwrap_or_else(|_| "Unknown".to_string());
+        let pixel_format = MediaPixelFormat::try_from(diff.pixel_format)
+            .map(|p| format!("{p:?}"))
+            .unwrap_or_else(|_| "Unknown".to_string());
+        let audio_format = AudioPcmFormat::try_from(diff.audio_format)
+            .map(|a| format!("{a:?}"))
+            .unwrap_or_else(|_| "Unknown".to_string());
+        let iteration_bounds = diff.iterations.map(|it| IterationBoundsInspect {
+            min_steps: it.min_steps,
+            default_steps: it.default_steps,
+            max_steps: it.max_steps,
+        });
+        let buckets = diff
+            .buckets
+            .iter()
+            .map(|b| MediaBucketInspect {
+                bucket_index: b.bucket_index,
+                label: b.label.clone(),
+                width: b.width,
+                height: b.height,
+                frames: b.frames,
+                fps_numerator: b.fps_numerator,
+                fps_denominator: b.fps_denominator,
+                audio_sample_rate_hz: b.audio_sample_rate_hz,
+                audio_channels: b.audio_channels,
+                audio_samples: b.audio_samples,
+                visual_output_bytes: b.visual_output_bytes,
+                audio_output_bytes: b.audio_output_bytes,
+                required_state_row_bytes: b.required_state_row_bytes,
+            })
+            .collect();
+        Self {
+            modality,
+            pixel_format,
+            audio_format,
+            iteration_bounds,
+            default_bucket_index: diff.default_bucket_index,
+            buckets,
+            max_batch_outputs: diff.max_batch_outputs,
+            supports_edits: diff.supports_edits,
+            supports_mask: diff.supports_mask,
+            supports_negative_prompt: diff.supports_negative_prompt,
+            max_reference_media: diff.max_reference_media,
+            max_reference_media_bytes: diff.max_reference_media_bytes,
+            requires_text_encoder: diff.requires_text_encoder,
+            supported_output_formats: diff.supported_output_formats.clone(),
+            default_output_format: diff.default_output_format.clone(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct AllocationInspect {
     pub id: u32,
@@ -129,6 +227,8 @@ pub struct GraphInspect {
     pub arg_binding_count: usize,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub embedding_tables: Vec<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub media_bucket_index: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -162,6 +262,8 @@ pub struct DeploymentInspect {
     pub resolved_completion_token_capacity: u32,
     pub vision_enabled: bool,
     pub is_encode_only: bool,
+    pub is_diffusion_only: bool,
+    pub is_omni: bool,
     pub supported_reasoning_efforts: Vec<String>,
     pub default_reasoning_effort: String,
     pub cache_geometry_fingerprint: String,
@@ -171,6 +273,8 @@ pub struct DeploymentInspect {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub core_parameters: Vec<CoreParameterSpec>,
     pub speculative: SpeculativeInspect,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub diffusion: Option<DiffusionInspect>,
     pub ranks: Vec<RankInspect>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub graphs: Option<Vec<GraphInspect>>,
@@ -319,6 +423,7 @@ pub fn build_inspect_report_with_options(
                         state_access_count: g.state.len(),
                         arg_binding_count: g.arg_bindings.len(),
                         embedding_tables: g.embedding_tables.clone(),
+                        media_bucket_index: g.media_bucket_index,
                     })
                     .collect(),
             )
@@ -390,6 +495,8 @@ pub fn build_inspect_report_with_options(
             ),
             vision_enabled: vision.is_vision_enabled(),
             is_encode_only: contract.is_encode_only(),
+            is_diffusion_only: contract.is_diffusion_only(),
+            is_omni: contract.is_omni(),
             supported_reasoning_efforts,
             default_reasoning_effort,
             cache_geometry_fingerprint: hex::encode(cache_geometry_fingerprint_for_ranks(
@@ -401,6 +508,7 @@ pub fn build_inspect_report_with_options(
             program_counts_by_kind: program_counts,
             core_parameters: contract.core_parameters.clone(),
             speculative: SpeculativeInspect::from_contract(contract.speculative.as_ref()),
+            diffusion: contract.diffusion.as_ref().map(DiffusionInspect::from_contract),
             ranks,
             graphs,
             tensors,

@@ -1,17 +1,20 @@
 //! Dedicated P-core-pinned OS model worker thread owning `ProgramExecutor` +
 //! `UsefulWorkScheduler` + `SingleRankCoordinator`, bridged via bounded channels to Axum.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::io::Cursor;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use image::{DynamicImage, ImageFormat, RgbImage, RgbaImage};
 use sha2::{Digest, Sha256};
 use superalloy_ingot::proto::{
-    CoreParameterSpec, DefaultSamplingParameters, FrontendContract, GraphContract, InputIndexing,
-    ProgramKind, StorageClass, ValueBinding, ValueSource, VisionCapacity,
+    CoreParameterSpec, DefaultSamplingParameters, DiffusionContract, FrontendContract,
+    GraphContract, InputIndexing, MediaBucketSpec, MediaPixelFormat, ProgramKind, StorageClass,
+    ValueBinding, ValueSource, VisionCapacity,
 };
 use superalloy_ingot::ResolvedSamplingRequest;
 use superalloy_lattice::{
@@ -151,6 +154,81 @@ pub enum StreamEvent {
     },
 }
 
+/// Request submitted from an HTTP / SSE image route into the P-core worker for diffusion execution.
+#[derive(Debug, Clone)]
+pub struct DiffusionImageRequest {
+    pub prompt: String,
+    pub prompt_tokens: Vec<u32>,
+    pub negative_prompt_tokens: Vec<u32>,
+    pub size: Option<String>,
+    pub bucket_index: u32,
+    pub steps: u32,
+    pub seed: u64,
+    pub output_format: String,
+    /// Optional raw reference image bytes (e.g. for `/v1/images/edits`).
+    pub reference_images: Vec<Vec<u8>>,
+    /// Optional pre-packed vision tensor bytes fed into `ProgramKind::Vision` before `DIFFUSION_ENCODE`.
+    pub reference_image_tensor_bytes: Option<Vec<u8>>,
+    /// Optional per-image `[t, grid_h, grid_w, patch_count]` geometry for `ProgramKind::Vision`.
+    pub reference_vision_grid_thw: Option<Vec<[u32; 4]>>,
+    /// Optional per-reference metadata rows `[kind, w, h, frames, timeline, slot, flags, reserved]`.
+    pub reference_media_meta: Vec<[u32; 8]>,
+    pub stream: bool,
+    pub core_parameters: Vec<(String, f32)>,
+}
+
+/// Progress / completion event emitted by a diffusion execution request.
+#[derive(Debug, Clone)]
+pub enum DiffusionEvent {
+    Progress {
+        stage: &'static str,
+        step: u32,
+        total_steps: u32,
+        elapsed_ms: u64,
+    },
+    Completed {
+        mime_type: String,
+        bytes: Vec<u8>,
+        width: u32,
+        height: u32,
+        steps: u32,
+        seed: u64,
+        encode_ms: u64,
+        denoise_ms: u64,
+        decode_ms: u64,
+    },
+    Error {
+        message: String,
+        poisoned: bool,
+    },
+}
+
+/// Internal worker event carrying zero-copy UMA pixel bytes to Tokio's blocking image encoder.
+enum DiffusionWorkerEvent {
+    Progress {
+        stage: &'static str,
+        step: u32,
+        total_steps: u32,
+        elapsed_ms: u64,
+    },
+    RawCompleted {
+        pixel_format: MediaPixelFormat,
+        pixels: Vec<u8>,
+        output_format: String,
+        width: u32,
+        height: u32,
+        steps: u32,
+        seed: u64,
+        encode_ms: u64,
+        denoise_ms: u64,
+        decode_ms: u64,
+    },
+    Error {
+        message: String,
+        poisoned: bool,
+    },
+}
+
 /// Static model metadata cached in [`EngineHandle`] for zero-lock HTTP `/v1/models` and `/api/show`.
 #[derive(Debug, Clone)]
 pub struct ModelInfo {
@@ -175,6 +253,9 @@ pub struct ModelInfo {
     pub frontend_contract: Option<FrontendContract>,
     pub core_parameters: Vec<CoreParameterSpec>,
     pub default_core_parameters: BTreeMap<String, f32>,
+    pub diffusion: Option<DiffusionContract>,
+    pub is_diffusion_only: bool,
+    pub is_omni: bool,
 }
 
 impl ModelInfo {
@@ -198,6 +279,11 @@ enum WorkerCommand {
         request_id: u64,
         req: InferenceRequest,
         tx: tokio_mpsc::UnboundedSender<StreamEvent>,
+    },
+    SubmitDiffusion {
+        request_id: u64,
+        req: DiffusionImageRequest,
+        tx: tokio_mpsc::UnboundedSender<DiffusionWorkerEvent>,
     },
     Cancel {
         request_id: u64,
@@ -343,9 +429,17 @@ impl EngineHandle {
             .as_ref()
             .map(|v| v.eos_token_ids.clone())
             .unwrap_or_else(|| tokenizer.eos_token_ids().to_vec());
-        let sampling_defaults = serving
-            .sampling_defaults
-            .expect("validated ServingContract has sampling_defaults");
+        let sampling_defaults = serving.sampling_defaults.unwrap_or(DefaultSamplingParameters {
+            seed: None,
+            temperature: 1.0,
+            top_k: 0,
+            top_p: 1.0,
+            min_p: 0.0,
+            repetition_penalty: 1.0,
+            presence_penalty: 0.0,
+            frequency_penalty: 0.0,
+            ranges: None,
+        });
         let (contract_spec_method, contract_draft_tokens) = match serving.speculative.as_ref() {
             Some(sc) => (sc.normalized_method().to_string(), sc.draft_tokens),
             None => {
@@ -380,6 +474,8 @@ impl EngineHandle {
             .clone()
             .unwrap_or_else(VisionCapacity::text_only);
 
+        let is_diffusion_only = serving.is_diffusion_only();
+        let is_omni = serving.is_omni();
         let info = Arc::new(ModelInfo {
             model_id: serving.model_id.clone(),
             served_model_name: config.served_model_name.clone(),
@@ -402,6 +498,9 @@ impl EngineHandle {
             frontend_contract: serving.frontend.clone(),
             core_parameters: serving.core_parameters.clone(),
             default_core_parameters: config.default_core_parameters.clone(),
+            diffusion: serving.diffusion.clone(),
+            is_diffusion_only,
+            is_omni,
         });
 
         let poison = PoisonState::new();
@@ -771,6 +870,242 @@ impl EngineHandle {
             return Err(ForgeError::Poisoned("model worker channel closed".to_string()));
         }
         Ok((request_id, rx))
+    }
+
+    /// Admit a diffusion image generation/editing request onto the P-core worker thread.
+    ///
+    /// Final PNG/JPEG/WebP encoding executes on `tokio::task::spawn_blocking` so the P-core
+    /// GPU worker thread is never stalled by CPU image compression.
+    pub fn submit_diffusion(
+        &self,
+        req: DiffusionImageRequest,
+    ) -> Result<(u64, tokio_mpsc::UnboundedReceiver<DiffusionEvent>), ForgeError> {
+        if self.is_poisoned() {
+            return Err(ForgeError::Poisoned(
+                self.poison_reason()
+                    .unwrap_or_else(|| "executor poisoned".to_string()),
+            ));
+        }
+        if self.is_draining() {
+            return Err(ForgeError::Draining);
+        }
+        let Some(ref diff) = self.info.diffusion else {
+            return Err(ForgeError::InvalidRequest(
+                "loaded core does not declare a DiffusionContract".to_string(),
+            ));
+        };
+        if (req.bucket_index as usize) >= diff.buckets.len() {
+            return Err(ForgeError::InvalidRequest(format!(
+                "diffusion bucket_index {} out of bounds (len {})",
+                req.bucket_index,
+                diff.buckets.len()
+            )));
+        }
+        if let Some(it) = diff.iterations {
+            if req.steps < it.min_steps || req.steps > it.max_steps {
+                return Err(ForgeError::InvalidRequest(format!(
+                    "diffusion steps {} outside allowed bounds [{}..={}]",
+                    req.steps, it.min_steps, it.max_steps
+                )));
+            }
+        }
+        if !diff
+            .supported_output_formats
+            .iter()
+            .any(|f| f.eq_ignore_ascii_case(&req.output_format))
+        {
+            return Err(ForgeError::InvalidRequest(format!(
+                "unsupported output_format `{}` (supported: {})",
+                req.output_format,
+                diff.supported_output_formats.join(", ")
+            )));
+        }
+        if let Some(ref img_bytes) = req.reference_image_tensor_bytes {
+            if img_bytes.len() > self.max_image_tensor_bytes {
+                return Err(ForgeError::InvalidRequest(format!(
+                    "reference image tensor size {} B exceeds vision limit {} B",
+                    img_bytes.len(),
+                    self.max_image_tensor_bytes
+                )));
+            }
+        }
+
+        let prev = self.tracked_ingress.fetch_add(1, Ordering::AcqRel);
+        if (prev as usize) >= self.ingress_limit {
+            self.tracked_ingress.fetch_sub(1, Ordering::AcqRel);
+            return Err(ForgeError::Overloaded);
+        }
+
+        let request_id = self.next_request_id.fetch_add(1, Ordering::Relaxed);
+        let (worker_tx, mut worker_rx) = tokio_mpsc::unbounded_channel::<DiffusionWorkerEvent>();
+        let (out_tx, out_rx) = tokio_mpsc::unbounded_channel::<DiffusionEvent>();
+
+        if self
+            .cmd_tx
+            .send(WorkerCommand::SubmitDiffusion {
+                request_id,
+                req,
+                tx: worker_tx,
+            })
+            .is_err()
+        {
+            self.tracked_ingress.fetch_sub(1, Ordering::AcqRel);
+            return Err(ForgeError::Poisoned("model worker channel closed".to_string()));
+        }
+
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                while let Some(ev) = worker_rx.recv().await {
+                    match ev {
+                        DiffusionWorkerEvent::Progress {
+                            stage,
+                            step,
+                            total_steps,
+                            elapsed_ms,
+                        } => {
+                            if out_tx
+                                .send(DiffusionEvent::Progress {
+                                    stage,
+                                    step,
+                                    total_steps,
+                                    elapsed_ms,
+                                })
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
+                        DiffusionWorkerEvent::RawCompleted {
+                            pixel_format,
+                            pixels,
+                            output_format,
+                            width,
+                            height,
+                            steps,
+                            seed,
+                            encode_ms,
+                            denoise_ms,
+                            decode_ms,
+                        } => {
+                            let enc_res = tokio::task::spawn_blocking(move || {
+                                encode_media_pixels(
+                                    pixel_format,
+                                    &pixels,
+                                    width,
+                                    height,
+                                    &output_format,
+                                )
+                            })
+                            .await;
+                            match enc_res {
+                                Ok(Ok((bytes, mime_type))) => {
+                                    let _ = out_tx.send(DiffusionEvent::Completed {
+                                        mime_type: mime_type.to_string(),
+                                        bytes,
+                                        width,
+                                        height,
+                                        steps,
+                                        seed,
+                                        encode_ms,
+                                        denoise_ms,
+                                        decode_ms,
+                                    });
+                                }
+                                Ok(Err(e)) => {
+                                    let _ = out_tx.send(DiffusionEvent::Error {
+                                        message: e.to_string(),
+                                        poisoned: false,
+                                    });
+                                }
+                                Err(e) => {
+                                    let _ = out_tx.send(DiffusionEvent::Error {
+                                        message: format!("image encoding task failed: {e}"),
+                                        poisoned: false,
+                                    });
+                                }
+                            }
+                            break;
+                        }
+                        DiffusionWorkerEvent::Error { message, poisoned } => {
+                            let _ = out_tx.send(DiffusionEvent::Error { message, poisoned });
+                            break;
+                        }
+                    }
+                }
+            });
+        } else {
+            thread::spawn(move || {
+                while let Some(ev) = worker_rx.blocking_recv() {
+                    match ev {
+                        DiffusionWorkerEvent::Progress {
+                            stage,
+                            step,
+                            total_steps,
+                            elapsed_ms,
+                        } => {
+                            if out_tx
+                                .send(DiffusionEvent::Progress {
+                                    stage,
+                                    step,
+                                    total_steps,
+                                    elapsed_ms,
+                                })
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
+                        DiffusionWorkerEvent::RawCompleted {
+                            pixel_format,
+                            pixels,
+                            output_format,
+                            width,
+                            height,
+                            steps,
+                            seed,
+                            encode_ms,
+                            denoise_ms,
+                            decode_ms,
+                        } => {
+                            match encode_media_pixels(
+                                pixel_format,
+                                &pixels,
+                                width,
+                                height,
+                                &output_format,
+                            ) {
+                                Ok((bytes, mime_type)) => {
+                                    let _ = out_tx.send(DiffusionEvent::Completed {
+                                        mime_type: mime_type.to_string(),
+                                        bytes,
+                                        width,
+                                        height,
+                                        steps,
+                                        seed,
+                                        encode_ms,
+                                        denoise_ms,
+                                        decode_ms,
+                                    });
+                                }
+                                Err(e) => {
+                                    let _ = out_tx.send(DiffusionEvent::Error {
+                                        message: e.to_string(),
+                                        poisoned: false,
+                                    });
+                                }
+                            }
+                            break;
+                        }
+                        DiffusionWorkerEvent::Error { message, poisoned } => {
+                            let _ = out_tx.send(DiffusionEvent::Error { message, poisoned });
+                            break;
+                        }
+                    }
+                }
+            });
+        }
+
+        Ok((request_id, out_rx))
     }
 
     pub fn cancel(&self, request_id: u64) {
@@ -1524,6 +1859,9 @@ fn run_worker_loop(
     let mut poison_broadcasted = false;
     let mut peer_shut_down = false;
     let mut streams: HashMap<u64, ActiveStreamState> = HashMap::new();
+    let mut diffusion_queue: VecDeque<PendingDiffusionRequest> = VecDeque::new();
+    let mut active_diffusion: Option<ActiveDiffusionJob> = None;
+    let mut cancelled_diffusion: HashSet<u64> = HashSet::new();
     let mut staging_scratch: Vec<u8> = Vec::with_capacity(64 * 1024);
     let default_grammar_mask: Vec<u8> = vec![0xFFu8; tokenizer.vocab_size().div_ceil(32) * 4];
     // Track which `(alloc_id, byte_offset)` grammar-mask buffers are already filled with all-0xFF
@@ -1545,7 +1883,10 @@ fn run_worker_loop(
         let now_ns = start_instant.elapsed().as_nanos() as u64;
 
         // 1. Drain incoming commands (block briefly only when idle).
-        let is_idle = scheduler.total_tracked_requests() == 0 && executor.inflight_count() == 0;
+        let is_idle = scheduler.total_tracked_requests() == 0
+            && executor.inflight_count() == 0
+            && diffusion_queue.is_empty()
+            && active_diffusion.is_none();
         let first_cmd = if is_idle && !shutting_down {
             match cmd_rx.recv_timeout(Duration::from_millis(5)) {
                 Ok(c) => Some(c),
@@ -1659,11 +2000,44 @@ fn run_worker_loop(
                         },
                     );
                 }
+                WorkerCommand::SubmitDiffusion {
+                    request_id,
+                    req,
+                    tx,
+                } => {
+                    if executor.is_poisoned() {
+                        let _ = tx.send(DiffusionWorkerEvent::Error {
+                            message: executor
+                                .poison_state()
+                                .reason()
+                                .unwrap_or_else(|| "executor poisoned".to_string()),
+                            poisoned: true,
+                        });
+                        metrics
+                            .requests_failed_total
+                            .fetch_add(1, Ordering::Relaxed);
+                        tracked_ingress.fetch_sub(1, Ordering::AcqRel);
+                        continue;
+                    }
+                    diffusion_queue.push_back(PendingDiffusionRequest {
+                        request_id,
+                        req,
+                        tx,
+                    });
+                }
                 WorkerCommand::Cancel { request_id } => {
                     // M3: `tracked_ingress` is decremented via `scheduler.take_released_count()`
                     // once the slot is actually released (never prematurely while in-flight!).
                     scheduler.cancel_request(request_id);
                     streams.remove(&request_id);
+                    cancelled_diffusion.insert(request_id);
+                    let before = diffusion_queue.len();
+                    diffusion_queue.retain(|p| p.request_id != request_id);
+                    let removed = (before - diffusion_queue.len()) as u64;
+                    if removed > 0 {
+                        cancelled_diffusion.remove(&request_id);
+                        tracked_ingress.fetch_sub(removed, Ordering::AcqRel);
+                    }
                 }
                 WorkerCommand::InjectFault { reason } => {
                     executor.inject_fault(reason);
@@ -1696,6 +2070,26 @@ fn run_worker_loop(
                     .requests_failed_total
                     .fetch_add(1, Ordering::Relaxed);
             }
+            if let Some(job) = active_diffusion.take() {
+                let _ = job.tx.send(DiffusionWorkerEvent::Error {
+                    message: reason.clone(),
+                    poisoned: true,
+                });
+                metrics
+                    .requests_failed_total
+                    .fetch_add(1, Ordering::Relaxed);
+                tracked_ingress.fetch_sub(1, Ordering::AcqRel);
+            }
+            while let Some(pending) = diffusion_queue.pop_front() {
+                let _ = pending.tx.send(DiffusionWorkerEvent::Error {
+                    message: reason.clone(),
+                    poisoned: true,
+                });
+                metrics
+                    .requests_failed_total
+                    .fetch_add(1, Ordering::Relaxed);
+                tracked_ingress.fetch_sub(1, Ordering::AcqRel);
+            }
             let released = scheduler.take_released_count();
             if released > 0 {
                 tracked_ingress.fetch_sub(released, Ordering::AcqRel);
@@ -1721,6 +2115,26 @@ fn run_worker_loop(
                 metrics
                     .requests_failed_total
                     .fetch_add(1, Ordering::Relaxed);
+            }
+            if let Some(job) = active_diffusion.take() {
+                let _ = job.tx.send(DiffusionWorkerEvent::Error {
+                    message: "peer rank shut down cleanly".to_string(),
+                    poisoned: false,
+                });
+                metrics
+                    .requests_failed_total
+                    .fetch_add(1, Ordering::Relaxed);
+                tracked_ingress.fetch_sub(1, Ordering::AcqRel);
+            }
+            while let Some(pending) = diffusion_queue.pop_front() {
+                let _ = pending.tx.send(DiffusionWorkerEvent::Error {
+                    message: "peer rank shut down cleanly".to_string(),
+                    poisoned: false,
+                });
+                metrics
+                    .requests_failed_total
+                    .fetch_add(1, Ordering::Relaxed);
+                tracked_ingress.fetch_sub(1, Ordering::AcqRel);
             }
             let released = scheduler.take_released_count();
             if released > 0 {
@@ -1870,6 +2284,56 @@ fn run_worker_loop(
                 }
             } else {
                 waiting_for_uma_restore = true;
+            }
+        }
+
+        // 3c. Advance one stage/step of any active or queued diffusion request when the GPU
+        //     pipeline is idle (1 denoise step = 1 execution round: watchdog-safe, instant
+        //     between-step cancellation, and AR decode interleaving on omni cores).
+        if !waiting_for_uma_restore
+            && !peer_shut_down
+            && !executor.is_poisoned()
+            && executor.inflight_count() == 0
+        {
+            if active_diffusion.is_none() {
+                if let Some(pending) = diffusion_queue.pop_front() {
+                    if cancelled_diffusion.remove(&pending.request_id) || pending.tx.is_closed() {
+                        tracked_ingress.fetch_sub(1, Ordering::AcqRel);
+                    } else {
+                        active_diffusion = Some(ActiveDiffusionJob::new(pending));
+                    }
+                }
+            }
+            if let Some(mut job) = active_diffusion.take() {
+                let cancelled =
+                    cancelled_diffusion.remove(&job.request_id) || job.tx.is_closed();
+                if cancelled {
+                    tracked_ingress.fetch_sub(1, Ordering::AcqRel);
+                } else {
+                    match step_active_diffusion_job(
+                        &mut executor,
+                        &info,
+                        &mut job,
+                        &mut staging_scratch,
+                        gpu_timeout_ms,
+                    ) {
+                        DiffusionStepOutcome::Continue => {
+                            active_diffusion = Some(job);
+                        }
+                        DiffusionStepOutcome::Completed => {
+                            metrics
+                                .requests_completed_total
+                                .fetch_add(1, Ordering::Relaxed);
+                            tracked_ingress.fetch_sub(1, Ordering::AcqRel);
+                        }
+                        DiffusionStepOutcome::Failed => {
+                            metrics
+                                .requests_failed_total
+                                .fetch_add(1, Ordering::Relaxed);
+                            tracked_ingress.fetch_sub(1, Ordering::AcqRel);
+                        }
+                    }
+                }
             }
         }
 
@@ -2900,7 +3364,12 @@ fn run_worker_loop(
         }
         metrics.update_scheduler_snapshot(scheduler.metrics_snapshot());
 
-        if shutting_down && scheduler.active_count() == 0 && executor.inflight_count() == 0 {
+        if shutting_down
+            && scheduler.active_count() == 0
+            && executor.inflight_count() == 0
+            && active_diffusion.is_none()
+            && diffusion_queue.is_empty()
+        {
             break;
         }
     }
@@ -5471,6 +5940,759 @@ fn unix_timestamp_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
+}
+
+// ============================================================================
+// Diffusion Iterative Runner (Zero Domain Math; Pure ValueSource Staging + Replay)
+// ============================================================================
+
+/// Parse an OpenAI-style `"WxH"` resolution string (e.g. `"1024x1024"`).
+pub fn parse_size_string(size: &str) -> Result<(u32, u32), ForgeError> {
+    let trimmed = size.trim();
+    let (w_str, h_str) = trimmed
+        .split_once('x')
+        .or_else(|| trimmed.split_once('X'))
+        .ok_or_else(|| {
+            ForgeError::InvalidRequest(format!(
+                "invalid size `{size}` (expected \"WxH\" or \"auto\")"
+            ))
+        })?;
+    let w: u32 = w_str.trim().parse().map_err(|_| {
+        ForgeError::InvalidRequest(format!("invalid width in size `{size}`"))
+    })?;
+    let h: u32 = h_str.trim().parse().map_err(|_| {
+        ForgeError::InvalidRequest(format!("invalid height in size `{size}`"))
+    })?;
+    if w == 0 || h == 0 {
+        return Err(ForgeError::InvalidRequest(format!(
+            "size `{size}` dimensions must be > 0"
+        )));
+    }
+    Ok((w, h))
+}
+
+/// Resolve the target prepared [`MediaBucketSpec`] for a diffusion request.
+///
+/// - When `requested_size` is `None` or `Some("auto")`:
+///   - If `reference_dims` is `Some((rw, rh))` (image editing), snaps to the nearest prepared
+///     bucket by aspect-ratio and log-area distance.
+///   - Otherwise returns `buckets[default_bucket_index]`.
+/// - When `requested_size` is `Some("WxH")`:
+///   - Returns an exact `(width, height)` match if present, otherwise snaps to the nearest
+///     prepared bucket by aspect ratio + area distance (tie-broken by `bucket_index`).
+pub fn snap_media_bucket<'a>(
+    diff: &'a DiffusionContract,
+    requested_size: Option<&str>,
+    reference_dims: Option<(u32, u32)>,
+) -> Result<&'a MediaBucketSpec, ForgeError> {
+    if diff.buckets.is_empty() {
+        return Err(ForgeError::Contract(
+            "DiffusionContract declares no MediaBucketSpec entries".to_string(),
+        ));
+    }
+    let normalized = requested_size.map(str::trim).filter(|s| !s.is_empty());
+    let target_dims = match normalized {
+        None => match reference_dims {
+            Some(dims) => Some(dims),
+            None => {
+                return diff
+                    .buckets
+                    .get(diff.default_bucket_index as usize)
+                    .or_else(|| diff.buckets.first())
+                    .ok_or_else(|| {
+                        ForgeError::Contract("DiffusionContract default_bucket_index out of bounds".to_string())
+                    });
+            }
+        },
+        Some(s) if s.eq_ignore_ascii_case("auto") => match reference_dims {
+            Some(dims) => Some(dims),
+            None => {
+                return diff
+                    .buckets
+                    .get(diff.default_bucket_index as usize)
+                    .or_else(|| diff.buckets.first())
+                    .ok_or_else(|| {
+                        ForgeError::Contract("DiffusionContract default_bucket_index out of bounds".to_string())
+                    });
+            }
+        },
+        Some(s) => Some(parse_size_string(s)?),
+    };
+
+    let (tw, th) = target_dims.expect("target_dims is Some");
+    if let Some(exact) = diff
+        .buckets
+        .iter()
+        .find(|b| b.width == tw && b.height == th)
+    {
+        return Ok(exact);
+    }
+
+    let req_ar = f64::from(tw) / f64::from(th);
+    let req_area = f64::from(tw) * f64::from(th);
+    let mut best: Option<(&MediaBucketSpec, f64)> = None;
+    for b in &diff.buckets {
+        if b.width == 0 || b.height == 0 {
+            continue;
+        }
+        let b_ar = f64::from(b.width) / f64::from(b.height);
+        let b_area = f64::from(b.width) * f64::from(b.height);
+        let ar_dist = (b_ar / req_ar).ln().abs();
+        let area_dist = (b_area / req_area).ln().abs();
+        let score = ar_dist * 4.0 + area_dist;
+        match best {
+            None => best = Some((b, score)),
+            Some((cur_b, cur_score)) => {
+                if score < cur_score
+                    || ((score - cur_score).abs() < 1e-12 && b.bucket_index < cur_b.bucket_index)
+                {
+                    best = Some((b, score));
+                }
+            }
+        }
+    }
+    best.map(|(b, _)| b).ok_or_else(|| {
+        ForgeError::InvalidRequest("no visual MediaBucketSpec available for resolution snap".to_string())
+    })
+}
+
+/// Encode raw UMA pixel bytes (`RGB8` or `RGBA8`) into PNG, JPEG, or WebP via the `image` crate.
+pub fn encode_media_pixels(
+    pixel_format: MediaPixelFormat,
+    pixels: &[u8],
+    width: u32,
+    height: u32,
+    output_format: &str,
+) -> Result<(Vec<u8>, &'static str), ForgeError> {
+    if width == 0 || height == 0 {
+        return Err(ForgeError::InvalidRequest(
+            "image dimensions must be > 0".to_string(),
+        ));
+    }
+    let dyn_img = match pixel_format {
+        MediaPixelFormat::Rgb8 => {
+            let expected = (width as usize)
+                .checked_mul(height as usize)
+                .and_then(|v| v.checked_mul(3))
+                .ok_or_else(|| ForgeError::InvalidRequest("RGB8 size overflow".to_string()))?;
+            if pixels.len() != expected {
+                return Err(ForgeError::Contract(format!(
+                    "RGB8 pixel buffer length {} != expected {} ({}x{}x3)",
+                    pixels.len(),
+                    expected,
+                    width,
+                    height
+                )));
+            }
+            let img = RgbImage::from_raw(width, height, pixels.to_vec()).ok_or_else(|| {
+                ForgeError::Contract("failed to construct RgbImage from UMA slice".to_string())
+            })?;
+            DynamicImage::ImageRgb8(img)
+        }
+        MediaPixelFormat::Rgba8 => {
+            let expected = (width as usize)
+                .checked_mul(height as usize)
+                .and_then(|v| v.checked_mul(4))
+                .ok_or_else(|| ForgeError::InvalidRequest("RGBA8 size overflow".to_string()))?;
+            if pixels.len() != expected {
+                return Err(ForgeError::Contract(format!(
+                    "RGBA8 pixel buffer length {} != expected {} ({}x{}x4)",
+                    pixels.len(),
+                    expected,
+                    width,
+                    height
+                )));
+            }
+            let img = RgbaImage::from_raw(width, height, pixels.to_vec()).ok_or_else(|| {
+                ForgeError::Contract("failed to construct RgbaImage from UMA slice".to_string())
+            })?;
+            DynamicImage::ImageRgba8(img)
+        }
+        other => {
+            return Err(ForgeError::InvalidRequest(format!(
+                "pixel format {other:?} is not supported for still-image encoding"
+            )));
+        }
+    };
+
+    let fmt_lower = output_format.trim().to_ascii_lowercase();
+    let (img_fmt, mime, img_for_encode) = match fmt_lower.as_str() {
+        "png" => (ImageFormat::Png, "image/png", dyn_img),
+        "jpeg" | "jpg" => (
+            ImageFormat::Jpeg,
+            "image/jpeg",
+            DynamicImage::ImageRgb8(dyn_img.to_rgb8()),
+        ),
+        "webp" => (ImageFormat::WebP, "image/webp", dyn_img),
+        other => {
+            return Err(ForgeError::InvalidRequest(format!(
+                "unsupported image output_format `{other}` (supported: png, jpeg, webp)"
+            )));
+        }
+    };
+
+    let mut out = Vec::new();
+    let mut cursor = Cursor::new(&mut out);
+    img_for_encode.write_to(&mut cursor, img_fmt).map_err(|e| {
+        ForgeError::Contract(format!("failed to encode {fmt_lower} image: {e}"))
+    })?;
+    Ok((out, mime))
+}
+
+struct PendingDiffusionRequest {
+    request_id: u64,
+    req: DiffusionImageRequest,
+    tx: tokio_mpsc::UnboundedSender<DiffusionWorkerEvent>,
+}
+
+enum DiffusionPhase {
+    Vision,
+    Encode,
+    Denoise { next_step: u32 },
+    Decode,
+}
+
+struct ActiveDiffusionJob {
+    request_id: u64,
+    req: DiffusionImageRequest,
+    tx: tokio_mpsc::UnboundedSender<DiffusionWorkerEvent>,
+    phase: DiffusionPhase,
+    started_at: Instant,
+    encode_ms: u64,
+    denoise_ms: u64,
+    decode_ms: u64,
+    state_slot: u32,
+    vision_feature_slots: Vec<u32>,
+}
+
+impl ActiveDiffusionJob {
+    fn new(pending: PendingDiffusionRequest) -> Self {
+        let initial_phase = if pending.req.reference_image_tensor_bytes.is_some() {
+            DiffusionPhase::Vision
+        } else {
+            DiffusionPhase::Encode
+        };
+        let num_refs = pending.req.reference_images.len();
+        let vision_feature_slots: Vec<u32> = (0..num_refs as u32).collect();
+        Self {
+            request_id: pending.request_id,
+            req: pending.req,
+            tx: pending.tx,
+            phase: initial_phase,
+            started_at: Instant::now(),
+            encode_ms: 0,
+            denoise_ms: 0,
+            decode_ms: 0,
+            state_slot: 1, // Row 0 is the immutable zeroed null row.
+            vision_feature_slots,
+        }
+    }
+}
+
+enum DiffusionStepOutcome {
+    Continue,
+    Completed,
+    Failed,
+}
+
+/// Encode a single diffusion `ValueSource` binding into `out` (zero domain math).
+pub(crate) fn encode_diffusion_value_source(
+    src: ValueSource,
+    core_parameter_index: u32,
+    avail_bytes: usize,
+    step_index: u32,
+    step_count: u32,
+    state_slot: u32,
+    bucket: &MediaBucketSpec,
+    req: &DiffusionImageRequest,
+    core_param_specs: &[CoreParameterSpec],
+    vision_feature_slots: &[u32],
+    out: &mut Vec<u8>,
+) -> bool {
+    out.clear();
+    if avail_bytes == 0 {
+        return false;
+    }
+    match src {
+        ValueSource::DiffusionStepIndex => {
+            if avail_bytes < 4 {
+                return false;
+            }
+            out.extend_from_slice(&step_index.to_le_bytes());
+            true
+        }
+        ValueSource::DiffusionStepCount => {
+            if avail_bytes < 4 {
+                return false;
+            }
+            out.extend_from_slice(&step_count.to_le_bytes());
+            true
+        }
+        ValueSource::DiffusionSeed => {
+            if avail_bytes < 8 {
+                return false;
+            }
+            out.extend_from_slice(&req.seed.to_le_bytes());
+            true
+        }
+        ValueSource::DiffusionBucketIndex => {
+            if avail_bytes < 4 {
+                return false;
+            }
+            out.extend_from_slice(&bucket.bucket_index.to_le_bytes());
+            true
+        }
+        ValueSource::DiffusionDims => {
+            if avail_bytes < 16 {
+                return false;
+            }
+            out.extend_from_slice(&bucket.width.to_le_bytes());
+            out.extend_from_slice(&bucket.height.to_le_bytes());
+            out.extend_from_slice(&bucket.frames.to_le_bytes());
+            let audio_samples_u32 = u32::try_from(bucket.audio_samples).unwrap_or(u32::MAX);
+            out.extend_from_slice(&audio_samples_u32.to_le_bytes());
+            true
+        }
+        ValueSource::ImageFeatureSlot => {
+            let max_slots = avail_bytes / 4;
+            if max_slots == 0 {
+                return false;
+            }
+            let count = vision_feature_slots.len().min(max_slots);
+            for &slot in &vision_feature_slots[..count] {
+                out.extend_from_slice(&slot.to_le_bytes());
+            }
+            if out.is_empty() {
+                out.extend_from_slice(&0u32.to_le_bytes());
+            }
+            true
+        }
+        ValueSource::ReferenceMediaMeta => {
+            let max_rows = avail_bytes / 32;
+            if max_rows == 0 {
+                return false;
+            }
+            for row in req.reference_media_meta.iter().take(max_rows) {
+                for &word in row {
+                    out.extend_from_slice(&word.to_le_bytes());
+                }
+            }
+            if out.is_empty() {
+                out.resize(32.min(avail_bytes), 0);
+            }
+            true
+        }
+        ValueSource::PromptToken => {
+            let max_toks = avail_bytes / 4;
+            if max_toks == 0 {
+                return false;
+            }
+            for &tok in req.prompt_tokens.iter().take(max_toks) {
+                out.extend_from_slice(&tok.to_le_bytes());
+            }
+            true
+        }
+        ValueSource::QueryLength => {
+            if avail_bytes < 4 {
+                return false;
+            }
+            let len = u32::try_from(req.prompt_tokens.len()).unwrap_or(u32::MAX);
+            out.extend_from_slice(&len.to_le_bytes());
+            true
+        }
+        ValueSource::NegativePromptToken => {
+            let max_toks = avail_bytes / 4;
+            if max_toks == 0 {
+                return false;
+            }
+            for &tok in req.negative_prompt_tokens.iter().take(max_toks) {
+                out.extend_from_slice(&tok.to_le_bytes());
+            }
+            true
+        }
+        ValueSource::NegativeQueryLength => {
+            if avail_bytes < 4 {
+                return false;
+            }
+            let len = u32::try_from(req.negative_prompt_tokens.len()).unwrap_or(u32::MAX);
+            out.extend_from_slice(&len.to_le_bytes());
+            true
+        }
+        ValueSource::LiveStateRows | ValueSource::RequestSlot => {
+            if avail_bytes < 4 {
+                return false;
+            }
+            out.extend_from_slice(&state_slot.to_le_bytes());
+            true
+        }
+        ValueSource::CoreParameter => {
+            if avail_bytes < 4 {
+                return false;
+            }
+            let val = core_param_specs
+                .iter()
+                .find(|s| s.parameter_index == core_parameter_index)
+                .map(|spec| {
+                    req.core_parameters
+                        .iter()
+                        .find(|(k, _)| k == &spec.name)
+                        .map(|(_, v)| *v)
+                        .unwrap_or(spec.default_value)
+                })
+                .unwrap_or(0.0f32);
+            out.extend_from_slice(&val.to_le_bytes());
+            true
+        }
+        ValueSource::ImageTensor => {
+            let Some(ref bytes) = req.reference_image_tensor_bytes else {
+                return false;
+            };
+            let n = bytes.len().min(avail_bytes);
+            if n == 0 {
+                return false;
+            }
+            out.extend_from_slice(&bytes[..n]);
+            true
+        }
+        ValueSource::VisionGridThw => {
+            if let Some(ref grid) = req.reference_vision_grid_thw {
+                encode_vision_grid_thw(grid, avail_bytes, out);
+            } else {
+                out.resize(avail_bytes.min(16), 0);
+            }
+            true
+        }
+        // Output buffers (`MediaOutputBytes`, `AudioOutputBytes`) are read back after `DiffusionDecode`.
+        ValueSource::MediaOutputBytes | ValueSource::AudioOutputBytes => false,
+        _ => false,
+    }
+}
+
+fn stage_diffusion_program_inputs(
+    executor: &mut ProgramExecutor,
+    program_index: usize,
+    step_index: u32,
+    bucket: &MediaBucketSpec,
+    job: &ActiveDiffusionJob,
+    core_param_specs: &[CoreParameterSpec],
+    staging_scratch: &mut Vec<u8>,
+) -> Result<(), ForgeError> {
+    let inputs: Vec<ValueBinding> = executor.model().programs()[program_index]
+        .contract
+        .inputs
+        .clone();
+    for b in &inputs {
+        let src = ValueSource::try_from(b.source).unwrap_or(ValueSource::Unspecified);
+        let avail = executor
+            .model()
+            .allocation(b.allocation_id)
+            .map(|a| a.buffer.len().saturating_sub(b.byte_offset as usize))
+            .unwrap_or(0);
+        if encode_diffusion_value_source(
+            src,
+            b.core_parameter_index,
+            avail,
+            step_index,
+            job.req.steps,
+            job.state_slot,
+            bucket,
+            &job.req,
+            core_param_specs,
+            &job.vision_feature_slots,
+            staging_scratch,
+        ) && !staging_scratch.is_empty()
+        {
+            executor.model_mut().write_allocation_bytes(
+                b.allocation_id,
+                b.byte_offset,
+                staging_scratch,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn step_active_diffusion_job(
+    executor: &mut ProgramExecutor,
+    info: &ModelInfo,
+    job: &mut ActiveDiffusionJob,
+    staging_scratch: &mut Vec<u8>,
+    gpu_timeout_ms: u64,
+) -> DiffusionStepOutcome {
+    let Some(ref diff) = info.diffusion else {
+        let _ = job.tx.send(DiffusionWorkerEvent::Error {
+            message: "loaded core has no DiffusionContract".to_string(),
+            poisoned: false,
+        });
+        return DiffusionStepOutcome::Failed;
+    };
+    let Some(bucket) = diff.buckets.get(job.req.bucket_index as usize) else {
+        let _ = job.tx.send(DiffusionWorkerEvent::Error {
+            message: format!("diffusion bucket {} out of bounds", job.req.bucket_index),
+            poisoned: false,
+        });
+        return DiffusionStepOutcome::Failed;
+    };
+
+    match job.phase {
+        DiffusionPhase::Vision => {
+            let total_patches = job
+                .req
+                .reference_vision_grid_thw
+                .as_ref()
+                .map(|g| g.iter().map(|r| u64::from(r[3])).sum::<u64>())
+                .filter(|&p| p > 0);
+            let Some(vis_idx) = executor
+                .model()
+                .vision_program_index_for_patches(total_patches)
+            else {
+                let _ = job.tx.send(DiffusionWorkerEvent::Error {
+                    message: "no ProgramKind::Vision program available for reference image encoding"
+                        .to_string(),
+                    poisoned: false,
+                });
+                return DiffusionStepOutcome::Failed;
+            };
+            if let Err(e) = stage_diffusion_program_inputs(
+                executor,
+                vis_idx,
+                0,
+                bucket,
+                job,
+                &info.core_parameters,
+                staging_scratch,
+            ) {
+                let _ = job.tx.send(DiffusionWorkerEvent::Error {
+                    message: format!("diffusion vision staging failed: {e}"),
+                    poisoned: false,
+                });
+                return DiffusionStepOutcome::Failed;
+            }
+            if let Err(e) = executor.execute_auxiliary_program(vis_idx, gpu_timeout_ms) {
+                let poisoned = executor.is_poisoned();
+                let _ = job.tx.send(DiffusionWorkerEvent::Error {
+                    message: format!("diffusion vision execution failed: {e}"),
+                    poisoned,
+                });
+                return DiffusionStepOutcome::Failed;
+            }
+            job.phase = DiffusionPhase::Encode;
+            DiffusionStepOutcome::Continue
+        }
+        DiffusionPhase::Encode => {
+            let Some(enc_idx) = executor
+                .model()
+                .diffusion_program_index(ProgramKind::DiffusionEncode, bucket.bucket_index)
+            else {
+                let _ = job.tx.send(DiffusionWorkerEvent::Error {
+                    message: format!(
+                        "no DiffusionEncode program covers bucket {}",
+                        bucket.bucket_index
+                    ),
+                    poisoned: false,
+                });
+                return DiffusionStepOutcome::Failed;
+            };
+            let t0 = Instant::now();
+            if let Err(e) = stage_diffusion_program_inputs(
+                executor,
+                enc_idx,
+                0,
+                bucket,
+                job,
+                &info.core_parameters,
+                staging_scratch,
+            ) {
+                let _ = job.tx.send(DiffusionWorkerEvent::Error {
+                    message: format!("diffusion encode staging failed: {e}"),
+                    poisoned: false,
+                });
+                return DiffusionStepOutcome::Failed;
+            }
+            if let Err(e) = executor.execute_auxiliary_program(enc_idx, gpu_timeout_ms) {
+                let poisoned = executor.is_poisoned();
+                let _ = job.tx.send(DiffusionWorkerEvent::Error {
+                    message: format!("diffusion encode execution failed: {e}"),
+                    poisoned,
+                });
+                return DiffusionStepOutcome::Failed;
+            }
+            job.encode_ms = job
+                .encode_ms
+                .saturating_add(t0.elapsed().as_millis() as u64);
+            let _ = job.tx.send(DiffusionWorkerEvent::Progress {
+                stage: "encode",
+                step: 0,
+                total_steps: job.req.steps,
+                elapsed_ms: job.started_at.elapsed().as_millis() as u64,
+            });
+            job.phase = DiffusionPhase::Denoise { next_step: 0 };
+            DiffusionStepOutcome::Continue
+        }
+        DiffusionPhase::Denoise { next_step } => {
+            if next_step >= job.req.steps {
+                job.phase = DiffusionPhase::Decode;
+                return DiffusionStepOutcome::Continue;
+            }
+            let Some(den_idx) = executor
+                .model()
+                .diffusion_program_index(ProgramKind::DiffusionDenoise, bucket.bucket_index)
+            else {
+                let _ = job.tx.send(DiffusionWorkerEvent::Error {
+                    message: format!(
+                        "no DiffusionDenoise program covers bucket {}",
+                        bucket.bucket_index
+                    ),
+                    poisoned: false,
+                });
+                return DiffusionStepOutcome::Failed;
+            };
+            let t0 = Instant::now();
+            if let Err(e) = stage_diffusion_program_inputs(
+                executor,
+                den_idx,
+                next_step,
+                bucket,
+                job,
+                &info.core_parameters,
+                staging_scratch,
+            ) {
+                let _ = job.tx.send(DiffusionWorkerEvent::Error {
+                    message: format!("diffusion denoise step {next_step} staging failed: {e}"),
+                    poisoned: false,
+                });
+                return DiffusionStepOutcome::Failed;
+            }
+            if let Err(e) = executor.execute_auxiliary_program(den_idx, gpu_timeout_ms) {
+                let poisoned = executor.is_poisoned();
+                let _ = job.tx.send(DiffusionWorkerEvent::Error {
+                    message: format!("diffusion denoise step {next_step} execution failed: {e}"),
+                    poisoned,
+                });
+                return DiffusionStepOutcome::Failed;
+            }
+            job.denoise_ms = job
+                .denoise_ms
+                .saturating_add(t0.elapsed().as_millis() as u64);
+            let done_steps = next_step + 1;
+            let _ = job.tx.send(DiffusionWorkerEvent::Progress {
+                stage: "denoise",
+                step: done_steps,
+                total_steps: job.req.steps,
+                elapsed_ms: job.started_at.elapsed().as_millis() as u64,
+            });
+            job.phase = if done_steps < job.req.steps {
+                DiffusionPhase::Denoise {
+                    next_step: done_steps,
+                }
+            } else {
+                DiffusionPhase::Decode
+            };
+            DiffusionStepOutcome::Continue
+        }
+        DiffusionPhase::Decode => {
+            let Some(dec_idx) = executor
+                .model()
+                .diffusion_program_index(ProgramKind::DiffusionDecode, bucket.bucket_index)
+            else {
+                let _ = job.tx.send(DiffusionWorkerEvent::Error {
+                    message: format!(
+                        "no DiffusionDecode program covers bucket {}",
+                        bucket.bucket_index
+                    ),
+                    poisoned: false,
+                });
+                return DiffusionStepOutcome::Failed;
+            };
+            let t0 = Instant::now();
+            if let Err(e) = stage_diffusion_program_inputs(
+                executor,
+                dec_idx,
+                job.req.steps,
+                bucket,
+                job,
+                &info.core_parameters,
+                staging_scratch,
+            ) {
+                let _ = job.tx.send(DiffusionWorkerEvent::Error {
+                    message: format!("diffusion decode staging failed: {e}"),
+                    poisoned: false,
+                });
+                return DiffusionStepOutcome::Failed;
+            }
+            if let Err(e) = executor.execute_auxiliary_program(dec_idx, gpu_timeout_ms) {
+                let poisoned = executor.is_poisoned();
+                let _ = job.tx.send(DiffusionWorkerEvent::Error {
+                    message: format!("diffusion decode execution failed: {e}"),
+                    poisoned,
+                });
+                return DiffusionStepOutcome::Failed;
+            }
+            job.decode_ms = job
+                .decode_ms
+                .saturating_add(t0.elapsed().as_millis() as u64);
+            let _ = job.tx.send(DiffusionWorkerEvent::Progress {
+                stage: "decode",
+                step: job.req.steps,
+                total_steps: job.req.steps,
+                elapsed_ms: job.started_at.elapsed().as_millis() as u64,
+            });
+
+            // Zero-copy UMA slice borrow over the bound `MediaOutputBytes` allocation.
+            let out_binding = executor.model().programs()[dec_idx]
+                .contract
+                .inputs
+                .iter()
+                .find(|inp| ValueSource::try_from(inp.source) == Ok(ValueSource::MediaOutputBytes))
+                .copied();
+            let Some(out_binding) = out_binding else {
+                let _ = job.tx.send(DiffusionWorkerEvent::Error {
+                    message: "DiffusionDecode program missing MediaOutputBytes binding".to_string(),
+                    poisoned: false,
+                });
+                return DiffusionStepOutcome::Failed;
+            };
+            let visual_len = match usize::try_from(bucket.visual_output_bytes) {
+                Ok(n) => n,
+                Err(_) => {
+                    let _ = job.tx.send(DiffusionWorkerEvent::Error {
+                        message: "visual_output_bytes overflows usize".to_string(),
+                        poisoned: false,
+                    });
+                    return DiffusionStepOutcome::Failed;
+                }
+            };
+            let pixel_format =
+                MediaPixelFormat::try_from(diff.pixel_format).unwrap_or(MediaPixelFormat::Rgb8);
+            let pixel_bytes = match executor.model().read_allocation_slice(
+                out_binding.allocation_id,
+                out_binding.byte_offset,
+                visual_len,
+            ) {
+                Ok(slice) => slice.to_vec(),
+                Err(e) => {
+                    let _ = job.tx.send(DiffusionWorkerEvent::Error {
+                        message: format!("UMA MediaOutputBytes readback failed: {e}"),
+                        poisoned: false,
+                    });
+                    return DiffusionStepOutcome::Failed;
+                }
+            };
+            let _ = job.tx.send(DiffusionWorkerEvent::RawCompleted {
+                pixel_format,
+                pixels: pixel_bytes,
+                output_format: job.req.output_format.clone(),
+                width: bucket.width,
+                height: bucket.height,
+                steps: job.req.steps,
+                seed: job.req.seed,
+                encode_ms: job.encode_ms,
+                denoise_ms: job.denoise_ms,
+                decode_ms: job.decode_ms,
+            });
+            DiffusionStepOutcome::Completed
+        }
+    }
 }
 
 #[cfg(test)]
@@ -9354,5 +10576,333 @@ mod tests {
             finished.load(Ordering::Acquire),
             "drop must join the background prefetch thread"
         );
+    }
+
+    fn sample_diffusion_contract() -> DiffusionContract {
+        use superalloy_ingot::proto::{AudioPcmFormat, IterationBounds, MediaModality};
+        DiffusionContract {
+            modality: MediaModality::Image as i32,
+            iterations: Some(IterationBounds {
+                min_steps: 1,
+                default_steps: 8,
+                max_steps: 32,
+            }),
+            pixel_format: MediaPixelFormat::Rgb8 as i32,
+            audio_format: AudioPcmFormat::Unspecified as i32,
+            default_bucket_index: 1,
+            buckets: vec![
+                MediaBucketSpec {
+                    bucket_index: 0,
+                    label: "512x512".to_string(),
+                    width: 512,
+                    height: 512,
+                    frames: 1,
+                    fps_numerator: 0,
+                    fps_denominator: 0,
+                    audio_sample_rate_hz: 0,
+                    audio_channels: 0,
+                    audio_samples: 0,
+                    visual_output_bytes: 512 * 512 * 3,
+                    audio_output_bytes: 0,
+                    required_state_row_bytes: 4096,
+                },
+                MediaBucketSpec {
+                    bucket_index: 1,
+                    label: "1024x1024".to_string(),
+                    width: 1024,
+                    height: 1024,
+                    frames: 1,
+                    fps_numerator: 0,
+                    fps_denominator: 0,
+                    audio_sample_rate_hz: 0,
+                    audio_channels: 0,
+                    audio_samples: 0,
+                    visual_output_bytes: 1024 * 1024 * 3,
+                    audio_output_bytes: 0,
+                    required_state_row_bytes: 4096,
+                },
+                MediaBucketSpec {
+                    bucket_index: 2,
+                    label: "1280x720".to_string(),
+                    width: 1280,
+                    height: 720,
+                    frames: 1,
+                    fps_numerator: 0,
+                    fps_denominator: 0,
+                    audio_sample_rate_hz: 0,
+                    audio_channels: 0,
+                    audio_samples: 0,
+                    visual_output_bytes: 1280 * 720 * 3,
+                    audio_output_bytes: 0,
+                    required_state_row_bytes: 4096,
+                },
+                MediaBucketSpec {
+                    bucket_index: 3,
+                    label: "720x1280".to_string(),
+                    width: 720,
+                    height: 1280,
+                    frames: 1,
+                    fps_numerator: 0,
+                    fps_denominator: 0,
+                    audio_sample_rate_hz: 0,
+                    audio_channels: 0,
+                    audio_samples: 0,
+                    visual_output_bytes: 720 * 1280 * 3,
+                    audio_output_bytes: 0,
+                    required_state_row_bytes: 4096,
+                },
+            ],
+            max_batch_outputs: 2,
+            supports_edits: true,
+            supports_mask: false,
+            supports_negative_prompt: false,
+            max_reference_media: 2,
+            max_reference_media_bytes: 16 * 1024 * 1024,
+            requires_text_encoder: true,
+            supported_output_formats: vec![
+                "png".to_string(),
+                "jpeg".to_string(),
+                "webp".to_string(),
+            ],
+            default_output_format: "png".to_string(),
+        }
+    }
+
+    #[test]
+    fn diffusion_bucket_snapping_handles_auto_exact_aspect_and_edit_refs() {
+        let diff = sample_diffusion_contract();
+
+        // None / "auto" without ref image selects default_bucket_index (1 -> 1024x1024).
+        assert_eq!(snap_media_bucket(&diff, None, None).unwrap().bucket_index, 1);
+        assert_eq!(
+            snap_media_bucket(&diff, Some("auto"), None)
+                .unwrap()
+                .bucket_index,
+            1
+        );
+
+        // Exact match returns exact bucket.
+        assert_eq!(
+            snap_media_bucket(&diff, Some("512x512"), None)
+                .unwrap()
+                .bucket_index,
+            0
+        );
+
+        // Landscape request snaps to 1280x720; portrait snaps to 720x1280.
+        assert_eq!(
+            snap_media_bucket(&diff, Some("1920x1080"), None)
+                .unwrap()
+                .bucket_index,
+            2
+        );
+        assert_eq!(
+            snap_media_bucket(&diff, Some("1080x1920"), None)
+                .unwrap()
+                .bucket_index,
+            3
+        );
+
+        // Edit request with "auto" snaps to reference image dimensions.
+        assert_eq!(
+            snap_media_bucket(&diff, Some("auto"), Some((1600, 900)))
+                .unwrap()
+                .bucket_index,
+            2
+        );
+
+        // Invalid size formats fail closed.
+        assert!(snap_media_bucket(&diff, Some("badsize"), None).is_err());
+        assert!(snap_media_bucket(&diff, Some("0x512"), None).is_err());
+    }
+
+    #[test]
+    fn diffusion_encode_media_pixels_supports_png_jpeg_webp_rgb_and_rgba() {
+        let w = 8u32;
+        let h = 6u32;
+        let rgb: Vec<u8> = (0..(w * h * 3) as usize)
+            .map(|i| ((i * 37 + 13) & 0xFF) as u8)
+            .collect();
+        let rgba: Vec<u8> = (0..(w * h * 4) as usize)
+            .map(|i| if i % 4 == 3 { 200 } else { ((i * 29 + 7) & 0xFF) as u8 })
+            .collect();
+
+        for (fmt, expected_mime) in [
+            ("png", "image/png"),
+            ("jpeg", "image/jpeg"),
+            ("webp", "image/webp"),
+        ] {
+            let (enc_rgb, mime_rgb) =
+                encode_media_pixels(MediaPixelFormat::Rgb8, &rgb, w, h, fmt)
+                    .expect("RGB8 encode");
+            assert_eq!(mime_rgb, expected_mime);
+            let dec_rgb = image::load_from_memory(&enc_rgb).expect("decode RGB8 output");
+            assert_eq!((dec_rgb.width(), dec_rgb.height()), (w, h));
+
+            let (enc_rgba, mime_rgba) =
+                encode_media_pixels(MediaPixelFormat::Rgba8, &rgba, w, h, fmt)
+                    .expect("RGBA8 encode");
+            assert_eq!(mime_rgba, expected_mime);
+            let dec_rgba = image::load_from_memory(&enc_rgba).expect("decode RGBA8 output");
+            assert_eq!((dec_rgba.width(), dec_rgba.height()), (w, h));
+        }
+
+        // Undersized pixel buffer fails closed.
+        assert!(encode_media_pixels(MediaPixelFormat::Rgb8, &rgb[..10], w, h, "png").is_err());
+        assert!(encode_media_pixels(MediaPixelFormat::Rgb8, &rgb, w, h, "bmp").is_err());
+    }
+
+    #[test]
+    fn diffusion_value_source_staging_encodes_exact_little_endian_payloads() {
+        let diff = sample_diffusion_contract();
+        let bucket = &diff.buckets[2]; // 1280x720
+        let req = DiffusionImageRequest {
+            prompt: "test".to_string(),
+            prompt_tokens: vec![10, 20, 30],
+            negative_prompt_tokens: vec![40, 50],
+            size: Some("1280x720".to_string()),
+            bucket_index: 2,
+            steps: 12,
+            seed: 0x0123_4567_89AB_CDEF,
+            output_format: "png".to_string(),
+            reference_images: vec![],
+            reference_image_tensor_bytes: None,
+            reference_vision_grid_thw: None,
+            reference_media_meta: vec![[1, 1280, 720, 1, 0, 0, 0, 0]],
+            stream: false,
+            core_parameters: vec![("guidance_scale".to_string(), 4.5)],
+        };
+        let specs = vec![CoreParameterSpec {
+            name: "guidance_scale".to_string(),
+            default_value: 3.5,
+            min_value: 1.0,
+            max_value: 10.0,
+            affects_prefix_cache: false,
+            parameter_index: 0,
+        }];
+        let mut buf = Vec::new();
+
+        assert!(encode_diffusion_value_source(
+            ValueSource::DiffusionStepIndex,
+            0,
+            64,
+            5,
+            12,
+            1,
+            bucket,
+            &req,
+            &specs,
+            &[0, 1],
+            &mut buf,
+        ));
+        assert_eq!(buf, 5u32.to_le_bytes());
+
+        assert!(encode_diffusion_value_source(
+            ValueSource::DiffusionStepCount,
+            0,
+            64,
+            5,
+            12,
+            1,
+            bucket,
+            &req,
+            &specs,
+            &[0, 1],
+            &mut buf,
+        ));
+        assert_eq!(buf, 12u32.to_le_bytes());
+
+        assert!(encode_diffusion_value_source(
+            ValueSource::DiffusionSeed,
+            0,
+            64,
+            5,
+            12,
+            1,
+            bucket,
+            &req,
+            &specs,
+            &[0, 1],
+            &mut buf,
+        ));
+        assert_eq!(buf, 0x0123_4567_89AB_CDEFu64.to_le_bytes());
+
+        assert!(encode_diffusion_value_source(
+            ValueSource::DiffusionBucketIndex,
+            0,
+            64,
+            5,
+            12,
+            1,
+            bucket,
+            &req,
+            &specs,
+            &[0, 1],
+            &mut buf,
+        ));
+        assert_eq!(buf, 2u32.to_le_bytes());
+
+        assert!(encode_diffusion_value_source(
+            ValueSource::DiffusionDims,
+            0,
+            64,
+            5,
+            12,
+            1,
+            bucket,
+            &req,
+            &specs,
+            &[0, 1],
+            &mut buf,
+        ));
+        assert_eq!(buf.len(), 16);
+        assert_eq!(u32::from_le_bytes(buf[0..4].try_into().unwrap()), 1280);
+        assert_eq!(u32::from_le_bytes(buf[4..8].try_into().unwrap()), 720);
+        assert_eq!(u32::from_le_bytes(buf[8..12].try_into().unwrap()), 1);
+        assert_eq!(u32::from_le_bytes(buf[12..16].try_into().unwrap()), 0);
+
+        assert!(encode_diffusion_value_source(
+            ValueSource::ImageFeatureSlot,
+            0,
+            64,
+            5,
+            12,
+            1,
+            bucket,
+            &req,
+            &specs,
+            &[3, 7],
+            &mut buf,
+        ));
+        assert_eq!(buf, [3u32.to_le_bytes(), 7u32.to_le_bytes()].concat());
+
+        assert!(encode_diffusion_value_source(
+            ValueSource::CoreParameter,
+            0,
+            64,
+            5,
+            12,
+            1,
+            bucket,
+            &req,
+            &specs,
+            &[],
+            &mut buf,
+        ));
+        assert_eq!(buf, 4.5f32.to_le_bytes());
+
+        assert!(!encode_diffusion_value_source(
+            ValueSource::MediaOutputBytes,
+            0,
+            64,
+            5,
+            12,
+            1,
+            bucket,
+            &req,
+            &specs,
+            &[],
+            &mut buf,
+        ));
     }
 }

@@ -85,6 +85,20 @@ class ValueSourceKind(IntEnum):
     EMBEDDING_SCALES = 45
     DRAFT_TOKENS = 46
     VISION_GRID_THW = 47
+    SHARED_PREFIX_LENGTH = 48
+    EMBEDDING_F32 = 49
+    SCORE_F32 = 50
+    DIFFUSION_STEP_INDEX = 51
+    DIFFUSION_STEP_COUNT = 52
+    DIFFUSION_SEED = 53
+    DIFFUSION_BUCKET_INDEX = 54
+    DIFFUSION_DIMS = 55
+    IMAGE_FEATURE_SLOT = 56
+    MEDIA_OUTPUT_BYTES = 57
+    AUDIO_OUTPUT_BYTES = 58
+    REFERENCE_MEDIA_META = 59
+    NEGATIVE_PROMPT_TOKEN = 60
+    NEGATIVE_QUERY_LENGTH = 61
 
 
 class InputIndexingKind(IntEnum):
@@ -514,6 +528,7 @@ class ProgramSignature:
     skips_lm_head: bool = False
     allows_dual_frame_pipeline: bool = False
     binds_prefill_row: bool = False
+    media_bucket_index: int | None = None
 
     def __post_init__(self) -> None:
         if not self.name:
@@ -629,6 +644,7 @@ class RecordedProgram:
             "skips_lm_head": self.signature.skips_lm_head,
             "allows_dual_frame_pipeline": self.signature.allows_dual_frame_pipeline,
             "binds_prefill_row": self.signature.binds_prefill_row,
+            "media_bucket_index": self.signature.media_bucket_index,
             "op_count": len(self.ops),
             "ops": [op.to_dict() for op in self.ops],
             "inputs": [inp.to_dict() for inp in self.inputs],
@@ -1028,11 +1044,16 @@ class ProgramCatalog:
                     )
 
             # Serving programs must bind executor-owned frame_index and submission_sequence.
-            # Auxiliary StartupTuning, SpeculativeDraft, and Vision programs do not emit ABI 6 completion records.
-            if prog.kind not in (
-                ProgramKind.STARTUP_TUNING,
-                ProgramKind.SPECULATIVE_DRAFT,
-                ProgramKind.VISION,
+            # Auxiliary StartupTuning, SpeculativeDraft, Vision, Encode, and Diffusion programs
+            # do not emit ABI 6 autoregressive completion records.
+            if prog.kind.value not in (
+                "startup_tuning",
+                "speculative_draft",
+                "vision",
+                "encode",
+                "diffusion_encode",
+                "diffusion_denoise",
+                "diffusion_decode",
             ):
                 input_sources = {inp.source for inp in prog.inputs}
                 if ValueSourceKind.FRAME_INDEX not in input_sources:

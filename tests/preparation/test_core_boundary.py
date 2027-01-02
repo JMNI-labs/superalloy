@@ -1,10 +1,10 @@
 """Core boundary enforcement tests for superalloy.
 
-Enforces the 3-repo acyclic dependency DAG (`grain` <- `superalloy` <- `alloys`):
-1. `smelt/components/` contains strictly `__init__.py` and the 13 `forge`-ABI modules.
-2. `smelt/` has no `recipes/` directory and never imports `alloys` or `qualify`.
-3. `pyproject.toml` never depends on `alloys` or `qualify`.
-4. All Rust/C/ObjC++ crates in `superalloy` never reference `alloys` or model/recipe names.
+Enforces the 4-repo acyclic dependency DAG (`grain` <- `superalloy` <- `{alloys, diffusion-alloys}`):
+1. `smelt/components/` contains strictly `__init__.py` and the 14 `forge`-ABI modules.
+2. `smelt/` has no `recipes/` directory and never imports `alloys`, `diffusion_alloys`, or `qualify`.
+3. `pyproject.toml` never depends on `alloys`, `diffusion_alloys`, or `qualify`.
+4. All Rust/C/ObjC++ crates in `superalloy` never reference `alloys`, `diffusion_alloys`, or model/recipe names.
 """
 
 from __future__ import annotations
@@ -27,6 +27,7 @@ ALLOWED_SMELT_COMPONENT_MODULES: frozenset[str] = frozenset(
         "capacity.py",
         "collectives.py",
         "completion.py",
+        "diffusion_delivery.py",
         "engram.py",
         "grain_sampling.py",
         "logprobs.py",
@@ -40,7 +41,9 @@ ALLOWED_SMELT_COMPONENT_MODULES: frozenset[str] = frozenset(
     }
 )
 
-FORBIDDEN_PYTHON_TOP_LEVEL_IMPORTS: frozenset[str] = frozenset({"alloys", "qualify"})
+FORBIDDEN_PYTHON_TOP_LEVEL_IMPORTS: frozenset[str] = frozenset(
+    {"alloys", "diffusion_alloys", "qualify"}
+)
 
 RUST_CRATE_DIRS: tuple[str, ...] = (
     "flux",
@@ -59,10 +62,12 @@ RUST_SCAN_SUFFIXES: frozenset[str] = frozenset({".rs", ".toml", ".h", ".hpp", ".
 
 FORBIDDEN_RUST_PATTERN = re.compile(
     r"\b("
-    r"alloys|"
+    r"alloys|diffusion_alloys|diffusion-alloys|"
     r"qwen3_dense|qwen4_moe|gpt_oss|inkling2|glm53|deepseek41|"
     r"qwen3|qwen4|gpt-oss|inkling-2|glm-5|deepseek-v4|"
-    r"mistral5|nemochonk|tekken|pixtral"
+    r"mistral5|nemochonk|tekken|pixtral|"
+    r"magi2|magi_2|magi-2|magimoe|turbovaed|wan2|wan2_2|ear_vae|"
+    r"z_image|z-image|qwen_image|qwen-image|flux2|flux_2|minimax_h3|minimax-h3"
     r")\b",
     re.IGNORECASE,
 )
@@ -100,7 +105,7 @@ def _extract_imported_roots(tree: ast.AST) -> set[str]:
 
 
 def test_smelt_components_exact_allowlist() -> None:
-    """`smelt/components/` must hold strictly `__init__.py` and the 13 `forge`-ABI modules."""
+    """`smelt/components/` must hold strictly `__init__.py` and the 14 `forge`-ABI modules."""
     assert SMELT_COMPONENTS_DIR.is_dir(), f"Missing {SMELT_COMPONENTS_DIR}"
     entries = {
         p.name
@@ -184,7 +189,7 @@ def test_rust_crates_never_reference_alloys_or_recipe_names() -> None:
 
 
 def test_smelt_component_contracts_validate() -> None:
-    """All 13 forge-ABI modules import cleanly and enforce their core invariants."""
+    """All 14 forge-ABI modules import cleanly and enforce their core invariants."""
     from smelt.components import FORGE_ABI_MODULES
     from smelt.components.capacity import ModelCapacity, VisionCapacity
     from smelt.components.completion import CompletionCursor, CompletionRecordLayout
@@ -196,7 +201,7 @@ def test_smelt_component_contracts_validate() -> None:
         VisionDeliveryContract,
     )
 
-    assert len(FORGE_ABI_MODULES) == 13
+    assert len(FORGE_ABI_MODULES) == 14
     for mod_name in FORGE_ABI_MODULES:
         mod = importlib.import_module(f"smelt.components.{mod_name}")
         assert mod is not None

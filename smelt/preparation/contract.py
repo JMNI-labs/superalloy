@@ -29,10 +29,23 @@ from smelt.components.capacity import (
     ProgramKind,
     VisionCapacity,
 )
+from smelt.components.diffusion_delivery import (
+    AudioPcmFormat,
+    DiffusionDeliveryContract,
+    IterationBounds,
+    MediaBucketSpec,
+    MediaModality,
+    MediaPixelFormat,
+)
 from smelt.components.sampling import DefaultSamplingParameters
 from smelt.components.state import ContinuationPoolLayout
 from smelt.preparation.compact import DEFAULT_COMPACT_MODE, validate_compact_mode
-from smelt.preparation.core_storage import STATE_ALIGN_BYTES, CoreStorage
+from smelt.preparation.core_storage import (
+    STATE_ALIGN_BYTES,
+    CoreStorage,
+    DynamicCapacityGroup,
+    StorageClass,
+)
 from smelt.preparation.programs import (
     ArgBindingKind,
     ProgramCatalog,
@@ -44,7 +57,7 @@ from smelt.preparation.speculative import SpeculativeContractSpec
 
 EXECUTION_ABI_VERSION: int = 6
 MODEL_CONTRACT_VERSION: int = 3
-SUPPORTED_MODEL_CONTRACT_VERSIONS: frozenset[int] = frozenset({1, 2, 3})
+SUPPORTED_MODEL_CONTRACT_VERSIONS: frozenset[int] = frozenset({1, 2, 3, 4})
 PAYLOAD_FORMAT_VERSION: int = 2
 VALID_PAGE_TOKENS: frozenset[int] = frozenset({16, 32, 64, 128, 256})
 
@@ -84,9 +97,31 @@ def _register_enum_member(enum_cls: type[Any], name: str, value: Any) -> None:
 
 
 _register_enum_member(ProgramKind, "ENCODE", "encode")
+_register_enum_member(ProgramKind, "DIFFUSION_ENCODE", "diffusion_encode")
+_register_enum_member(ProgramKind, "DIFFUSION_DENOISE", "diffusion_denoise")
+_register_enum_member(ProgramKind, "DIFFUSION_DECODE", "diffusion_decode")
 _register_enum_member(ValueSourceKind, "SHARED_PREFIX_LENGTH", 48)
 _register_enum_member(ValueSourceKind, "EMBEDDING_F32", 49)
 _register_enum_member(ValueSourceKind, "SCORE_F32", 50)
+_register_enum_member(ValueSourceKind, "DIFFUSION_STEP_INDEX", 51)
+_register_enum_member(ValueSourceKind, "DIFFUSION_STEP_COUNT", 52)
+_register_enum_member(ValueSourceKind, "DIFFUSION_SEED", 53)
+_register_enum_member(ValueSourceKind, "DIFFUSION_BUCKET_INDEX", 54)
+_register_enum_member(ValueSourceKind, "DIFFUSION_DIMS", 55)
+_register_enum_member(ValueSourceKind, "IMAGE_FEATURE_SLOT", 56)
+_register_enum_member(ValueSourceKind, "MEDIA_OUTPUT_BYTES", 57)
+_register_enum_member(ValueSourceKind, "AUDIO_OUTPUT_BYTES", 58)
+_register_enum_member(ValueSourceKind, "REFERENCE_MEDIA_META", 59)
+_register_enum_member(ValueSourceKind, "NEGATIVE_PROMPT_TOKEN", 60)
+_register_enum_member(ValueSourceKind, "NEGATIVE_QUERY_LENGTH", 61)
+
+DIFFUSION_PROGRAM_KINDS: frozenset[ProgramKind] = frozenset(
+    {
+        ProgramKind.DIFFUSION_ENCODE,
+        ProgramKind.DIFFUSION_DENOISE,
+        ProgramKind.DIFFUSION_DECODE,
+    }
+)
 
 # Canonical proto-name alias for the value-source enum.
 ValueSource = ValueSourceKind
@@ -160,6 +195,9 @@ _PROGRAM_KIND_TO_PROTO: dict[ProgramKind, int] = {
     ProgramKind.STARTUP_TUNING: 12,
     ProgramKind.SPECULATIVE_DRAFT: 13,
     ProgramKind.ENCODE: 16,
+    ProgramKind.DIFFUSION_ENCODE: 17,
+    ProgramKind.DIFFUSION_DENOISE: 18,
+    ProgramKind.DIFFUSION_DECODE: 19,
 }
 
 _TENSOR_DTYPE_TO_PROTO: dict[str, int] = {
@@ -179,6 +217,10 @@ _TENSOR_DTYPE_TO_PROTO: dict[str, int] = {
     "i64": 11,
     "uint32": 12,
     "u32": 12,
+    "uint8": 13,
+    "u8": 13,
+    "int16": 14,
+    "i16": 14,
 }
 
 
@@ -387,15 +429,16 @@ class CacheGeometryContract:
     row_plane_name: str = "continuation_pool"
     row_bytes: int = 256
 
-    def validate(self, *, encode_only: bool = False) -> None:
+    def validate(self, *, encode_only: bool = False, diffusion_only: bool = False) -> None:
+        allow_zero_kv = encode_only or diffusion_only
         if self.page_tokens == 0:
-            if not encode_only:
+            if not allow_zero_kv:
                 raise ValueError(
                     f"page_tokens ({self.page_tokens}) not in {sorted(VALID_PAGE_TOKENS)}"
                 )
         elif self.page_tokens not in VALID_PAGE_TOKENS:
             raise ValueError(f"page_tokens ({self.page_tokens}) not in {sorted(VALID_PAGE_TOKENS)}")
-        if not self.planes and not encode_only:
+        if not self.planes and not allow_zero_kv:
             raise ValueError("CacheGeometryContract requires at least one KV page plane")
         seen: set[str] = set()
         for plane in self.planes:
@@ -633,6 +676,7 @@ class ServingContractSpec:
     vision_features_per_request: int = 0
     core_parameters: tuple[CoreParameterSpec, ...] = ()
     speculative: SpeculativeContractSpec | None = None
+    diffusion: DiffusionDeliveryContract | None = None
 
     def resolved_completion_token_capacity(self) -> int:
         return (
@@ -648,6 +692,18 @@ class ServingContractSpec:
             prog.signature.kind is ProgramKind.ENCODE for prog in programs
         )
 
+    def has_diffusion_graphs(self) -> bool:
+        return any(prog.signature.kind in DIFFUSION_PROGRAM_KINDS for prog in self.catalog.programs)
+
+    def has_autoregressive_graphs(self) -> bool:
+        return any(prog.signature.kind in TEXT_FORWARD_PROGRAM_KINDS for prog in self.catalog.programs)
+
+    def is_diffusion_only(self) -> bool:
+        return self.has_diffusion_graphs() and not self.has_autoregressive_graphs() and not self.is_encode_only()
+
+    def is_omni(self) -> bool:
+        return self.has_diffusion_graphs() and self.has_autoregressive_graphs()
+
     def validate(self, storage: CoreStorage | None = None) -> None:
         if not self.model_id or not self.identity:
             raise ValueError("ServingContractSpec requires non-empty model_id and identity")
@@ -662,21 +718,39 @@ class ServingContractSpec:
                 f"got {self.payload_format_version}"
             )
         encode_only = self.is_encode_only()
+        has_diff_graphs = self.has_diffusion_graphs()
+        diffusion_only = self.is_diffusion_only()
+        allow_zero_kv = encode_only or diffusion_only
+
+        if self.diffusion is not None or has_diff_graphs:
+            if self.model_contract_version < 4:
+                raise ValueError(
+                    f"Diffusion contracts require model_contract_version >= 4, got {self.model_contract_version}"
+                )
+            if self.diffusion is None or not has_diff_graphs:
+                raise ValueError(
+                    "ServingContractSpec.diffusion and DIFFUSION_* programs must either both be present or both be absent"
+                )
         if self.vision is None:  # type: ignore[comparison-overlap]
             raise ValueError("VisionCapacity must be non-null even for text-only cores")
         self.vision.validate()
+        requires_vocab = (
+            False
+            if encode_only
+            else (self.diffusion.requires_text_encoder if (diffusion_only and self.diffusion is not None) else True)
+        )
         if self.vocab is not None:
             self.vocab.validate()
-        elif not encode_only:
-            raise ValueError("VocabContract is required for autoregressive ServingContract")
+        elif requires_vocab:
+            raise ValueError("VocabContract is required for this ServingContract")
         if self.sampling_defaults is not None:
             self.sampling_defaults.validate()
-        elif not encode_only:
+        elif not allow_zero_kv:
             raise ValueError(
                 "DefaultSamplingParameters is required for autoregressive ServingContract"
             )
         self.frontend.validate(vision_enabled=self.vision.max_images_per_request > 0)
-        self.cache_geometry.validate(encode_only=encode_only)
+        self.cache_geometry.validate(encode_only=encode_only, diffusion_only=diffusion_only)
         if encode_only:
             cont = self.continuation
             if cont.row_bytes == 0:
@@ -722,7 +796,7 @@ class ServingContractSpec:
             raise ValueError(
                 f"max_sequence_tokens ({self.max_sequence_tokens}) must be > 0"
             )
-        if not encode_only:
+        if not allow_zero_kv:
             required_min_pages = minimum_pages_for_request(
                 self.page_tokens, MIN_CACHED_TOKENS_PER_REQUEST
             )
@@ -736,7 +810,7 @@ class ServingContractSpec:
                     f"below the {required_min_pages}-page minimum for "
                     f"{MIN_CACHED_TOKENS_PER_REQUEST} tokens"
                 )
-        if encode_only:
+        if allow_zero_kv:
             if self.prefill_chunk_size < 0:
                 raise ValueError(
                     f"prefill_chunk_size ({self.prefill_chunk_size}) must be >= 0"
@@ -752,7 +826,7 @@ class ServingContractSpec:
                     f"prefill_chunk_size ({self.prefill_chunk_size}) must be <= "
                     f"max_sequence_tokens ({self.max_sequence_tokens})"
                 )
-        if not (encode_only and self.page_tokens == 0) and self.page_tokens not in VALID_PAGE_TOKENS:
+        if not (allow_zero_kv and self.page_tokens == 0) and self.page_tokens not in VALID_PAGE_TOKENS:
             raise ValueError(
                 f"page_tokens ({self.page_tokens}) not in {sorted(VALID_PAGE_TOKENS)}"
             )
@@ -818,11 +892,14 @@ class ServingContractSpec:
                             f"Program {prog.name!r} binds EMBEDDING_SCALES for table "
                             f"{self.embedding_tables[inp.embedding_table_id].name!r} with scale_row_bytes == 0"
                         )
-            if seen_param_indices and prog.signature.kind in TEXT_FORWARD_PROGRAM_KINDS:
+            if seen_param_indices and (
+                prog.signature.kind in TEXT_FORWARD_PROGRAM_KINDS
+                or (diffusion_only and prog.signature.kind is ProgramKind.DIFFUSION_DENOISE)
+            ):
                 missing_indices = sorted(seen_param_indices - bound_param_indices)
                 if missing_indices:
                     raise ValueError(
-                        f"Text forward program {prog.name!r} (kind={prog.signature.kind.value!r}) "
+                        f"Program {prog.name!r} (kind={prog.signature.kind.value!r}) "
                         f"is missing ValueSourceKind.CORE_PARAMETER bindings for declared "
                         f"core_parameter_index values {missing_indices} "
                         f"(bound: {sorted(bound_param_indices)}, declared: {sorted(seen_param_indices)})"
@@ -879,10 +956,12 @@ class ServingContractSpec:
                         f"SPECULATIVE_DRAFT program {prog.name!r} DRAFT_TOKENS allocation "
                         f"{rec.name!r} available bytes ({avail_bytes}) < required ({required_bytes})"
                     )
+        if self.diffusion is not None:
+            self._validate_diffusion_contract(storage)
         if self.speculative is not None:
             self.speculative.validate(
                 completion_token_capacity=self.resolved_completion_token_capacity(),
-                vocabulary=self.vocab.vocabulary,
+                vocabulary=self.vocab.vocabulary if self.vocab is not None else 0,
             )
         if storage is not None:
             self.catalog.validate(storage, embedding_table_count=len(self.embedding_tables))
@@ -893,6 +972,177 @@ class ServingContractSpec:
                         raise ValueError(
                             f"Program {prog.name!r} embedding_table index {tbl_idx} out of bounds"
                         )
+
+    def _validate_diffusion_contract(self, storage: CoreStorage | None) -> None:
+        diff = self.diffusion
+        assert diff is not None
+        diff.validate(max_active=self.max_active, row_bytes=self.continuation.row_bytes)
+        has_visual = diff.modality in (
+            MediaModality.IMAGE,
+            MediaModality.VIDEO,
+            MediaModality.AUDIO_VIDEO,
+        )
+        has_audio = diff.modality in (MediaModality.AUDIO, MediaModality.AUDIO_VIDEO)
+        uses_ref_media = diff.supports_edits or diff.max_reference_media > 0
+        if uses_ref_media:
+            min_refs = max(diff.max_reference_media, 1)
+            if self.vision.max_images_per_request < min_refs:
+                raise ValueError(
+                    f"VisionCapacity.max_images_per_request ({self.vision.max_images_per_request}) "
+                    f"must be >= max_reference_media ({min_refs})"
+                )
+            min_slots = self.max_active * min_refs
+            if self.vision_feature_slots < min_slots:
+                raise ValueError(
+                    f"vision_feature_slots ({self.vision_feature_slots}) must be >= "
+                    f"max_active * max_reference_media ({min_slots})"
+                )
+            if not any(p.signature.kind is ProgramKind.VISION for p in self.catalog.programs):
+                raise ValueError("Diffusion edits/reference media require at least one VISION program")
+
+        if storage is not None:
+            state_allocs = [
+                a
+                for a in storage.exportable_allocations()
+                if a.sizing is not None and a.sizing.group is DynamicCapacityGroup.STATE_ROWS
+            ]
+            if not state_allocs:
+                raise ValueError("Diffusion core requires at least one STATE_ROWS dynamic allocation")
+            for alloc in state_allocs:
+                if alloc.sizing is not None and (alloc.sizing.maximum is None or alloc.sizing.maximum <= 0):
+                    raise ValueError(
+                        f"Diffusion STATE_ROWS allocation {alloc.name!r} requires explicit maximum > 0"
+                    )
+
+        num_buckets = len(diff.buckets)
+        encode_cov = [False] * num_buckets
+        denoise_cov = [False] * num_buckets
+        decode_cov = [False] * num_buckets
+
+        for prog in self.catalog.programs:
+            kind = prog.signature.kind
+            b_idx = prog.signature.media_bucket_index
+            if kind not in DIFFUSION_PROGRAM_KINDS:
+                if b_idx is not None:
+                    raise ValueError(
+                        f"Non-diffusion program {prog.name!r} must not set media_bucket_index"
+                    )
+                continue
+            if b_idx is not None and not (0 <= b_idx < num_buckets):
+                raise ValueError(
+                    f"Program {prog.name!r} media_bucket_index ({b_idx}) out of bounds (len {num_buckets})"
+                )
+            sources = {inp.source for inp in prog.inputs}
+            if b_idx is None:
+                if (
+                    ValueSourceKind.DIFFUSION_BUCKET_INDEX not in sources
+                    or ValueSourceKind.DIFFUSION_DIMS not in sources
+                ):
+                    raise ValueError(
+                        f"Dynamic-bucket diffusion program {prog.name!r} must bind both "
+                        "DIFFUSION_BUCKET_INDEX and DIFFUSION_DIMS"
+                    )
+                covered = list(range(num_buckets))
+            else:
+                covered = [b_idx]
+
+            if kind is ProgramKind.DIFFUSION_ENCODE:
+                if ValueSourceKind.IMAGE_TENSOR in sources:
+                    raise ValueError(
+                        f"DIFFUSION_ENCODE program {prog.name!r} must not bind IMAGE_TENSOR directly"
+                    )
+                if ValueSourceKind.DIFFUSION_SEED not in sources:
+                    raise ValueError(f"DIFFUSION_ENCODE program {prog.name!r} must bind DIFFUSION_SEED")
+                if diff.requires_text_encoder and (
+                    ValueSourceKind.PROMPT_TOKEN not in sources
+                    or ValueSourceKind.QUERY_LENGTH not in sources
+                ):
+                    raise ValueError(
+                        f"DIFFUSION_ENCODE program {prog.name!r} requires PROMPT_TOKEN and QUERY_LENGTH"
+                    )
+                if diff.supports_negative_prompt and (
+                    ValueSourceKind.NEGATIVE_PROMPT_TOKEN not in sources
+                    or ValueSourceKind.NEGATIVE_QUERY_LENGTH not in sources
+                ):
+                    raise ValueError(
+                        f"DIFFUSION_ENCODE program {prog.name!r} requires NEGATIVE_PROMPT_TOKEN and NEGATIVE_QUERY_LENGTH"
+                    )
+                if uses_ref_media:
+                    if ValueSourceKind.IMAGE_FEATURE_SLOT not in sources:
+                        raise ValueError(
+                            f"DIFFUSION_ENCODE program {prog.name!r} must bind IMAGE_FEATURE_SLOT"
+                        )
+                    if (
+                        diff.max_reference_media > 1
+                        and ValueSourceKind.REFERENCE_MEDIA_META not in sources
+                    ):
+                        raise ValueError(
+                            f"DIFFUSION_ENCODE program {prog.name!r} must bind REFERENCE_MEDIA_META"
+                        )
+                for c in covered:
+                    encode_cov[c] = True
+            elif kind is ProgramKind.DIFFUSION_DENOISE:
+                if (
+                    ValueSourceKind.DIFFUSION_STEP_INDEX not in sources
+                    or ValueSourceKind.DIFFUSION_STEP_COUNT not in sources
+                ):
+                    raise ValueError(
+                        f"DIFFUSION_DENOISE program {prog.name!r} must bind DIFFUSION_STEP_INDEX and DIFFUSION_STEP_COUNT"
+                    )
+                for c in covered:
+                    denoise_cov[c] = True
+            elif kind is ProgramKind.DIFFUSION_DECODE:
+                if has_visual:
+                    vis_bindings = [
+                        inp for inp in prog.inputs if inp.source is ValueSourceKind.MEDIA_OUTPUT_BYTES
+                    ]
+                    if not vis_bindings:
+                        raise ValueError(
+                            f"DIFFUSION_DECODE program {prog.name!r} must bind MEDIA_OUTPUT_BYTES"
+                        )
+                    if storage is not None:
+                        req_bytes = max(diff.buckets[c].visual_output_bytes for c in covered) * prog.signature.batch_capacity
+                        rec = storage.get(vis_bindings[0].allocation_id)
+                        if (
+                            rec.sizing is not None
+                            or rec.storage_class is not StorageClass.RETAINED_STORAGE
+                            or rec.alignment < STATE_ALIGN_BYTES
+                            or (rec.nbytes - vis_bindings[0].byte_offset) < req_bytes
+                        ):
+                            raise ValueError(
+                                f"DIFFUSION_DECODE program {prog.name!r} MEDIA_OUTPUT_BYTES allocation "
+                                f"{rec.name!r} fails static retained-storage size/alignment check"
+                            )
+                if has_audio:
+                    aud_bindings = [
+                        inp for inp in prog.inputs if inp.source is ValueSourceKind.AUDIO_OUTPUT_BYTES
+                    ]
+                    if not aud_bindings:
+                        raise ValueError(
+                            f"DIFFUSION_DECODE program {prog.name!r} must bind AUDIO_OUTPUT_BYTES"
+                        )
+                    if storage is not None:
+                        req_bytes = max(diff.buckets[c].audio_output_bytes for c in covered) * prog.signature.batch_capacity
+                        rec = storage.get(aud_bindings[0].allocation_id)
+                        if (
+                            rec.sizing is not None
+                            or rec.storage_class is not StorageClass.RETAINED_STORAGE
+                            or rec.alignment < STATE_ALIGN_BYTES
+                            or (rec.nbytes - aud_bindings[0].byte_offset) < req_bytes
+                        ):
+                            raise ValueError(
+                                f"DIFFUSION_DECODE program {prog.name!r} AUDIO_OUTPUT_BYTES allocation "
+                                f"{rec.name!r} fails static retained-storage size/alignment check"
+                            )
+                for c in covered:
+                    decode_cov[c] = True
+
+        for idx, b in enumerate(diff.buckets):
+            if not (encode_cov[idx] and denoise_cov[idx] and decode_cov[idx]):
+                raise ValueError(
+                    f"MediaBucketSpec[{idx}] {b.label!r} missing diffusion triad coverage "
+                    f"(encode={encode_cov[idx]}, denoise={denoise_cov[idx]}, decode={decode_cov[idx]})"
+                )
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -972,6 +1222,9 @@ class ServingContractSpec:
             "core_parameters": [cp.to_dict() for cp in self.core_parameters],
             "speculative": (
                 self.speculative.to_dict() if self.speculative is not None else None
+            ),
+            "diffusion": (
+                self.diffusion.to_dict() if self.diffusion is not None else None
             ),
             "rebuild_manifest": self.rebuild_manifest.to_dict(),
         }
@@ -1219,6 +1472,8 @@ def _encode_graph_pb(prog: RecordedProgram) -> bytes:
             elif b.kind is ArgBindingKind.TENSOR_DESC and b.tensor_desc_id is not None:
                 bbuf += _pb_uint(3, b.tensor_desc_id)
             buf += _pb_bytes(15, bytes(bbuf))
+    if sig.media_bucket_index is not None:
+        buf += _pb_uint(16, sig.media_bucket_index, emit_zero=True)
     return bytes(buf)
 
 
@@ -1313,6 +1568,8 @@ def encode_serving_contract_pb(contract: ServingContractSpec) -> bytes:
         buf += _pb_bytes(22, _encode_core_parameter_pb(cp), emit_empty=True)
     if contract.speculative is not None:
         buf += _pb_bytes(23, _encode_speculative_pb(contract.speculative), emit_empty=True)
+    if contract.diffusion is not None:
+        buf += _pb_bytes(24, _encode_diffusion_pb(contract.diffusion), emit_empty=True)
     return bytes(buf)
 
 
@@ -1341,15 +1598,215 @@ def _encode_speculative_pb(spec: SpeculativeContractSpec) -> bytes:
     return bytes(buf)
 
 
+def _encode_iteration_bounds_pb(bounds: IterationBounds) -> bytes:
+    return (
+        _pb_uint(1, bounds.min_steps)
+        + _pb_uint(2, bounds.default_steps)
+        + _pb_uint(3, bounds.max_steps)
+    )
+
+
+def _encode_media_bucket_pb(bucket: MediaBucketSpec) -> bytes:
+    buf = bytearray()
+    buf += _pb_uint(1, bucket.bucket_index)
+    buf += _pb_string(2, bucket.label)
+    buf += _pb_uint(3, bucket.width)
+    buf += _pb_uint(4, bucket.height)
+    buf += _pb_uint(5, bucket.frames)
+    buf += _pb_uint(6, bucket.fps_numerator)
+    buf += _pb_uint(7, bucket.fps_denominator)
+    buf += _pb_uint(8, bucket.audio_sample_rate_hz)
+    buf += _pb_uint(9, bucket.audio_channels)
+    buf += _pb_uint(10, bucket.audio_samples)
+    buf += _pb_uint(11, bucket.visual_output_bytes)
+    buf += _pb_uint(12, bucket.audio_output_bytes)
+    buf += _pb_uint(13, bucket.required_state_row_bytes)
+    return bytes(buf)
+
+
+def _encode_diffusion_pb(diff: DiffusionDeliveryContract) -> bytes:
+    buf = bytearray()
+    buf += _pb_uint(1, int(diff.modality))
+    buf += _pb_bytes(2, _encode_iteration_bounds_pb(diff.iterations), emit_empty=True)
+    buf += _pb_uint(3, int(diff.pixel_format))
+    buf += _pb_uint(4, int(diff.audio_format))
+    buf += _pb_uint(5, diff.default_bucket_index)
+    for bucket in diff.buckets:
+        buf += _pb_bytes(6, _encode_media_bucket_pb(bucket), emit_empty=True)
+    buf += _pb_uint(7, diff.max_batch_outputs)
+    if diff.supports_edits:
+        buf += _pb_uint(8, 1)
+    if diff.supports_mask:
+        buf += _pb_uint(9, 1)
+    if diff.supports_negative_prompt:
+        buf += _pb_uint(10, 1)
+    buf += _pb_uint(11, diff.max_reference_media)
+    buf += _pb_uint(12, diff.max_reference_media_bytes)
+    if diff.requires_text_encoder:
+        buf += _pb_uint(13, 1)
+    for fmt in diff.supported_output_formats:
+        buf += _pb_string(14, fmt)
+    buf += _pb_string(15, diff.default_output_format)
+    return bytes(buf)
+
+
+def _pb_read_varint(data: bytes, pos: int) -> tuple[int, int]:
+    shift = 0
+    val = 0
+    while pos < len(data):
+        b = data[pos]
+        pos += 1
+        val |= (b & 0x7F) << shift
+        if (b & 0x80) == 0:
+            return val, pos
+        shift += 7
+    raise ValueError("Truncated protobuf varint")
+
+
+def _pb_iter_fields(data: bytes) -> list[tuple[int, int, Any]]:
+    pos = 0
+    out: list[tuple[int, int, Any]] = []
+    while pos < len(data):
+        tag, pos = _pb_read_varint(data, pos)
+        field_no = tag >> 3
+        wire_type = tag & 0x07
+        if wire_type == 0:
+            val, pos = _pb_read_varint(data, pos)
+            out.append((field_no, wire_type, val))
+        elif wire_type == 2:
+            length, pos = _pb_read_varint(data, pos)
+            end = pos + length
+            if end > len(data):
+                raise ValueError("Truncated protobuf length-delimited field")
+            out.append((field_no, wire_type, data[pos:end]))
+            pos = end
+        elif wire_type == 5:
+            end = pos + 4
+            if end > len(data):
+                raise ValueError("Truncated protobuf fixed32 field")
+            out.append((field_no, wire_type, data[pos:end]))
+            pos = end
+        elif wire_type == 1:
+            end = pos + 8
+            if end > len(data):
+                raise ValueError("Truncated protobuf fixed64 field")
+            out.append((field_no, wire_type, data[pos:end]))
+            pos = end
+        else:
+            raise ValueError(f"Unsupported protobuf wire type {wire_type}")
+    return out
+
+
+def decode_diffusion_contract_pb(data: bytes) -> DiffusionDeliveryContract:
+    """Decode ``runtime_core.proto::DiffusionContract`` wire bytes into ``DiffusionDeliveryContract``."""
+    modality = MediaModality.UNSPECIFIED
+    iterations = IterationBounds(min_steps=0, default_steps=0, max_steps=0)
+    pixel_format = MediaPixelFormat.UNSPECIFIED
+    audio_format = AudioPcmFormat.UNSPECIFIED
+    default_bucket_index = 0
+    buckets: list[MediaBucketSpec] = []
+    max_batch_outputs = 0
+    supports_edits = False
+    supports_mask = False
+    supports_negative_prompt = False
+    max_reference_media = 0
+    max_reference_media_bytes = 0
+    requires_text_encoder = False
+    supported_output_formats: list[str] = []
+    default_output_format = ""
+
+    for fno, wtype, val in _pb_iter_fields(data):
+        if fno == 1 and wtype == 0:
+            modality = MediaModality(val)
+        elif fno == 2 and wtype == 2:
+            min_s = def_s = max_s = 0
+            for ifno, iwtype, ival in _pb_iter_fields(val):
+                if ifno == 1 and iwtype == 0:
+                    min_s = ival
+                elif ifno == 2 and iwtype == 0:
+                    def_s = ival
+                elif ifno == 3 and iwtype == 0:
+                    max_s = ival
+            iterations = IterationBounds(min_steps=min_s, default_steps=def_s, max_steps=max_s)
+        elif fno == 3 and wtype == 0:
+            pixel_format = MediaPixelFormat(val)
+        elif fno == 4 and wtype == 0:
+            audio_format = AudioPcmFormat(val)
+        elif fno == 5 and wtype == 0:
+            default_bucket_index = val
+        elif fno == 6 and wtype == 2:
+            b_fields: dict[int, Any] = {bfno: bval for bfno, _, bval in _pb_iter_fields(val)}
+            buckets.append(
+                MediaBucketSpec(
+                    bucket_index=int(b_fields.get(1, 0)),
+                    label=b_fields.get(2, b"").decode("utf-8"),
+                    width=int(b_fields.get(3, 0)),
+                    height=int(b_fields.get(4, 0)),
+                    frames=int(b_fields.get(5, 0)),
+                    fps_numerator=int(b_fields.get(6, 0)),
+                    fps_denominator=int(b_fields.get(7, 0)),
+                    audio_sample_rate_hz=int(b_fields.get(8, 0)),
+                    audio_channels=int(b_fields.get(9, 0)),
+                    audio_samples=int(b_fields.get(10, 0)),
+                    visual_output_bytes=int(b_fields.get(11, 0)),
+                    audio_output_bytes=int(b_fields.get(12, 0)),
+                    required_state_row_bytes=int(b_fields.get(13, 0)),
+                )
+            )
+        elif fno == 7 and wtype == 0:
+            max_batch_outputs = val
+        elif fno == 8 and wtype == 0:
+            supports_edits = bool(val)
+        elif fno == 9 and wtype == 0:
+            supports_mask = bool(val)
+        elif fno == 10 and wtype == 0:
+            supports_negative_prompt = bool(val)
+        elif fno == 11 and wtype == 0:
+            max_reference_media = val
+        elif fno == 12 and wtype == 0:
+            max_reference_media_bytes = val
+        elif fno == 13 and wtype == 0:
+            requires_text_encoder = bool(val)
+        elif fno == 14 and wtype == 2:
+            supported_output_formats.append(val.decode("utf-8"))
+        elif fno == 15 and wtype == 2:
+            default_output_format = val.decode("utf-8")
+
+    return DiffusionDeliveryContract(
+        modality=modality,
+        iterations=iterations,
+        pixel_format=pixel_format,
+        audio_format=audio_format,
+        default_bucket_index=default_bucket_index,
+        buckets=tuple(buckets),
+        max_batch_outputs=max_batch_outputs,
+        supports_edits=supports_edits,
+        supports_mask=supports_mask,
+        supports_negative_prompt=supports_negative_prompt,
+        max_reference_media=max_reference_media,
+        max_reference_media_bytes=max_reference_media_bytes,
+        requires_text_encoder=requires_text_encoder,
+        supported_output_formats=tuple(supported_output_formats),
+        default_output_format=default_output_format,
+    )
+
+
 __all__ = [
+    "AudioPcmFormat",
     "CacheGeometryContract",
     "CoreParameterSpec",
+    "DIFFUSION_PROGRAM_KINDS",
+    "DiffusionDeliveryContract",
     "EXECUTION_ABI_VERSION",
     "EmbeddingTableDesc",
     "FrontendContract",
     "ImageLayoutKind",
     "ImagePreprocessorKind",
+    "IterationBounds",
     "MODEL_CONTRACT_VERSION",
+    "MediaBucketSpec",
+    "MediaModality",
+    "MediaPixelFormat",
     "PAYLOAD_FORMAT_VERSION",
     "ProgramKind",
     "PagePlaneContract",
@@ -1365,6 +1822,7 @@ __all__ = [
     "ValueSource",
     "ValueSourceKind",
     "VocabContract",
+    "decode_diffusion_contract_pb",
     "encode_serving_contract_pb",
     "minimum_pages_for_request",
 ]

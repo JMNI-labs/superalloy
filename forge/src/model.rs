@@ -866,6 +866,60 @@ impl NativeModel {
         select_vision_program_index(&self.vision_programs, total_patches)
     }
 
+    /// Resolve a prepared diffusion program (`DiffusionEncode`, `DiffusionDenoise`, or
+    /// `DiffusionDecode`) covering `bucket_index`. Prefers a static bucket-pinned program
+    /// (`media_bucket_index == Some(bucket_index)`), falling back to a dynamic-bucket program
+    /// (`media_bucket_index == None`).
+    pub fn diffusion_program_index(&self, kind: ProgramKind, bucket_index: u32) -> Option<usize> {
+        if let Some((idx, _)) = self
+            .programs
+            .iter()
+            .enumerate()
+            .find(|(_, p)| p.kind == kind && p.contract.media_bucket_index == Some(bucket_index))
+        {
+            return Some(idx);
+        }
+        self.programs
+            .iter()
+            .enumerate()
+            .find(|(_, p)| p.kind == kind && p.contract.media_bucket_index.is_none())
+            .map(|(idx, _)| idx)
+    }
+
+    /// Borrow a zero-copy immutable UMA slice over a live shared allocation after GPU completion.
+    pub fn read_allocation_slice(
+        &self,
+        allocation_id: u32,
+        byte_offset: u64,
+        len: usize,
+    ) -> Result<&[u8], ForgeError> {
+        std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
+        let alloc = self.allocations.get(&allocation_id).ok_or_else(|| {
+            ForgeError::Contract(format!("allocation {allocation_id} not found"))
+        })?;
+        let start = usize::try_from(byte_offset).map_err(|_| {
+            ForgeError::Capacity(format!(
+                "allocation `{}` (id={allocation_id}) byte_offset {byte_offset} overflow",
+                alloc.name
+            ))
+        })?;
+        let end = start.checked_add(len).ok_or_else(|| {
+            ForgeError::Capacity(format!(
+                "allocation `{}` (id={allocation_id}) read range overflow",
+                alloc.name
+            ))
+        })?;
+        let src = alloc.buffer.as_bytes();
+        if end > src.len() {
+            return Err(ForgeError::Contract(format!(
+                "UMA read [{start}, {end}) exceeds allocation `{}` length {}",
+                alloc.name,
+                src.len()
+            )));
+        }
+        Ok(&src[start..end])
+    }
+
     /// Resolve `(alloc_id, feature_slots, feature_row_bytes)` for `state.vision_features` when
     /// the core declares vision feature staging with a positive, evenly divisible slot count.
     pub fn vision_features_layout(&self) -> Option<(u32, usize, usize)> {
@@ -1852,6 +1906,79 @@ pub fn plan_serving_capacity(
         .unwrap_or(serving.max_sequence_tokens)
         .min(serving.max_sequence_tokens);
 
+    // Pure diffusion cores operate with zero KV pages (`page_bytes_total == 0`,
+    // `total_kv_pages == 0`), sizing ONLY `STATE_ROWS` capped at `DynamicSizing.maximum`
+    // while strictly honoring `--memory-limit` (`0.00 MB` swap invariant).
+    if serving.is_diffusion_only() {
+        let state_row_cap = state_row_max.min(u64::from(u32::MAX)) as u32;
+        let mut active = requested_max_active.max(1);
+        loop {
+            let execution_state_rows = (u64::from(active) * state_rows_per_req) as u32;
+            let first_snapshot_row = 1 + execution_state_rows;
+            let desired_rows = first_snapshot_row.max(2);
+            let total_state_rows = match config.state_rows_override {
+                Some(ov) if ov > state_row_cap => {
+                    return Err(ForgeError::Capacity(format!(
+                        "state_rows_override ({ov}) exceeds ingot STATE_ROWS maximum ({state_row_cap})"
+                    )));
+                }
+                Some(ov) => ov,
+                None => desired_rows.min(state_row_cap),
+            };
+            if total_state_rows < 2 || total_state_rows <= execution_state_rows {
+                if active > 1 {
+                    active -= 1;
+                    continue;
+                }
+                return Err(ForgeError::Capacity(format!(
+                    "diffusion STATE_ROWS capacity {total_state_rows} must exceed null + {execution_state_rows} execution rows"
+                )));
+            }
+            let state_bytes_needed = u64::from(total_state_rows).saturating_mul(state_row_bytes);
+            if config.state_rows_override.is_none() && state_bytes_needed > available {
+                if active > 1 {
+                    active -= 1;
+                    continue;
+                }
+                return Err(ForgeError::Capacity(format!(
+                    "available UMA budget ({available} B) is insufficient for {total_state_rows} diffusion state rows ({state_bytes_needed} B)"
+                )));
+            }
+            let snapshot_rows = total_state_rows.saturating_sub(first_snapshot_row);
+            let sizing = DynamicCacheSizing {
+                effective_max_active: active,
+                total_state_rows,
+                execution_state_rows,
+                first_snapshot_row,
+                snapshot_rows,
+                state_row_bytes,
+                total_kv_pages: 0,
+                page_tokens: 0,
+                page_bytes_total: 0,
+                effective_max_context: requested_max_context,
+                kv_cache_limit: config.kv_cache_limit,
+            };
+            let concurrency = ConcurrencyContextPlan {
+                effective_max_active: active,
+                effective_kv_pages: 0,
+                effective_context_tokens: requested_max_context,
+                shed_concurrency_from: if active < requested_max_active {
+                    Some(requested_max_active)
+                } else {
+                    None
+                },
+                topology,
+            };
+            return Ok(ServingCapacityPlan {
+                sizing,
+                concurrency,
+                available_memory_bytes: available,
+                kv_budget_bytes: 0,
+                topology,
+            });
+        }
+    }
+
     // Minimum per-request context floor used when shedding concurrency (both Memory/Concurrency
     // modes and the Context-mode physical-memory floor check).
     let floor_tokens = config
@@ -2216,6 +2343,8 @@ fn map_tensor_dtype(dtype: TensorDType) -> Result<TensorDataType, ForgeError> {
         TensorDType::Ue8m0 => Ok(TensorDataType::MetalFp8UE8M0),
         TensorDType::Int32 => Ok(TensorDataType::Int32),
         TensorDType::Uint32 => Ok(TensorDataType::UInt32),
+        TensorDType::Uint8 => Ok(TensorDataType::UInt8),
+        TensorDType::Int16 => Ok(TensorDataType::Int16),
         TensorDType::Int64 | TensorDType::Unspecified => Err(ForgeError::Contract(format!(
             "TensorDType {dtype:?} is not supported as an MTLTensor"
         ))),
@@ -3132,6 +3261,7 @@ mod tests {
             tensors: vec![],
             core_parameters: vec![],
             speculative: None,
+            diffusion: None,
         }
     }
 
@@ -3563,6 +3693,63 @@ mod tests {
             err.to_string(),
             "contract error: stateless Encode-only cores are not yet supported by the autoregressive runtime"
         );
+    }
+
+    #[test]
+    fn plan_serving_capacity_supports_diffusion_only_zero_kv_pages() {
+        let dev = synthetic_device(52);
+        let mut serving = synthetic_serving(4, 512, 0);
+        serving.model_contract_version = 4;
+        serving.graphs = vec![
+            GraphContract {
+                name: "diff_encode".to_string(),
+                kind: ProgramKind::DiffusionEncode as i32,
+                ..GraphContract::default()
+            },
+            GraphContract {
+                name: "diff_denoise".to_string(),
+                kind: ProgramKind::DiffusionDenoise as i32,
+                ..GraphContract::default()
+            },
+            GraphContract {
+                name: "diff_decode".to_string(),
+                kind: ProgramKind::DiffusionDecode as i32,
+                ..GraphContract::default()
+            },
+        ];
+        // Explicit maximum = 3 caps active concurrency cleanly at 2 (1 null + 2 exec = 3 rows).
+        let st_alloc = dyn_alloc(1, DynamicCapacityGroup::StateRows, 256 << 20, 3);
+        let plan = plan_serving_capacity(
+            &serving,
+            &[&st_alloc],
+            &dev,
+            10 << 30,
+            0,
+            &ModelLoadConfig::default(),
+            DeviceMemoryTopology::InteractiveUnified,
+        )
+        .expect("diffusion-only core with zero KV pages must plan cleanly");
+        assert_eq!(plan.sizing.total_kv_pages, 0);
+        assert_eq!(plan.sizing.page_bytes_total, 0);
+        assert_eq!(plan.sizing.total_state_rows, 3);
+        assert_eq!(plan.sizing.effective_max_active, 2);
+        assert_eq!(plan.concurrency.shed_concurrency_from, Some(4));
+
+        // Insufficient UMA budget for even 1 active request fails closed.
+        let tiny_cfg = ModelLoadConfig {
+            memory_limit: Some(MemoryLimit::Bytes(128 << 20)),
+            ..ModelLoadConfig::default()
+        };
+        assert!(plan_serving_capacity(
+            &serving,
+            &[&st_alloc],
+            &dev,
+            0,
+            0,
+            &tiny_cfg,
+            DeviceMemoryTopology::InteractiveUnified,
+        )
+        .is_err());
     }
 
     #[test]
