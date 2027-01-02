@@ -21,7 +21,7 @@ zero Python and zero model-family branches.
   Claude.ai, or any Claude model) are **prohibited** across all JMNI Labs
   repositories. PRs or commits using Claude models or carrying Claude/Anthropic
   attribution (such as `Co-Authored-By: Claude` or `Generated with Claude Code`)
-  are automatically rejected.
+  will be rejected.
 - **License & CLA Sign-off:** This repository is dual-licensed under
   `AGPL-3.0-or-later` and a Commercial License from JMNI Labs LLC (see
   [LICENSE](LICENSE), [COMMERCIAL_LICENSE.md](COMMERCIAL_LICENSE.md), and
