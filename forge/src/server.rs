@@ -4720,6 +4720,47 @@ fn append_anthropic_block_text(
     }
 }
 
+fn canonicalize_anthropic_tool_input(raw: Option<&Value>) -> Value {
+    match raw {
+        None | Some(Value::Null) => json!({}),
+        Some(Value::String(s)) => serde_json::from_str::<Value>(s).unwrap_or_else(|_| Value::String(s.clone())),
+        Some(other) => other.clone(),
+    }
+}
+
+fn format_anthropic_tool_result_content(
+    block: &Value,
+    activation: &mut AnthropicToolActivation,
+) -> String {
+    let mut text_buf = String::new();
+    let mut ignored_reasoning = String::new();
+    match block.get("content") {
+        Some(Value::String(s)) => text_buf.push_str(s),
+        Some(Value::Array(inner)) => {
+            for b in inner {
+                append_anthropic_block_text(b, activation, &mut text_buf, &mut ignored_reasoning);
+            }
+        }
+        Some(Value::Null) | None => {}
+        Some(other) => {
+            if let Some(t) = other.get("text").and_then(Value::as_str) {
+                text_buf.push_str(t);
+            } else {
+                text_buf.push_str(&other.to_string());
+            }
+        }
+    }
+    if block.get("is_error").and_then(Value::as_bool) == Some(true) {
+        if text_buf.is_empty() {
+            "[tool_error]".to_string()
+        } else {
+            format!("[tool_error] {text_buf}")
+        }
+    } else {
+        text_buf
+    }
+}
+
 fn anthropic_to_chat_messages_with_activation(
     system: Option<&str>,
     messages: &[AnthropicMessage],
@@ -4737,33 +4778,158 @@ fn anthropic_to_chat_messages_with_activation(
             tool_calls: None,
         });
     }
+    let mut call_names: HashMap<String, String> = HashMap::new();
+    let mut fallback_call_seq = 0usize;
+
     for m in messages {
-        let mut reasoning_parts = String::new();
-        let content = match &m.content {
-            Value::String(s) => s.clone(),
+        match &m.content {
+            Value::String(s) => {
+                out.push(ChatMessage {
+                    role: m.role.clone(),
+                    content: s.clone(),
+                    content_parts: None,
+                    reasoning_content: None,
+                    name: None,
+                    tool_call_id: None,
+                    tool_calls: None,
+                });
+            }
             Value::Array(blocks) => {
                 let mut text_buf = String::new();
+                let mut reasoning_parts = String::new();
+                let mut tool_calls: Vec<Value> = Vec::new();
+                let mut emitted_any = false;
+
+                let flush_pending = |out: &mut Vec<ChatMessage>,
+                                     role: &str,
+                                     text_buf: &mut String,
+                                     reasoning_parts: &mut String,
+                                     tool_calls: &mut Vec<Value>,
+                                     emitted_any: &mut bool| {
+                    if text_buf.is_empty() && reasoning_parts.is_empty() && tool_calls.is_empty() {
+                        return;
+                    }
+                    let rc = (!reasoning_parts.is_empty())
+                        .then(|| std::mem::take(reasoning_parts));
+                    let tcs = (!tool_calls.is_empty())
+                        .then(|| Value::Array(std::mem::take(tool_calls)));
+                    out.push(ChatMessage {
+                        role: role.to_string(),
+                        content: std::mem::take(text_buf),
+                        content_parts: None,
+                        reasoning_content: rc,
+                        name: None,
+                        tool_call_id: None,
+                        tool_calls: tcs,
+                    });
+                    *emitted_any = true;
+                };
+
                 for b in blocks {
-                    append_anthropic_block_text(
-                        b,
-                        activation,
-                        &mut text_buf,
-                        &mut reasoning_parts,
-                    );
+                    let btype = b.get("type").and_then(Value::as_str).unwrap_or("");
+                    match btype {
+                        "tool_use" => {
+                            let id = b
+                                .get("id")
+                                .and_then(Value::as_str)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_string)
+                                .unwrap_or_else(|| {
+                                    let seq = fallback_call_seq;
+                                    fallback_call_seq += 1;
+                                    format!("call_{seq}")
+                                });
+                            let name = b
+                                .get("name")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .to_string();
+                            let arguments = canonicalize_anthropic_tool_input(b.get("input"));
+                            if !name.is_empty() {
+                                call_names.insert(id.clone(), name.clone());
+                            }
+                            tool_calls.push(json!({
+                                "id": id,
+                                "type": "function",
+                                "function": {
+                                    "name": name,
+                                    "arguments": arguments,
+                                }
+                            }));
+                        }
+                        "tool_result" => {
+                            flush_pending(
+                                &mut out,
+                                &m.role,
+                                &mut text_buf,
+                                &mut reasoning_parts,
+                                &mut tool_calls,
+                                &mut emitted_any,
+                            );
+                            let tool_call_id = b
+                                .get("tool_use_id")
+                                .and_then(Value::as_str)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_string);
+                            let name = tool_call_id
+                                .as_deref()
+                                .and_then(|id| call_names.get(id))
+                                .cloned();
+                            let content = format_anthropic_tool_result_content(b, activation);
+                            out.push(ChatMessage {
+                                role: "tool".to_string(),
+                                content,
+                                content_parts: None,
+                                reasoning_content: None,
+                                name,
+                                tool_call_id,
+                                tool_calls: None,
+                            });
+                            emitted_any = true;
+                        }
+                        _ => {
+                            append_anthropic_block_text(
+                                b,
+                                activation,
+                                &mut text_buf,
+                                &mut reasoning_parts,
+                            );
+                        }
+                    }
                 }
-                text_buf
+
+                flush_pending(
+                    &mut out,
+                    &m.role,
+                    &mut text_buf,
+                    &mut reasoning_parts,
+                    &mut tool_calls,
+                    &mut emitted_any,
+                );
+                if !emitted_any {
+                    out.push(ChatMessage {
+                        role: m.role.clone(),
+                        content: String::new(),
+                        content_parts: None,
+                        reasoning_content: None,
+                        name: None,
+                        tool_call_id: None,
+                        tool_calls: None,
+                    });
+                }
             }
-            other => other.to_string(),
-        };
-        out.push(ChatMessage {
-            role: m.role.clone(),
-            content,
-            content_parts: None,
-            reasoning_content: (!reasoning_parts.is_empty()).then_some(reasoning_parts),
-            name: None,
-            tool_call_id: None,
-            tool_calls: None,
-        });
+            other => {
+                out.push(ChatMessage {
+                    role: m.role.clone(),
+                    content: other.to_string(),
+                    content_parts: None,
+                    reasoning_content: None,
+                    name: None,
+                    tool_call_id: None,
+                    tool_calls: None,
+                });
+            }
+        }
     }
     out
 }
@@ -7562,6 +7728,8 @@ mod tests {
         let effective_ref = tools_ref.as_ref().unwrap().as_array().unwrap().clone();
         assert_eq!(effective_ref.len(), 2);
         assert!(effective_ref.iter().any(|t| t["name"] == json!("fetch_doc")));
+        assert_eq!(chat_ref[1].role, "tool");
+        assert_eq!(chat_ref[1].tool_call_id.as_deref(), Some("toolu_1"));
         assert!(chat_ref[1].content.contains("[tool_reference: fetch_doc]"));
         let rendered_active = tmpl
             .render_with_cuts(&chat_ref, tools_ref.as_ref(), true, &tokenizer)
@@ -9116,5 +9284,156 @@ mod tests {
         assert_eq!(parsed_json.steps, Some(10));
         assert_eq!(parsed_json.output_format.as_deref(), Some("jpeg"));
         assert_eq!(parsed_json.reference_images, vec![img1, img2]);
+    }
+
+    #[test]
+    fn anthropic_tool_use_and_tool_result_preserve_ids_args_names_errors_and_order() {
+        let messages = vec![
+            AnthropicMessage {
+                role: "user".to_string(),
+                content: json!("Compare a.txt and b.txt."),
+            },
+            AnthropicMessage {
+                role: "assistant".to_string(),
+                content: json!([
+                    {"type": "thinking", "thinking": "Need both files."},
+                    {"type": "text", "text": "Reading both files."},
+                    {"type": "tool_use", "id": "toolu_a", "name": "read_file", "input": {"path": "a.txt"}},
+                    {"type": "tool_use", "id": "toolu_b", "name": "read_file", "input": "{\"path\":\"b.txt\"}"}
+                ]),
+            },
+            AnthropicMessage {
+                role: "user".to_string(),
+                content: json!([
+                    {"type": "tool_result", "tool_use_id": "toolu_b", "is_error": true, "content": [{"type": "text", "text": "ENOENT"}]},
+                    {"type": "tool_result", "tool_use_id": "toolu_a", "content": "alpha"},
+                    {"type": "text", "text": "Summarize what happened."}
+                ]),
+            },
+        ];
+
+        let (_sys, chat, _tools) = prepare_anthropic_input(None, &messages, None).unwrap();
+        assert_eq!(chat.len(), 5);
+
+        assert_eq!(chat[0].role, "user");
+        assert_eq!(chat[0].content, "Compare a.txt and b.txt.");
+
+        // Assistant turn keeps thinking, text, and both structured tool_calls.
+        assert_eq!(chat[1].role, "assistant");
+        assert_eq!(chat[1].content, "Reading both files.");
+        assert_eq!(chat[1].reasoning_content.as_deref(), Some("Need both files."));
+        let tcs = chat[1]
+            .tool_calls
+            .as_ref()
+            .and_then(Value::as_array)
+            .expect("assistant tool_calls");
+        assert_eq!(tcs.len(), 2);
+        assert_eq!(tcs[0]["id"], json!("toolu_a"));
+        assert_eq!(tcs[0]["type"], json!("function"));
+        assert_eq!(tcs[0]["function"]["name"], json!("read_file"));
+        assert_eq!(tcs[0]["function"]["arguments"], json!({"path": "a.txt"}));
+        assert_eq!(tcs[1]["id"], json!("toolu_b"));
+        assert_eq!(tcs[1]["function"]["arguments"], json!({"path": "b.txt"}));
+
+        // Out-of-order parallel tool_results emit separate `tool` messages preserving IDs, names, and error flag.
+        assert_eq!(chat[2].role, "tool");
+        assert_eq!(chat[2].tool_call_id.as_deref(), Some("toolu_b"));
+        assert_eq!(chat[2].name.as_deref(), Some("read_file"));
+        assert_eq!(chat[2].content, "[tool_error] ENOENT");
+
+        assert_eq!(chat[3].role, "tool");
+        assert_eq!(chat[3].tool_call_id.as_deref(), Some("toolu_a"));
+        assert_eq!(chat[3].name.as_deref(), Some("read_file"));
+        assert_eq!(chat[3].content, "alpha");
+
+        // Follow-up user text stays a separate `user` turn.
+        assert_eq!(chat[4].role, "user");
+        assert_eq!(chat[4].content, "Summarize what happened.");
+        assert!(chat[4].tool_call_id.is_none());
+    }
+
+    #[test]
+    fn anthropic_tool_use_args_change_rendered_prompt_and_count_tokens_equally() {
+        let tokenizer = NativeTokenizer::byte_fallback(512, vec![256]);
+        let tmpl = ChatTemplate::new(
+            concat!(
+                "{% for m in messages %}{{ m.role }}:{{ m.content }}",
+                "{% for tc in m.tool_calls %}[{{ tc.id }}:{{ tc.function.name }}({{ tc.function.arguments.path }})]{% endfor %}",
+                "{% if m.tool_call_id %}<{{ m.tool_call_id }}>{% endif %}|",
+                "{% endfor %}"
+            )
+            .to_string(),
+        )
+        .unwrap();
+
+        let mk_msgs = |path: &str| {
+            vec![
+                AnthropicMessage {
+                    role: "user".to_string(),
+                    content: json!("Read it."),
+                },
+                AnthropicMessage {
+                    role: "assistant".to_string(),
+                    content: json!([
+                        {"type": "tool_use", "id": "call_1", "name": "read", "input": {"path": path}}
+                    ]),
+                },
+                AnthropicMessage {
+                    role: "user".to_string(),
+                    content: json!([
+                        {"type": "tool_result", "tool_use_id": "call_1", "content": "ok"}
+                    ]),
+                },
+            ]
+        };
+
+        let (_, chat_short, _) = prepare_anthropic_input(None, &mk_msgs("a.txt"), None).unwrap();
+        let (_, chat_long, _) =
+            prepare_anthropic_input(None, &mk_msgs("nested/deep/folder/a.txt"), None).unwrap();
+
+        let r_short = tmpl.render_with_cuts(&chat_short, None, true, &tokenizer).unwrap();
+        let r_long = tmpl.render_with_cuts(&chat_long, None, true, &tokenizer).unwrap();
+        assert_eq!(
+            r_short.text,
+            "user:Read it.|assistant:[call_1:read(a.txt)]|tool:ok<call_1>|"
+        );
+        assert_eq!(
+            r_long.text,
+            "user:Read it.|assistant:[call_1:read(nested/deep/folder/a.txt)]|tool:ok<call_1>|"
+        );
+        assert_eq!(
+            r_long.tokens.len() - r_short.tokens.len(),
+            "nested/deep/folder/".len()
+        );
+    }
+
+    #[test]
+    fn anthropic_tool_result_interleaved_text_and_empty_blocks_handled_cleanly() {
+        let messages = vec![
+            AnthropicMessage {
+                role: "user".to_string(),
+                content: json!([
+                    {"type": "text", "text": "Before"},
+                    {"type": "tool_result", "tool_use_id": "t1", "is_error": true},
+                    {"type": "text", "text": "After"}
+                ]),
+            },
+            AnthropicMessage {
+                role: "assistant".to_string(),
+                content: json!([]),
+            },
+        ];
+
+        let (_, chat, _) = prepare_anthropic_input(None, &messages, None).unwrap();
+        assert_eq!(chat.len(), 4);
+        assert_eq!(chat[0].role, "user");
+        assert_eq!(chat[0].content, "Before");
+        assert_eq!(chat[1].role, "tool");
+        assert_eq!(chat[1].tool_call_id.as_deref(), Some("t1"));
+        assert_eq!(chat[1].content, "[tool_error]");
+        assert_eq!(chat[2].role, "user");
+        assert_eq!(chat[2].content, "After");
+        assert_eq!(chat[3].role, "assistant");
+        assert_eq!(chat[3].content, "");
     }
 }
