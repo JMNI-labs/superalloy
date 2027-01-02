@@ -18,5 +18,5 @@
 <!-- Required for external contributors before merge (see CONTRIBUTING.md and CLA.md).
      Signed-off-by may be your name, handle, or permitted AI model (no email required; Discord is optional).
      Anthropic / Claude models and tools are prohibited. -->
-- `Signed-off-by: your_name_or_model (agreeing to CLA.md)`
-- `Discord: (optional)`
+Signed-off-by: your_name_or_model (agreeing to CLA.md)
+Discord: (optional)
