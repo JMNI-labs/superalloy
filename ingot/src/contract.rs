@@ -3190,6 +3190,13 @@ mod tests {
         assert_eq!(structured.os_build.as_deref(), Some("25D2128"));
         assert!(structured.requires_apple10_nax());
 
+        let smelt_default =
+            validate_hardware_identity("apple10:m5-pro:27.2.1").expect("smelt default apple10");
+        assert_eq!(smelt_default.family, "apple10");
+        assert_eq!(smelt_default.chip.as_deref(), Some("m5-pro"));
+        assert_eq!(smelt_default.os_build.as_deref(), Some("27.2.1"));
+        assert!(smelt_default.requires_apple10_nax());
+
         for bad in [
             "",
             "   ",
@@ -3201,6 +3208,7 @@ mod tests {
             "apple10:m5-pro:",
             "apple10:m5-pro",
             "apple10:m5-pro:25D2128:extra",
+            "Apple M5 Pro|Mac17,9|apple10|27.2.1|MTLLanguageVersion4_1",
         ] {
             assert!(
                 validate_hardware_identity(bad).is_err(),

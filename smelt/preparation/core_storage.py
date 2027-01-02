@@ -502,10 +502,34 @@ class CoreStorage:
         self._scratch_arena_alloc_id = rec.id
         return rec
 
+    def get_or_allocate_scratch_arena(
+        self,
+        default_name: str = "scratch_arena",
+        nbytes: int = 0,
+        *,
+        alignment: int = STATE_ALIGN_BYTES,
+    ) -> AllocationRecord:
+        """Return the rank's existing ``SCRATCH_ARENA`` regardless of name, or allocate one."""
+        existing = self.scratch_arena_allocation
+        if existing is None:
+            by_class = self.allocations_by_class(StorageClass.SCRATCH_ARENA)
+            if by_class:
+                existing = by_class[0]
+                self._scratch_arena_alloc_id = existing.id
+        if existing is not None:
+            if nbytes > existing.nbytes:
+                existing.nbytes = align_up(nbytes, existing.alignment)
+            return existing
+        return self.allocate_scratch_arena(
+            name=default_name,
+            nbytes=nbytes,
+            alignment=alignment,
+        )
+
     def update_scratch_arena_bytes(self, nbytes: int) -> AllocationRecord:
         """Update the peak strip-packed byte size of the rank's ``ScratchArena``."""
         if self._scratch_arena_alloc_id is None:
-            return self.allocate_scratch_arena(nbytes=nbytes)
+            return self.get_or_allocate_scratch_arena(nbytes=nbytes)
         rec = self._records[self._scratch_arena_alloc_id]
         if nbytes < 0:
             raise ValueError(f"ScratchArena nbytes must be >= 0, got {nbytes}")

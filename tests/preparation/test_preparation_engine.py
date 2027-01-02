@@ -43,6 +43,7 @@ from smelt.preparation import (
     M5_PRO_ROOFLINE_PROFILE,
     OpType,
     PagePlaneContract,
+    PreparationStage,
     PreparedBuildArtifacts,
     ProgramCatalog,
     ProgramRecorder,
@@ -1857,3 +1858,210 @@ def test_directory_export_via_crucible_writes_hub_config_json(tmp_path: Path) ->
     assert parsed["publisher"] == "pub-crucible"
     assert "config.json" in result.emitted_files
     assert "contract.json" not in result.emitted_files
+
+
+def _assert_ingot_valid_hardware_identity(raw: str) -> None:
+    """Mirror ``ingot/src/contract.rs::validate_hardware_identity`` contract."""
+    trimmed = raw.strip()
+    assert trimmed, "hardware_identity must be non-empty"
+    if trimmed in ("apple10", "apple10-metal4"):
+        return
+    parts = trimmed.split(":")
+    assert len(parts) == 3, f"malformed hardware_identity {raw!r}"
+    family, chip, os_build = parts
+    assert family == "apple10", f"unsupported hardware_identity family {family!r} in {raw!r}"
+    assert chip and os_build, f"empty chip/os_build in {raw!r}"
+
+
+def test_device_profile_hardware_identity_canonical_ingot_schema(tmp_path: Path) -> None:
+    default_hw = M5_PRO_ROOFLINE_PROFILE.hardware_identity
+    assert default_hw == "apple10:m5-pro:27.2.1"
+    assert "|" not in default_hw
+    _assert_ingot_valid_hardware_identity(default_hw)
+
+    ultra_hw = DeviceProfile(name="Apple M5 Ultra", macos_version="25D2128").hardware_identity
+    assert ultra_hw == "apple10:m5-ultra:25D2128"
+    _assert_ingot_valid_hardware_identity(ultra_hw)
+    assert ultra_hw != default_hw
+
+    legacy_family_hw = DeviceProfile(gpu_family="apple10-metal4").hardware_identity
+    assert legacy_family_hw == "apple10:m5-pro:27.2.1"
+    _assert_ingot_valid_hardware_identity(legacy_family_hw)
+
+    minimal_hw = DeviceProfile(name="", hw_model="", macos_version="").hardware_identity
+    assert minimal_hw == "apple10"
+    _assert_ingot_valid_hardware_identity(minimal_hw)
+
+    sanitized_hw = DeviceProfile(
+        name="Apple M5:Pro|Custom", macos_version="27.2.1:beta"
+    ).hardware_identity
+    assert sanitized_hw == "apple10:m5-pro-custom:27.2.1-beta"
+    _assert_ingot_valid_hardware_identity(sanitized_hw)
+
+    # Verify RuntimeCoreExporter emits the canonical identity into crucible_payload and config.json.
+    captured_payloads: list[dict[str, Any]] = []
+
+    class _CapturingCrucible:
+        def export_ingot(
+            self,
+            contract_payload_json: str,
+            weight_payloads: dict[str, bytes],
+            compiled_archive_path: str | None,
+            out_path: str,
+            output_format: str,
+            signing_key: str | None,
+            publisher_id: str | None,
+            program_bundle_json: str | None,
+            frontend_assets: dict[str, bytes] | None,
+            speculative_arg: dict[str, Any] | None,
+        ) -> dict[str, Any]:
+            captured_payloads.append(json.loads(contract_payload_json))
+            out = Path(out_path)
+            out.mkdir(parents=True, exist_ok=True)
+            (out / "model.safetensors").write_bytes(b"stub")
+            return {"output_path": str(out), "contract_sha256": "b" * 64}
+
+    exporter = RuntimeCoreExporter(device=M5_PRO_ROOFLINE_PROFILE)
+    exporter._crucible = _CapturingCrucible()  # type: ignore[assignment]
+    exporter.export(
+        recipe_name="toy",
+        arm_name="bf16",
+        build_fn=lambda _loader, _dev: _make_minimal_artifacts(),
+        output_path=tmp_path / "canonical_hw_dir",
+        output_format=IngotOutputFormat.DIRECTORY,
+        use_crucible=True,
+    )
+    assert len(captured_payloads) == 1
+    _assert_ingot_valid_hardware_identity(captured_payloads[0]["hardware_identity"])
+    assert captured_payloads[0]["hardware_identity"] == "apple10:m5-pro:27.2.1"
+    cfg = json.loads((tmp_path / "canonical_hw_dir" / "config.json").read_text(encoding="utf-8"))
+    assert cfg["hardware_identity"] == "apple10:m5-pro:27.2.1"
+
+
+def test_runtime_core_exporter_preserves_custom_named_scratch_arena(tmp_path: Path) -> None:
+    def _build_with_custom_scratch(*, with_requests: bool) -> PreparedBuildArtifacts:
+        storage = CoreStorage(rank=0)
+        w = storage.allocate_persistent("w.embed", 16_384, dtype="bf16", shape=(64, 128))
+        frame = storage.allocate_retained("abi.frame_index", 256, dtype="i32")
+        seq = storage.allocate_retained("abi.submission_sequence", 256, dtype="i64")
+        cont = storage.allocate_dynamic(
+            "state.continuation_pool",
+            Sizing(DynamicCapacityGroup.STATE_ROWS, unit_bytes=512, maximum=16),
+            planned_units=16,
+        )
+        storage.allocate_dynamic(
+            "kv.layer0.k",
+            Sizing(DynamicCapacityGroup.KV_PAGES, unit_bytes=4096, maximum=64),
+            planned_units=8,
+        )
+        custom_arena = storage.allocate_scratch_arena("scratch.custom_recipe", 4096)
+
+        # Explicit conflicting-name allocation still raises ValueError.
+        with pytest.raises(ValueError, match="already registered"):
+            storage.allocate_scratch_arena("scratch_arena", 4096)
+
+        rec = ProgramRecorder(
+            ProgramSignature(
+                name="decode_b1",
+                kind=ProgramKind.DECODE,
+                batch_capacity=1,
+                token_capacity=1,
+                state_rows_per_request=1,
+            ),
+        )
+        rec.bind_input(frame.id, ValueSourceKind.FRAME_INDEX)
+        rec.bind_input(seq.id, ValueSourceKind.SUBMISSION_SEQUENCE)
+        rec.dispatch(
+            "gemm_bf16",
+            "gemm_bf16_128x64",
+            grid=(1, 1, 1),
+            tg=(128, 1, 1),
+            bindings=(
+                SymbolicArgBinding.buffer(0, w.id, 0),
+                SymbolicArgBinding.buffer(1, custom_arena.id, 0),
+            ),
+        )
+        if with_requests:
+            rec.register_scratch_interval("act_tmp", 20_000, first_op=0, last_op=0)
+        rec.record_state_access(cont.id, 0, 512, 512, StateAccessKind.READ_WRITE)
+        catalog = ProgramCatalog()
+        catalog.add_program(rec.finalize())
+
+        contract = ServingContractSpec(
+            model_id="toy/custom-scratch",
+            identity="toy-custom-scratch-v1",
+            vocab=VocabContract(vocabulary=1024, input_vocabulary=1024, eos_token_ids=(2,)),
+            sampling_defaults=DefaultSamplingParameters(temperature=0.7, top_p=0.95),
+            vision=VisionCapacity(),
+            frontend=FrontendContract(position_dimensions=1),
+            cache_geometry=CacheGeometryContract(
+                page_tokens=64,
+                planes=(PagePlaneContract("kv.layer0.k", 4096),),
+                row_plane_name="state.continuation_pool",
+                row_bytes=512,
+            ),
+            continuation=ContinuationPoolLayout(
+                total_rows=16,
+                execution_rows=4,
+                row_bytes=512,
+                regions=(StateRegion("final_hidden", 0, 256),),
+            ),
+            max_active=4,
+            max_sequence_tokens=8192,
+            prefill_chunk_size=128,
+            page_tokens=64,
+            catalog=catalog,
+            rebuild_manifest=RebuildManifest(
+                reproduction_args=("export", "--recipe", "toy"),
+                recipe_name="toy",
+                arm_name="bf16",
+                model_id="toy/custom-scratch",
+                hardware_identity=M5_PRO_ROOFLINE_PROFILE.hardware_identity,
+            ),
+        )
+        return PreparedBuildArtifacts(
+            storage=storage,
+            catalog=catalog,
+            contract=contract,
+            weight_payloads={"w.embed": bytes(16_384)},
+        )
+
+    exporter = RuntimeCoreExporter(device=M5_PRO_ROOFLINE_PROFILE)
+
+    # Case 1: custom-named SCRATCH_ARENA with no scratch_requests preserves pre-allocated size & name.
+    res_static = exporter.export(
+        recipe_name="toy",
+        arm_name="bf16",
+        build_fn=lambda _loader, _dev: _build_with_custom_scratch(with_requests=False),
+        output_path=tmp_path / "custom_scratch_static",
+        output_format=IngotOutputFormat.DIRECTORY,
+    )
+    assert res_static.scratch_peak_bytes == 4096
+    allocs_static = json.loads(
+        (tmp_path / "custom_scratch_static" / "allocations.json").read_text(encoding="utf-8")
+    )["allocations"]
+    scratch_allocs_static = [a for a in allocs_static if a["storage_class"] == "scratch_arena"]
+    assert len(scratch_allocs_static) == 1
+    assert scratch_allocs_static[0]["name"] == "scratch.custom_recipe"
+    assert scratch_allocs_static[0]["nbytes"] == 4096
+
+    # Case 2: custom-named SCRATCH_ARENA with scratch_requests grows via Stage 7 strip-packing.
+    res_packed = exporter.export(
+        recipe_name="toy",
+        arm_name="bf16",
+        build_fn=lambda _loader, _dev: _build_with_custom_scratch(with_requests=True),
+        output_path=tmp_path / "custom_scratch_packed",
+        output_format=IngotOutputFormat.DIRECTORY,
+    )
+    assert res_packed.scratch_peak_bytes >= 32_768
+    stage7 = next(s for s in res_packed.stages if s.stage is PreparationStage.STRIP_PACK_SCRATCH)
+    assert stage7.details["scratch_peak_bytes"] == res_packed.scratch_peak_bytes
+    allocs_packed = json.loads(
+        (tmp_path / "custom_scratch_packed" / "allocations.json").read_text(encoding="utf-8")
+    )["allocations"]
+    scratch_allocs_packed = [a for a in allocs_packed if a["storage_class"] == "scratch_arena"]
+    assert len(scratch_allocs_packed) == 1
+    assert scratch_allocs_packed[0]["name"] == "scratch.custom_recipe"
+    assert scratch_allocs_packed[0]["nbytes"] == res_packed.scratch_peak_bytes
+    assert stage7.details["scratch_allocation_id"] == scratch_allocs_packed[0]["id"]
+
