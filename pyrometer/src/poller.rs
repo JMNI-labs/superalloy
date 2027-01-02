@@ -85,13 +85,124 @@ pub fn poll_node_once(node: &NodeConfig, start_instant: Instant) -> anyhow::Resu
     Ok(parse_macos_probe_output(&raw, timestamp_unix, monotonic_ms))
 }
 
+/// Maximum safe `sun_path` length on macOS (`sizeof(sockaddr_un.sun_path) - 1`).
+const MAX_UNIX_SOCKET_PATH: usize = 103;
+/// OpenSSH expands `%C` (2 chars) to a 40-char SHA-1 hex digest (+38) and
+/// appends a `.XXXXXXXXXXXXXXXX` (17-char) temp suffix while binding.
+const SSH_CONTROL_PATH_EXPANSION_BYTES: usize = 38 + 17;
+
+fn fits_unix_socket_limit(candidate: &str) -> bool {
+    candidate.len() + SSH_CONTROL_PATH_EXPANSION_BYTES <= MAX_UNIX_SOCKET_PATH
+}
+
+#[cfg(unix)]
+fn is_private_owned_dir(dir: &std::path::Path, expected_uid: Option<u32>) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(meta) = std::fs::symlink_metadata(dir) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return false;
+    }
+    if let Some(uid) = expected_uid
+        && meta.uid() != uid
+    {
+        return false;
+    }
+    (meta.mode() & 0o077) == 0
+}
+
+#[cfg(not(unix))]
+fn is_private_owned_dir(dir: &std::path::Path, _expected_uid: Option<u32>) -> bool {
+    dir.is_dir()
+}
+
+#[cfg(unix)]
+fn ensure_private_dir(dir: &std::path::Path, expected_uid: Option<u32>) -> bool {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    if std::fs::symlink_metadata(dir).is_err() {
+        if std::fs::create_dir_all(dir).is_err() {
+            return false;
+        }
+        let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+    }
+    let Ok(meta) = std::fs::symlink_metadata(dir) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return false;
+    }
+    if let Some(uid) = expected_uid
+        && meta.uid() != uid
+    {
+        return false;
+    }
+    if (meta.mode() & 0o077) != 0 {
+        let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+    }
+    is_private_owned_dir(dir, expected_uid)
+}
+
+#[cfg(not(unix))]
+fn ensure_private_dir(dir: &std::path::Path, _expected_uid: Option<u32>) -> bool {
+    std::fs::create_dir_all(dir).is_ok()
+}
+
+#[cfg(unix)]
+fn infer_current_uid(home_dir: Option<&std::path::Path>, temp_dir: &std::path::Path) -> Option<u32> {
+    use std::os::unix::fs::MetadataExt;
+    if let Some(home) = home_dir
+        && let Ok(meta) = std::fs::metadata(home)
+    {
+        return Some(meta.uid());
+    }
+    if temp_dir != std::path::Path::new("/tmp")
+        && let Ok(meta) = std::fs::metadata(temp_dir)
+        && (meta.mode() & 0o077) == 0
+    {
+        return Some(meta.uid());
+    }
+    None
+}
+
+#[cfg(not(unix))]
+fn infer_current_uid(_home_dir: Option<&std::path::Path>, _temp_dir: &std::path::Path) -> Option<u32> {
+    None
+}
+
+fn control_path_for_dirs(
+    temp_dir: &std::path::Path,
+    home_dir: Option<&std::path::Path>,
+    uid: Option<u32>,
+) -> String {
+    let temp_candidate = temp_dir.join("pyro-%C").to_string_lossy().into_owned();
+    if fits_unix_socket_limit(&temp_candidate) && is_private_owned_dir(temp_dir, uid) {
+        return temp_candidate;
+    }
+    if let Some(home) = home_dir {
+        let ssh_dir = home.join(".ssh");
+        let ssh_candidate = ssh_dir.join("pyro-%C").to_string_lossy().into_owned();
+        if fits_unix_socket_limit(&ssh_candidate) && ensure_private_dir(&ssh_dir, uid) {
+            return ssh_candidate;
+        }
+    }
+    if let Some(u) = uid {
+        let private_tmp = std::path::PathBuf::from(format!("/tmp/sp-{u}"));
+        let private_candidate = private_tmp.join("pyro-%C").to_string_lossy().into_owned();
+        if fits_unix_socket_limit(&private_candidate) && ensure_private_dir(&private_tmp, Some(u)) {
+            return private_candidate;
+        }
+    }
+    "/tmp/pyro-%C".to_string()
+}
+
 fn control_path() -> String {
     // `%C` is an ssh ControlPath token hashing local host, remote host, port,
     // and user, keeping the socket name short and unique per target.
-    std::env::temp_dir()
-        .join("superalloy-pyrometer-%C.sock")
-        .to_string_lossy()
-        .into_owned()
+    let temp_dir = std::env::temp_dir();
+    let home_dir = std::env::var_os("HOME").map(std::path::PathBuf::from);
+    let uid = infer_current_uid(home_dir.as_deref(), &temp_dir);
+    control_path_for_dirs(&temp_dir, home_dir.as_deref(), uid)
 }
 
 struct Captured {
@@ -401,11 +512,49 @@ mod tests {
     }
 
     #[test]
-    fn control_path_lives_in_temp_dir() {
+    fn control_path_fits_macos_unix_socket_limit() {
         let path = control_path();
-        let temp = std::env::temp_dir();
-        assert!(path.starts_with(temp.to_string_lossy().as_ref()));
         assert!(path.contains("%C"));
+        assert!(
+            fits_unix_socket_limit(&path),
+            "control path {path:?} would exceed macOS sun_path limit after SSH %C expansion"
+        );
+
+        let long_macos_tmpdir =
+            std::path::Path::new("/var/folders/zz/zyxvpxvq6csfxvn_n0000000000000/T");
+        let test_home = std::path::PathBuf::from(format!("/tmp/ph-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&test_home);
+        #[cfg(unix)]
+        let uid = {
+            use std::os::unix::fs::MetadataExt;
+            std::fs::metadata(&test_home).ok().map(|m| m.uid())
+        };
+        #[cfg(not(unix))]
+        let uid = None;
+
+        // Long $TMPDIR + short $HOME prefers private 0700 $HOME/.ssh/pyro-%C over shared /tmp.
+        let home_pick = control_path_for_dirs(long_macos_tmpdir, Some(&test_home), uid);
+        assert_eq!(
+            home_pick,
+            test_home.join(".ssh").join("pyro-%C").to_string_lossy()
+        );
+        assert!(fits_unix_socket_limit(&home_pick));
+        assert!(is_private_owned_dir(&test_home.join(".ssh"), uid));
+        let _ = std::fs::remove_dir_all(&test_home);
+
+        // Long $TMPDIR + long $HOME falls back to private 0700 /tmp/sp-<uid>/pyro-%C (not bare /tmp).
+        let long_home = std::path::Path::new(
+            "/Users/very-long-username-exceeding-macos-sun-path-limit",
+        );
+        let uid_pick = control_path_for_dirs(long_macos_tmpdir, Some(long_home), uid);
+        assert!(fits_unix_socket_limit(&uid_pick));
+        if let Some(u) = uid {
+            assert_eq!(uid_pick, format!("/tmp/sp-{u}/pyro-%C"));
+            assert!(is_private_owned_dir(
+                std::path::Path::new(&format!("/tmp/sp-{u}")),
+                Some(u)
+            ));
+        }
     }
 
     #[test]

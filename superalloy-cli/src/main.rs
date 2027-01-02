@@ -199,8 +199,8 @@ enum Command {
 
 #[derive(Debug, Args)]
 struct PyroArgs {
-    /// Serving metrics base URL when running zero-config on the local Mac.
-    #[arg(long, default_value = "http://127.0.0.1:8080", value_name = "URL")]
+    /// Serving metrics base URL when running zero-config on the local Mac (`"auto"` probes :8080, :8000, and listening `superalloy` ports).
+    #[arg(long, default_value = superalloy_pyrometer::AUTO_METRICS_URL, value_name = "URL")]
     url: String,
 
     /// Optional multi-Mac fleet TOML config (`./superalloy-pyro.toml` or `~/.config/superalloy/pyro.toml` checked automatically when omitted).
@@ -1695,6 +1695,29 @@ async fn main() -> ExitCode {
 }
 
 async fn dispatch(cli: Cli) -> Result<(), SuperalloyError> {
+    if let Command::Pyro(args) = cli.command {
+        let opts = superalloy_pyrometer::TopOptions {
+            config_path: args.config.or(cli.config),
+            metrics_url: args.url,
+            interval: args.interval,
+            cluster: args.cluster,
+            theme: args.theme,
+            initial_page: args.page.map(Into::into),
+            once: args.once,
+            json: args.json,
+            fresh: args.fresh,
+            no_mouse: args.no_mouse,
+        };
+        if opts.once || opts.json {
+            let out = superalloy_pyrometer::run_once(opts)
+                .map_err(|err| SuperalloyError::Config(err.to_string()))?;
+            print!("{out}");
+        } else {
+            superalloy_pyrometer::run_tui(opts)
+                .map_err(|err| SuperalloyError::Config(err.to_string()))?;
+        }
+        return Ok(());
+    }
     let file_cfg = load_config(cli.config.as_ref())?;
     match cli.command {
         Command::Run(args) => {
@@ -2379,29 +2402,7 @@ async fn dispatch(cli: Cli) -> Result<(), SuperalloyError> {
             eprintln!("temper broker stopped cleanly");
             Ok(())
         }
-        Command::Pyro(args) => {
-            let opts = superalloy_pyrometer::TopOptions {
-                config_path: args.config,
-                metrics_url: args.url,
-                interval: args.interval,
-                cluster: args.cluster,
-                theme: args.theme,
-                initial_page: args.page.map(Into::into),
-                once: args.once,
-                json: args.json,
-                fresh: args.fresh,
-                no_mouse: args.no_mouse,
-            };
-            if opts.once || opts.json {
-                let out = superalloy_pyrometer::run_once(opts)
-                    .map_err(|err| SuperalloyError::Config(err.to_string()))?;
-                print!("{out}");
-            } else {
-                superalloy_pyrometer::run_tui(opts)
-                    .map_err(|err| SuperalloyError::Config(err.to_string()))?;
-            }
-            Ok(())
-        }
+        Command::Pyro(_) => unreachable!("handled before server config load"),
         Command::Lattice(args) => lattice_cmd::run_lattice(args),
         #[cfg(feature = "media-io")]
         Command::MuxMedia(args) => media_cmd::run_mux_media(&args),
@@ -2795,7 +2796,7 @@ mod tests {
         let Command::Pyro(args) = cli.command else {
             panic!("expected Pyro");
         };
-        assert_eq!(args.url, "http://127.0.0.1:8080");
+        assert_eq!(args.url, superalloy_pyrometer::AUTO_METRICS_URL);
         assert!(args.config.is_none());
         assert!(args.interval.is_none());
         assert!(args.cluster.is_none());
@@ -2853,6 +2854,35 @@ mod tests {
                 "{removed} alias should be removed"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn pyro_dispatch_accepts_fleet_config_without_server_config_conflict() {
+        let dir = std::env::temp_dir().join(format!(
+            "superalloy-pyro-dispatch-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let cfg_path = dir.join("pyro.toml");
+        std::fs::write(
+            &cfg_path,
+            "[[nodes]]\nname = \"local\"\nmetrics_url = \"auto\"\n",
+        )
+        .expect("write pyro.toml");
+
+        let cli = Cli::try_parse_from([
+            "superalloy",
+            "pyro",
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "--once",
+            "--json",
+        ])
+        .expect("parse pyro --config");
+        dispatch(cli)
+            .await
+            .expect("pyro dispatch must load fleet TOML without tripping server config parser");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

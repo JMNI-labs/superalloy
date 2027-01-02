@@ -282,9 +282,17 @@ fn gpu_cells(sample: &Sample) -> Vec<GpuCell> {
 fn standalone_proc(sample: &Sample) -> Option<String> {
     for process in &sample.processes {
         let base = process.name.rsplit('/').next().unwrap_or(&process.name);
-        let lower = base.to_ascii_lowercase();
-        if lower.contains("superalloy") || lower.contains("vllm") {
-            return Some(base.to_string());
+        let exe = base
+            .split_whitespace()
+            .next()
+            .unwrap_or("")
+            .trim_end_matches(':');
+        let lower = exe.to_ascii_lowercase();
+        if matches!(lower.as_str(), "superalloy" | "vllm")
+            || lower.starts_with("superalloy-")
+            || lower.starts_with("vllm-")
+        {
+            return Some(exe.to_string());
         }
     }
     None
@@ -632,12 +640,20 @@ mod tests {
             timestamp_unix: 100,
             monotonic_ms: 0,
             gpus: vec![gpu_sample(0, 0.0, 0)],
-            processes: vec![GpuProcess {
-                pid: 42,
-                name: "/opt/bin/superalloy".to_string(),
-                rss_bytes: 1024,
-                cpu_pct: 1.0,
-            }],
+            processes: vec![
+                GpuProcess {
+                    pid: 12,
+                    name: "sshd-session: superalloy0 [postauth]".to_string(),
+                    rss_bytes: 512,
+                    cpu_pct: 0.1,
+                },
+                GpuProcess {
+                    pid: 42,
+                    name: "/opt/bin/superalloy".to_string(),
+                    rss_bytes: 1024,
+                    cpu_pct: 1.0,
+                },
+            ],
             ..Sample::default()
         };
         quiet.serve = None;

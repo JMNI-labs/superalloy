@@ -968,7 +968,7 @@ impl Default for TopOptions {
     fn default() -> Self {
         Self {
             config_path: None,
-            metrics_url: "http://127.0.0.1:8080".to_string(),
+            metrics_url: crate::config::AUTO_METRICS_URL.to_string(),
             interval: None,
             cluster: None,
             theme: None,
@@ -1519,7 +1519,7 @@ mod tests {
     #[test]
     fn defaults_follow_zero_config_and_task_defaults() {
         let opts = TopOptions::default();
-        assert_eq!(opts.metrics_url, "http://127.0.0.1:8080");
+        assert_eq!(opts.metrics_url, crate::config::AUTO_METRICS_URL);
         assert!(opts.interval.is_none());
         assert!(opts.cluster.is_none());
         assert!(opts.theme.is_none());
