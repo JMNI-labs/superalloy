@@ -24,7 +24,9 @@ namespace {
 
 static constexpr int32_t kVideoTimescale = 90000;
 static constexpr uint32_t kAudioChunkFrames = 4096;
-static constexpr int64_t kMuxTimeoutSec = 60;
+static constexpr int64_t kMuxStallTimeoutSec = 60;
+static constexpr int64_t kMuxPollIntervalSec = 1;
+static constexpr int64_t kCancelDrainTimeoutSec = 5;
 
 static std::atomic<uint64_t> g_tmp_counter{0};
 
@@ -89,8 +91,9 @@ static void convert_rgb8_to_bgra32(
 }
 
 struct MuxState {
-    uint32_t video_cursor = 0;
-    uint32_t audio_cursor = 0;
+    std::atomic<uint32_t> video_cursor{0};
+    std::atomic<uint32_t> audio_cursor{0};
+    std::atomic<bool> cancelled{false};
     bool video_done = false;
     bool audio_done = false;
     bool failed = false;
@@ -382,10 +385,14 @@ extern "C" QuenchStatus quench_mux_mp4_h264_aac(
 
         [videoInput requestMediaDataWhenReadyOnQueue:mediaQueue
                                           usingBlock:^{
-            if (state->video_done) {
+            if (state->video_done || state->cancelled.load(std::memory_order_acquire)) {
                 return;
             }
             while (videoInput.readyForMoreMediaData) {
+                if (state->cancelled.load(std::memory_order_acquire)) {
+                    abortAll(QUENCH_ERR_INTERNAL, "AVAssetWriter mux cancelled");
+                    return;
+                }
                 if (state->failed || writer.status != AVAssetWriterStatusWriting) {
                     if (writer.status == AVAssetWriterStatusFailed) {
                         abortAll(
@@ -398,7 +405,8 @@ extern "C" QuenchStatus quench_mux_mp4_h264_aac(
                     }
                     return;
                 }
-                if (state->video_cursor >= num_frames) {
+                const uint32_t vcur = state->video_cursor.load(std::memory_order_relaxed);
+                if (vcur >= num_frames) {
                     state->video_done = true;
                     [videoInput markAsFinished];
                     dispatch_group_leave(group);
@@ -439,14 +447,14 @@ extern "C" QuenchStatus quench_mux_mp4_h264_aac(
                 }
 
                 const uint8_t* srcRgb =
-                    rgb_frames + static_cast<size_t>(state->video_cursor) * frame_rgb_bytes;
+                    rgb_frames + static_cast<size_t>(vcur) * frame_rgb_bytes;
                 uint8_t* dstBgra = static_cast<uint8_t*>(CVPixelBufferGetBaseAddress(pxBuf));
                 const size_t bytesPerRow = CVPixelBufferGetBytesPerRow(pxBuf);
                 convert_rgb8_to_bgra32(srcRgb, dstBgra, width, height, bytesPerRow);
                 CVPixelBufferUnlockBaseAddress(pxBuf, 0);
 
                 const int64_t ptsVal = static_cast<int64_t>(std::llround(
-                    static_cast<double>(state->video_cursor) *
+                    static_cast<double>(vcur) *
                     static_cast<double>(kVideoTimescale) / fps));
                 const CMTime pts = CMTimeMake(ptsVal, kVideoTimescale);
 
@@ -456,17 +464,21 @@ extern "C" QuenchStatus quench_mux_mp4_h264_aac(
                         format_ns_error("appendPixelBuffer failed", writer.error));
                     return;
                 }
-                state->video_cursor += 1;
+                state->video_cursor.store(vcur + 1, std::memory_order_relaxed);
             }
         }];
 
         if (has_audio) {
             [audioInput requestMediaDataWhenReadyOnQueue:mediaQueue
                                               usingBlock:^{
-                if (state->audio_done) {
+                if (state->audio_done || state->cancelled.load(std::memory_order_acquire)) {
                     return;
                 }
                 while (audioInput.readyForMoreMediaData) {
+                    if (state->cancelled.load(std::memory_order_acquire)) {
+                        abortAll(QUENCH_ERR_INTERNAL, "AVAssetWriter mux cancelled");
+                        return;
+                    }
                     if (state->failed || writer.status != AVAssetWriterStatusWriting) {
                         if (writer.status == AVAssetWriterStatusFailed) {
                             abortAll(
@@ -479,19 +491,20 @@ extern "C" QuenchStatus quench_mux_mp4_h264_aac(
                         }
                         return;
                     }
-                    if (state->audio_cursor >= audio_num_frames) {
+                    const uint32_t acur = state->audio_cursor.load(std::memory_order_relaxed);
+                    if (acur >= audio_num_frames) {
                         state->audio_done = true;
                         [audioInput markAsFinished];
                         dispatch_group_leave(group);
                         return;
                     }
 
-                    const uint32_t remaining = audio_num_frames - state->audio_cursor;
+                    const uint32_t remaining = audio_num_frames - acur;
                     const uint32_t chunkFrames = std::min(remaining, kAudioChunkFrames);
                     const size_t chunkBytes =
                         static_cast<size_t>(chunkFrames) * 2 * sizeof(float);
                     const float* srcPcm =
-                        audio_pcm + static_cast<size_t>(state->audio_cursor) * 2;
+                        audio_pcm + static_cast<size_t>(acur) * 2;
 
                     CMBlockBufferRef blockBuf = nullptr;
                     OSStatus bbSt = CMBlockBufferCreateWithMemoryBlock(
@@ -524,7 +537,7 @@ extern "C" QuenchStatus quench_mux_mp4_h264_aac(
                     }
 
                     const CMTime pts = CMTimeMake(
-                        static_cast<int64_t>(state->audio_cursor),
+                        static_cast<int64_t>(acur),
                         static_cast<int32_t>(audio_sample_rate));
 
                     CMSampleBufferRef sampleBuf = nullptr;
@@ -551,32 +564,74 @@ extern "C" QuenchStatus quench_mux_mp4_h264_aac(
                             format_ns_error("appendSampleBuffer (audio) failed", writer.error));
                         return;
                     }
-                    state->audio_cursor += chunkFrames;
+                    state->audio_cursor.store(acur + chunkFrames, std::memory_order_relaxed);
                 }
             }];
         }
 
-        const long waitResult = dispatch_group_wait(
-            group,
-            dispatch_time(DISPATCH_TIME_NOW, kMuxTimeoutSec * NSEC_PER_SEC));
-        if (waitResult != 0) {
-            // Synchronously drain mediaQueue and abort both tracks so no in-flight or trailing
-            // readiness block can dereference caller buffers after we return.
-            dispatch_sync(mediaQueue, ^{
-                if (writer.status == AVAssetWriterStatusFailed) {
-                    abortAll(
-                        QUENCH_ERR_INTERNAL,
-                        format_ns_error(
-                            "AVAssetWriter timed out after async failure", writer.error));
-                } else {
-                    abortAll(
-                        QUENCH_ERR_INTERNAL,
-                        "AVAssetWriter mux timed out after 60s waiting for media readiness");
+        // Progress-based stall timeout: long actively encoding clips keep running as long as
+        // video_cursor or audio_cursor advances; only kMuxStallTimeoutSec of zero progress aborts.
+        bool mux_stalled = false;
+        uint32_t last_video_cur = 0;
+        uint32_t last_audio_cur = 0;
+        int64_t stalled_secs = 0;
+        while (true) {
+            const long poll = dispatch_group_wait(
+                group,
+                dispatch_time(DISPATCH_TIME_NOW, kMuxPollIntervalSec * NSEC_PER_SEC));
+            if (poll == 0) {
+                break;
+            }
+            const uint32_t cur_v = state->video_cursor.load(std::memory_order_relaxed);
+            const uint32_t cur_a = state->audio_cursor.load(std::memory_order_relaxed);
+            if (cur_v != last_video_cur || cur_a != last_audio_cur) {
+                last_video_cur = cur_v;
+                last_audio_cur = cur_a;
+                stalled_secs = 0;
+            } else {
+                stalled_secs += kMuxPollIntervalSec;
+                if (stalled_secs >= kMuxStallTimeoutSec) {
+                    mux_stalled = true;
+                    break;
                 }
-            });
+            }
         }
 
-        if (state->failed) {
+        if (mux_stalled) {
+            // Signal atomic cancel so any queued/trailing readiness block exits immediately,
+            // and bound cleanup drain with dispatch_block_wait instead of unbounded dispatch_sync.
+            state->cancelled.store(true, std::memory_order_release);
+            dispatch_block_t cancelBlock = dispatch_block_create(
+                DISPATCH_BLOCK_INHERIT_QOS_CLASS,
+                ^{
+                    if (writer.status == AVAssetWriterStatusFailed) {
+                        abortAll(
+                            QUENCH_ERR_INTERNAL,
+                            format_ns_error(
+                                "AVAssetWriter stalled after async failure", writer.error));
+                    } else {
+                        abortAll(
+                            QUENCH_ERR_INTERNAL,
+                            "AVAssetWriter mux stalled for 60s with no frame/audio progress");
+                    }
+                });
+            dispatch_async(mediaQueue, cancelBlock);
+            const long drainWait = dispatch_block_wait(
+                cancelBlock,
+                dispatch_time(DISPATCH_TIME_NOW, kCancelDrainTimeoutSec * NSEC_PER_SEC));
+            if (drainWait != 0) {
+                // mediaQueue itself is hung inside AVFoundation: cancel writer directly and
+                // avoid reading non-atomic MuxState fields to stay data-race-free.
+                [writer cancelWriting];
+                final_status = QUENCH_ERR_INTERNAL;
+                final_err = "AVAssetWriter mux stalled for 60s with no frame/audio progress";
+            } else {
+                final_status = state->failed ? state->fail_status : QUENCH_ERR_INTERNAL;
+                final_err = state->failed
+                    ? std::move(state->fail_msg)
+                    : std::string("AVAssetWriter mux stalled for 60s with no frame/audio progress");
+            }
+        } else if (state->failed) {
             if (writer.status == AVAssetWriterStatusWriting) {
                 [writer cancelWriting];
             }
@@ -600,16 +655,20 @@ extern "C" QuenchStatus quench_mux_mp4_h264_aac(
             [writer finishWritingWithCompletionHandler:^{
                 dispatch_semaphore_signal(doneSem);
             }];
+            // Scale finalize deadline proportionally with clip frame count (minimum 60s).
+            const int64_t finishTimeoutSec =
+                kMuxStallTimeoutSec + static_cast<int64_t>(num_frames / 30);
             const long finishWait = dispatch_semaphore_wait(
                 doneSem,
-                dispatch_time(DISPATCH_TIME_NOW, kMuxTimeoutSec * NSEC_PER_SEC));
+                dispatch_time(DISPATCH_TIME_NOW, finishTimeoutSec * NSEC_PER_SEC));
 
             if (finishWait != 0) {
                 if (writer.status == AVAssetWriterStatusWriting) {
                     [writer cancelWriting];
                 }
                 final_status = QUENCH_ERR_INTERNAL;
-                final_err = "AVAssetWriter finishWriting timed out after 60s";
+                final_err = "AVAssetWriter finishWriting timed out after " +
+                    std::to_string(finishTimeoutSec) + "s";
             } else if (writer.status != AVAssetWriterStatusCompleted) {
                 final_status = QUENCH_ERR_INTERNAL;
                 final_err = format_ns_error("AVAssetWriter finishWriting failed", writer.error);
