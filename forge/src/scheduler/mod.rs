@@ -2584,10 +2584,31 @@ impl UsefulWorkScheduler {
         let mut kept: BTreeMap<usize, RetentionRole> = BTreeMap::new();
         for (cand_off, cand_role) in prioritized {
             kept.insert(cand_off, cand_role);
+            let total_work = Self::checkpoint_plan_total_work(
+                resident_consumed,
+                prompt_len,
+                &kept,
+                &prefill_caps,
+                &terminal_caps,
+            );
+            if (total_work as f64) > max_total_work {
+                kept.remove(&cand_off);
+            }
+        }
+
+        // If the final page-aligned boundary exceeded the padding budget, fall back to the
+        // deepest earlier page-aligned boundary above the last kept checkpoint (or
+        // `resident_consumed`) that fits within `max_total_work`. The prefix work up to `floor`
+        // is invariant across all candidates in `(floor, final_boundary)`, so each probe is O(1).
+        if final_boundary > resident_consumed
+            && final_boundary < prompt_len
+            && !kept.contains_key(&final_boundary)
+        {
+            let floor = kept.keys().next_back().copied().unwrap_or(resident_consumed);
+            let mut prefix_work = 0usize;
             let mut cursor = resident_consumed;
-            let mut total_work = 0usize;
             for &off in kept.keys() {
-                total_work = total_work.saturating_add(Self::padded_prefill_segment_work(
+                prefix_work = prefix_work.saturating_add(Self::padded_prefill_segment_work(
                     off.saturating_sub(cursor),
                     &prefill_caps,
                     &terminal_caps,
@@ -2595,17 +2616,57 @@ impl UsefulWorkScheduler {
                 ));
                 cursor = off;
             }
-            total_work = total_work.saturating_add(Self::padded_prefill_segment_work(
-                prompt_len.saturating_sub(cursor),
-                &prefill_caps,
-                &terminal_caps,
-                true,
-            ));
-            if (total_work as f64) > max_total_work {
-                kept.remove(&cand_off);
+
+            let mut cand = final_boundary.saturating_sub(self.page_tokens);
+            while cand > floor {
+                let seg_a = Self::padded_prefill_segment_work(
+                    cand.saturating_sub(floor),
+                    &prefill_caps,
+                    &terminal_caps,
+                    false,
+                );
+                let seg_b = Self::padded_prefill_segment_work(
+                    prompt_len.saturating_sub(cand),
+                    &prefill_caps,
+                    &terminal_caps,
+                    true,
+                );
+                let total_work = prefix_work.saturating_add(seg_a).saturating_add(seg_b);
+                if (total_work as f64) <= max_total_work {
+                    kept.insert(cand, RetentionRole::Endpoint);
+                    break;
+                }
+                cand = cand.saturating_sub(self.page_tokens);
             }
         }
+
         kept.into_iter().collect()
+    }
+
+    fn checkpoint_plan_total_work(
+        resident_consumed: usize,
+        prompt_len: usize,
+        kept: &BTreeMap<usize, RetentionRole>,
+        prefill_caps: &[usize],
+        terminal_caps: &[usize],
+    ) -> usize {
+        let mut cursor = resident_consumed;
+        let mut total_work = 0usize;
+        for &off in kept.keys() {
+            total_work = total_work.saturating_add(Self::padded_prefill_segment_work(
+                off.saturating_sub(cursor),
+                prefill_caps,
+                terminal_caps,
+                false,
+            ));
+            cursor = off;
+        }
+        total_work.saturating_add(Self::padded_prefill_segment_work(
+            prompt_len.saturating_sub(cursor),
+            prefill_caps,
+            terminal_caps,
+            true,
+        ))
     }
 
     fn publish_resident_prefill_checkpoint(
@@ -5148,5 +5209,116 @@ mod tests {
         assert_eq!(r.cached_prompt_tokens, 64);
         assert_eq!(sched.prefix_tree.get(cid_anc).unwrap().direct_pins, 1);
         assert!(sched.prefix_tree.get(cid_other).is_none());
+    }
+
+    fn make_bucketed_prefill_graphs() -> Vec<GraphContract> {
+        let mut graphs = Vec::new();
+        for &cap in &[32u64, 128, 512, 1024] {
+            graphs.push(GraphContract {
+                name: format!("prefill_{cap}"),
+                kind: ProgramKind::Prefill as i32,
+                batch_capacity: 1,
+                token_capacity: cap,
+                prefill_capacity: cap,
+                packed_token_capacity: cap,
+                state_rows_per_request: 1,
+                ..GraphContract::default()
+            });
+        }
+        for &cap in &[32u64, 128, 512, 1024] {
+            graphs.push(GraphContract {
+                name: format!("term_prefill_{cap}"),
+                kind: ProgramKind::TerminalPrefill as i32,
+                batch_capacity: 1,
+                token_capacity: cap,
+                prefill_capacity: cap,
+                packed_token_capacity: cap,
+                state_rows_per_request: 1,
+                ..GraphContract::default()
+            });
+        }
+        graphs.push(GraphContract {
+            name: "decode_b1".to_string(),
+            kind: ProgramKind::Decode as i32,
+            batch_capacity: 1,
+            token_capacity: 1,
+            packed_token_capacity: 1,
+            state_rows_per_request: 1,
+            ..GraphContract::default()
+        });
+        graphs
+    }
+
+    #[test]
+    fn checkpoint_targets_fallback_to_earlier_in_budget_boundary_when_final_exceeds_budget() {
+        let graphs = make_bucketed_prefill_graphs();
+        let sched = UsefulWorkScheduler::new(
+            "test-ckpt-fallback",
+            &graphs,
+            2,
+            4096,
+            64,
+            1024,
+            256,
+            128,
+            32,
+            32,
+            8,
+            PolicyConfig::balanced(), // default checkpoint_extra_work_fraction = 0.05
+            None,
+        )
+        .unwrap();
+
+        // At 1952 tokens with 1024 resident: final boundary 1920 splits 928 into 896(->1024) + 32(->32)
+        // = 1056 <= 1024 * 1.05 (1075.2), so 1920 is kept directly.
+        assert_eq!(
+            sched.compute_checkpoint_targets(1952, 1024, &[]),
+            vec![(1920, RetentionRole::Endpoint)]
+        );
+
+        // At 1953 tokens with 1024 resident: final boundary 1920 splits 929 into 896(->1024) + 33(->128)
+        // = 1152 > 1075.2 (rejected). Fallback finds 1536: 512(->512) + 417(->512) = 1024 <= 1075.2!
+        assert_eq!(
+            sched.compute_checkpoint_targets(1953, 1024, &[]),
+            vec![(1536, RetentionRole::Endpoint)]
+        );
+    }
+
+    #[test]
+    fn checkpoint_targets_fallback_respects_kept_message_cut_floor_and_short_prompt_guard() {
+        let graphs = make_bucketed_prefill_graphs();
+        let sched = UsefulWorkScheduler::new(
+            "test-ckpt-fallback-floor",
+            &graphs,
+            2,
+            4096,
+            64,
+            1024,
+            256,
+            128,
+            32,
+            32,
+            8,
+            PolicyConfig::balanced(),
+            None,
+        )
+        .unwrap();
+
+        // Short prompt (100 tokens, resident=0): unsplit=128, max=134.4; final boundary 64 costs
+        // 128 + 128 = 256 > 134.4 and no earlier page boundary exists -> stays empty!
+        assert_eq!(sched.compute_checkpoint_targets(100, 0, &[]), Vec::new());
+
+        // Kept Message cut at 512 (resident=0, prompt_len=1953):
+        // Unsplit work for 1953 = 1024 + 1024 = 2048, max = 2150.4.
+        // With cut at 512: remaining 1441 -> final boundary 1920 costs 512 + (1024+512) + 128 = 2176 > 2150.4 (rejected).
+        // Fallback above floor=512 finds 1536: 512 + 1024 + 512 = 2048 <= 2150.4!
+        let cuts = vec![MessageCut {
+            token_offset: 512,
+            role: RetentionRole::Message,
+        }];
+        assert_eq!(
+            sched.compute_checkpoint_targets(1953, 0, &cuts),
+            vec![(512, RetentionRole::Message), (1536, RetentionRole::Endpoint)]
+        );
     }
 }
