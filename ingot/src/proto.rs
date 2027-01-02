@@ -251,6 +251,9 @@ pub enum ProgramKind {
     StartupTuning = 12,
     SpeculativeDraft = 13,
     Encode = 16,
+    DiffusionEncode = 17,
+    DiffusionDenoise = 18,
+    DiffusionDecode = 19,
 }
 
 /// The 4 explicit `CoreStorage` preparation/fixed lifetime classes.
@@ -319,6 +322,8 @@ pub enum TensorDType {
     Int32 = 10,
     Int64 = 11,
     Uint32 = 12,
+    Uint8 = 13,
+    Int16 = 14,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Message, Serialize)]
@@ -453,6 +458,17 @@ pub enum ValueSource {
     SharedPrefixLength = 48,
     EmbeddingF32 = 49,
     ScoreF32 = 50,
+    DiffusionStepIndex = 51,
+    DiffusionStepCount = 52,
+    DiffusionSeed = 53,
+    DiffusionBucketIndex = 54,
+    DiffusionDims = 55,
+    ImageFeatureSlot = 56,
+    MediaOutputBytes = 57,
+    AudioOutputBytes = 58,
+    ReferenceMediaMeta = 59,
+    NegativePromptToken = 60,
+    NegativeQueryLength = 61,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Enumeration, Serialize)]
@@ -559,6 +575,8 @@ pub struct GraphContract {
     pub tuned_bindings: Vec<TunedBinding>,
     #[prost(message, repeated, tag = "15")]
     pub arg_bindings: Vec<ArgBinding>,
+    #[prost(uint32, optional, tag = "16")]
+    pub media_bucket_index: Option<u32>,
 }
 
 #[derive(Clone, PartialEq, Eq, Message, Serialize)]
@@ -680,6 +698,107 @@ impl SpeculativeContract {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Enumeration, Serialize)]
+#[repr(i32)]
+pub enum MediaModality {
+    Unspecified = 0,
+    Image = 1,
+    Video = 2,
+    Audio = 3,
+    AudioVideo = 4,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Enumeration, Serialize)]
+#[repr(i32)]
+pub enum MediaPixelFormat {
+    Unspecified = 0,
+    Rgb8 = 1,
+    Rgba8 = 2,
+    Nv12 = 3,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Enumeration, Serialize)]
+#[repr(i32)]
+pub enum AudioPcmFormat {
+    Unspecified = 0,
+    PcmS16le = 1,
+    PcmF32le = 2,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Message, Serialize)]
+pub struct IterationBounds {
+    #[prost(uint32, tag = "1")]
+    pub min_steps: u32,
+    #[prost(uint32, tag = "2")]
+    pub default_steps: u32,
+    #[prost(uint32, tag = "3")]
+    pub max_steps: u32,
+}
+
+#[derive(Clone, PartialEq, Eq, Message, Serialize)]
+pub struct MediaBucketSpec {
+    #[prost(uint32, tag = "1")]
+    pub bucket_index: u32,
+    #[prost(string, tag = "2")]
+    pub label: String,
+    #[prost(uint32, tag = "3")]
+    pub width: u32,
+    #[prost(uint32, tag = "4")]
+    pub height: u32,
+    #[prost(uint32, tag = "5")]
+    pub frames: u32,
+    #[prost(uint32, tag = "6")]
+    pub fps_numerator: u32,
+    #[prost(uint32, tag = "7")]
+    pub fps_denominator: u32,
+    #[prost(uint32, tag = "8")]
+    pub audio_sample_rate_hz: u32,
+    #[prost(uint32, tag = "9")]
+    pub audio_channels: u32,
+    #[prost(uint64, tag = "10")]
+    pub audio_samples: u64,
+    #[prost(uint64, tag = "11")]
+    pub visual_output_bytes: u64,
+    #[prost(uint64, tag = "12")]
+    pub audio_output_bytes: u64,
+    #[prost(uint64, tag = "13")]
+    pub required_state_row_bytes: u64,
+}
+
+#[derive(Clone, PartialEq, Eq, Message, Serialize)]
+pub struct DiffusionContract {
+    #[prost(enumeration = "MediaModality", tag = "1")]
+    pub modality: i32,
+    #[prost(message, optional, tag = "2")]
+    pub iterations: Option<IterationBounds>,
+    #[prost(enumeration = "MediaPixelFormat", tag = "3")]
+    pub pixel_format: i32,
+    #[prost(enumeration = "AudioPcmFormat", tag = "4")]
+    pub audio_format: i32,
+    #[prost(uint32, tag = "5")]
+    pub default_bucket_index: u32,
+    #[prost(message, repeated, tag = "6")]
+    pub buckets: Vec<MediaBucketSpec>,
+    #[prost(uint32, tag = "7")]
+    pub max_batch_outputs: u32,
+    #[prost(bool, tag = "8")]
+    pub supports_edits: bool,
+    #[prost(bool, tag = "9")]
+    pub supports_mask: bool,
+    #[prost(bool, tag = "10")]
+    pub supports_negative_prompt: bool,
+    #[prost(uint32, tag = "11")]
+    pub max_reference_media: u32,
+    #[prost(uint64, tag = "12")]
+    pub max_reference_media_bytes: u64,
+    #[prost(bool, tag = "13")]
+    pub requires_text_encoder: bool,
+    #[prost(string, repeated, tag = "14")]
+    pub supported_output_formats: Vec<String>,
+    #[prost(string, tag = "15")]
+    pub default_output_format: String,
+}
+
 #[derive(Clone, PartialEq, Message, Serialize)]
 pub struct ServingContract {
     #[prost(string, tag = "1")]
@@ -689,7 +808,7 @@ pub struct ServingContract {
     /// Descriptive execution ABI number (never a loading gate).
     #[prost(uint32, tag = "3")]
     pub execution_abi: u32,
-    /// Structural model contract version (`1..=3` accepted).
+    /// Structural model contract version (`1..=4` accepted).
     #[prost(uint32, tag = "4")]
     pub model_contract_version: u32,
     /// Container payload format version (`2` accepted).
@@ -733,6 +852,8 @@ pub struct ServingContract {
     pub core_parameters: Vec<CoreParameterSpec>,
     #[prost(message, optional, tag = "23")]
     pub speculative: Option<SpeculativeContract>,
+    #[prost(message, optional, tag = "24")]
+    pub diffusion: Option<DiffusionContract>,
 }
 
 // ============================================================================

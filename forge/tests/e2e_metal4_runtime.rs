@@ -382,6 +382,7 @@ fn scheduler_median9_ledgers_speculation_preemption_and_temper_integration() {
             embedding_tables: vec![],
             tuned_bindings: vec![],
             arg_bindings: vec![],
+            media_bucket_index: None,
         },
         GraphContract {
             name: "decode_b2".to_string(),
@@ -399,6 +400,7 @@ fn scheduler_median9_ledgers_speculation_preemption_and_temper_integration() {
             embedding_tables: vec![],
             tuned_bindings: vec![],
             arg_bindings: vec![],
+            media_bucket_index: None,
         },
     ];
     let mut sched = UsefulWorkScheduler::new(
@@ -1600,6 +1602,7 @@ async fn e2e_metal4_speculative_multi_token_eos_trim_and_metrics() {
                 embedding_tables: vec![],
                 tuned_bindings: vec![],
                 arg_bindings: vec![],
+                media_bucket_index: None,
             },
             GraphContract {
                 name: "decode_b4".to_string(),
@@ -1617,6 +1620,7 @@ async fn e2e_metal4_speculative_multi_token_eos_trim_and_metrics() {
                 embedding_tables: vec![],
                 tuned_bindings: vec![],
                 arg_bindings: vec![],
+                media_bucket_index: None,
             },
             GraphContract {
                 name: "speculative_b4_k3".to_string(),
@@ -1634,6 +1638,7 @@ async fn e2e_metal4_speculative_multi_token_eos_trim_and_metrics() {
                 embedding_tables: vec![],
                 tuned_bindings: vec![],
                 arg_bindings: vec![],
+                media_bucket_index: None,
             },
         ],
         startup_tuning: vec![],
@@ -1647,6 +1652,7 @@ async fn e2e_metal4_speculative_multi_token_eos_trim_and_metrics() {
             ple_storage: "none".to_string(),
             valid_vocabulary: 512,
         }),
+        diffusion: None,
     };
 
     let allocations = vec![
@@ -2637,6 +2643,7 @@ async fn e2e_metal4_prompt_opened_think_and_multiturn_prefix_cache_hit() {
                 embedding_tables: vec![],
                 tuned_bindings: vec![],
                 arg_bindings: vec![],
+                media_bucket_index: None,
             },
             GraphContract {
                 name: "terminal_prefill_256".to_string(),
@@ -2654,6 +2661,7 @@ async fn e2e_metal4_prompt_opened_think_and_multiturn_prefix_cache_hit() {
                 embedding_tables: vec![],
                 tuned_bindings: vec![],
                 arg_bindings: vec![],
+                media_bucket_index: None,
             },
             GraphContract {
                 name: "decode_b1".to_string(),
@@ -2671,12 +2679,14 @@ async fn e2e_metal4_prompt_opened_think_and_multiturn_prefix_cache_hit() {
                 embedding_tables: vec![],
                 tuned_bindings: vec![],
                 arg_bindings: vec![],
+                media_bucket_index: None,
             },
         ],
         startup_tuning: vec![],
         tensors: vec![],
         core_parameters: vec![],
         speculative: None,
+        diffusion: None,
     };
 
     let allocations = vec![
@@ -3648,11 +3658,13 @@ kernel void indirect_worker(
             embedding_tables: vec![],
             tuned_bindings: vec![],
             arg_bindings: vec![],
+            media_bucket_index: None,
         }],
         startup_tuning: vec![],
         tensors: vec![],
         core_parameters: vec![],
         speculative: None,
+        diffusion: None,
     };
 
     let make_ret = |id: u32, name: &str, nbytes: u64| Allocation {
@@ -4099,6 +4111,7 @@ kernel void verify_emit_completion(
                 embedding_tables: vec![],
                 tuned_bindings: vec![],
                 arg_bindings: vec![],
+                media_bucket_index: None,
             },
             GraphContract {
                 name: "spec_b1_d3__draft".to_string(),
@@ -4125,12 +4138,14 @@ kernel void verify_emit_completion(
                 embedding_tables: vec![],
                 tuned_bindings: vec![],
                 arg_bindings: vec![],
+                media_bucket_index: None,
             },
         ],
         startup_tuning: vec![],
         tensors: vec![],
         core_parameters: vec![],
         speculative: None,
+        diffusion: None,
     };
 
     let make_ret = |id: u32, name: &str, nbytes: u64| Allocation {
@@ -4850,6 +4865,7 @@ kernel void vision_decode_step(
                 embedding_tables: vec![],
                 tuned_bindings: vec![],
                 arg_bindings: vec![],
+                media_bucket_index: None,
             },
             GraphContract {
                 name: "vision_encode_large".to_string(),
@@ -4873,6 +4889,7 @@ kernel void vision_decode_step(
                 embedding_tables: vec![],
                 tuned_bindings: vec![],
                 arg_bindings: vec![],
+                media_bucket_index: None,
             },
             GraphContract {
                 name: "prefill_4".to_string(),
@@ -4890,6 +4907,7 @@ kernel void vision_decode_step(
                 embedding_tables: vec![],
                 tuned_bindings: vec![],
                 arg_bindings: vec![],
+                media_bucket_index: None,
             },
             GraphContract {
                 name: "terminal_prefill_4".to_string(),
@@ -4907,6 +4925,7 @@ kernel void vision_decode_step(
                 embedding_tables: vec![],
                 tuned_bindings: vec![],
                 arg_bindings: vec![],
+                media_bucket_index: None,
             },
             GraphContract {
                 name: "decode_b1".to_string(),
@@ -4924,12 +4943,14 @@ kernel void vision_decode_step(
                 embedding_tables: vec![],
                 tuned_bindings: vec![],
                 arg_bindings: vec![],
+                media_bucket_index: None,
             },
         ],
         startup_tuning: vec![],
         tensors: vec![],
         core_parameters: vec![],
         speculative: None,
+        diffusion: None,
     };
 
     let make_ret = |id: u32, name: &str, nbytes: u64| Allocation {
@@ -5617,6 +5638,7 @@ kernel void mb_decode(
                 embedding_tables: vec![],
                 tuned_bindings: vec![],
                 arg_bindings: vec![],
+                media_bucket_index: None,
             },
             GraphContract {
                 name: "vision_large".to_string(),
@@ -5634,6 +5656,7 @@ kernel void mb_decode(
                 embedding_tables: vec![],
                 tuned_bindings: vec![],
                 arg_bindings: vec![],
+                media_bucket_index: None,
             },
             GraphContract {
                 name: "terminal_prefill_4".to_string(),
@@ -5651,6 +5674,7 @@ kernel void mb_decode(
                 embedding_tables: vec![],
                 tuned_bindings: vec![],
                 arg_bindings: vec![],
+                media_bucket_index: None,
             },
             GraphContract {
                 name: "decode_b1".to_string(),
@@ -5668,12 +5692,14 @@ kernel void mb_decode(
                 embedding_tables: vec![],
                 tuned_bindings: vec![],
                 arg_bindings: vec![],
+                media_bucket_index: None,
             },
         ],
         startup_tuning: vec![],
         tensors: vec![],
         core_parameters: vec![],
         speculative: None,
+        diffusion: None,
     };
 
     let make_ret = |id: u32, name: &str, nbytes: u64| Allocation {
@@ -6137,11 +6163,13 @@ kernel void verify_80mib_emb_step(
             embedding_tables: vec![0],
             tuned_bindings: vec![],
             arg_bindings: vec![],
+            media_bucket_index: None,
         }],
         startup_tuning: vec![],
         tensors: vec![],
         core_parameters: vec![],
         speculative: None,
+        diffusion: None,
     };
 
     let make_ret = |id: u32, name: &str, nbytes: u64| Allocation {
@@ -8754,6 +8782,7 @@ fn e2e_metal4_two_rank_symbolic_collective_and_completion_digest() {
             tensors: vec![],
             core_parameters: vec![],
             speculative: None,
+            diffusion: None,
         };
 
         let alloc = |id: u32, name: &str| Allocation {
@@ -9136,6 +9165,7 @@ fn e2e_metal4_two_rank_multi_stage_interleaved_collectives() {
                 tensors: vec![],
                 core_parameters: vec![],
                 speculative: None,
+                diffusion: None,
             };
 
             let alloc = |id: u32, name: &str| Allocation {
@@ -9428,6 +9458,7 @@ fn e2e_metal4_single_tp2_directory_ingot_loads_rank0_and_rank1() {
         tensors: vec![],
         core_parameters: vec![],
         speculative: None,
+        diffusion: None,
     };
 
     let alloc = |id: u32, name: &str| Allocation {
@@ -10079,11 +10110,13 @@ kernel void verify_4mib_rdma_emb_step(
             embedding_tables: vec![0],
             tuned_bindings: vec![],
             arg_bindings: vec![],
+            media_bucket_index: None,
         }],
         startup_tuning: vec![],
         tensors: vec![],
         core_parameters: vec![],
         speculative: None,
+        diffusion: None,
     };
 
     let make_ret = |id: u32, name: &str, nbytes: u64| Allocation {

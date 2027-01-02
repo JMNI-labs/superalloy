@@ -19,6 +19,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use axum::body::Bytes;
 use axum::extract::ws::{Message as WsMessage, WebSocket, WebSocketUpgrade};
 use axum::extract::{DefaultBodyLimit, Extension, Path, Request, State};
 use axum::http::{header, HeaderMap, HeaderName, HeaderValue, StatusCode};
@@ -42,15 +43,19 @@ use crate::server_transport::{ServerState, TrackedListener, generate_csprng_id, 
 
 use crate::error::ForgeError;
 use crate::frontend::{
-    compile_dsml_tool_choice_grammar, detect_output_start, detect_recipient_start_name,
-    expand_vision_placeholder_tokens_with_cuts, pack_image_data_uris,
-    resolve_registered_tool_name, ChatMessage, CompiledGrammar, DsmlToolChoiceMode, OutputStart,
-    ParsedToolCall, StopConfig,
+    compile_dsml_tool_choice_grammar, decode_base64_bounded, detect_output_start,
+    detect_recipient_start_name, expand_vision_placeholder_tokens_with_cuts, pack_image_data_uris,
+    parse_image_data_uri, resolve_registered_tool_name, ChatMessage, CompiledGrammar,
+    DsmlToolChoiceMode, OutputStart, ParsedToolCall, StopConfig,
 };
-use crate::runtime::{EngineHandle, InferenceRequest, StreamEvent};
+use crate::runtime::{
+    snap_media_bucket, DiffusionEvent, DiffusionImageRequest, EngineHandle, InferenceRequest,
+    StreamEvent,
+};
 use crate::scheduler::FinishReason;
 use superalloy_ingot::proto::{
-    FrontendContract, ImageLayoutKind, ImagePreprocessorKind, ReasoningParserKind, ToolParserKind,
+    DiffusionContract, FrontendContract, ImageLayoutKind, ImagePreprocessorKind, MediaModality,
+    ReasoningParserKind, ToolParserKind,
 };
 
 /// Default HTTP request body limit (64 MiB, M4) for text-only and small-vision cores.
@@ -58,24 +63,51 @@ const DEFAULT_HTTP_BODY_BYTES: usize = 64 * 1024 * 1024;
 /// Upper bound on HTTP request body size (256 MiB) for large multi-image vision cores
 /// (e.g. 64 images / 65,536 patches encoded as base64 data URIs).
 const MAX_VISION_HTTP_BODY_BYTES: usize = 256 * 1024 * 1024;
+/// Upper bound on HTTP request body size (512 MiB) for diffusion reference-media uploads.
+const MAX_DIFFUSION_HTTP_BODY_BYTES: usize = 512 * 1024 * 1024;
 
 /// Derive the Axum request body limit from the loaded core's `VisionCapacity` so text-only and
 /// small-vision cores remain bounded at 64 MiB while large multi-image cores admit up to 256 MiB.
+#[cfg(test)]
 fn resolve_http_body_limit(vision_capacity: &superalloy_ingot::proto::VisionCapacity) -> usize {
+    resolve_http_body_limit_for_core(vision_capacity, None)
+}
+
+/// Derive the Axum request body limit from `VisionCapacity` and optional `DiffusionContract`.
+fn resolve_http_body_limit_for_core(
+    vision_capacity: &superalloy_ingot::proto::VisionCapacity,
+    diffusion: Option<&DiffusionContract>,
+) -> usize {
     let patch_bytes = crate::runtime::vision_patch_bytes_for_capacity(vision_capacity);
     let max_total_patches = crate::runtime::vision_max_total_patches_for_capacity(vision_capacity);
-    if patch_bytes == 0 || max_total_patches == 0 {
-        return DEFAULT_HTTP_BODY_BYTES;
-    }
-    let tensor_bytes = usize::try_from(max_total_patches)
-        .unwrap_or(usize::MAX)
-        .saturating_mul(patch_bytes);
-    // Allow base64 (~4/3) expansion + 16 MiB JSON/text headroom, bounded to [64 MiB, 256 MiB].
-    let scaled = tensor_bytes
-        .saturating_div(3)
-        .saturating_mul(4)
-        .saturating_add(16 * 1024 * 1024);
-    scaled.clamp(DEFAULT_HTTP_BODY_BYTES, MAX_VISION_HTTP_BODY_BYTES)
+    let vision_limit = if patch_bytes == 0 || max_total_patches == 0 {
+        DEFAULT_HTTP_BODY_BYTES
+    } else {
+        let tensor_bytes = usize::try_from(max_total_patches)
+            .unwrap_or(usize::MAX)
+            .saturating_mul(patch_bytes);
+        // Allow base64 (~4/3) expansion + 16 MiB JSON/text headroom, bounded to [64 MiB, 256 MiB].
+        let scaled = tensor_bytes
+            .saturating_div(3)
+            .saturating_mul(4)
+            .saturating_add(16 * 1024 * 1024);
+        scaled.clamp(DEFAULT_HTTP_BODY_BYTES, MAX_VISION_HTTP_BODY_BYTES)
+    };
+    let diff_limit = diffusion
+        .map(|d| {
+            if d.max_reference_media_bytes == 0 {
+                DEFAULT_HTTP_BODY_BYTES
+            } else {
+                let raw = usize::try_from(d.max_reference_media_bytes).unwrap_or(usize::MAX);
+                // Allow base64/multipart overhead (~4/3) + 16 MiB JSON/boundary headroom.
+                raw.saturating_div(3)
+                    .saturating_mul(4)
+                    .saturating_add(16 * 1024 * 1024)
+                    .clamp(DEFAULT_HTTP_BODY_BYTES, MAX_DIFFUSION_HTTP_BODY_BYTES)
+            }
+        })
+        .unwrap_or(DEFAULT_HTTP_BODY_BYTES);
+    vision_limit.max(diff_limit)
 }
 
 /// Build the complete Axum [`Router`] backed by [`EngineHandle`].
@@ -86,7 +118,8 @@ pub fn build_router(engine: EngineHandle) -> Router {
 
 /// Build the router with shared transport state (origin policy, WS cap, shutdown watch).
 fn build_router_with_state(engine: EngineHandle, state: Arc<ServerState>) -> Router {
-    let body_limit = resolve_http_body_limit(&engine.info.vision_capacity);
+    let body_limit =
+        resolve_http_body_limit_for_core(&engine.info.vision_capacity, engine.info.diffusion.as_ref());
     Router::new()
         .route("/health", get(health_handler))
         .route("/metrics", get(metrics_handler))
@@ -103,6 +136,8 @@ fn build_router_with_state(engine: EngineHandle, state: Arc<ServerState>) -> Rou
         )
         .route("/v1/messages", post(messages_handler))
         .route("/v1/messages/count_tokens", post(messages_count_tokens_handler))
+        .route("/v1/images/generations", post(images_generations_handler))
+        .route("/v1/images/edits", post(images_edits_handler))
         .layer(DefaultBodyLimit::max(body_limit))
         .layer(Extension(Arc::clone(&state)))
         .layer(middleware::from_fn_with_state(state, browser_origin_guard))
@@ -854,12 +889,38 @@ fn superalloy_model_metadata_for_info(info: &crate::runtime::ModelInfo) -> Value
     } else {
         &["text"]
     };
-    json!({
-        "max_model_len": info.effective_max_context,
-        "max_concurrency": info.max_active,
-        "prefill_chunk_size": info.prefill_chunk_size,
-        "input_modalities": input_modalities,
-    })
+    let mut map = serde_json::Map::new();
+    map.insert("max_model_len".to_string(), json!(info.effective_max_context));
+    map.insert("max_concurrency".to_string(), json!(info.max_active));
+    map.insert("prefill_chunk_size".to_string(), json!(info.prefill_chunk_size));
+    map.insert("input_modalities".to_string(), json!(input_modalities));
+    if let Some(ref diff) = info.diffusion {
+        let image_generation = MediaModality::try_from(diff.modality) == Ok(MediaModality::Image);
+        let image_editing = image_generation && diff.supports_edits;
+        let resolutions: Vec<&str> = diff.buckets.iter().map(|b| b.label.as_str()).collect();
+        map.insert("image_generation".to_string(), json!(image_generation));
+        map.insert("image_editing".to_string(), json!(image_editing));
+        map.insert("resolutions".to_string(), json!(resolutions));
+        if let Some(it) = diff.iterations {
+            map.insert(
+                "iteration_bounds".to_string(),
+                json!({
+                    "min_steps": it.min_steps,
+                    "default_steps": it.default_steps,
+                    "max_steps": it.max_steps,
+                }),
+            );
+        }
+        map.insert(
+            "supported_output_formats".to_string(),
+            json!(diff.supported_output_formats),
+        );
+        map.insert(
+            "default_output_format".to_string(),
+            json!(diff.default_output_format),
+        );
+    }
+    Value::Object(map)
 }
 
 fn superalloy_model_metadata(engine: &EngineHandle) -> Value {
@@ -1799,6 +1860,15 @@ async fn chat_completions_handler(
     if let Err(e) = check_auth(&engine, &headers) {
         return error_response(e);
     }
+    if engine.info.is_diffusion_only {
+        return execute_diffusion_chat_completion(
+            engine,
+            request_id_from_extension(request_id_ext),
+            request_started,
+            req,
+        )
+        .await;
+    }
     if let Some(resp) = logit_bias_rejection(req.logit_bias.as_ref()) {
         return resp;
     }
@@ -2430,6 +2500,11 @@ async fn completions_handler(
     let request_started = Instant::now();
     if let Err(e) = check_auth(&engine, &headers) {
         return error_response(e);
+    }
+    if engine.info.is_diffusion_only {
+        return unsupported_feature_response(
+            "/v1/completions is not supported on a diffusion-only core",
+        );
     }
     if let Some(resp) = logit_bias_rejection(req.logit_bias.as_ref()) {
         return resp;
@@ -3294,6 +3369,11 @@ async fn responses_http_handler(
     let request_started = Instant::now();
     if let Err(e) = check_auth(&engine, &headers) {
         return error_response(e);
+    }
+    if engine.info.is_diffusion_only {
+        return unsupported_feature_response(
+            "/v1/responses is not supported on a diffusion-only core",
+        );
     }
     let resolved_input = match resolve_responses_input(&req.input, req.tools.as_ref()) {
         Ok(r) => r,
@@ -4782,6 +4862,11 @@ async fn messages_handler(
     if let Err(e) = check_auth(&engine, &headers) {
         return error_response(e);
     }
+    if engine.info.is_diffusion_only {
+        return unsupported_feature_response(
+            "/v1/messages is not supported on a diffusion-only core",
+        );
+    }
     let skip_prefix_cache_write = has_cache_control_no_store(&headers);
     let sampling = match engine.resolve_sampling(
         req.temperature,
@@ -5450,6 +5535,1460 @@ fn unix_timestamp_s() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+// ============================================================================
+// POST /v1/images/generations & POST /v1/images/edits (JSON + Multipart + SSE)
+// ============================================================================
+
+#[derive(Debug, Clone, Default, Deserialize)]
+struct ImageGenerationRequestBody {
+    #[serde(default)]
+    prompt: String,
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
+    n: Option<u32>,
+    #[serde(default)]
+    size: Option<String>,
+    #[serde(default)]
+    response_format: Option<String>,
+    #[serde(default)]
+    output_format: Option<String>,
+    #[serde(default)]
+    steps: Option<u32>,
+    #[serde(default)]
+    num_inference_steps: Option<u32>,
+    #[serde(default)]
+    seed: Option<u64>,
+    #[serde(default)]
+    guidance_scale: Option<f32>,
+    #[serde(default)]
+    negative_prompt: Option<String>,
+    #[serde(default)]
+    stream: bool,
+    #[serde(default)]
+    core_parameters: Option<BTreeMap<String, f32>>,
+    // Explicitly captured OpenAI fields rejected with HTTP 400 `unsupported_feature`.
+    #[serde(default)]
+    quality: Option<Value>,
+    #[serde(default)]
+    style: Option<Value>,
+    #[serde(default)]
+    background: Option<Value>,
+    #[serde(default)]
+    moderation: Option<Value>,
+    #[serde(default)]
+    partial_images: Option<Value>,
+    #[serde(default)]
+    input_fidelity: Option<Value>,
+    #[serde(default)]
+    mask: Option<Value>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+struct ImageEditJsonBody {
+    #[serde(default)]
+    prompt: String,
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
+    n: Option<u32>,
+    #[serde(default)]
+    size: Option<String>,
+    #[serde(default)]
+    response_format: Option<String>,
+    #[serde(default)]
+    output_format: Option<String>,
+    #[serde(default)]
+    steps: Option<u32>,
+    #[serde(default)]
+    num_inference_steps: Option<u32>,
+    #[serde(default)]
+    seed: Option<u64>,
+    #[serde(default)]
+    guidance_scale: Option<f32>,
+    #[serde(default)]
+    negative_prompt: Option<String>,
+    #[serde(default)]
+    stream: bool,
+    #[serde(default)]
+    core_parameters: Option<BTreeMap<String, f32>>,
+    #[serde(default)]
+    image: Option<Value>,
+    #[serde(default)]
+    images: Option<Vec<Value>>,
+    #[serde(default)]
+    mask: Option<Value>,
+    #[serde(default)]
+    quality: Option<Value>,
+    #[serde(default)]
+    style: Option<Value>,
+    #[serde(default)]
+    background: Option<Value>,
+    #[serde(default)]
+    moderation: Option<Value>,
+    #[serde(default)]
+    partial_images: Option<Value>,
+    #[serde(default)]
+    input_fidelity: Option<Value>,
+}
+
+#[derive(Debug, Clone)]
+struct ParsedImageRequest {
+    prompt: String,
+    model: Option<String>,
+    n: u32,
+    size: Option<String>,
+    response_format: Option<String>,
+    output_format: Option<String>,
+    steps: Option<u32>,
+    seed: Option<u64>,
+    guidance_scale: Option<f32>,
+    negative_prompt: Option<String>,
+    stream: bool,
+    core_parameters: Option<BTreeMap<String, f32>>,
+    reference_images: Vec<Vec<u8>>,
+    has_non_empty_mask: bool,
+    quality: Option<Value>,
+    style: Option<Value>,
+    background: Option<Value>,
+    moderation: Option<Value>,
+    partial_images: Option<Value>,
+    input_fidelity: Option<Value>,
+}
+
+fn value_is_non_empty(val: Option<&Value>) -> bool {
+    match val {
+        None | Some(Value::Null) => false,
+        Some(Value::String(s)) => !s.trim().is_empty(),
+        Some(Value::Array(a)) => !a.is_empty(),
+        Some(Value::Object(m)) => !m.is_empty(),
+        Some(_) => true,
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct ValidatedImagePlan {
+    bucket_index: u32,
+    width: u32,
+    height: u32,
+    steps: u32,
+    seed: u64,
+    output_format: String,
+    n: u32,
+    core_parameters: Vec<(String, f32)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ImageValidationError {
+    UnsupportedFeature(String),
+    InvalidRequest(String),
+}
+
+impl ImageValidationError {
+    fn into_response(self) -> Response {
+        match self {
+            ImageValidationError::UnsupportedFeature(msg) => unsupported_feature_response(msg),
+            ImageValidationError::InvalidRequest(msg) => {
+                error_response(ForgeError::InvalidRequest(msg))
+            }
+        }
+    }
+}
+
+fn validate_and_resolve_image_request(
+    info: &crate::runtime::ModelInfo,
+    req: &ParsedImageRequest,
+    is_edit: bool,
+) -> Result<ValidatedImagePlan, ImageValidationError> {
+    let Some(ref diff) = info.diffusion else {
+        return Err(ImageValidationError::UnsupportedFeature(
+            "loaded core does not support image diffusion endpoints".to_string(),
+        ));
+    };
+    if MediaModality::try_from(diff.modality) != Ok(MediaModality::Image) {
+        return Err(ImageValidationError::UnsupportedFeature(
+            "loaded diffusion core does not support still-image generation".to_string(),
+        ));
+    }
+    if is_edit && !diff.supports_edits {
+        return Err(ImageValidationError::UnsupportedFeature(
+            "/v1/images/edits is not supported by this core".to_string(),
+        ));
+    }
+    if req.prompt.trim().is_empty() && diff.requires_text_encoder {
+        return Err(ImageValidationError::InvalidRequest(
+            "prompt must be non-empty".to_string(),
+        ));
+    }
+
+    // Strict fail-closed rejection for unsupported OpenAI fields.
+    for (field_name, val) in [
+        ("quality", req.quality.as_ref()),
+        ("style", req.style.as_ref()),
+        ("background", req.background.as_ref()),
+        ("moderation", req.moderation.as_ref()),
+        ("partial_images", req.partial_images.as_ref()),
+        ("input_fidelity", req.input_fidelity.as_ref()),
+    ] {
+        if value_is_non_empty(val) {
+            return Err(ImageValidationError::UnsupportedFeature(format!(
+                "parameter `{field_name}` is not supported"
+            )));
+        }
+    }
+    if req.has_non_empty_mask && !diff.supports_mask {
+        return Err(ImageValidationError::UnsupportedFeature(
+            "parameter `mask` is not supported by this core".to_string(),
+        ));
+    }
+    if req
+        .negative_prompt
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty())
+        && !diff.supports_negative_prompt
+    {
+        return Err(ImageValidationError::UnsupportedFeature(
+            "parameter `negative_prompt` is not supported by this core".to_string(),
+        ));
+    }
+    if let Some(ref rf) = req.response_format {
+        let rf_trim = rf.trim();
+        if !rf_trim.is_empty() && !rf_trim.eq_ignore_ascii_case("b64_json") {
+            return Err(ImageValidationError::UnsupportedFeature(format!(
+                "response_format `{rf_trim}` is not supported (only `b64_json` is supported)"
+            )));
+        }
+    }
+    if req.n == 0 || req.n > diff.max_batch_outputs {
+        return Err(ImageValidationError::UnsupportedFeature(format!(
+            "n={} exceeds core max_batch_outputs ({})",
+            req.n, diff.max_batch_outputs
+        )));
+    }
+    if is_edit && req.reference_images.is_empty() {
+        return Err(ImageValidationError::InvalidRequest(
+            "/v1/images/edits requires at least one reference image".to_string(),
+        ));
+    }
+    if req.reference_images.len() > diff.max_reference_media as usize {
+        return Err(ImageValidationError::UnsupportedFeature(format!(
+            "received {} reference images, exceeding core max_reference_media ({})",
+            req.reference_images.len(),
+            diff.max_reference_media
+        )));
+    }
+
+    // Resolve output format against declared supported_output_formats.
+    let output_format = match req
+        .output_format
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(fmt) => {
+            let lower = fmt.to_ascii_lowercase();
+            let normalized = if lower == "jpg" {
+                "jpeg".to_string()
+            } else {
+                lower
+            };
+            if !diff
+                .supported_output_formats
+                .iter()
+                .any(|f| f.eq_ignore_ascii_case(&normalized))
+            {
+                return Err(ImageValidationError::UnsupportedFeature(format!(
+                    "output_format `{fmt}` is not supported (supported: {})",
+                    diff.supported_output_formats.join(", ")
+                )));
+            }
+            normalized
+        }
+        None => diff.default_output_format.clone(),
+    };
+
+    // Resolve step count against declared IterationBounds.
+    let it = diff.iterations.ok_or_else(|| {
+        ImageValidationError::InvalidRequest("core missing IterationBounds".to_string())
+    })?;
+    let steps = req.steps.unwrap_or(it.default_steps);
+    if steps < it.min_steps || steps > it.max_steps {
+        return Err(ImageValidationError::UnsupportedFeature(format!(
+            "steps={steps} outside core iteration_bounds [{}..={}]",
+            it.min_steps, it.max_steps
+        )));
+    }
+
+    // Resolve optional guidance_scale -> declared `CoreParameterSpec` named "guidance_scale".
+    let mut merged_cp = req.core_parameters.clone().unwrap_or_default();
+    if let Some(gs) = req.guidance_scale {
+        if !gs.is_finite() {
+            return Err(ImageValidationError::InvalidRequest(
+                "guidance_scale must be finite".to_string(),
+            ));
+        }
+        if !info
+            .core_parameters
+            .iter()
+            .any(|spec| spec.name == "guidance_scale")
+        {
+            return Err(ImageValidationError::UnsupportedFeature(
+                "parameter `guidance_scale` is not supported by this core".to_string(),
+            ));
+        }
+        merged_cp.insert("guidance_scale".to_string(), gs);
+    }
+    let resolved_cp = crate::runtime::resolve_core_parameters_with_defaults(
+        &info.core_parameters,
+        &info.default_core_parameters,
+        (!merged_cp.is_empty()).then_some(&merged_cp),
+    )
+    .map_err(|e| ImageValidationError::UnsupportedFeature(e.to_string()))?;
+
+    // For edits with "auto" / omitted size, probe first reference image dimensions for bucket snap.
+    let ref_dims = if is_edit {
+        req.reference_images
+            .first()
+            .and_then(|bytes| image::load_from_memory(bytes).ok())
+            .map(|img| (img.width(), img.height()))
+    } else {
+        None
+    };
+    let bucket = snap_media_bucket(diff, req.size.as_deref(), ref_dims)
+        .map_err(|e| ImageValidationError::InvalidRequest(e.to_string()))?;
+
+    Ok(ValidatedImagePlan {
+        bucket_index: bucket.bucket_index,
+        width: bucket.width,
+        height: bucket.height,
+        steps,
+        seed: req.seed.unwrap_or_else(default_request_seed),
+        output_format,
+        n: req.n,
+        core_parameters: resolved_cp,
+    })
+}
+
+/// One parsed field from an RFC 7578 `multipart/form-data` request body.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct MultipartField {
+    name: String,
+    filename: Option<String>,
+    content_type: Option<String>,
+    data: Vec<u8>,
+}
+
+/// Extract the `boundary` parameter from a `multipart/form-data; boundary=...` header.
+fn extract_multipart_boundary(content_type: &str) -> Result<String, ForgeError> {
+    let mut parts = content_type.split(';');
+    let media_type = parts.next().unwrap_or("").trim();
+    if !media_type.eq_ignore_ascii_case("multipart/form-data") {
+        return Err(ForgeError::InvalidRequest(format!(
+            "expected multipart/form-data Content-Type, got `{content_type}`"
+        )));
+    }
+    for param in parts {
+        let trimmed = param.trim();
+        if let Some((k, v)) = trimmed.split_once('=') {
+            if k.trim().eq_ignore_ascii_case("boundary") {
+                let raw = v.trim();
+                let unquoted = raw
+                    .strip_prefix('"')
+                    .and_then(|s| s.strip_suffix('"'))
+                    .unwrap_or(raw);
+                if unquoted.is_empty() || unquoted.len() > 128 {
+                    return Err(ForgeError::InvalidRequest(
+                        "invalid multipart boundary length".to_string(),
+                    ));
+                }
+                return Ok(unquoted.to_string());
+            }
+        }
+    }
+    Err(ForgeError::InvalidRequest(
+        "multipart/form-data Content-Type missing boundary parameter".to_string(),
+    ))
+}
+
+fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || needle.len() > haystack.len() {
+        return None;
+    }
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+fn parse_disposition_param(header_val: &str, key: &str) -> Option<String> {
+    for seg in header_val.split(';').skip(1) {
+        let trimmed = seg.trim();
+        if let Some((k, v)) = trimmed.split_once('=') {
+            if k.trim().eq_ignore_ascii_case(key) {
+                let raw = v.trim();
+                let val = raw
+                    .strip_prefix('"')
+                    .and_then(|s| s.strip_suffix('"'))
+                    .unwrap_or(raw);
+                return Some(val.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Pure-Rust RFC 7578 `multipart/form-data` parser over raw `Bytes` (zero extra crates).
+fn parse_multipart_form_data(
+    content_type: &str,
+    body: &[u8],
+) -> Result<Vec<MultipartField>, ForgeError> {
+    let boundary = extract_multipart_boundary(content_type)?;
+    let delim = format!("--{boundary}").into_bytes();
+    let mut fields = Vec::new();
+
+    let Some(first_pos) = find_bytes(body, &delim) else {
+        return Err(ForgeError::InvalidRequest(
+            "multipart body missing initial boundary".to_string(),
+        ));
+    };
+    let mut cursor = first_pos + delim.len();
+
+    while cursor < body.len() {
+        // Check closing delimiter `--`.
+        if body[cursor..].starts_with(b"--") {
+            break;
+        }
+        // Skip CRLF or LF after boundary.
+        if body[cursor..].starts_with(b"\r\n") {
+            cursor += 2;
+        } else if body[cursor..].starts_with(b"\n") {
+            cursor += 1;
+        } else {
+            return Err(ForgeError::InvalidRequest(
+                "malformed multipart boundary line ending".to_string(),
+            ));
+        }
+
+        // Find header/body separator (`\r\n\r\n` or `\n\n`).
+        let (hdr_end, body_start) = if let Some(rel) = find_bytes(&body[cursor..], b"\r\n\r\n") {
+            (cursor + rel, cursor + rel + 4)
+        } else if let Some(rel) = find_bytes(&body[cursor..], b"\n\n") {
+            (cursor + rel, cursor + rel + 2)
+        } else {
+            return Err(ForgeError::InvalidRequest(
+                "multipart part missing header terminator".to_string(),
+            ));
+        };
+        let hdr_str = std::str::from_utf8(&body[cursor..hdr_end]).map_err(|_| {
+            ForgeError::InvalidRequest("multipart part headers must be valid UTF-8".to_string())
+        })?;
+        let mut field_name: Option<String> = None;
+        let mut filename: Option<String> = None;
+        let mut part_ct: Option<String> = None;
+        for line in hdr_str.lines() {
+            if let Some((k, v)) = line.split_once(':') {
+                if k.trim().eq_ignore_ascii_case("content-disposition") {
+                    field_name = parse_disposition_param(v.trim(), "name");
+                    filename = parse_disposition_param(v.trim(), "filename");
+                } else if k.trim().eq_ignore_ascii_case("content-type") {
+                    part_ct = Some(v.trim().to_string());
+                }
+            }
+        }
+        let Some(next_rel) = find_bytes(&body[body_start..], &delim) else {
+            return Err(ForgeError::InvalidRequest(
+                "multipart part missing closing boundary".to_string(),
+            ));
+        };
+        let mut part_end = body_start + next_rel;
+        // Strip single trailing CRLF or LF belonging to the boundary delimiter.
+        if part_end >= body_start + 2 && &body[part_end - 2..part_end] == b"\r\n" {
+            part_end -= 2;
+        } else if part_end >= body_start + 1 && body[part_end - 1] == b'\n' {
+            part_end -= 1;
+        }
+        if let Some(name) = field_name {
+            fields.push(MultipartField {
+                name,
+                filename,
+                content_type: part_ct,
+                data: body[body_start..part_end].to_vec(),
+            });
+        }
+        cursor = body_start + next_rel + delim.len();
+    }
+
+    Ok(fields)
+}
+
+fn decode_edit_image_string(raw: &str, max_bytes: usize) -> Result<Vec<u8>, ForgeError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(ForgeError::InvalidRequest(
+            "reference image string must not be empty".to_string(),
+        ));
+    }
+    if trimmed.len() >= 5 && trimmed[..5].eq_ignore_ascii_case("data:") {
+        let (_mime, bytes) = parse_image_data_uri(trimmed)?;
+        if bytes.len() > max_bytes {
+            return Err(ForgeError::InvalidRequest(format!(
+                "reference image size {} B exceeds limit {max_bytes} B",
+                bytes.len()
+            )));
+        }
+        return Ok(bytes);
+    }
+    decode_base64_bounded(trimmed, max_bytes)
+}
+
+fn extract_json_edit_images(val: &Value, max_bytes: usize) -> Result<Vec<Vec<u8>>, ForgeError> {
+    match val {
+        Value::String(s) => Ok(vec![decode_edit_image_string(s, max_bytes)?]),
+        Value::Array(arr) => {
+            let mut out = Vec::with_capacity(arr.len());
+            for item in arr {
+                match item {
+                    Value::String(s) => out.push(decode_edit_image_string(s, max_bytes)?),
+                    Value::Object(obj) => {
+                        let s = obj
+                            .get("image_url")
+                            .or_else(|| obj.get("url"))
+                            .or_else(|| obj.get("b64_json"))
+                            .and_then(Value::as_str)
+                            .ok_or_else(|| {
+                                ForgeError::InvalidRequest(
+                                    "image object must contain `image_url`, `url`, or `b64_json` string"
+                                        .to_string(),
+                                )
+                            })?;
+                        out.push(decode_edit_image_string(s, max_bytes)?);
+                    }
+                    _ => {
+                        return Err(ForgeError::InvalidRequest(
+                            "image array entries must be base64/data-URI strings or objects"
+                                .to_string(),
+                        ))
+                    }
+                }
+            }
+            Ok(out)
+        }
+        Value::Null => Ok(Vec::new()),
+        _ => Err(ForgeError::InvalidRequest(
+            "`image` field must be a base64/data-URI string or array".to_string(),
+        )),
+    }
+}
+
+fn parse_edit_request_from_json(
+    body: &[u8],
+    max_ref_bytes: usize,
+) -> Result<ParsedImageRequest, ForgeError> {
+    let parsed: ImageEditJsonBody = serde_json::from_slice(body).map_err(|e| {
+        ForgeError::InvalidRequest(format!("invalid JSON body for /v1/images/edits: {e}"))
+    })?;
+    let mut reference_images = Vec::new();
+    if let Some(ref img_val) = parsed.image {
+        reference_images.extend(extract_json_edit_images(img_val, max_ref_bytes)?);
+    }
+    if let Some(ref imgs) = parsed.images {
+        for item in imgs {
+            reference_images.extend(extract_json_edit_images(item, max_ref_bytes)?);
+        }
+    }
+    Ok(ParsedImageRequest {
+        prompt: parsed.prompt,
+        model: parsed.model,
+        n: parsed.n.unwrap_or(1),
+        size: parsed.size,
+        response_format: parsed.response_format,
+        output_format: parsed.output_format,
+        steps: parsed.steps.or(parsed.num_inference_steps),
+        seed: parsed.seed,
+        guidance_scale: parsed.guidance_scale,
+        negative_prompt: parsed.negative_prompt,
+        stream: parsed.stream,
+        core_parameters: parsed.core_parameters,
+        reference_images,
+        has_non_empty_mask: value_is_non_empty(parsed.mask.as_ref()),
+        quality: parsed.quality,
+        style: parsed.style,
+        background: parsed.background,
+        moderation: parsed.moderation,
+        partial_images: parsed.partial_images,
+        input_fidelity: parsed.input_fidelity,
+    })
+}
+
+fn parse_edit_request_from_multipart(
+    content_type: &str,
+    body: &[u8],
+    max_ref_bytes: usize,
+) -> Result<ParsedImageRequest, ForgeError> {
+    let fields = parse_multipart_form_data(content_type, body)?;
+    let mut req = ParsedImageRequest {
+        prompt: String::new(),
+        model: None,
+        n: 1,
+        size: None,
+        response_format: None,
+        output_format: None,
+        steps: None,
+        seed: None,
+        guidance_scale: None,
+        negative_prompt: None,
+        stream: false,
+        core_parameters: None,
+        reference_images: Vec::new(),
+        has_non_empty_mask: false,
+        quality: None,
+        style: None,
+        background: None,
+        moderation: None,
+        partial_images: None,
+        input_fidelity: None,
+    };
+    let mut total_ref_bytes: usize = 0;
+
+    for f in fields {
+        let name = f.name.as_str();
+        match name {
+            "image" | "image[]" => {
+                if !f.data.is_empty() {
+                    total_ref_bytes = total_ref_bytes.saturating_add(f.data.len());
+                    if total_ref_bytes > max_ref_bytes {
+                        return Err(ForgeError::InvalidRequest(format!(
+                            "total reference image bytes ({total_ref_bytes}) exceed limit ({max_ref_bytes})"
+                        )));
+                    }
+                    req.reference_images.push(f.data);
+                }
+            }
+            "mask" => {
+                if !f.data.is_empty() {
+                    req.has_non_empty_mask = true;
+                }
+            }
+            _ => {
+                let text = String::from_utf8(f.data).map_err(|_| {
+                    ForgeError::InvalidRequest(format!(
+                        "multipart field `{name}` must be valid UTF-8"
+                    ))
+                })?;
+                let trimmed = text.trim();
+                match name {
+                    "prompt" => req.prompt = text,
+                    "model" if !trimmed.is_empty() => req.model = Some(trimmed.to_string()),
+                    "n" if !trimmed.is_empty() => {
+                        req.n = trimmed.parse::<u32>().map_err(|_| {
+                            ForgeError::InvalidRequest(format!("invalid integer for `n`: `{trimmed}`"))
+                        })?;
+                    }
+                    "size" if !trimmed.is_empty() => req.size = Some(trimmed.to_string()),
+                    "response_format" if !trimmed.is_empty() => {
+                        req.response_format = Some(trimmed.to_string())
+                    }
+                    "output_format" if !trimmed.is_empty() => {
+                        req.output_format = Some(trimmed.to_string())
+                    }
+                    "steps" | "num_inference_steps" if !trimmed.is_empty() => {
+                        req.steps = Some(trimmed.parse::<u32>().map_err(|_| {
+                            ForgeError::InvalidRequest(format!(
+                                "invalid integer for `{name}`: `{trimmed}`"
+                            ))
+                        })?);
+                    }
+                    "seed" if !trimmed.is_empty() => {
+                        req.seed = Some(trimmed.parse::<u64>().map_err(|_| {
+                            ForgeError::InvalidRequest(format!(
+                                "invalid integer for `seed`: `{trimmed}`"
+                            ))
+                        })?);
+                    }
+                    "guidance_scale" if !trimmed.is_empty() => {
+                        req.guidance_scale = Some(trimmed.parse::<f32>().map_err(|_| {
+                            ForgeError::InvalidRequest(format!(
+                                "invalid float for `guidance_scale`: `{trimmed}`"
+                            ))
+                        })?);
+                    }
+                    "negative_prompt" if !trimmed.is_empty() => {
+                        req.negative_prompt = Some(text)
+                    }
+                    "stream" if !trimmed.is_empty() => {
+                        req.stream = trimmed.eq_ignore_ascii_case("true") || trimmed == "1";
+                    }
+                    "core_parameters" if !trimmed.is_empty() => {
+                        let map: BTreeMap<String, f32> =
+                            serde_json::from_str(trimmed).map_err(|e| {
+                                ForgeError::InvalidRequest(format!(
+                                    "invalid JSON for `core_parameters`: {e}"
+                                ))
+                            })?;
+                        req.core_parameters = Some(map);
+                    }
+                    "quality" if !trimmed.is_empty() => {
+                        req.quality = Some(Value::String(trimmed.to_string()))
+                    }
+                    "style" if !trimmed.is_empty() => {
+                        req.style = Some(Value::String(trimmed.to_string()))
+                    }
+                    "background" if !trimmed.is_empty() => {
+                        req.background = Some(Value::String(trimmed.to_string()))
+                    }
+                    "moderation" if !trimmed.is_empty() => {
+                        req.moderation = Some(Value::String(trimmed.to_string()))
+                    }
+                    "partial_images" if !trimmed.is_empty() => {
+                        req.partial_images = Some(Value::String(trimmed.to_string()))
+                    }
+                    "input_fidelity" if !trimmed.is_empty() => {
+                        req.input_fidelity = Some(Value::String(trimmed.to_string()))
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    Ok(req)
+}
+
+fn prepare_diffusion_submission(
+    engine: &EngineHandle,
+    parsed: ParsedImageRequest,
+    is_edit: bool,
+) -> Result<(String, ValidatedImagePlan, DiffusionImageRequest), Response> {
+    let model_name = match resolve_requested_model(engine, parsed.model.as_deref()) {
+        Ok(m) => m,
+        Err(e) => return Err(error_response(e)),
+    };
+    let plan = match validate_and_resolve_image_request(&engine.info, &parsed, is_edit) {
+        Ok(p) => p,
+        Err(e) => return Err(e.into_response()),
+    };
+
+    let prompt_tokens = if engine
+        .info
+        .diffusion
+        .as_ref()
+        .is_some_and(|d| d.requires_text_encoder)
+    {
+        engine.tokenizer.encode(&parsed.prompt)
+    } else {
+        Vec::new()
+    };
+    let negative_prompt_tokens = parsed
+        .negative_prompt
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| engine.tokenizer.encode(s))
+        .unwrap_or_default();
+
+    // Pack reference images into Vision tensor bytes if editing with a Vision-enabled core.
+    let (ref_tensor_bytes, ref_grid_thw, ref_meta) =
+        if !parsed.reference_images.is_empty() && engine.info.vision_capacity.is_vision_enabled() {
+            let mut data_uris = Vec::with_capacity(parsed.reference_images.len());
+            let mut meta = Vec::with_capacity(parsed.reference_images.len());
+            for (idx, raw) in parsed.reference_images.iter().enumerate() {
+                let (w, h) = image::load_from_memory(raw)
+                    .map(|img| (img.width(), img.height()))
+                    .unwrap_or((plan.width, plan.height));
+                meta.push([1u32, w, h, 1u32, 0u32, idx as u32, 0u32, 0u32]);
+                data_uris.push(format!("data:image/png;base64,{}", base64_encode(raw)));
+            }
+            let prep = engine
+                .info
+                .frontend_contract
+                .as_ref()
+                .and_then(|fc| fc.image_preprocessor)
+                .and_then(|raw| ImagePreprocessorKind::try_from(raw).ok())
+                .unwrap_or(ImagePreprocessorKind::Unspecified);
+            let layout = engine
+                .info
+                .frontend_contract
+                .as_ref()
+                .and_then(|fc| fc.image_layout)
+                .and_then(|raw| ImageLayoutKind::try_from(raw).ok())
+                .unwrap_or(ImageLayoutKind::Unspecified);
+            let packed = match pack_image_data_uris(
+                &data_uris,
+                &engine.info.vision_capacity,
+                prep,
+                layout,
+            ) {
+                Ok(p) => p,
+                Err(e) => return Err(error_response(e)),
+            };
+            let grid_rows: Vec<[u32; 4]> = packed
+                .grid_thw
+                .iter()
+                .zip(packed.patch_counts.iter())
+                .map(|(g, &p)| [g[0], g[1], g[2], p as u32])
+                .collect();
+            (Some(packed.packed_bytes), Some(grid_rows), meta)
+        } else {
+            (None, None, Vec::new())
+        };
+
+    let diff_req = DiffusionImageRequest {
+        prompt: parsed.prompt,
+        prompt_tokens,
+        negative_prompt_tokens,
+        size: parsed.size,
+        bucket_index: plan.bucket_index,
+        steps: plan.steps,
+        seed: plan.seed,
+        output_format: plan.output_format.clone(),
+        reference_images: parsed.reference_images,
+        reference_image_tensor_bytes: ref_tensor_bytes,
+        reference_vision_grid_thw: ref_grid_thw,
+        reference_media_meta: ref_meta,
+        stream: parsed.stream,
+        core_parameters: plan.core_parameters.clone(),
+    };
+    Ok((model_name, plan, diff_req))
+}
+
+/// Extract the last embedded `data:image/...;base64,...` URI from markdown or plain text.
+fn extract_last_markdown_image_data_uri(text: &str) -> Option<&str> {
+    let start = text.rfind("data:image/")?;
+    let tail = &text[start..];
+    let end = tail
+        .find(|c: char| c == ')' || c == '"' || c == '\'' || c.is_whitespace())
+        .unwrap_or(tail.len());
+    let candidate = &tail[..end];
+    if candidate.contains(";base64,") {
+        Some(candidate)
+    } else {
+        None
+    }
+}
+
+/// Direct-in-chat ("Nano Banana") `/v1/chat/completions` handler for image diffusion cores.
+///
+/// Accepts standard OpenAI chat messages (both JSON and SSE streaming), extracts the last user
+/// turn's prompt plus any attached images (or carries forward the most recent conversation image
+/// for multi-turn conversational edits when `supports_edits` is enabled), and responds with an
+/// inline markdown image `![Generated image](data:<mime>;base64,<b64>)`.
+async fn execute_diffusion_chat_completion(
+    engine: EngineHandle,
+    request_id_str: String,
+    request_started: Instant,
+    req: ChatCompletionsRequest,
+) -> Response {
+    let Some(ref diff) = engine.info.diffusion else {
+        return unsupported_feature_response(
+            "/v1/chat/completions is not supported on this diffusion-only core",
+        );
+    };
+    if MediaModality::try_from(diff.modality) != Ok(MediaModality::Image) {
+        return unsupported_feature_response(
+            "/v1/chat/completions is only supported on image diffusion cores",
+        );
+    }
+
+    let (messages, image_urls) = match normalize_chat_messages(req.messages) {
+        Ok(pair) => pair,
+        Err(e) => return error_response(e),
+    };
+    let Some((last_user_idx, last_user)) = messages
+        .iter()
+        .enumerate()
+        .rev()
+        .find(|(_, m)| m.role.eq_ignore_ascii_case("user"))
+    else {
+        return error_response(ForgeError::InvalidRequest(
+            "/v1/chat/completions requires at least one `user` message".to_string(),
+        ));
+    };
+
+    let prompt = last_user.content.replace("<image>", " ").trim().to_string();
+    if prompt.is_empty() {
+        return error_response(ForgeError::InvalidRequest(
+            "last `user` message must contain non-empty text prompt".to_string(),
+        ));
+    }
+
+    let max_ref_bytes = usize::try_from(diff.max_reference_media_bytes)
+        .ok()
+        .filter(|&v| v > 0)
+        .unwrap_or(64 * 1024 * 1024);
+    let max_ref_count = usize::try_from(diff.max_reference_media).unwrap_or(0);
+
+    let mut reference_images: Vec<Vec<u8>> = Vec::new();
+    let mut last_user_img_indices: Vec<usize> = Vec::new();
+    if let Some(parts) = last_user.content_parts.as_ref() {
+        for part in parts {
+            if part.get("type").and_then(Value::as_str) == Some("image") {
+                if let Some(idx) = part.get("image_index").and_then(Value::as_u64) {
+                    last_user_img_indices.push(idx as usize);
+                }
+            }
+        }
+    }
+
+    if !last_user_img_indices.is_empty() {
+        if !diff.supports_edits {
+            return unsupported_feature_response(
+                "image edits are not supported by this diffusion core",
+            );
+        }
+        for idx in last_user_img_indices {
+            if let Some(url) = image_urls.get(idx) {
+                match decode_edit_image_string(url, max_ref_bytes) {
+                    Ok(bytes) => reference_images.push(bytes),
+                    Err(e) => return error_response(e),
+                }
+            }
+        }
+    } else if diff.supports_edits && max_ref_count > 0 {
+        // Multi-turn conversational edit carry-over: reuse the most recent generated or
+        // attached image in the conversation history when the user sends a follow-up prompt.
+        for prev in messages[..last_user_idx].iter().rev() {
+            if let Some(uri) = extract_last_markdown_image_data_uri(&prev.content) {
+                if let Ok(bytes) = decode_edit_image_string(uri, max_ref_bytes) {
+                    reference_images.push(bytes);
+                    break;
+                }
+            }
+            if let Some(parts) = prev.content_parts.as_ref() {
+                if let Some(idx) = parts
+                    .iter()
+                    .rev()
+                    .filter(|p| p.get("type").and_then(Value::as_str) == Some("image"))
+                    .find_map(|p| p.get("image_index").and_then(Value::as_u64))
+                {
+                    if let Some(url) = image_urls.get(idx as usize) {
+                        if let Ok(bytes) = decode_edit_image_string(url, max_ref_bytes) {
+                            reference_images.push(bytes);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let is_edit = !reference_images.is_empty();
+    let parsed = ParsedImageRequest {
+        prompt,
+        model: req.model.clone(),
+        n: 1,
+        size: None,
+        response_format: Some("b64_json".to_string()),
+        output_format: None,
+        steps: None,
+        seed: req.seed,
+        guidance_scale: None,
+        negative_prompt: None,
+        stream: req.stream,
+        core_parameters: req.core_parameters,
+        reference_images,
+        has_non_empty_mask: false,
+        quality: None,
+        style: None,
+        background: None,
+        moderation: None,
+        partial_images: None,
+        input_fidelity: None,
+    };
+
+    let (model_name, _plan, diff_req) = match prepare_diffusion_submission(&engine, parsed, is_edit) {
+        Ok(triple) => triple,
+        Err(resp) => return resp,
+    };
+    let prompt_tok_count = diff_req.prompt_tokens.len();
+    let (req_id, mut rx) = match engine.submit_diffusion(diff_req) {
+        Ok(pair) => pair,
+        Err(e) => return error_response(e),
+    };
+
+    let cmpl_id = format!("chatcmpl-{request_id_str}");
+
+    if req.stream {
+        let guard = CancelGuard::new(req_id, engine.clone());
+        let log_guard = StreamLogGuard::new(
+            request_id_str,
+            "POST",
+            "/v1/chat/completions",
+            request_started,
+        );
+        let initial_state = Some((rx, guard, log_guard, cmpl_id, model_name, prompt_tok_count, 0u8));
+        let stream: std::pin::Pin<Box<dyn Stream<Item = Result<Event, Infallible>> + Send>> =
+            Box::pin(async_stream_unfold(
+                |state: Option<(
+                    tokio::sync::mpsc::UnboundedReceiver<DiffusionEvent>,
+                    CancelGuard,
+                    StreamLogGuard,
+                    String,
+                    String,
+                    usize,
+                    u8,
+                )>| async move {
+                    let Some((
+                        mut receiver,
+                        mut guard,
+                        mut log_guard,
+                        cmpl_id,
+                        model_name,
+                        prompt_tok_count,
+                        phase,
+                    )) = state
+                    else {
+                        return None;
+                    };
+                    if phase == 1 {
+                        let stop_chunk = json!({
+                            "id": cmpl_id,
+                            "object": "chat.completion.chunk",
+                            "created": unix_timestamp_s(),
+                            "model": model_name,
+                            "choices": [{
+                                "index": 0,
+                                "delta": {},
+                                "finish_reason": "stop",
+                            }],
+                            "usage": {
+                                "prompt_tokens": prompt_tok_count,
+                                "completion_tokens": 1,
+                                "total_tokens": prompt_tok_count + 1,
+                            },
+                        });
+                        return Some((
+                            Ok(Event::default().data(stop_chunk.to_string())),
+                            Some((receiver, guard, log_guard, cmpl_id, model_name, prompt_tok_count, 2)),
+                        ));
+                    }
+                    if phase == 2 {
+                        return Some((Ok(Event::default().data("[DONE]")), None));
+                    }
+
+                    loop {
+                        match receiver.recv().await {
+                            Some(DiffusionEvent::Progress { .. }) => continue,
+                            Some(DiffusionEvent::Completed {
+                                mime_type,
+                                bytes,
+                                ..
+                            }) => {
+                                guard.disarm();
+                                log_guard.set_outcome("completed");
+                                let content = format!(
+                                    "![Generated image](data:{mime_type};base64,{})",
+                                    base64_encode(&bytes)
+                                );
+                                let chunk = json!({
+                                    "id": cmpl_id,
+                                    "object": "chat.completion.chunk",
+                                    "created": unix_timestamp_s(),
+                                    "model": model_name,
+                                    "choices": [{
+                                        "index": 0,
+                                        "delta": {
+                                            "role": "assistant",
+                                            "content": content,
+                                        },
+                                        "finish_reason": Value::Null,
+                                    }],
+                                });
+                                return Some((
+                                    Ok(Event::default().data(chunk.to_string())),
+                                    Some((
+                                        receiver,
+                                        guard,
+                                        log_guard,
+                                        cmpl_id,
+                                        model_name,
+                                        prompt_tok_count,
+                                        1,
+                                    )),
+                                ));
+                            }
+                            Some(DiffusionEvent::Error { message, .. }) => {
+                                guard.disarm();
+                                log_guard.set_outcome("error");
+                                let ev = Event::default().data(
+                                    json!({
+                                        "error": {
+                                            "message": message,
+                                            "type": "server_error",
+                                        }
+                                    })
+                                    .to_string(),
+                                );
+                                return Some((Ok(ev), None));
+                            }
+                            None => return None,
+                        }
+                    }
+                },
+                initial_state,
+            ));
+        return Sse::new(stream)
+            .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
+            .into_response();
+    }
+
+    let mut guard = CancelGuard::new(req_id, engine);
+    while let Some(ev) = rx.recv().await {
+        match ev {
+            DiffusionEvent::Progress { .. } => {}
+            DiffusionEvent::Completed {
+                mime_type,
+                bytes,
+                ..
+            } => {
+                guard.disarm();
+                let content = format!(
+                    "![Generated image](data:{mime_type};base64,{})",
+                    base64_encode(&bytes)
+                );
+                return Json(json!({
+                    "id": cmpl_id,
+                    "object": "chat.completion",
+                    "created": unix_timestamp_s(),
+                    "model": model_name,
+                    "choices": [{
+                        "index": 0,
+                        "message": {
+                            "role": "assistant",
+                            "content": content,
+                        },
+                        "finish_reason": "stop",
+                    }],
+                    "usage": {
+                        "prompt_tokens": prompt_tok_count,
+                        "completion_tokens": 1,
+                        "total_tokens": prompt_tok_count + 1,
+                    },
+                }))
+                .into_response();
+            }
+            DiffusionEvent::Error { message, poisoned } => {
+                guard.disarm();
+                let err = if poisoned {
+                    ForgeError::Poisoned(message)
+                } else {
+                    ForgeError::InvalidRequest(message)
+                };
+                return error_response(err);
+            }
+        }
+    }
+    error_response(ForgeError::Contract(
+        "diffusion stream closed before completion".to_string(),
+    ))
+}
+
+async fn execute_image_request(
+    engine: EngineHandle,
+    request_id_str: String,
+    request_started: Instant,
+    path: &'static str,
+    parsed: ParsedImageRequest,
+    is_edit: bool,
+) -> Response {
+    let stream = parsed.stream;
+    let (_model_name, plan, diff_req) = match prepare_diffusion_submission(&engine, parsed, is_edit) {
+        Ok(triple) => triple,
+        Err(resp) => return resp,
+    };
+
+    if stream {
+        if plan.n > 1 {
+            return unsupported_feature_response(
+                "SSE streaming currently supports n=1; omit `stream` or set `n=1`",
+            );
+        }
+        let (req_id, rx) = match engine.submit_diffusion(diff_req) {
+            Ok(pair) => pair,
+            Err(e) => return error_response(e),
+        };
+        let guard = CancelGuard::new(req_id, engine.clone());
+        let log_guard = StreamLogGuard::new(request_id_str, "POST", path, request_started);
+        let output_format = plan.output_format.clone();
+        let initial_state = Some((rx, guard, log_guard, output_format));
+        let stream: std::pin::Pin<Box<dyn Stream<Item = Result<Event, Infallible>> + Send>> =
+            Box::pin(async_stream_unfold(
+                |state: Option<(
+                    tokio::sync::mpsc::UnboundedReceiver<DiffusionEvent>,
+                    CancelGuard,
+                    StreamLogGuard,
+                    String,
+                )>| async move {
+                    let Some((mut receiver, mut guard, mut log_guard, output_format)) = state
+                    else {
+                        return None;
+                    };
+                    match receiver.recv().await {
+                        Some(DiffusionEvent::Progress {
+                            stage,
+                            step,
+                            total_steps,
+                            elapsed_ms,
+                        }) => {
+                            let ev = Event::default().event("image_generation.progress").data(
+                                json!({
+                                    "type": "image_generation.progress",
+                                    "stage": stage,
+                                    "step": step,
+                                    "total_steps": total_steps,
+                                    "elapsed_ms": elapsed_ms,
+                                })
+                                .to_string(),
+                            );
+                            Some((Ok(ev), Some((receiver, guard, log_guard, output_format))))
+                        }
+                        Some(DiffusionEvent::Completed {
+                            mime_type,
+                            bytes,
+                            width,
+                            height,
+                            steps,
+                            seed,
+                            encode_ms,
+                            denoise_ms,
+                            decode_ms,
+                        }) => {
+                            guard.disarm();
+                            log_guard.set_outcome("completed");
+                            let b64 = base64_encode(&bytes);
+                            let ev = Event::default().event("image_generation.completed").data(
+                                json!({
+                                    "type": "image_generation.completed",
+                                    "created_at": unix_timestamp_s(),
+                                    "b64_json": b64,
+                                    "output_format": output_format,
+                                    "mime_type": mime_type,
+                                    "size": format!("{width}x{height}"),
+                                    "width": width,
+                                    "height": height,
+                                    "steps": steps,
+                                    "seed": seed,
+                                    "usage": {
+                                        "encode_ms": encode_ms,
+                                        "denoise_ms": denoise_ms,
+                                        "decode_ms": decode_ms,
+                                    },
+                                })
+                                .to_string(),
+                            );
+                            Some((Ok(ev), None))
+                        }
+                        Some(DiffusionEvent::Error { message, .. }) => {
+                            guard.disarm();
+                            log_guard.set_outcome("error");
+                            let ev = Event::default().event("error").data(
+                                json!({
+                                    "error": {
+                                        "message": message,
+                                        "type": "server_error",
+                                    }
+                                })
+                                .to_string(),
+                            );
+                            Some((Ok(ev), None))
+                        }
+                        None => None,
+                    }
+                },
+                initial_state,
+            ));
+        return Sse::new(stream)
+            .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
+            .into_response();
+    }
+
+    let mut data_items: Vec<Value> = Vec::with_capacity(plan.n as usize);
+    let mut total_encode_ms: u64 = 0;
+    let mut total_denoise_ms: u64 = 0;
+    let mut total_decode_ms: u64 = 0;
+    let mut last_mime = String::new();
+    let mut last_width = plan.width;
+    let mut last_height = plan.height;
+    let mut last_steps = plan.steps;
+
+    for idx in 0..plan.n {
+        let mut item_req = diff_req.clone();
+        item_req.seed = plan.seed.wrapping_add(u64::from(idx));
+        let (req_id, mut rx) = match engine.submit_diffusion(item_req) {
+            Ok(pair) => pair,
+            Err(e) => return error_response(e),
+        };
+        let mut guard = CancelGuard::new(req_id, engine.clone());
+        let mut completed = false;
+        while let Some(ev) = rx.recv().await {
+            match ev {
+                DiffusionEvent::Progress { .. } => {}
+                DiffusionEvent::Completed {
+                    mime_type,
+                    bytes,
+                    width,
+                    height,
+                    steps,
+                    seed: _,
+                    encode_ms,
+                    denoise_ms,
+                    decode_ms,
+                } => {
+                    guard.disarm();
+                    last_mime = mime_type;
+                    last_width = width;
+                    last_height = height;
+                    last_steps = steps;
+                    total_encode_ms = total_encode_ms.saturating_add(encode_ms);
+                    total_denoise_ms = total_denoise_ms.saturating_add(denoise_ms);
+                    total_decode_ms = total_decode_ms.saturating_add(decode_ms);
+                    data_items.push(json!({
+                        "b64_json": base64_encode(&bytes),
+                    }));
+                    completed = true;
+                    break;
+                }
+                DiffusionEvent::Error { message, poisoned } => {
+                    guard.disarm();
+                    let err = if poisoned {
+                        ForgeError::Poisoned(message)
+                    } else {
+                        ForgeError::InvalidRequest(message)
+                    };
+                    return error_response(err);
+                }
+            }
+        }
+        if !completed {
+            return error_response(ForgeError::Contract(
+                "diffusion stream closed before completion".to_string(),
+            ));
+        }
+    }
+
+    Json(json!({
+        "created": unix_timestamp_s(),
+        "data": data_items,
+        "output_format": plan.output_format,
+        "mime_type": last_mime,
+        "size": format!("{last_width}x{last_height}"),
+        "usage": {
+            "encode_ms": total_encode_ms,
+            "denoise_ms": total_denoise_ms,
+            "decode_ms": total_decode_ms,
+            "steps": last_steps,
+            "seed": plan.seed,
+            "n": plan.n,
+        }
+    }))
+    .into_response()
+}
+
+fn async_stream_unfold<S, F, Fut, T>(
+    f: F,
+    seed: S,
+) -> impl Stream<Item = T>
+where
+    F: FnMut(S) -> Fut,
+    Fut: std::future::Future<Output = Option<(T, S)>>,
+{
+    futures_util::stream::unfold(seed, f)
+}
+
+async fn images_generations_handler(
+    State(engine): State<EngineHandle>,
+    request_id_ext: Option<Extension<RequestId>>,
+    headers: HeaderMap,
+    Json(req): Json<ImageGenerationRequestBody>,
+) -> Response {
+    let request_started = Instant::now();
+    if let Err(e) = check_auth(&engine, &headers) {
+        return error_response(e);
+    }
+    let request_id = request_id_from_extension(request_id_ext);
+    let parsed = ParsedImageRequest {
+        prompt: req.prompt,
+        model: req.model,
+        n: req.n.unwrap_or(1),
+        size: req.size,
+        response_format: req.response_format,
+        output_format: req.output_format,
+        steps: req.steps.or(req.num_inference_steps),
+        seed: req.seed,
+        guidance_scale: req.guidance_scale,
+        negative_prompt: req.negative_prompt,
+        stream: req.stream,
+        core_parameters: req.core_parameters,
+        reference_images: Vec::new(),
+        has_non_empty_mask: value_is_non_empty(req.mask.as_ref()),
+        quality: req.quality,
+        style: req.style,
+        background: req.background,
+        moderation: req.moderation,
+        partial_images: req.partial_images,
+        input_fidelity: req.input_fidelity,
+    };
+    execute_image_request(
+        engine,
+        request_id,
+        request_started,
+        "/v1/images/generations",
+        parsed,
+        false,
+    )
+    .await
+}
+
+async fn images_edits_handler(
+    State(engine): State<EngineHandle>,
+    request_id_ext: Option<Extension<RequestId>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let request_started = Instant::now();
+    if let Err(e) = check_auth(&engine, &headers) {
+        return error_response(e);
+    }
+    let Some(ref diff) = engine.info.diffusion else {
+        return unsupported_feature_response(
+            "/v1/images/edits is not supported by this core",
+        );
+    };
+    if MediaModality::try_from(diff.modality) != Ok(MediaModality::Image) || !diff.supports_edits {
+        return unsupported_feature_response(
+            "/v1/images/edits is not supported by this core",
+        );
+    }
+    let max_ref_bytes = usize::try_from(diff.max_reference_media_bytes)
+        .ok()
+        .filter(|&b| b > 0)
+        .unwrap_or(DEFAULT_HTTP_BODY_BYTES);
+    let content_type = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("application/json");
+    let parsed = if content_type
+        .trim_start()
+        .to_ascii_lowercase()
+        .starts_with("multipart/form-data")
+    {
+        match parse_edit_request_from_multipart(content_type, &body, max_ref_bytes) {
+            Ok(p) => p,
+            Err(e) => return error_response(e),
+        }
+    } else {
+        match parse_edit_request_from_json(&body, max_ref_bytes) {
+            Ok(p) => p,
+            Err(e) => return error_response(e),
+        }
+    };
+    let request_id = request_id_from_extension(request_id_ext);
+    execute_image_request(
+        engine,
+        request_id,
+        request_started,
+        "/v1/images/edits",
+        parsed,
+        true,
+    )
+    .await
 }
 
 #[cfg(test)]
@@ -6755,6 +8294,8 @@ mod tests {
             frontend_contract: None,
             core_parameters: Vec::new(),
             default_core_parameters: BTreeMap::new(),
+            diffusion: None,
+            is_diffusion_only: false,
         };
 
         let text_meta = superalloy_model_metadata_for_info(&make_info(VisionCapacity::text_only()));
@@ -7331,4 +8872,249 @@ mod tests {
         }
     }
 
+    fn test_diffusion_model_info(supports_edits: bool) -> crate::runtime::ModelInfo {
+        use superalloy_ingot::proto::{
+            AudioPcmFormat, CoreParameterSpec, DefaultSamplingParameters, IterationBounds,
+            MediaBucketSpec, MediaPixelFormat, VisionCapacity,
+        };
+        crate::runtime::ModelInfo {
+            model_id: "org/test-diff-image".to_string(),
+            served_model_name: None,
+            identity: "test-diff-image-v1".to_string(),
+            deployment_id: "apple10-tp1".to_string(),
+            max_active: 2,
+            max_sequence_tokens: 512,
+            effective_max_context: 512,
+            total_kv_pages: 0,
+            kv_cache_limit: crate::limits::KvCacheLimit::Memory,
+            memory_limit: None,
+            prefill_chunk_size: 512,
+            page_tokens: 0,
+            vocab_size: 32_000,
+            speculative_method: "none".to_string(),
+            draft_tokens: 0,
+            mtp_adaptive_verification: false,
+            vision_capacity: VisionCapacity::text_only(),
+            sampling_defaults: DefaultSamplingParameters::default(),
+            frontend_contract: None,
+            core_parameters: vec![CoreParameterSpec {
+                name: "guidance_scale".to_string(),
+                default_value: 3.5,
+                min_value: 1.0,
+                max_value: 10.0,
+                affects_prefix_cache: false,
+                parameter_index: 0,
+            }],
+            default_core_parameters: BTreeMap::new(),
+            diffusion: Some(DiffusionContract {
+                modality: MediaModality::Image as i32,
+                iterations: Some(IterationBounds {
+                    min_steps: 1,
+                    default_steps: 8,
+                    max_steps: 24,
+                }),
+                pixel_format: MediaPixelFormat::Rgb8 as i32,
+                audio_format: AudioPcmFormat::Unspecified as i32,
+                default_bucket_index: 0,
+                buckets: vec![
+                    MediaBucketSpec {
+                        bucket_index: 0,
+                        label: "512x512".to_string(),
+                        width: 512,
+                        height: 512,
+                        frames: 1,
+                        fps_numerator: 0,
+                        fps_denominator: 0,
+                        audio_sample_rate_hz: 0,
+                        audio_channels: 0,
+                        audio_samples: 0,
+                        visual_output_bytes: 512 * 512 * 3,
+                        audio_output_bytes: 0,
+                        required_state_row_bytes: 4096,
+                    },
+                    MediaBucketSpec {
+                        bucket_index: 1,
+                        label: "1024x1024".to_string(),
+                        width: 1024,
+                        height: 1024,
+                        frames: 1,
+                        fps_numerator: 0,
+                        fps_denominator: 0,
+                        audio_sample_rate_hz: 0,
+                        audio_channels: 0,
+                        audio_samples: 0,
+                        visual_output_bytes: 1024 * 1024 * 3,
+                        audio_output_bytes: 0,
+                        required_state_row_bytes: 4096,
+                    },
+                ],
+                max_batch_outputs: 2,
+                supports_edits,
+                supports_mask: false,
+                supports_negative_prompt: false,
+                max_reference_media: if supports_edits { 2 } else { 0 },
+                max_reference_media_bytes: if supports_edits { 128 * 1024 * 1024 } else { 0 },
+                requires_text_encoder: true,
+                supported_output_formats: vec![
+                    "png".to_string(),
+                    "jpeg".to_string(),
+                    "webp".to_string(),
+                ],
+                default_output_format: "png".to_string(),
+            }),
+            is_diffusion_only: true,
+        }
+    }
+
+    #[test]
+    fn diffusion_models_metadata_and_body_limit_report_capabilities() {
+        let info = test_diffusion_model_info(true);
+        let meta = superalloy_model_metadata_for_info(&info);
+        assert_eq!(meta["image_generation"], json!(true));
+        assert_eq!(meta["image_editing"], json!(true));
+        assert_eq!(meta["resolutions"], json!(["512x512", "1024x1024"]));
+        assert_eq!(
+            meta["iteration_bounds"],
+            json!({"min_steps": 1, "default_steps": 8, "max_steps": 24})
+        );
+        assert_eq!(meta["default_output_format"], json!("png"));
+
+        let limit =
+            resolve_http_body_limit_for_core(&info.vision_capacity, info.diffusion.as_ref());
+        assert!(
+            limit > DEFAULT_HTTP_BODY_BYTES && limit <= MAX_DIFFUSION_HTTP_BODY_BYTES,
+            "diffusion max_reference_media_bytes must raise body limit cleanly (got {limit})"
+        );
+    }
+
+    #[test]
+    fn diffusion_image_validation_rejects_unsupported_openai_features_with_400() {
+        let info = test_diffusion_model_info(false);
+        let base_req = || ParsedImageRequest {
+            prompt: "a red apple on a table".to_string(),
+            model: None,
+            n: 1,
+            size: Some("1024x1024".to_string()),
+            response_format: Some("b64_json".to_string()),
+            output_format: Some("webp".to_string()),
+            steps: Some(8),
+            seed: Some(42),
+            guidance_scale: Some(4.0),
+            negative_prompt: None,
+            stream: false,
+            core_parameters: None,
+            reference_images: Vec::new(),
+            has_non_empty_mask: false,
+            quality: None,
+            style: None,
+            background: None,
+            moderation: None,
+            partial_images: None,
+            input_fidelity: None,
+        };
+
+        let ok = validate_and_resolve_image_request(&info, &base_req(), false)
+            .expect("valid image generation request must pass");
+        assert_eq!(ok.bucket_index, 1);
+        assert_eq!(ok.steps, 8);
+        assert_eq!(ok.output_format, "webp");
+
+        // Every unsupported OpenAI field must fail closed with UnsupportedFeature (HTTP 400).
+        let cases: Vec<(&str, Box<dyn Fn(&mut ParsedImageRequest)>)> = vec![
+            ("quality", Box::new(|r| r.quality = Some(json!("hd")))),
+            ("style", Box::new(|r| r.style = Some(json!("vivid")))),
+            ("background", Box::new(|r| r.background = Some(json!("transparent")))),
+            ("moderation", Box::new(|r| r.moderation = Some(json!("low")))),
+            ("partial_images", Box::new(|r| r.partial_images = Some(json!(2)))),
+            ("input_fidelity", Box::new(|r| r.input_fidelity = Some(json!("high")))),
+            ("mask", Box::new(|r| r.has_non_empty_mask = true)),
+            ("negative_prompt", Box::new(|r| r.negative_prompt = Some("blurry".to_string()))),
+            ("response_format url", Box::new(|r| r.response_format = Some("url".to_string()))),
+            ("output_format gif", Box::new(|r| r.output_format = Some("gif".to_string()))),
+            ("steps > max", Box::new(|r| r.steps = Some(99))),
+            ("n > max_batch_outputs", Box::new(|r| r.n = 4)),
+        ];
+        for (label, mutate) in cases {
+            let mut r = base_req();
+            mutate(&mut r);
+            let err = validate_and_resolve_image_request(&info, &r, false)
+                .expect_err(&format!("{label} must be rejected"));
+            assert!(
+                matches!(err, ImageValidationError::UnsupportedFeature(_)),
+                "expected UnsupportedFeature for {label}, got {err:?}"
+            );
+            let resp = err.into_response();
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        }
+
+        // Edits on non-edit core rejected with UnsupportedFeature.
+        let edit_err = validate_and_resolve_image_request(&info, &base_req(), true)
+            .expect_err("edits on non-edit core must fail");
+        assert!(matches!(edit_err, ImageValidationError::UnsupportedFeature(_)));
+
+        // guidance_scale on core without declared "guidance_scale" CoreParameterSpec rejected.
+        let mut cfg_free_info = test_diffusion_model_info(false);
+        cfg_free_info.core_parameters.clear();
+        let gs_err = validate_and_resolve_image_request(&cfg_free_info, &base_req(), false)
+            .expect_err("guidance_scale on CFG-free core must fail");
+        assert!(matches!(gs_err, ImageValidationError::UnsupportedFeature(_)));
+    }
+
+    #[test]
+    fn diffusion_edit_parses_multipart_and_json_payloads() {
+        let img1 = vec![0x89, b'P', b'N', b'G', 1, 2, 3, 4];
+        let img2 = vec![0xFF, 0xD8, 0xFF, 0xE0, 5, 6, 7, 8];
+
+        // 1. RFC 7578 multipart/form-data with `image` and `image[]` plus form parameters.
+        let boundary = "----SuperalloyBoundary7MA4YWxkTrZu0gW";
+        let ct = format!("multipart/form-data; boundary=\"{boundary}\"");
+        let mut mp = Vec::new();
+        mp.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
+        mp.extend_from_slice(
+            b"Content-Disposition: form-data; name=\"prompt\"\r\n\r\nMake it sunset\r\n",
+        );
+        mp.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
+        mp.extend_from_slice(b"Content-Disposition: form-data; name=\"steps\"\r\n\r\n12\r\n");
+        mp.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
+        mp.extend_from_slice(b"Content-Disposition: form-data; name=\"stream\"\r\n\r\ntrue\r\n");
+        mp.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
+        mp.extend_from_slice(
+            b"Content-Disposition: form-data; name=\"image\"; filename=\"a.png\"\r\nContent-Type: image/png\r\n\r\n",
+        );
+        mp.extend_from_slice(&img1);
+        mp.extend_from_slice(b"\r\n");
+        mp.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
+        mp.extend_from_slice(
+            b"Content-Disposition: form-data; name=\"image[]\"; filename=\"b.jpg\"\r\nContent-Type: image/jpeg\r\n\r\n",
+        );
+        mp.extend_from_slice(&img2);
+        mp.extend_from_slice(b"\r\n");
+        mp.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
+
+        let parsed_mp = parse_edit_request_from_multipart(&ct, &mp, 1024 * 1024)
+            .expect("multipart edit parse");
+        assert_eq!(parsed_mp.prompt, "Make it sunset");
+        assert_eq!(parsed_mp.steps, Some(12));
+        assert!(parsed_mp.stream);
+        assert_eq!(parsed_mp.reference_images, vec![img1.clone(), img2.clone()]);
+        assert!(!parsed_mp.has_non_empty_mask);
+
+        // 2. application/json with raw base64 and data URI.
+        let json_body = serde_json::to_vec(&json!({
+            "prompt": "Swap background",
+            "image": [
+                base64_encode(&img1),
+                format!("data:image/jpeg;base64,{}", base64_encode(&img2)),
+            ],
+            "output_format": "jpeg",
+            "num_inference_steps": 10,
+        }))
+        .unwrap();
+        let parsed_json = parse_edit_request_from_json(&json_body, 1024 * 1024)
+            .expect("JSON edit parse");
+        assert_eq!(parsed_json.prompt, "Swap background");
+        assert_eq!(parsed_json.steps, Some(10));
+        assert_eq!(parsed_json.output_format.as_deref(), Some("jpeg"));
+        assert_eq!(parsed_json.reference_images, vec![img1, img2]);
+    }
 }

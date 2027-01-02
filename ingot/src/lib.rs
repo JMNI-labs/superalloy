@@ -31,8 +31,9 @@ pub use executable::{
 };
 pub use inspect::{
     build_inspect_report, build_inspect_report_with_options, inspect_json,
-    inspect_json_with_options, AllocationInspect, DeploymentInspect, FrontendInspect,
-    GraphInspect, InspectOptions, InspectReport, RankInspect, SpeculativeInspect, TensorInspect,
+    inspect_json_with_options, AllocationInspect, DeploymentInspect, DiffusionInspect,
+    FrontendInspect, GraphInspect, InspectOptions, InspectReport, IterationBoundsInspect,
+    MediaBucketInspect, RankInspect, SpeculativeInspect, TensorInspect,
 };
 #[doc(hidden)]
 pub use ple::ple_test_support;

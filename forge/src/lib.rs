@@ -59,8 +59,9 @@ pub use program_format::{
     SymbolicArg, SymbolicOp, PROGRAM_BUNDLE_VERSION,
 };
 pub use runtime::{
-    compute_completion_digest, resolve_core_parameters, resolve_core_parameters_with_defaults,
-    validate_core_parameter_overrides, EngineConfig, EngineHandle, InferenceRequest, ModelInfo,
+    compute_completion_digest, encode_media_pixels, parse_size_string, resolve_core_parameters,
+    resolve_core_parameters_with_defaults, snap_media_bucket, validate_core_parameter_overrides,
+    DiffusionEvent, DiffusionImageRequest, EngineConfig, EngineHandle, InferenceRequest, ModelInfo,
     StreamEvent,
 };
 pub use scheduler::cost::{CostCatalog, EstimateFreshness, GraphCostKey, DEFAULT_ESTIMATE_TTL_NS};

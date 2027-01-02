@@ -446,6 +446,7 @@ pub fn build_real_metal4_ingot(
                 embedding_tables: vec![],
                 tuned_bindings: vec![],
                 arg_bindings: vec![],
+                media_bucket_index: None,
             },
             GraphContract {
                 name: "decode_b1".to_string(),
@@ -466,6 +467,7 @@ pub fn build_real_metal4_ingot(
                     tuning_program: "tune_startup".to_string(),
                 }],
                 arg_bindings: vec![],
+                media_bucket_index: None,
             },
             GraphContract {
                 name: "decode_b4".to_string(),
@@ -483,6 +485,7 @@ pub fn build_real_metal4_ingot(
                 embedding_tables: vec![],
                 tuned_bindings: vec![],
                 arg_bindings: vec![],
+                media_bucket_index: None,
             },
         ],
         startup_tuning: vec![StartupTuningProgram {
@@ -501,6 +504,7 @@ pub fn build_real_metal4_ingot(
             parameter_index: 0,
         }],
         speculative: None,
+        diffusion: None,
     };
 
     let allocations = vec![
@@ -1090,6 +1094,7 @@ pub fn build_pipelined_metal4_ingot(
         tensors: vec![],
         core_parameters: vec![],
         speculative: None,
+        diffusion: None,
     };
 
     let alloc = |id: u32, name: &str, class: StorageClass, nbytes: u64, align: u64| Allocation {

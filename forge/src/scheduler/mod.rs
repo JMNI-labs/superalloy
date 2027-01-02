@@ -488,7 +488,13 @@ impl UsefulWorkScheduler {
         };
         let offload_identity = OffloadIdentity::derive(model_id, state_mode);
         let prefix_tree = PrefixCheckpointTree::new(
-            page_tokens as u64,
+            if page_tokens == 0 {
+                // Zero-KV diffusion cores (`total_kv_pages == 0`) never populate the prefix tree;
+                // supply a non-zero nominal page size solely to satisfy the constructor invariant.
+                64
+            } else {
+                page_tokens as u64
+            },
             page_bytes.max(1),
             row_bytes.max(1),
             total_kv_pages,
@@ -4439,6 +4445,7 @@ mod tests {
                 embedding_tables: vec![],
                 tuned_bindings: vec![],
                 arg_bindings: vec![],
+                media_bucket_index: None,
             }
         };
         let graphs = vec![

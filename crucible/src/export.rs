@@ -13,16 +13,17 @@ use serde::Serialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use superalloy_ingot::proto::{
-    Allocation, AllocationOffset, ArgBinding, ArgBindingTarget, CacheGeometry, CompletionCursor,
-    ContinuationLayout, CoreBody, CoreParameterSpec, DefaultSamplingParameters, DeploymentBody,
-    DynamicCapacityGroup, DynamicSizing, EmbeddingTableDesc, ExecutableKind, FrontendAsset,
-    FrontendContract, GraphContract, ImageLayoutKind, ImagePreprocessorKind, Initializer,
-    InputIndexing, PagePlane, PayloadDescriptor, PayloadRole, PayloadSlice, PayloadUse,
-    ProgramKind, PublisherMetadata, RankBody, ReasoningParser, ReasoningParserKind, RelocationKind,
-    SamplingFloatRange, SamplingIntRange, SamplingRanges, ScalePlaneDescriptor, ServingContract,
-    SpeculativeContract, StartupTuningProgram, StateAccess, StateAccessKind, StateRegion,
-    StorageClass, TensorDType, TensorDescriptor, ToolParser, ToolParserKind, TunedBinding,
-    TypedRelocation, ValueBinding, ValueSource, VisionCapacity, VocabContract,
+    Allocation, AllocationOffset, ArgBinding, ArgBindingTarget, AudioPcmFormat, CacheGeometry,
+    CompletionCursor, ContinuationLayout, CoreBody, CoreParameterSpec, DefaultSamplingParameters,
+    DeploymentBody, DiffusionContract, DynamicCapacityGroup, DynamicSizing, EmbeddingTableDesc,
+    ExecutableKind, FrontendAsset, FrontendContract, GraphContract, ImageLayoutKind,
+    ImagePreprocessorKind, Initializer, InputIndexing, IterationBounds, MediaBucketSpec,
+    MediaModality, MediaPixelFormat, PagePlane, PayloadDescriptor, PayloadRole, PayloadSlice,
+    PayloadUse, ProgramKind, PublisherMetadata, RankBody, ReasoningParser, ReasoningParserKind,
+    RelocationKind, SamplingFloatRange, SamplingIntRange, SamplingRanges, ScalePlaneDescriptor,
+    ServingContract, SpeculativeContract, StartupTuningProgram, StateAccess, StateAccessKind,
+    StateRegion, StorageClass, TensorDType, TensorDescriptor, ToolParser, ToolParserKind,
+    TunedBinding, TypedRelocation, ValueBinding, ValueSource, VisionCapacity, VocabContract,
 };
 use superalloy_ingot::{
     build_inspect_report, cache_geometry_fingerprint, collective_dtype_element_bytes,
@@ -1464,6 +1465,16 @@ fn parse_contract_and_rank(
             .unwrap_or_default(),
     };
 
+    let diffusion = match obj.get("diffusion") {
+        Some(Value::Object(d_obj)) => Some(parse_diffusion_contract(d_obj)?),
+        Some(Value::Null) | None => None,
+        Some(_) => {
+            return Err(CrucibleError::Contract(
+                "ServingContract.diffusion must be an object or null".to_string(),
+            ))
+        }
+    };
+
     let serving = ServingContract {
         model_id,
         identity,
@@ -1488,6 +1499,7 @@ fn parse_contract_and_rank(
         tensors,
         core_parameters,
         speculative,
+        diffusion,
     };
 
     Ok((serving, allocations, initializers, meta))
@@ -1998,6 +2010,9 @@ fn parse_program_kind(val: &Value) -> Result<i32, CrucibleError> {
             "startup_tuning" => ProgramKind::StartupTuning,
             "speculative_draft" => ProgramKind::SpeculativeDraft,
             "encode" => ProgramKind::Encode,
+            "diffusion_encode" => ProgramKind::DiffusionEncode,
+            "diffusion_denoise" => ProgramKind::DiffusionDenoise,
+            "diffusion_decode" => ProgramKind::DiffusionDecode,
             other => {
                 return Err(CrucibleError::Contract(format!(
                     "unknown ProgramKind `{other}`"
@@ -2068,6 +2083,17 @@ fn parse_value_source(val: &Value) -> Result<i32, CrucibleError> {
             "shared_prefix_length" => ValueSource::SharedPrefixLength,
             "embedding_f32" => ValueSource::EmbeddingF32,
             "score_f32" => ValueSource::ScoreF32,
+            "diffusion_step_index" => ValueSource::DiffusionStepIndex,
+            "diffusion_step_count" => ValueSource::DiffusionStepCount,
+            "diffusion_seed" => ValueSource::DiffusionSeed,
+            "diffusion_bucket_index" => ValueSource::DiffusionBucketIndex,
+            "diffusion_dims" => ValueSource::DiffusionDims,
+            "image_feature_slot" => ValueSource::ImageFeatureSlot,
+            "media_output_bytes" => ValueSource::MediaOutputBytes,
+            "audio_output_bytes" => ValueSource::AudioOutputBytes,
+            "reference_media_meta" => ValueSource::ReferenceMediaMeta,
+            "negative_prompt_token" => ValueSource::NegativePromptToken,
+            "negative_query_length" => ValueSource::NegativeQueryLength,
             other => {
                 return Err(CrucibleError::Contract(format!(
                     "unknown ValueSource `{other}`"
@@ -2240,6 +2266,235 @@ fn parse_graph(obj: &serde_json::Map<String, Value>) -> Result<GraphContract, Cr
         embedding_tables: parse_u32_vec(obj, "embedding_tables")?,
         tuned_bindings,
         arg_bindings,
+        media_bucket_index: opt_u64(obj, "media_bucket_index")?
+            .map(|v| {
+                u32::try_from(v).map_err(|_| {
+                    CrucibleError::Contract(format!(
+                        "graph `media_bucket_index` ({v}) overflows u32"
+                    ))
+                })
+            })
+            .transpose()?,
+    })
+}
+
+fn parse_diffusion_contract(
+    obj: &serde_json::Map<String, Value>,
+) -> Result<DiffusionContract, CrucibleError> {
+    let req_u32_field = |m: &serde_json::Map<String, Value>, key: &str| -> Result<u32, CrucibleError> {
+        let v = opt_u64(m, key)?.ok_or_else(|| {
+            CrucibleError::Contract(format!("diffusion contract missing required integer `{key}`"))
+        })?;
+        u32::try_from(v)
+            .map_err(|_| CrucibleError::Contract(format!("diffusion `{key}` ({v}) overflows u32")))
+    };
+    let opt_u32_field =
+        |m: &serde_json::Map<String, Value>, key: &str, default: u32| -> Result<u32, CrucibleError> {
+            match opt_u64(m, key)? {
+                Some(v) => u32::try_from(v).map_err(|_| {
+                    CrucibleError::Contract(format!("diffusion `{key}` ({v}) overflows u32"))
+                }),
+                None => Ok(default),
+            }
+        };
+    let opt_bool_field =
+        |m: &serde_json::Map<String, Value>, key: &str, default: bool| -> Result<bool, CrucibleError> {
+            match m.get(key) {
+                None | Some(Value::Null) => Ok(default),
+                Some(Value::Bool(b)) => Ok(*b),
+                Some(other) => Err(CrucibleError::Contract(format!(
+                    "diffusion `{key}` must be a boolean, got {other}"
+                ))),
+            }
+        };
+
+    let modality = match obj.get("modality") {
+        Some(Value::Number(n)) => {
+            let v = n.as_i64().ok_or_else(|| {
+                CrucibleError::Contract(format!("invalid integer MediaModality `{n}`"))
+            })?;
+            let iv = i32::try_from(v).map_err(|_| {
+                CrucibleError::Contract(format!("MediaModality `{v}` overflows i32"))
+            })?;
+            match MediaModality::try_from(iv) {
+                Ok(m) if m != MediaModality::Unspecified => m as i32,
+                _ => {
+                    return Err(CrucibleError::Contract(format!(
+                        "invalid or unspecified MediaModality `{v}`"
+                    )))
+                }
+            }
+        }
+        Some(Value::String(s)) => match s.trim().to_ascii_lowercase().as_str() {
+            "image" => MediaModality::Image as i32,
+            "video" => MediaModality::Video as i32,
+            "audio" => MediaModality::Audio as i32,
+            "audio_video" => MediaModality::AudioVideo as i32,
+            other => {
+                return Err(CrucibleError::Contract(format!(
+                    "unknown MediaModality `{other}`"
+                )))
+            }
+        },
+        other => {
+            return Err(CrucibleError::Contract(format!(
+                "diffusion `modality` must be a valid MediaModality int or string, got {other:?}"
+            )))
+        }
+    };
+
+    let pixel_format = match obj.get("pixel_format") {
+        None | Some(Value::Null) => MediaPixelFormat::Unspecified as i32,
+        Some(Value::Number(n)) => {
+            let v = n.as_i64().ok_or_else(|| {
+                CrucibleError::Contract(format!("invalid integer MediaPixelFormat `{n}`"))
+            })?;
+            let iv = i32::try_from(v).map_err(|_| {
+                CrucibleError::Contract(format!("MediaPixelFormat `{v}` overflows i32"))
+            })?;
+            MediaPixelFormat::try_from(iv).map_err(|_| {
+                CrucibleError::Contract(format!("unknown MediaPixelFormat `{v}`"))
+            })? as i32
+        }
+        Some(Value::String(s)) => match s.trim().to_ascii_lowercase().as_str() {
+            "rgb8" => MediaPixelFormat::Rgb8 as i32,
+            "rgba8" => MediaPixelFormat::Rgba8 as i32,
+            "nv12" => MediaPixelFormat::Nv12 as i32,
+            "unspecified" | "" => MediaPixelFormat::Unspecified as i32,
+            other => {
+                return Err(CrucibleError::Contract(format!(
+                    "unknown MediaPixelFormat `{other}`"
+                )))
+            }
+        },
+        Some(other) => {
+            return Err(CrucibleError::Contract(format!(
+                "diffusion `pixel_format` must be int or string, got {other}"
+            )))
+        }
+    };
+
+    let audio_format = match obj.get("audio_format") {
+        None | Some(Value::Null) => AudioPcmFormat::Unspecified as i32,
+        Some(Value::Number(n)) => {
+            let v = n.as_i64().ok_or_else(|| {
+                CrucibleError::Contract(format!("invalid integer AudioPcmFormat `{n}`"))
+            })?;
+            let iv = i32::try_from(v).map_err(|_| {
+                CrucibleError::Contract(format!("AudioPcmFormat `{v}` overflows i32"))
+            })?;
+            AudioPcmFormat::try_from(iv).map_err(|_| {
+                CrucibleError::Contract(format!("unknown AudioPcmFormat `{v}`"))
+            })? as i32
+        }
+        Some(Value::String(s)) => match s.trim().to_ascii_lowercase().as_str() {
+            "pcm_s16le" => AudioPcmFormat::PcmS16le as i32,
+            "pcm_f32le" => AudioPcmFormat::PcmF32le as i32,
+            "unspecified" | "" => AudioPcmFormat::Unspecified as i32,
+            other => {
+                return Err(CrucibleError::Contract(format!(
+                    "unknown AudioPcmFormat `{other}`"
+                )))
+            }
+        },
+        Some(other) => {
+            return Err(CrucibleError::Contract(format!(
+                "diffusion `audio_format` must be int or string, got {other}"
+            )))
+        }
+    };
+
+    let it = obj
+        .get("iterations")
+        .and_then(Value::as_object)
+        .ok_or_else(|| {
+            CrucibleError::Contract("diffusion `iterations` must be an object".to_string())
+        })?;
+    let iterations = Some(IterationBounds {
+        min_steps: req_u32_field(it, "min_steps")?,
+        default_steps: req_u32_field(it, "default_steps")?,
+        max_steps: req_u32_field(it, "max_steps")?,
+    });
+
+    let arr = obj
+        .get("buckets")
+        .and_then(Value::as_array)
+        .ok_or_else(|| {
+            CrucibleError::Contract("diffusion `buckets` must be a non-empty array".to_string())
+        })?;
+    let mut buckets = Vec::with_capacity(arr.len());
+    for item in arr {
+        let bo = item.as_object().ok_or_else(|| {
+            CrucibleError::Contract("MediaBucketSpec entry must be an object".to_string())
+        })?;
+        let label = bo
+            .get("label")
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                CrucibleError::Contract("MediaBucketSpec missing string `label`".to_string())
+            })?
+            .to_string();
+        buckets.push(MediaBucketSpec {
+            bucket_index: req_u32_field(bo, "bucket_index")?,
+            label,
+            width: opt_u32_field(bo, "width", 0)?,
+            height: opt_u32_field(bo, "height", 0)?,
+            frames: opt_u32_field(bo, "frames", 1)?,
+            fps_numerator: opt_u32_field(bo, "fps_numerator", 0)?,
+            fps_denominator: opt_u32_field(bo, "fps_denominator", 0)?,
+            audio_sample_rate_hz: opt_u32_field(bo, "audio_sample_rate_hz", 0)?,
+            audio_channels: opt_u32_field(bo, "audio_channels", 0)?,
+            audio_samples: opt_u64(bo, "audio_samples")?.unwrap_or(0),
+            visual_output_bytes: opt_u64(bo, "visual_output_bytes")?.unwrap_or(0),
+            audio_output_bytes: opt_u64(bo, "audio_output_bytes")?.unwrap_or(0),
+            required_state_row_bytes: opt_u64(bo, "required_state_row_bytes")?.unwrap_or(0),
+        });
+    }
+
+    let fmt_arr = obj
+        .get("supported_output_formats")
+        .and_then(Value::as_array)
+        .ok_or_else(|| {
+            CrucibleError::Contract(
+                "diffusion `supported_output_formats` must be an array of strings".to_string(),
+            )
+        })?;
+    let mut supported_output_formats = Vec::with_capacity(fmt_arr.len());
+    for v in fmt_arr {
+        let s = v.as_str().ok_or_else(|| {
+            CrucibleError::Contract(format!(
+                "diffusion `supported_output_formats` entry must be string, got {v}"
+            ))
+        })?;
+        supported_output_formats.push(s.to_string());
+    }
+
+    let default_output_format = obj
+        .get("default_output_format")
+        .and_then(Value::as_str)
+        .ok_or_else(|| {
+            CrucibleError::Contract(
+                "diffusion `default_output_format` must be a string".to_string(),
+            )
+        })?
+        .to_string();
+
+    Ok(DiffusionContract {
+        modality,
+        iterations,
+        pixel_format,
+        audio_format,
+        default_bucket_index: opt_u32_field(obj, "default_bucket_index", 0)?,
+        buckets,
+        max_batch_outputs: opt_u32_field(obj, "max_batch_outputs", 1)?,
+        supports_edits: opt_bool_field(obj, "supports_edits", false)?,
+        supports_mask: opt_bool_field(obj, "supports_mask", false)?,
+        supports_negative_prompt: opt_bool_field(obj, "supports_negative_prompt", false)?,
+        max_reference_media: opt_u32_field(obj, "max_reference_media", 0)?,
+        max_reference_media_bytes: opt_u64(obj, "max_reference_media_bytes")?.unwrap_or(0),
+        requires_text_encoder: opt_bool_field(obj, "requires_text_encoder", true)?,
+        supported_output_formats,
+        default_output_format,
     })
 }
 
@@ -2272,6 +2527,8 @@ fn parse_tensor_dtype(val: &Value) -> Result<i32, CrucibleError> {
             "int32" | "i32" => TensorDType::Int32,
             "int64" | "i64" => TensorDType::Int64,
             "uint32" | "u32" => TensorDType::Uint32,
+            "uint8" | "u8" => TensorDType::Uint8,
+            "int16" | "i16" => TensorDType::Int16,
             other => {
                 return Err(CrucibleError::Contract(format!(
                     "unknown TensorDType `{other}`"
@@ -2463,4 +2720,65 @@ fn parse_initializer(
             role,
         }),
     })
+}
+
+#[cfg(test)]
+mod diffusion_parse_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn parse_graph_rejects_u32_overflow_media_bucket_index() {
+        let g = json!({
+            "name": "diff_denoise",
+            "kind": "diffusion_denoise",
+            "batch_capacity": 1,
+            "media_bucket_index": 4294967297u64
+        });
+        let err = parse_graph(g.as_object().unwrap()).expect_err("must reject u32 overflow");
+        assert!(err.to_string().contains("media_bucket_index"));
+    }
+
+    #[test]
+    fn parse_diffusion_contract_validates_and_fails_closed() {
+        let good = json!({
+            "modality": "image",
+            "pixel_format": "rgba8",
+            "audio_format": "unspecified",
+            "iterations": {"min_steps": 4, "default_steps": 8, "max_steps": 16},
+            "default_bucket_index": 0,
+            "buckets": [{
+                "bucket_index": 0,
+                "label": "1024x1024",
+                "width": 1024,
+                "height": 1024,
+                "frames": 1,
+                "visual_output_bytes": 4194304,
+                "required_state_row_bytes": 4096
+            }],
+            "max_batch_outputs": 1,
+            "supports_edits": false,
+            "supported_output_formats": ["png", "webp"],
+            "default_output_format": "png"
+        });
+        let parsed = parse_diffusion_contract(good.as_object().unwrap()).expect("valid contract");
+        assert_eq!(parsed.modality, MediaModality::Image as i32);
+        assert_eq!(parsed.pixel_format, MediaPixelFormat::Rgba8 as i32);
+        assert_eq!(parsed.buckets.len(), 1);
+
+        // Wrong-typed iterations must fail closed.
+        let mut bad_iter = good.clone();
+        bad_iter["iterations"] = json!("not-an-object");
+        assert!(parse_diffusion_contract(bad_iter.as_object().unwrap()).is_err());
+
+        // Wrong-typed boolean must fail closed.
+        let mut bad_bool = good.clone();
+        bad_bool["supports_edits"] = json!("yes");
+        assert!(parse_diffusion_contract(bad_bool.as_object().unwrap()).is_err());
+
+        // Unknown enum value must fail closed.
+        let mut bad_mod = good.clone();
+        bad_mod["modality"] = json!(99);
+        assert!(parse_diffusion_contract(bad_mod.as_object().unwrap()).is_err());
+    }
 }

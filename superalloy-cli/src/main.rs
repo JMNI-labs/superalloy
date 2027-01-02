@@ -3253,6 +3253,7 @@ mod tests {
             tensors: vec![],
             core_parameters: vec![],
             speculative: None,
+            diffusion: None,
         };
         let kv_alloc = Allocation {
             id: 1,
@@ -3459,6 +3460,7 @@ mod tests {
             tensors: vec![],
             core_parameters: vec![],
             speculative: None,
+            diffusion: None,
         };
         let allocations = vec![
             Allocation {

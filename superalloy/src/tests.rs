@@ -203,6 +203,7 @@ fn build_test_ingot_core(
         tensors: vec![],
         core_parameters: vec![],
         speculative: None,
+        diffusion: None,
     };
     let rank_body = RankBody {
         rank: 0,
@@ -648,6 +649,7 @@ fn stage_cluster_ingot_verifies_multi_rank_directory_without_gpu_init() {
         tensors: vec![],
         core_parameters: vec![],
         speculative: None,
+        diffusion: None,
     };
     let dep_body = DeploymentBody {
         deployment_id: "tp2".to_string(),

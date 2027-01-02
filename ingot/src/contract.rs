@@ -10,16 +10,17 @@ use blake2::Blake2bVar;
 
 use crate::error::IngotError;
 use crate::proto::{
-    Allocation, ArgBindingTarget, CacheGeometry, ContinuationLayout, CoreParameterSpec,
-    DefaultSamplingParameters, DynamicCapacityGroup, EmbeddingTableDesc, FrontendContract,
-    GraphContract, ImageLayoutKind, ImagePreprocessorKind, Initializer, InputIndexing,
-    ProgramKind, ReasoningParserKind, RelocationKind, SamplingFloatRange, SamplingIntRange,
-    ServingContract, SpeculativeContract, StateAccessKind, StorageClass, TensorDType,
-    TensorDescriptor, ToolParserKind, ValueSource, VisionCapacity, VocabContract,
+    Allocation, ArgBindingTarget, AudioPcmFormat, CacheGeometry, ContinuationLayout,
+    CoreParameterSpec, DefaultSamplingParameters, DiffusionContract, DynamicCapacityGroup,
+    EmbeddingTableDesc, FrontendContract, GraphContract, ImageLayoutKind, ImagePreprocessorKind,
+    Initializer, InputIndexing, MediaModality, MediaPixelFormat, ProgramKind, ReasoningParserKind,
+    RelocationKind, SamplingFloatRange, SamplingIntRange, ServingContract, SpeculativeContract,
+    StateAccessKind, StorageClass, TensorDType, TensorDescriptor, ToolParserKind, ValueSource,
+    VisionCapacity, VocabContract,
 };
 
 pub const MIN_MODEL_CONTRACT_VERSION: u32 = 1;
-pub const MAX_MODEL_CONTRACT_VERSION: u32 = 3;
+pub const MAX_MODEL_CONTRACT_VERSION: u32 = 4;
 pub const SUPPORTED_PAYLOAD_FORMAT_VERSION: u32 = 2;
 pub const DEFAULT_COMPLETION_TOKEN_CAPACITY: u32 = 8;
 pub const STATE_ALIGNMENT_BYTES: u64 = 256;
@@ -100,10 +101,13 @@ impl PreparedContract {
     pub fn validate(&self) -> Result<(), IngotError> {
         let s = &self.serving;
         let encode_only = s.is_encode_only();
+        let has_diffusion_graphs = s.has_diffusion_graphs();
+        let diffusion_only = s.is_diffusion_only();
+        let allow_zero_kv = encode_only || diffusion_only;
 
         // 1. Independent version domains:
         //    - execution_abi is strictly descriptive and NEVER gates loading.
-        //    - model_contract_version must be in 1..=3.
+        //    - model_contract_version must be in 1..=4.
         //    - payload_format_version must be 2.
         if !(MIN_MODEL_CONTRACT_VERSION..=MAX_MODEL_CONTRACT_VERSION)
             .contains(&s.model_contract_version)
@@ -112,6 +116,20 @@ impl PreparedContract {
                 "unsupported model_contract_version {} (supported: {}..={})",
                 s.model_contract_version, MIN_MODEL_CONTRACT_VERSION, MAX_MODEL_CONTRACT_VERSION
             )));
+        }
+        if s.diffusion.is_some() || has_diffusion_graphs {
+            if s.model_contract_version < 4 {
+                return Err(IngotError::ContractValidation(format!(
+                    "diffusion contracts and Diffusion* graphs require model_contract_version >= 4 (got {})",
+                    s.model_contract_version
+                )));
+            }
+            if s.diffusion.is_none() || !has_diffusion_graphs {
+                return Err(IngotError::ContractValidation(
+                    "ServingContract.diffusion and Diffusion* graphs must either both be present or both be absent"
+                        .to_string(),
+                ));
+            }
         }
         if s.payload_format_version != SUPPORTED_PAYLOAD_FORMAT_VERSION {
             return Err(IngotError::ContractValidation(format!(
@@ -139,23 +157,37 @@ impl PreparedContract {
                 "max_sequence_tokens must be > 0".to_string(),
             ));
         }
-        if !(encode_only && s.page_tokens == 0)
+        if !(allow_zero_kv && s.page_tokens == 0)
             && !matches!(s.page_tokens, 16 | 32 | 64 | 128 | 256)
         {
             return Err(IngotError::ContractValidation(format!(
                 "invalid page_tokens {} (must be one of 16, 32, 64, 128, 256{})",
                 s.page_tokens,
-                if encode_only { ", or 0 for encode-only" } else { "" }
+                if allow_zero_kv {
+                    ", or 0 for encode-only/diffusion-only"
+                } else {
+                    ""
+                }
             )));
         }
 
-        // 2. Vocab contract (autoregressive contracts require it; encode-only contracts do not).
+        // 2. Vocab contract (autoregressive / omni / text-conditioned diffusion contracts require it;
+        //    encode-only and non-text-conditioned diffusion-only contracts do not).
+        let requires_vocab = if encode_only {
+            false
+        } else if diffusion_only {
+            s.diffusion
+                .as_ref()
+                .is_some_and(|d| d.requires_text_encoder)
+        } else {
+            true
+        };
         let vocab = match s.vocab.as_ref() {
             Some(vocab) => {
                 validate_vocab(vocab)?;
                 Some(vocab)
             }
-            None if encode_only => None,
+            None if !requires_vocab => None,
             None => {
                 return Err(IngotError::ContractValidation(
                     "missing required VocabContract".to_string(),
@@ -163,10 +195,10 @@ impl PreparedContract {
             }
         };
 
-        // 3. Sampling defaults and optional clamp ranges (not required for encode-only contracts).
+        // 3. Sampling defaults and optional clamp ranges (not required for encode-only or diffusion-only).
         if let Some(sampling) = s.sampling_defaults.as_ref() {
             validate_sampling_defaults(sampling)?;
-        } else if !encode_only {
+        } else if !allow_zero_kv {
             return Err(IngotError::ContractValidation(
                 "missing required DefaultSamplingParameters".to_string(),
             ));
@@ -194,7 +226,7 @@ impl PreparedContract {
         let cache_geo = s.cache_geometry.as_ref().ok_or_else(|| {
             IngotError::ContractValidation("missing required CacheGeometry".to_string())
         })?;
-        validate_cache_geometry(cache_geo, s.page_tokens, encode_only)?;
+        validate_cache_geometry(cache_geo, s.page_tokens, encode_only, diffusion_only)?;
 
         let continuation = s.continuation.as_ref().ok_or_else(|| {
             IngotError::ContractValidation("missing required ContinuationLayout".to_string())
@@ -465,6 +497,7 @@ impl PreparedContract {
                 &tensor_ids,
                 &tuning_names,
                 &core_param_indices,
+                diffusion_only,
             )?;
             for inp in &graph.inputs {
                 request_input_or_state_allocs.insert(inp.allocation_id);
@@ -563,6 +596,21 @@ impl PreparedContract {
             }
         }
 
+        // 10c. Validate DiffusionContract (Contract v4) invariants, bucket triad coverage,
+        //      STATE_ROWS explicit maximum, VISION -> IMAGE_FEATURE_SLOT -> DIFFUSION_ENCODE
+        //      plumbing, and MEDIA_OUTPUT_BYTES / AUDIO_OUTPUT_BYTES static buffer bounds.
+        if let Some(diffusion) = s.diffusion.as_ref() {
+            validate_diffusion_contract(
+                s,
+                diffusion,
+                vision,
+                continuation,
+                &self.allocations,
+                &alloc_by_id,
+                &state_row_allocs,
+            )?;
+        }
+
         // 11. Validate StartupTuning programs do not overlap request inputs or state buffers.
         for tp in &s.startup_tuning {
             if !alloc_by_id.contains_key(&tp.status_allocation_id) {
@@ -616,6 +664,56 @@ impl ServingContract {
                 .graphs
                 .iter()
                 .all(|g| ProgramKind::try_from(g.kind) == Ok(ProgramKind::Encode))
+    }
+
+    /// Returns `true` when any graph is a `DiffusionEncode`, `DiffusionDenoise`, or `DiffusionDecode` program.
+    pub fn has_diffusion_graphs(&self) -> bool {
+        self.graphs.iter().any(|g| {
+            matches!(
+                ProgramKind::try_from(g.kind),
+                Ok(ProgramKind::DiffusionEncode
+                    | ProgramKind::DiffusionDenoise
+                    | ProgramKind::DiffusionDecode)
+            )
+        })
+    }
+
+    /// Returns `true` when any graph is an autoregressive text-forward program.
+    pub fn has_autoregressive_graphs(&self) -> bool {
+        self.graphs.iter().any(|g| {
+            ProgramKind::try_from(g.kind)
+                .map(is_text_forward_program)
+                .unwrap_or(false)
+        })
+    }
+
+    /// Returns `true` when this contract carries diffusion metadata or diffusion programs.
+    pub fn has_diffusion(&self) -> bool {
+        self.diffusion.is_some() || self.has_diffusion_graphs()
+    }
+
+    /// Returns `true` when this contract is a pure diffusion core (diffusion graphs without
+    /// autoregressive graphs and not encode-only).
+    pub fn is_diffusion_only(&self) -> bool {
+        self.has_diffusion_graphs() && !self.has_autoregressive_graphs() && !self.is_encode_only()
+    }
+
+    /// Returns `true` when this contract combines both diffusion and autoregressive graphs.
+    pub fn is_omni(&self) -> bool {
+        self.has_diffusion_graphs() && self.has_autoregressive_graphs()
+    }
+
+    /// Returns `true` when this contract supports still image generation (`/v1/images/generations`).
+    pub fn supports_image_generation(&self) -> bool {
+        self.diffusion
+            .as_ref()
+            .is_some_and(|d| MediaModality::try_from(d.modality) == Ok(MediaModality::Image))
+    }
+
+    /// Returns `true` when this contract supports image editing (`/v1/images/edits`).
+    pub fn supports_image_editing(&self) -> bool {
+        self.supports_image_generation()
+            && self.diffusion.as_ref().is_some_and(|d| d.supports_edits)
     }
 }
 
@@ -1205,6 +1303,7 @@ fn validate_cache_geometry(
     geo: &CacheGeometry,
     expected_page_tokens: u64,
     encode_only: bool,
+    diffusion_only: bool,
 ) -> Result<(), IngotError> {
     if geo.page_tokens != expected_page_tokens {
         return Err(IngotError::ContractValidation(format!(
@@ -1212,7 +1311,7 @@ fn validate_cache_geometry(
             geo.page_tokens
         )));
     }
-    if geo.planes.is_empty() && !encode_only {
+    if geo.planes.is_empty() && !encode_only && !diffusion_only {
         return Err(IngotError::ContractValidation(
             "CacheGeometry.planes must be non-empty".to_string(),
         ));
@@ -1698,6 +1797,7 @@ fn validate_graph_contract(
     tensor_ids: &HashSet<u32>,
     tuning_names: &HashSet<&str>,
     core_param_indices: &HashSet<u32>,
+    diffusion_only: bool,
 ) -> Result<(), IngotError> {
     let embedding_catalog_len = embedding_tables.len();
     let kind = ProgramKind::try_from(g.kind).map_err(|_| {
@@ -1837,7 +1937,9 @@ fn validate_graph_contract(
             g.name
         )));
     }
-    if !core_param_indices.is_empty() && is_text_forward_program(kind) {
+    if !core_param_indices.is_empty()
+        && (is_text_forward_program(kind) || (diffusion_only && kind == ProgramKind::DiffusionDenoise))
+    {
         let mut missing: Vec<u32> = core_param_indices
             .iter()
             .copied()
@@ -1846,7 +1948,7 @@ fn validate_graph_contract(
         if !missing.is_empty() {
             missing.sort_unstable();
             return Err(IngotError::ContractValidation(format!(
-                "text forward graph `{}` (kind={kind:?}) must bind every declared core parameter (missing core_parameter_index: {missing:?})",
+                "graph `{}` (kind={kind:?}) must bind every declared core parameter (missing core_parameter_index: {missing:?})",
                 g.name
             )));
         }
@@ -1911,6 +2013,572 @@ fn validate_graph_contract(
                 )));
             }
         }
+    }
+    Ok(())
+}
+
+fn expected_visual_output_bytes(
+    pixel_format: MediaPixelFormat,
+    width: u32,
+    height: u32,
+    frames: u32,
+) -> Result<u64, IngotError> {
+    let w = u64::from(width);
+    let h = u64::from(height);
+    let f = u64::from(frames);
+    let pixels = w
+        .checked_mul(h)
+        .and_then(|v| v.checked_mul(f))
+        .ok_or_else(|| {
+            IngotError::ContractValidation("MediaBucketSpec visual dimensions overflow".to_string())
+        })?;
+    match pixel_format {
+        MediaPixelFormat::Rgb8 => pixels.checked_mul(3).ok_or_else(|| {
+            IngotError::ContractValidation("MediaBucketSpec RGB8 byte size overflow".to_string())
+        }),
+        MediaPixelFormat::Rgba8 => pixels.checked_mul(4).ok_or_else(|| {
+            IngotError::ContractValidation("MediaBucketSpec RGBA8 byte size overflow".to_string())
+        }),
+        MediaPixelFormat::Nv12 => {
+            if width % 2 != 0 || height % 2 != 0 {
+                return Err(IngotError::ContractValidation(format!(
+                    "MediaPixelFormat::Nv12 requires even width and height (got {width}x{height})"
+                )));
+            }
+            pixels
+                .checked_mul(3)
+                .map(|v| v / 2)
+                .ok_or_else(|| {
+                    IngotError::ContractValidation(
+                        "MediaBucketSpec NV12 byte size overflow".to_string(),
+                    )
+                })
+        }
+        MediaPixelFormat::Unspecified => Err(IngotError::ContractValidation(
+            "MediaPixelFormat::Unspecified is forbidden for visual modalities".to_string(),
+        )),
+    }
+}
+
+fn expected_audio_output_bytes(
+    audio_format: AudioPcmFormat,
+    samples: u64,
+    channels: u32,
+) -> Result<u64, IngotError> {
+    let sample_bytes: u64 = match audio_format {
+        AudioPcmFormat::PcmS16le => 2,
+        AudioPcmFormat::PcmF32le => 4,
+        AudioPcmFormat::Unspecified => {
+            return Err(IngotError::ContractValidation(
+                "AudioPcmFormat::Unspecified is forbidden for audio modalities".to_string(),
+            ));
+        }
+    };
+    samples
+        .checked_mul(u64::from(channels))
+        .and_then(|v| v.checked_mul(sample_bytes))
+        .ok_or_else(|| {
+            IngotError::ContractValidation("MediaBucketSpec audio byte size overflow".to_string())
+        })
+}
+
+fn graph_has_value_source(g: &GraphContract, wanted: ValueSource) -> bool {
+    g.inputs
+        .iter()
+        .any(|inp| ValueSource::try_from(inp.source) == Ok(wanted))
+}
+
+fn validate_diffusion_contract(
+    serving: &ServingContract,
+    diff: &DiffusionContract,
+    vision: &VisionCapacity,
+    continuation: &ContinuationLayout,
+    allocations: &[Allocation],
+    alloc_by_id: &HashMap<u32, &Allocation>,
+    state_row_allocs: &HashSet<u32>,
+) -> Result<(), IngotError> {
+    // 1. Modality and pixel/audio format consistency.
+    let modality = MediaModality::try_from(diff.modality).map_err(|_| {
+        IngotError::ContractValidation(format!(
+            "unknown DiffusionContract.modality {}",
+            diff.modality
+        ))
+    })?;
+    if modality == MediaModality::Unspecified {
+        return Err(IngotError::ContractValidation(
+            "DiffusionContract.modality cannot be MediaModality::Unspecified".to_string(),
+        ));
+    }
+    let has_visual = matches!(
+        modality,
+        MediaModality::Image | MediaModality::Video | MediaModality::AudioVideo
+    );
+    let has_audio = matches!(modality, MediaModality::Audio | MediaModality::AudioVideo);
+
+    let pixel_format = MediaPixelFormat::try_from(diff.pixel_format).map_err(|_| {
+        IngotError::ContractValidation(format!(
+            "unknown DiffusionContract.pixel_format {}",
+            diff.pixel_format
+        ))
+    })?;
+    let audio_format = AudioPcmFormat::try_from(diff.audio_format).map_err(|_| {
+        IngotError::ContractValidation(format!(
+            "unknown DiffusionContract.audio_format {}",
+            diff.audio_format
+        ))
+    })?;
+    if has_visual && pixel_format == MediaPixelFormat::Unspecified {
+        return Err(IngotError::ContractValidation(
+            "visual DiffusionContract requires non-Unspecified pixel_format".to_string(),
+        ));
+    }
+    if has_audio && audio_format == AudioPcmFormat::Unspecified {
+        return Err(IngotError::ContractValidation(
+            "audio DiffusionContract requires non-Unspecified audio_format".to_string(),
+        ));
+    }
+
+    // 2. IterationBounds invariant: 1 <= min_steps <= default_steps <= max_steps.
+    let it = diff.iterations.ok_or_else(|| {
+        IngotError::ContractValidation("DiffusionContract missing required IterationBounds".to_string())
+    })?;
+    if it.min_steps < 1 || it.min_steps > it.default_steps || it.default_steps > it.max_steps {
+        return Err(IngotError::ContractValidation(format!(
+            "DiffusionContract IterationBounds must satisfy 1 <= min_steps ({}) <= default_steps ({}) <= max_steps ({})",
+            it.min_steps, it.default_steps, it.max_steps
+        )));
+    }
+
+    // 3. Batch output cap & supported output formats.
+    if diff.max_batch_outputs == 0 || u64::from(diff.max_batch_outputs) > serving.max_active {
+        return Err(IngotError::ContractValidation(format!(
+            "DiffusionContract.max_batch_outputs ({}) must be in 1..=max_active ({})",
+            diff.max_batch_outputs, serving.max_active
+        )));
+    }
+    if diff.supported_output_formats.is_empty() {
+        return Err(IngotError::ContractValidation(
+            "DiffusionContract.supported_output_formats must be non-empty".to_string(),
+        ));
+    }
+    let mut format_set: HashSet<&str> = HashSet::with_capacity(diff.supported_output_formats.len());
+    for fmt in &diff.supported_output_formats {
+        if fmt.is_empty() || fmt.trim() != fmt {
+            return Err(IngotError::ContractValidation(format!(
+                "DiffusionContract supported_output_format `{fmt}` must be non-empty and trimmed"
+            )));
+        }
+        if !format_set.insert(fmt.as_str()) {
+            return Err(IngotError::ContractValidation(format!(
+                "duplicate DiffusionContract supported_output_format `{fmt}`"
+            )));
+        }
+    }
+    if diff.default_output_format.is_empty()
+        || !format_set.contains(diff.default_output_format.as_str())
+    {
+        return Err(IngotError::ContractValidation(format!(
+            "DiffusionContract.default_output_format `{}` must appear in supported_output_formats",
+            diff.default_output_format
+        )));
+    }
+
+    // 4. STATE_ROWS dynamic allocation with explicit maximum > 0.
+    if state_row_allocs.is_empty() {
+        return Err(IngotError::ContractValidation(
+            "diffusion core requires at least one DynamicCapacityGroup::StateRows allocation"
+                .to_string(),
+        ));
+    }
+    for alloc in allocations {
+        if let Some(sizing) = alloc.sizing {
+            if DynamicCapacityGroup::try_from(sizing.group) == Ok(DynamicCapacityGroup::StateRows)
+                && sizing.maximum == 0
+            {
+                return Err(IngotError::ContractValidation(format!(
+                    "diffusion StateRows allocation `{}` must declare an explicit maximum > 0",
+                    alloc.name
+                )));
+            }
+        }
+    }
+
+    // 5. Buckets validation & exact byte-length cross-check.
+    if diff.buckets.is_empty() {
+        return Err(IngotError::ContractValidation(
+            "DiffusionContract.buckets must be non-empty".to_string(),
+        ));
+    }
+    if (diff.default_bucket_index as usize) >= diff.buckets.len() {
+        return Err(IngotError::ContractValidation(format!(
+            "DiffusionContract.default_bucket_index ({}) out of bounds (len {})",
+            diff.default_bucket_index,
+            diff.buckets.len()
+        )));
+    }
+    let mut bucket_labels: HashSet<&str> = HashSet::with_capacity(diff.buckets.len());
+    for (idx, b) in diff.buckets.iter().enumerate() {
+        if b.bucket_index != idx as u32 {
+            return Err(IngotError::ContractValidation(format!(
+                "MediaBucketSpec[{idx}].bucket_index ({}) must equal positional index {idx}",
+                b.bucket_index
+            )));
+        }
+        if b.label.is_empty() {
+            return Err(IngotError::ContractValidation(format!(
+                "MediaBucketSpec[{idx}] label must be non-empty"
+            )));
+        }
+        if !bucket_labels.insert(b.label.as_str()) {
+            return Err(IngotError::ContractValidation(format!(
+                "duplicate MediaBucketSpec label `{}`",
+                b.label
+            )));
+        }
+        if b.fps_numerator > 0 && b.fps_denominator == 0 {
+            return Err(IngotError::ContractValidation(format!(
+                "MediaBucketSpec `{}` fps_denominator must be >= 1 when fps_numerator > 0",
+                b.label
+            )));
+        }
+        if has_visual {
+            if b.width == 0 || b.height == 0 || b.frames == 0 {
+                return Err(IngotError::ContractValidation(format!(
+                    "visual MediaBucketSpec `{}` requires width > 0, height > 0, frames >= 1",
+                    b.label
+                )));
+            }
+            if modality == MediaModality::Image && b.frames != 1 {
+                return Err(IngotError::ContractValidation(format!(
+                    "MediaModality::Image bucket `{}` requires frames == 1 (got {})",
+                    b.label, b.frames
+                )));
+            }
+            let expected = expected_visual_output_bytes(pixel_format, b.width, b.height, b.frames)?;
+            if b.visual_output_bytes != expected {
+                return Err(IngotError::ContractValidation(format!(
+                    "MediaBucketSpec `{}` visual_output_bytes ({}) != expected {expected} for {pixel_format:?} {}x{}x{}",
+                    b.label, b.visual_output_bytes, b.width, b.height, b.frames
+                )));
+            }
+        } else if b.visual_output_bytes != 0 {
+            return Err(IngotError::ContractValidation(format!(
+                "audio-only MediaBucketSpec `{}` must set visual_output_bytes == 0",
+                b.label
+            )));
+        }
+        if has_audio {
+            if b.audio_sample_rate_hz == 0 || b.audio_channels == 0 || b.audio_samples == 0 {
+                return Err(IngotError::ContractValidation(format!(
+                    "audio MediaBucketSpec `{}` requires audio_sample_rate_hz, audio_channels, and audio_samples > 0",
+                    b.label
+                )));
+            }
+            let expected =
+                expected_audio_output_bytes(audio_format, b.audio_samples, b.audio_channels)?;
+            if b.audio_output_bytes != expected {
+                return Err(IngotError::ContractValidation(format!(
+                    "MediaBucketSpec `{}` audio_output_bytes ({}) != expected {expected}",
+                    b.label, b.audio_output_bytes
+                )));
+            }
+        } else if b.audio_output_bytes != 0 {
+            return Err(IngotError::ContractValidation(format!(
+                "silent MediaBucketSpec `{}` must set audio_output_bytes == 0",
+                b.label
+            )));
+        }
+        if b.required_state_row_bytes > continuation.row_bytes {
+            return Err(IngotError::ContractValidation(format!(
+                "MediaBucketSpec `{}` required_state_row_bytes ({}) exceeds ContinuationLayout.row_bytes ({})",
+                b.label, b.required_state_row_bytes, continuation.row_bytes
+            )));
+        }
+    }
+
+    // 6. Edit / reference-media VISION -> IMAGE_FEATURE_SLOT -> DIFFUSION_ENCODE contract.
+    let uses_ref_media = diff.supports_edits || diff.max_reference_media > 0;
+    if uses_ref_media {
+        let min_refs = u64::from(diff.max_reference_media.max(1));
+        if !vision.is_vision_enabled() {
+            return Err(IngotError::ContractValidation(
+                "diffusion core with edits or reference media requires VisionCapacity with max_images > 0"
+                    .to_string(),
+            ));
+        }
+        if vision.max_images < min_refs {
+            return Err(IngotError::ContractValidation(format!(
+                "VisionCapacity.max_images ({}) must be >= max_reference_media ({min_refs})",
+                vision.max_images
+            )));
+        }
+        let min_feature_slots = serving.max_active.saturating_mul(min_refs);
+        if vision.feature_slots < min_feature_slots {
+            return Err(IngotError::ContractValidation(format!(
+                "VisionCapacity.feature_slots ({}) must be >= max_active * max_reference_media ({min_feature_slots})",
+                vision.feature_slots
+            )));
+        }
+        let has_vision_graph = serving
+            .graphs
+            .iter()
+            .any(|g| ProgramKind::try_from(g.kind) == Ok(ProgramKind::Vision));
+        if !has_vision_graph {
+            return Err(IngotError::ContractValidation(
+                "diffusion core with edits or reference media requires at least one ProgramKind::Vision graph"
+                    .to_string(),
+            ));
+        }
+    }
+
+    // 7. Per-graph diffusion binding rules & bucket triad coverage.
+    let num_buckets = diff.buckets.len();
+    let mut encode_cov = vec![false; num_buckets];
+    let mut denoise_cov = vec![false; num_buckets];
+    let mut decode_cov = vec![false; num_buckets];
+
+    for g in &serving.graphs {
+        let kind = ProgramKind::try_from(g.kind).unwrap_or(ProgramKind::Unspecified);
+        let is_diff_graph = matches!(
+            kind,
+            ProgramKind::DiffusionEncode
+                | ProgramKind::DiffusionDenoise
+                | ProgramKind::DiffusionDecode
+        );
+        if let Some(b_idx) = g.media_bucket_index {
+            if !is_diff_graph {
+                return Err(IngotError::ContractValidation(format!(
+                    "non-diffusion graph `{}` cannot set media_bucket_index",
+                    g.name
+                )));
+            }
+            if (b_idx as usize) >= num_buckets {
+                return Err(IngotError::ContractValidation(format!(
+                    "graph `{}` media_bucket_index ({b_idx}) out of bounds (buckets len {num_buckets})",
+                    g.name
+                )));
+            }
+        }
+        if !is_diff_graph {
+            continue;
+        }
+
+        let is_dynamic_bucket = g.media_bucket_index.is_none();
+        if is_dynamic_bucket {
+            if !graph_has_value_source(g, ValueSource::DiffusionBucketIndex)
+                || !graph_has_value_source(g, ValueSource::DiffusionDims)
+            {
+                return Err(IngotError::ContractValidation(format!(
+                    "dynamic-bucket diffusion graph `{}` (media_bucket_index=None) must bind both DiffusionBucketIndex and DiffusionDims",
+                    g.name
+                )));
+            }
+        }
+
+        let covered_buckets: Vec<usize> = match g.media_bucket_index {
+            Some(b_idx) => vec![b_idx as usize],
+            None => (0..num_buckets).collect(),
+        };
+
+        match kind {
+            ProgramKind::DiffusionEncode => {
+                if graph_has_value_source(g, ValueSource::ImageTensor) {
+                    return Err(IngotError::ContractValidation(format!(
+                        "DiffusionEncode graph `{}` must not bind ValueSource::ImageTensor directly (use ProgramKind::Vision -> ValueSource::ImageFeatureSlot -> DiffusionEncode)",
+                        g.name
+                    )));
+                }
+                if !graph_has_value_source(g, ValueSource::DiffusionSeed) {
+                    return Err(IngotError::ContractValidation(format!(
+                        "DiffusionEncode graph `{}` must bind ValueSource::DiffusionSeed",
+                        g.name
+                    )));
+                }
+                if diff.requires_text_encoder
+                    && (!graph_has_value_source(g, ValueSource::PromptToken)
+                        || !graph_has_value_source(g, ValueSource::QueryLength))
+                {
+                    return Err(IngotError::ContractValidation(format!(
+                        "DiffusionEncode graph `{}` requires PromptToken and QueryLength bindings when requires_text_encoder == true",
+                        g.name
+                    )));
+                }
+                if diff.supports_negative_prompt
+                    && (!graph_has_value_source(g, ValueSource::NegativePromptToken)
+                        || !graph_has_value_source(g, ValueSource::NegativeQueryLength))
+                {
+                    return Err(IngotError::ContractValidation(format!(
+                        "DiffusionEncode graph `{}` requires NegativePromptToken and NegativeQueryLength bindings when supports_negative_prompt == true",
+                        g.name
+                    )));
+                }
+                if uses_ref_media {
+                    if !graph_has_value_source(g, ValueSource::ImageFeatureSlot) {
+                        return Err(IngotError::ContractValidation(format!(
+                            "DiffusionEncode graph `{}` must bind ValueSource::ImageFeatureSlot when edits or reference media are enabled",
+                            g.name
+                        )));
+                    }
+                    if diff.max_reference_media > 1
+                        && !graph_has_value_source(g, ValueSource::ReferenceMediaMeta)
+                    {
+                        return Err(IngotError::ContractValidation(format!(
+                            "DiffusionEncode graph `{}` must bind ValueSource::ReferenceMediaMeta when max_reference_media > 1",
+                            g.name
+                        )));
+                    }
+                }
+                for &b in &covered_buckets {
+                    encode_cov[b] = true;
+                }
+            }
+            ProgramKind::DiffusionDenoise => {
+                if !graph_has_value_source(g, ValueSource::DiffusionStepIndex)
+                    || !graph_has_value_source(g, ValueSource::DiffusionStepCount)
+                {
+                    return Err(IngotError::ContractValidation(format!(
+                        "DiffusionDenoise graph `{}` must bind both DiffusionStepIndex and DiffusionStepCount",
+                        g.name
+                    )));
+                }
+                for &b in &covered_buckets {
+                    denoise_cov[b] = true;
+                }
+            }
+            ProgramKind::DiffusionDecode => {
+                if has_visual {
+                    let max_vis = covered_buckets
+                        .iter()
+                        .map(|&b| diff.buckets[b].visual_output_bytes)
+                        .max()
+                        .unwrap_or(0);
+                    let required = max_vis.checked_mul(g.batch_capacity).ok_or_else(|| {
+                        IngotError::ContractValidation(format!(
+                            "DiffusionDecode graph `{}` visual output byte size overflow",
+                            g.name
+                        ))
+                    })?;
+                    let binding = g
+                        .inputs
+                        .iter()
+                        .find(|inp| {
+                            ValueSource::try_from(inp.source) == Ok(ValueSource::MediaOutputBytes)
+                        })
+                        .ok_or_else(|| {
+                            IngotError::ContractValidation(format!(
+                                "DiffusionDecode graph `{}` must bind ValueSource::MediaOutputBytes",
+                                g.name
+                            ))
+                        })?;
+                    validate_static_output_binding(
+                        &g.name,
+                        "MediaOutputBytes",
+                        binding,
+                        required,
+                        alloc_by_id,
+                    )?;
+                }
+                if has_audio {
+                    let max_aud = covered_buckets
+                        .iter()
+                        .map(|&b| diff.buckets[b].audio_output_bytes)
+                        .max()
+                        .unwrap_or(0);
+                    let required = max_aud.checked_mul(g.batch_capacity).ok_or_else(|| {
+                        IngotError::ContractValidation(format!(
+                            "DiffusionDecode graph `{}` audio output byte size overflow",
+                            g.name
+                        ))
+                    })?;
+                    let binding = g
+                        .inputs
+                        .iter()
+                        .find(|inp| {
+                            ValueSource::try_from(inp.source) == Ok(ValueSource::AudioOutputBytes)
+                        })
+                        .ok_or_else(|| {
+                            IngotError::ContractValidation(format!(
+                                "DiffusionDecode graph `{}` must bind ValueSource::AudioOutputBytes",
+                                g.name
+                            ))
+                        })?;
+                    validate_static_output_binding(
+                        &g.name,
+                        "AudioOutputBytes",
+                        binding,
+                        required,
+                        alloc_by_id,
+                    )?;
+                }
+                for &b in &covered_buckets {
+                    decode_cov[b] = true;
+                }
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    for (idx, b) in diff.buckets.iter().enumerate() {
+        if !encode_cov[idx] {
+            return Err(IngotError::ContractValidation(format!(
+                "MediaBucketSpec[{idx}] `{}` has no covering ProgramKind::DiffusionEncode graph",
+                b.label
+            )));
+        }
+        if !denoise_cov[idx] {
+            return Err(IngotError::ContractValidation(format!(
+                "MediaBucketSpec[{idx}] `{}` has no covering ProgramKind::DiffusionDenoise graph",
+                b.label
+            )));
+        }
+        if !decode_cov[idx] {
+            return Err(IngotError::ContractValidation(format!(
+                "MediaBucketSpec[{idx}] `{}` has no covering ProgramKind::DiffusionDecode graph",
+                b.label
+            )));
+        }
+    }
+
+    Ok(())
+}
+
+fn validate_static_output_binding(
+    graph_name: &str,
+    label: &str,
+    binding: &crate::proto::ValueBinding,
+    required_bytes: u64,
+    alloc_by_id: &HashMap<u32, &Allocation>,
+) -> Result<(), IngotError> {
+    let alloc = alloc_by_id[&binding.allocation_id];
+    if alloc.sizing.is_some() {
+        return Err(IngotError::ContractValidation(format!(
+            "DiffusionDecode graph `{graph_name}` {label} binding cannot target dynamic allocation `{}`",
+            alloc.name
+        )));
+    }
+    if StorageClass::try_from(alloc.storage_class) != Ok(StorageClass::RetainedStorage) {
+        return Err(IngotError::ContractValidation(format!(
+            "DiffusionDecode graph `{graph_name}` {label} binding must target StorageClass::RetainedStorage allocation `{}`",
+            alloc.name
+        )));
+    }
+    if alloc.alignment < STATE_ALIGNMENT_BYTES {
+        return Err(IngotError::ContractValidation(format!(
+            "DiffusionDecode graph `{graph_name}` {label} allocation `{}` alignment ({}) must be >= {STATE_ALIGNMENT_BYTES}",
+            alloc.name, alloc.alignment
+        )));
+    }
+    let avail = alloc.nbytes.checked_sub(binding.byte_offset).ok_or_else(|| {
+        IngotError::ContractValidation(format!(
+            "DiffusionDecode graph `{graph_name}` {label} byte_offset ({}) exceeds allocation `{}` nbytes ({})",
+            binding.byte_offset, alloc.name, alloc.nbytes
+        ))
+    })?;
+    if avail < required_bytes {
+        return Err(IngotError::ContractValidation(format!(
+            "DiffusionDecode graph `{graph_name}` {label} allocation `{}` available bytes ({avail}) < required ({required_bytes})",
+            alloc.name
+        )));
     }
     Ok(())
 }
@@ -2107,6 +2775,7 @@ mod tests {
                     embedding_tables: vec![],
                     tuned_bindings: vec![],
                     arg_bindings: vec![],
+                    media_bucket_index: None,
                 },
                 GraphContract {
                     name: "spec_b1_d3".to_string(),
@@ -2133,6 +2802,7 @@ mod tests {
                     embedding_tables: vec![0],
                     tuned_bindings: vec![],
                     arg_bindings: vec![],
+                    media_bucket_index: None,
                 },
                 GraphContract {
                     name: "spec_b1_d3__draft".to_string(),
@@ -2159,12 +2829,14 @@ mod tests {
                     embedding_tables: vec![],
                     tuned_bindings: vec![],
                     arg_bindings: vec![],
+                    media_bucket_index: None,
                 },
             ],
             startup_tuning: vec![],
             tensors: vec![],
             core_parameters: vec![],
             speculative: None,
+            diffusion: None,
         };
         let allocations = vec![
             Allocation {
@@ -2372,6 +3044,7 @@ mod tests {
                     embedding_tables: vec![],
                     tuned_bindings: vec![],
                     arg_bindings: vec![],
+                    media_bucket_index: None,
                 },
                 GraphContract {
                     name: "decode_b1".to_string(),
@@ -2398,6 +3071,7 @@ mod tests {
                     embedding_tables: vec![],
                     tuned_bindings: vec![],
                     arg_bindings: vec![],
+                    media_bucket_index: None,
                 },
             ],
             startup_tuning: vec![],
@@ -2411,6 +3085,7 @@ mod tests {
                 affects_prefix_cache: false,
             }],
             speculative: None,
+            diffusion: None,
         };
         let allocations = vec![
             Allocation {
@@ -2734,11 +3409,13 @@ mod tests {
                 embedding_tables: vec![],
                 tuned_bindings: vec![],
                 arg_bindings: vec![],
+                media_bucket_index: None,
             }],
             startup_tuning: vec![],
             tensors: vec![],
             core_parameters: vec![],
             speculative: None,
+            diffusion: None,
         }
     }
 
@@ -2812,6 +3489,7 @@ mod tests {
             embedding_tables: vec![],
             tuned_bindings: vec![],
             arg_bindings: vec![],
+            media_bucket_index: None,
         });
         assert!(!with_decode.is_encode_only());
         assert!(
@@ -2825,5 +3503,427 @@ mod tests {
         let mut empty_graphs = base;
         empty_graphs.graphs.clear();
         assert!(!empty_graphs.is_encode_only());
+    }
+
+    fn diffusion_binding(alloc_id: u32, src: ValueSource) -> crate::proto::ValueBinding {
+        crate::proto::ValueBinding {
+            allocation_id: alloc_id,
+            byte_offset: 0,
+            source: src as i32,
+            indexing: InputIndexing::Scalar as i32,
+            value_offset: 0,
+            padding: 0,
+            core_parameter_index: 0,
+            embedding_table_id: 0,
+        }
+    }
+
+    fn minimal_diffusion_allocations(visual_bytes: u64) -> Vec<Allocation> {
+        use crate::proto::DynamicSizing;
+        vec![
+            Allocation {
+                id: 1,
+                name: "state.rows".to_string(),
+                storage_class: StorageClass::RetainedStorage as i32,
+                nbytes: 0,
+                alignment: 256,
+                sizing: Some(DynamicSizing {
+                    group: DynamicCapacityGroup::StateRows as i32,
+                    unit_bytes: 4096,
+                    maximum: 8,
+                }),
+                relocations: vec![],
+            },
+            Allocation {
+                id: 2,
+                name: "abi.scalars".to_string(),
+                storage_class: StorageClass::RetainedStorage as i32,
+                nbytes: 4096,
+                alignment: 256,
+                sizing: None,
+                relocations: vec![],
+            },
+            Allocation {
+                id: 3,
+                name: "abi.media_out".to_string(),
+                storage_class: StorageClass::RetainedStorage as i32,
+                nbytes: visual_bytes.max(256),
+                alignment: 256,
+                sizing: None,
+                relocations: vec![],
+            },
+            Allocation {
+                id: 4,
+                name: "abi.image_tensor".to_string(),
+                storage_class: StorageClass::RetainedStorage as i32,
+                nbytes: 65536,
+                alignment: 256,
+                sizing: None,
+                relocations: vec![],
+            },
+        ]
+    }
+
+    fn minimal_diffusion_contract() -> (ServingContract, Vec<Allocation>) {
+        use crate::proto::{IterationBounds, MediaBucketSpec, StateRegion};
+        let w = 64u32;
+        let h = 64u32;
+        let vis_bytes = u64::from(w) * u64::from(h) * 3;
+        let serving = ServingContract {
+            model_id: "diff-image-test".to_string(),
+            identity: "diff-image-test-v1".to_string(),
+            execution_abi: 6,
+            model_contract_version: 4,
+            payload_format_version: 2,
+            vocab: Some(VocabContract {
+                vocabulary: 1024,
+                input_vocabulary: 1024,
+                eos_token_ids: vec![2],
+                rejected_tokens: vec![],
+            }),
+            sampling_defaults: None,
+            vision: Some(VisionCapacity::text_only()),
+            frontend: None,
+            cache_geometry: Some(CacheGeometry {
+                page_tokens: 0,
+                planes: vec![],
+                row_plane_name: "state.rows".to_string(),
+                row_bytes: 4096,
+            }),
+            continuation: Some(ContinuationLayout {
+                row_bytes: 4096,
+                regions: vec![StateRegion {
+                    name: "latent".to_string(),
+                    offset_bytes: 0,
+                    size_bytes: 4096,
+                }],
+                state_rows_per_request: 1,
+            }),
+            max_active: 2,
+            max_sequence_tokens: 512,
+            prefill_chunk_size: 512,
+            page_tokens: 0,
+            completion_token_capacity: 0,
+            reserve_bytes: None,
+            embedding_tables: vec![],
+            graphs: vec![
+                GraphContract {
+                    name: "diff_encode_64".to_string(),
+                    kind: ProgramKind::DiffusionEncode as i32,
+                    batch_capacity: 1,
+                    token_capacity: 512,
+                    prefill_capacity: 512,
+                    draft_tokens: None,
+                    verify_tokens: None,
+                    packed_token_capacity: 512,
+                    state_rows_per_request: 1,
+                    inputs: vec![
+                        diffusion_binding(2, ValueSource::DiffusionSeed),
+                        diffusion_binding(2, ValueSource::PromptToken),
+                        diffusion_binding(2, ValueSource::QueryLength),
+                    ],
+                    state: vec![],
+                    draft_cursor: None,
+                    embedding_tables: vec![],
+                    tuned_bindings: vec![],
+                    arg_bindings: vec![],
+                    media_bucket_index: Some(0),
+                },
+                GraphContract {
+                    name: "diff_denoise_64".to_string(),
+                    kind: ProgramKind::DiffusionDenoise as i32,
+                    batch_capacity: 1,
+                    token_capacity: 64,
+                    prefill_capacity: 0,
+                    draft_tokens: None,
+                    verify_tokens: None,
+                    packed_token_capacity: 64,
+                    state_rows_per_request: 1,
+                    inputs: vec![
+                        diffusion_binding(2, ValueSource::DiffusionStepIndex),
+                        diffusion_binding(2, ValueSource::DiffusionStepCount),
+                        diffusion_binding(2, ValueSource::CoreParameter),
+                    ],
+                    state: vec![],
+                    draft_cursor: None,
+                    embedding_tables: vec![],
+                    tuned_bindings: vec![],
+                    arg_bindings: vec![],
+                    media_bucket_index: Some(0),
+                },
+                GraphContract {
+                    name: "diff_decode_64".to_string(),
+                    kind: ProgramKind::DiffusionDecode as i32,
+                    batch_capacity: 1,
+                    token_capacity: 64,
+                    prefill_capacity: 0,
+                    draft_tokens: None,
+                    verify_tokens: None,
+                    packed_token_capacity: 64,
+                    state_rows_per_request: 1,
+                    inputs: vec![diffusion_binding(3, ValueSource::MediaOutputBytes)],
+                    state: vec![],
+                    draft_cursor: None,
+                    embedding_tables: vec![],
+                    tuned_bindings: vec![],
+                    arg_bindings: vec![],
+                    media_bucket_index: Some(0),
+                },
+            ],
+            startup_tuning: vec![],
+            tensors: vec![],
+            core_parameters: vec![CoreParameterSpec {
+                name: "guidance_scale".to_string(),
+                default_value: 3.5,
+                min_value: 1.0,
+                max_value: 10.0,
+                affects_prefix_cache: false,
+                parameter_index: 0,
+            }],
+            speculative: None,
+            diffusion: Some(DiffusionContract {
+                modality: MediaModality::Image as i32,
+                iterations: Some(IterationBounds {
+                    min_steps: 1,
+                    default_steps: 8,
+                    max_steps: 32,
+                }),
+                pixel_format: MediaPixelFormat::Rgb8 as i32,
+                audio_format: AudioPcmFormat::Unspecified as i32,
+                default_bucket_index: 0,
+                buckets: vec![MediaBucketSpec {
+                    bucket_index: 0,
+                    label: "64x64".to_string(),
+                    width: w,
+                    height: h,
+                    frames: 1,
+                    fps_numerator: 0,
+                    fps_denominator: 0,
+                    audio_sample_rate_hz: 0,
+                    audio_channels: 0,
+                    audio_samples: 0,
+                    visual_output_bytes: vis_bytes,
+                    audio_output_bytes: 0,
+                    required_state_row_bytes: 4096,
+                }],
+                max_batch_outputs: 2,
+                supports_edits: false,
+                supports_mask: false,
+                supports_negative_prompt: false,
+                max_reference_media: 0,
+                max_reference_media_bytes: 0,
+                requires_text_encoder: true,
+                supported_output_formats: vec!["png".to_string(), "jpeg".to_string(), "webp".to_string()],
+                default_output_format: "png".to_string(),
+            }),
+        };
+        (serving, minimal_diffusion_allocations(vis_bytes))
+    }
+
+    #[test]
+    fn diffusion_v4_pure_image_contract_validates_and_roundtrips() {
+        use prost::Message;
+
+        assert_eq!(ProgramKind::DiffusionEncode as i32, 17);
+        assert_eq!(ProgramKind::DiffusionDenoise as i32, 18);
+        assert_eq!(ProgramKind::DiffusionDecode as i32, 19);
+        assert_eq!(TensorDType::Uint8 as i32, 13);
+        assert_eq!(TensorDType::Int16 as i32, 14);
+        assert_eq!(ValueSource::DiffusionStepIndex as i32, 51);
+        assert_eq!(ValueSource::NegativeQueryLength as i32, 61);
+
+        let (serving, allocs) = minimal_diffusion_contract();
+        assert!(serving.has_diffusion());
+        assert!(serving.is_diffusion_only());
+        assert!(!serving.is_omni());
+        assert!(serving.supports_image_generation());
+        assert!(!serving.supports_image_editing());
+        PreparedContract::new(serving.clone(), allocs.clone(), vec![])
+            .validate()
+            .expect("valid v4 pure diffusion contract must pass (note: DiffusionDecode does not bind CoreParameter)");
+
+        let wire = serving.encode_to_vec();
+        let decoded = ServingContract::decode(wire.as_slice()).expect("decode v4 diffusion contract");
+        assert_eq!(decoded, serving);
+        assert_eq!(decoded.graphs[0].media_bucket_index, Some(0));
+    }
+
+    #[test]
+    fn diffusion_v4_image_edit_and_omni_contracts_validate() {
+        use crate::proto::PagePlane;
+
+        // 1. Image editing contract: VISION -> IMAGE_FEATURE_SLOT -> DIFFUSION_ENCODE.
+        let (mut edit, allocs) = minimal_diffusion_contract();
+        edit.vision = Some(VisionCapacity {
+            feature_slots: 4, // >= max_active(2) * max_reference_media(2)
+            features_per_request: 2,
+            max_images: 2,
+            patches_per_feature: 4,
+            patch_capacities: vec![16, 64],
+            patch_size: 16,
+            image_token_id: 10,
+            image_newline_token_id: 0,
+            image_end_token_id: 0,
+        });
+        edit.frontend = Some(FrontendContract {
+            tools: None,
+            reasoning: None,
+            image_preprocessor: Some(ImagePreprocessorKind::StandardRgbResize as i32),
+            image_layout: Some(ImageLayoutKind::PatchFlatNhwc as i32),
+            position_dimensions: 2,
+            assistant_marker: String::new(),
+            message_end_markers: vec![],
+            supported_reasoning_efforts: vec![],
+            default_reasoning_effort: String::new(),
+        });
+        let diff = edit.diffusion.as_mut().unwrap();
+        diff.supports_edits = true;
+        diff.max_reference_media = 2;
+        diff.max_reference_media_bytes = 16 * 1024 * 1024;
+        edit.graphs[0]
+            .inputs
+            .push(diffusion_binding(2, ValueSource::ImageFeatureSlot));
+        edit.graphs[0]
+            .inputs
+            .push(diffusion_binding(2, ValueSource::ReferenceMediaMeta));
+        edit.graphs.push(GraphContract {
+            name: "vision_ref".to_string(),
+            kind: ProgramKind::Vision as i32,
+            batch_capacity: 1,
+            token_capacity: 64,
+            prefill_capacity: 0,
+            draft_tokens: None,
+            verify_tokens: None,
+            packed_token_capacity: 64,
+            state_rows_per_request: 1,
+            inputs: vec![diffusion_binding(4, ValueSource::ImageTensor)],
+            state: vec![],
+            draft_cursor: None,
+            embedding_tables: vec![],
+            tuned_bindings: vec![],
+            arg_bindings: vec![],
+            media_bucket_index: None,
+        });
+        assert!(edit.supports_image_editing());
+        PreparedContract::new(edit.clone(), allocs.clone(), vec![])
+            .validate()
+            .expect("valid v4 image-edit contract must pass");
+
+        // Reject insufficient vision.feature_slots (< max_active * max_reference_media).
+        let mut bad_slots = edit.clone();
+        bad_slots.vision.as_mut().unwrap().feature_slots = 3;
+        assert!(PreparedContract::new(bad_slots, allocs.clone(), vec![])
+            .validate()
+            .is_err());
+
+        // Reject direct ValueSource::ImageTensor on DiffusionEncode.
+        let mut direct_img = edit.clone();
+        direct_img.graphs[0]
+            .inputs
+            .push(diffusion_binding(4, ValueSource::ImageTensor));
+        assert!(PreparedContract::new(direct_img, allocs.clone(), vec![])
+            .validate()
+            .is_err());
+
+        // 2. Omni contract (AR Decode + Diffusion triad).
+        let (mut omni, omni_allocs) = minimal_diffusion_contract();
+        omni.sampling_defaults = Some(sample_defaults(0.7));
+        omni.page_tokens = 64;
+        omni.cache_geometry.as_mut().unwrap().page_tokens = 64;
+        omni.cache_geometry.as_mut().unwrap().planes = vec![PagePlane {
+            name: "kv.k".to_string(),
+            unit_bytes: 4096,
+        }];
+        omni.graphs.push(GraphContract {
+            name: "decode_b1".to_string(),
+            kind: ProgramKind::Decode as i32,
+            batch_capacity: 1,
+            token_capacity: 1,
+            prefill_capacity: 0,
+            draft_tokens: None,
+            verify_tokens: None,
+            packed_token_capacity: 1,
+            state_rows_per_request: 1,
+            inputs: vec![diffusion_binding(2, ValueSource::CoreParameter)],
+            state: vec![],
+            draft_cursor: None,
+            embedding_tables: vec![],
+            tuned_bindings: vec![],
+            arg_bindings: vec![],
+            media_bucket_index: None,
+        });
+        assert!(omni.is_omni());
+        assert!(!omni.is_diffusion_only());
+        PreparedContract::new(omni, omni_allocs, vec![])
+            .validate()
+            .expect("valid v4 omni contract must pass");
+    }
+
+    #[test]
+    fn diffusion_v4_fail_closed_rejections() {
+        let (base, allocs) = minimal_diffusion_contract();
+
+        // 1. Contract version 3 with diffusion rejected.
+        let mut v3 = base.clone();
+        v3.model_contract_version = 3;
+        assert!(PreparedContract::new(v3, allocs.clone(), vec![])
+            .validate()
+            .is_err());
+
+        // 2. Bad IterationBounds (min_steps == 0 or default > max).
+        let mut zero_min = base.clone();
+        zero_min.diffusion.as_mut().unwrap().iterations.as_mut().unwrap().min_steps = 0;
+        assert!(PreparedContract::new(zero_min, allocs.clone(), vec![])
+            .validate()
+            .is_err());
+        let mut inverted = base.clone();
+        inverted.diffusion.as_mut().unwrap().iterations.as_mut().unwrap().default_steps = 64;
+        assert!(PreparedContract::new(inverted, allocs.clone(), vec![])
+            .validate()
+            .is_err());
+
+        // 3. Missing triad stage (drop DiffusionDecode).
+        let mut missing_decode = base.clone();
+        missing_decode.graphs.pop();
+        assert!(PreparedContract::new(missing_decode, allocs.clone(), vec![])
+            .validate()
+            .is_err());
+
+        // 4. Missing MediaOutputBytes on DiffusionDecode.
+        let mut missing_out = base.clone();
+        missing_out.graphs[2].inputs.clear();
+        assert!(PreparedContract::new(missing_out, allocs.clone(), vec![])
+            .validate()
+            .is_err());
+
+        // 5. Undersized MediaOutputBytes allocation.
+        let mut small_allocs = allocs.clone();
+        small_allocs[2].nbytes = 512;
+        assert!(PreparedContract::new(base.clone(), small_allocs, vec![])
+            .validate()
+            .is_err());
+
+        // 6. StateRows allocation with uncapped maximum == 0 rejected for diffusion.
+        let mut uncapped_allocs = allocs.clone();
+        uncapped_allocs[0].sizing.as_mut().unwrap().maximum = 0;
+        assert!(PreparedContract::new(base.clone(), uncapped_allocs, vec![])
+            .validate()
+            .is_err());
+
+        // 7. Missing CoreParameter on DiffusionDenoise rejected for diffusion-only core.
+        let mut missing_cp = base.clone();
+        missing_cp.graphs[1].inputs.retain(|b| {
+            ValueSource::try_from(b.source) != Ok(ValueSource::CoreParameter)
+        });
+        assert!(PreparedContract::new(missing_cp, allocs.clone(), vec![])
+            .validate()
+            .is_err());
+
+        // 8. Wrong visual_output_bytes mismatch rejected.
+        let mut bad_vis = base.clone();
+        bad_vis.diffusion.as_mut().unwrap().buckets[0].visual_output_bytes += 1;
+        assert!(PreparedContract::new(bad_vis, allocs, vec![])
+            .validate()
+            .is_err());
     }
 }
