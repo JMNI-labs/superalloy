@@ -10297,6 +10297,85 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn videos_generations_router_enforces_modality_gating_validation_and_media_io_501() {
+        let post_videos = |info: crate::runtime::ModelInfo, payload: Value| async move {
+            let app = build_router(EngineHandle::for_http_test(info));
+            let req = Request::builder()
+                .method("POST")
+                .uri("/v1/videos/generations")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(axum::body::Body::from(payload.to_string()))
+                .unwrap();
+            let resp = app.oneshot(req).await.unwrap();
+            let status = resp.status();
+            let bytes = http_body_util::BodyExt::collect(resp.into_body())
+                .await
+                .unwrap()
+                .to_bytes();
+            let body: Value = serde_json::from_slice(&bytes).unwrap();
+            (status, body)
+        };
+
+        let valid_payload = json!({
+            "prompt": "a train crossing a misty mountain bridge",
+            "size": "768x432",
+            "steps": 8,
+            "output_format": "mp4",
+            "response_format": "b64_json",
+        });
+
+        // 1. Modality gating: non-diffusion, Image-only, and Audio-only cores all fail closed with HTTP 400.
+        let mut non_diff = test_diffusion_model_info(false);
+        non_diff.diffusion = None;
+        let (st, body) = post_videos(non_diff, valid_payload.clone()).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+        assert_eq!(body["error"]["type"], json!("unsupported_feature"));
+
+        let (st, body) = post_videos(test_diffusion_model_info(false), valid_payload.clone()).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+        assert_eq!(body["error"]["type"], json!("unsupported_feature"));
+
+        let mut audio_only = test_audio_video_model_info();
+        audio_only.diffusion.as_mut().unwrap().modality = MediaModality::Audio as i32;
+        let (st, body) = post_videos(audio_only, valid_payload.clone()).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+        assert_eq!(body["error"]["type"], json!("unsupported_feature"));
+
+        // 2. response_format / n / stream validation rejections on AudioVideo core (HTTP 400).
+        let mut batch2_av = test_audio_video_model_info();
+        batch2_av.diffusion.as_mut().unwrap().max_batch_outputs = 2;
+
+        for bad_payload in [
+            json!({ "prompt": "waves", "response_format": "url" }),
+            json!({ "prompt": "waves", "response_format": "mp4", "stream": true }),
+            json!({ "prompt": "waves", "response_format": "mp4", "n": 2 }),
+            json!({ "prompt": "waves", "stream": true, "n": 2 }),
+            json!({ "prompt": "waves", "n": 3 }),
+            json!({ "prompt": "waves", "n": 0 }),
+        ] {
+            let (st, body) = post_videos(batch2_av.clone(), bad_payload).await;
+            assert_eq!(st, StatusCode::BAD_REQUEST);
+            assert_eq!(body["error"]["type"], json!("unsupported_feature"));
+        }
+
+        // 3. Without `--features media-io`, a valid AudioVideo request fails closed at the router
+        //    with HTTP 501 Not Implemented before touching the worker channel.
+        #[cfg(not(feature = "media-io"))]
+        {
+            let (st, body) = post_videos(test_audio_video_model_info(), valid_payload).await;
+            assert_eq!(st, StatusCode::NOT_IMPLEMENTED);
+            assert_eq!(body["error"]["type"], json!("not_implemented"));
+            assert_eq!(body["error"]["code"], json!("not_implemented"));
+            assert!(
+                body["error"]["message"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains("media-io")
+            );
+        }
+    }
+
     #[test]
     fn anthropic_tool_use_and_tool_result_preserve_ids_args_names_errors_and_order() {
         let messages = vec![

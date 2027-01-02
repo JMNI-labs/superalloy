@@ -349,6 +349,31 @@ impl OwnedSlabLease {
         }
         Some((stg_addr, self.staging_slot_bytes as u64, self.gpu_address))
     }
+
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn for_test(
+        slab_id: u32,
+        layer_index: u32,
+        byte_length: u64,
+        is_resident: bool,
+        slot: Option<usize>,
+        gpu_address: u64,
+        staging_gpu_address: Option<u64>,
+        staging_slot_bytes: usize,
+    ) -> Self {
+        Self {
+            slab_id,
+            layer_index,
+            byte_length,
+            is_resident,
+            slot,
+            gpu_address,
+            staging_gpu_address,
+            staging_slot_bytes,
+            _lease: None,
+        }
+    }
 }
 
 /// Resolved live Metal 4 buffer view for one slab (either pinned resident or a leased ping-pong

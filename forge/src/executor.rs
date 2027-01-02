@@ -20,7 +20,9 @@ use superalloy_quench::{
 use crate::error::ForgeError;
 use crate::model::{CollectiveStage, NativeModel};
 use crate::program_format::CollectiveOpKind;
-use crate::slab_store::{resolve_tiered_slab_slot_bindings, OwnedSlabLease};
+use crate::slab_store::{
+    resolve_tiered_slab_slot_bindings, OwnedSlabLease, ResolvedSlabSlotBinding,
+};
 
 /// Execution ABI 6 double-buffer frame count.
 pub const COMPLETION_FRAMES: usize = 2;
@@ -1065,19 +1067,6 @@ impl ProgramExecutor {
         self.pending_slab_rebinds.clear();
     }
 
-    /// Release any staged-but-unsubmitted tiered slab slot leases and address remaps.
-    #[inline]
-    pub fn clear_pending_tiered_slab_leases(&mut self) {
-        self.pending_slab_leases.clear();
-        self.pending_slab_rebinds.clear();
-    }
-
-    /// Returns `true` when tiered slab slot leases are staged for the next GPU submission.
-    #[inline]
-    pub fn has_pending_tiered_slab_leases(&self) -> bool {
-        !self.pending_slab_leases.is_empty()
-    }
-
     /// Resolve and acquire RAII [`OwnedSlabLease`]s for every `ValueSource::TieredSlabSlot`
     /// input binding declared on `programs[program_index]`.
     ///
@@ -1085,7 +1074,12 @@ impl ProgramExecutor {
     /// - Fails closed with `ForgeError::Contract` if `TieredSlabStore` is not open, an
     ///   `allocation_id` is not in `slab_staging_allocation_ids`, `byte_offset != 0`,
     ///   `value_offset` is negative or out of bounds, a slab exceeds staging slot capacity,
-    ///   or two bindings specify conflicting slabs for the same staging slot.
+    ///   two bindings specify conflicting slabs for the same staging slot, or an auxiliary
+    ///   submission is still in flight.
+    /// - If any in-flight frame still holds an `OwnedSlabLease` on a staging slot requested by
+    ///   this program, waits for that frame's GPU fence via `wait_fence_or_poison` and releases
+    ///   confirmed-complete leases (without popping `InflightFrame` or discarding ABI 6 records)
+    ///   before prefetching/acquiring the next slab into that slot.
     /// - Overlaps `prefetch_slab` across all non-resident bindings before acquiring leases.
     /// - Records zero-copy GPU address remaps for pinned resident slabs whenever the staging
     ///   allocation is referenced purely via `ArgKind::GpuAddress`; otherwise materializes into
@@ -1093,7 +1087,8 @@ impl ProgramExecutor {
     /// - Holds acquired leases until the subsequent GPU submission completes (or immediately
     ///   drops them on any error).
     pub fn bind_tiered_slab_slots(&mut self, program_index: usize) -> Result<usize, ForgeError> {
-        self.clear_pending_tiered_slab_leases();
+        self.pending_slab_leases.clear();
+        self.pending_slab_rebinds.clear();
         let (resolved, needs_copy_flags) = {
             let model = self.model();
             let prog = model.programs().get(program_index).ok_or_else(|| {
@@ -1119,6 +1114,28 @@ impl ProgramExecutor {
 
         if resolved.is_empty() {
             return Ok(0);
+        }
+
+        if self.aux_inflight {
+            return Err(ForgeError::Contract(
+                "cannot bind tiered slab slots while an auxiliary submission is still in flight"
+                    .to_string(),
+            ));
+        }
+
+        // Wait for any in-flight frame whose leased staging slot conflicts with this binding,
+        // then release confirmed-complete slab leases while preserving `InflightFrame` records
+        // for `wait_next_completion()`. Non-conflicting ping-pong slots still overlap freely.
+        if let Some(wait_fence) = conflicting_slab_lease_fence(&self.inflight, &resolved) {
+            if wait_fence > self.completed_fence {
+                wait_fence_or_poison(&self.shared_event, &self.poison, wait_fence, 60_000)?;
+                self.completed_fence = self.completed_fence.max(wait_fence);
+            }
+            for frame in &mut self.inflight {
+                if frame.fence <= self.completed_fence {
+                    frame.slab_leases.clear();
+                }
+            }
         }
 
         let (leases, rebinds) = {
@@ -1700,11 +1717,14 @@ impl ProgramExecutor {
             }
         }
 
-        let (kind, total_ops) = {
-            let prog = self.model().programs().get(program_index).ok_or_else(|| {
-                ForgeError::Contract(format!("invalid program_index {program_index}"))
-            })?;
-            (prog.kind, prog.quench_program.len())
+        let (kind, total_ops) = match self.model().programs().get(program_index) {
+            Some(prog) => (prog.kind, prog.quench_program.len()),
+            None => {
+                self.clear_pending_submission_state();
+                return Err(ForgeError::Contract(format!(
+                    "invalid program_index {program_index}"
+                )));
+            }
         };
         if total_ops == 0 || *stage_split_ops.last().unwrap() >= total_ops {
             self.clear_pending_submission_state();
@@ -1727,8 +1747,7 @@ impl ProgramExecutor {
 
         let frame_index = self.next_frame;
         if let Err(e) = self.allocators[frame_index].reset() {
-            self.pending_copies.clear();
-            self.staging_cursor = 0;
+            self.clear_pending_submission_state();
             self.poison.poison(format!("allocator reset failed: {e}"));
             return Err(ForgeError::Poisoned(e.to_string()));
         }
@@ -1754,15 +1773,13 @@ impl ProgramExecutor {
             if let Err(e) =
                 self.stage_input_write(alloc_id, off, &(frame_index as i32).to_le_bytes())
             {
-                self.pending_copies.clear();
-                self.staging_cursor = 0;
+                self.clear_pending_submission_state();
                 return Err(e);
             }
         }
         if let Some((alloc_id, off)) = seq_alloc {
             if let Err(e) = self.stage_input_write(alloc_id, off, &(fence as i64).to_le_bytes()) {
-                self.pending_copies.clear();
-                self.staging_cursor = 0;
+                self.clear_pending_submission_state();
                 return Err(e);
             }
         }
@@ -1772,8 +1789,7 @@ impl ProgramExecutor {
         }
         // Flush all non-embedding inputs directly into UMA while GPU is strictly idle.
         if let Err(e) = self.flush_pending_copies_direct_uma(frame_index) {
-            self.pending_copies.clear();
-            self.staging_cursor = 0;
+            self.clear_pending_submission_state();
             return Err(e);
         }
         self.staging_cursor = 0;
@@ -1857,11 +1873,20 @@ impl ProgramExecutor {
         let total_cbs_needed: usize = segments.iter().map(|s| s.cbs_needed).sum();
         if total_cbs_needed > self.cmd_bufs[frame_index].len() {
             let cur = self.cmd_bufs[frame_index].len();
-            let model_ref = self.model.as_ref().unwrap();
             for i in cur..total_cbs_needed {
-                let cb = model_ref
+                let cb = match self
+                    .model
+                    .as_ref()
+                    .unwrap()
                     .device
-                    .create_command_buffer(&format!("superalloy.forge.cb.f{frame_index}.{i}"))?;
+                    .create_command_buffer(&format!("superalloy.forge.cb.f{frame_index}.{i}"))
+                {
+                    Ok(cb) => cb,
+                    Err(e) => {
+                        self.clear_pending_submission_state();
+                        return Err(ForgeError::Quench(e));
+                    }
+                };
                 self.cmd_buf_ptrs[frame_index].push(cb.raw_ptr());
                 self.cmd_bufs[frame_index].push(cb);
             }
@@ -1871,6 +1896,13 @@ impl ProgramExecutor {
         let ts_resolve_addr = self.timestamp_buf.gpu_address() + (frame_index as u64) * 16;
         let err_ctx_ptr = (&*self.async_err_ctx as *const AsyncErrorContext) as *mut c_void;
         let submitted_at = Instant::now();
+
+        // Take ownership of staged slab leases BEFORE committing segment 0 so any mid-loop
+        // submission failure can safely drain already-committed segments (or retain leases via
+        // `std::mem::forget` if drain is unconfirmed, preventing GPU UAF).
+        let slab_leases = std::mem::take(&mut self.pending_slab_leases);
+        let mut submitted_any_seg = false;
+        let mut final_fence_submitted = false;
 
         // Install RAII EventStageGuard BEFORE queuing any `wait_event` so error or panic can
         // NEVER leave the Metal command queue deadlocked waiting on an unsignaled stage.
@@ -1933,6 +1965,10 @@ impl ProgramExecutor {
                     res = Err(e);
                     break;
                 }
+                submitted_any_seg = true;
+                if is_last {
+                    final_fence_submitted = true;
+                }
             }
             res
         };
@@ -1940,12 +1976,40 @@ impl ProgramExecutor {
 
         if let Err(e) = submit_res {
             drop(stage_guard);
-            self.pending_slab_leases.clear();
+            if submitted_any_seg {
+                let mut drained = false;
+                if final_fence_submitted {
+                    self.next_fence = fence;
+                    if self.shared_event.wait(fence, 5_000).is_ok() {
+                        drained = self.shared_event.signaled_value() >= fence;
+                    }
+                    self.completed_fence = self
+                        .completed_fence
+                        .max(self.shared_event.signaled_value());
+                } else if self
+                    .model
+                    .as_ref()
+                    .unwrap()
+                    .queue
+                    .signal_event(&self.shared_event, fence)
+                    .is_ok()
+                {
+                    self.next_fence = fence;
+                    if self.shared_event.wait(fence, 5_000).is_ok() {
+                        drained = self.shared_event.signaled_value() >= fence;
+                    }
+                    self.completed_fence = self
+                        .completed_fence
+                        .max(self.shared_event.signaled_value());
+                }
+                if !drained {
+                    std::mem::forget(slab_leases);
+                }
+            }
             self.poison
                 .poison(format!("Metal 4 pipelined embedding submit failed: {e}"));
             return Err(ForgeError::Poisoned(e.to_string()));
         }
-        let slab_leases = std::mem::take(&mut self.pending_slab_leases);
 
         // All GPU sub-CBs are now committed non-blockingly! Run CPU mailbox / embedding gathers
         // per table stage, signaling each stage immediately upon completion while GPU executes.
@@ -2021,14 +2085,15 @@ impl ProgramExecutor {
             ));
         }
 
-        let kind = self
-            .model()
-            .programs()
-            .get(program_index)
-            .ok_or_else(|| {
-                ForgeError::Contract(format!("invalid program_index {program_index}"))
-            })?
-            .kind;
+        let kind = match self.model().programs().get(program_index) {
+            Some(prog) => prog.kind,
+            None => {
+                self.clear_pending_submission_state();
+                return Err(ForgeError::Contract(format!(
+                    "invalid program_index {program_index}"
+                )));
+            }
+        };
         ctx.program_kind = Some(kind);
         if let Some(prev) = self.last_program_kind {
             if prev != kind {
@@ -2440,11 +2505,20 @@ impl ProgramExecutor {
         let total_cbs_needed: usize = gpu_segs.iter().map(|s| s.cbs_needed).sum();
         if total_cbs_needed > self.cmd_bufs[frame_index].len() {
             let cur = self.cmd_bufs[frame_index].len();
-            let model_ref = self.model.as_ref().unwrap();
             for i in cur..total_cbs_needed {
-                let cb = model_ref
+                let cb = match self
+                    .model
+                    .as_ref()
+                    .unwrap()
                     .device
-                    .create_command_buffer(&format!("superalloy.forge.cb.f{frame_index}.{i}"))?;
+                    .create_command_buffer(&format!("superalloy.forge.cb.f{frame_index}.{i}"))
+                {
+                    Ok(cb) => cb,
+                    Err(e) => {
+                        self.clear_pending_submission_state();
+                        return Err(ForgeError::Quench(e));
+                    }
+                };
                 self.cmd_buf_ptrs[frame_index].push(cb.raw_ptr());
                 self.cmd_bufs[frame_index].push(cb);
             }
@@ -2924,6 +2998,25 @@ impl ProgramExecutor {
     }
 }
 
+/// Return the highest in-flight frame fence holding an `OwnedSlabLease` on any staging slot
+/// requested by `resolved` (or `None` when no in-flight lease conflicts).
+fn conflicting_slab_lease_fence(
+    inflight: &VecDeque<InflightFrame>,
+    resolved: &[ResolvedSlabSlotBinding],
+) -> Option<u64> {
+    inflight
+        .iter()
+        .filter(|frame| {
+            frame.slab_leases.iter().any(|lease| {
+                lease
+                    .slot
+                    .is_some_and(|held_slot| resolved.iter().any(|r| r.slot == held_slot))
+            })
+        })
+        .map(|frame| frame.fence)
+        .max()
+}
+
 /// Keep `_cmd_bufs` field read to prevent dead_code warnings while preserving handle lifetime.
 impl ProgramExecutor {
     pub fn command_buffers_per_frame(&self) -> usize {
@@ -3120,6 +3213,59 @@ fn execute_collective_stage(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn conflicting_slab_lease_fence_detects_slot_reuse_while_allowing_ping_pong_and_resident_overlap() {
+        let mk_lease = |slab_id: u32, is_resident: bool, slot: Option<usize>| OwnedSlabLease::for_test(
+            slab_id,
+            slab_id,
+            65_536,
+            is_resident,
+            slot,
+            0x8000_0000,
+            Some(0x8000_0000),
+            65_536,
+        );
+        let mk_frame = |fence: u64, leases: Vec<OwnedSlabLease>| InflightFrame {
+            frame_index: (fence as usize) % COMPLETION_FRAMES,
+            fence,
+            program_index: 0,
+            submitted_at: Instant::now(),
+            was_isolated: true,
+            was_constrained: false,
+            was_exclusive: false,
+            extra_gpu_ns: 0,
+            extra_wall_ns: 0,
+            slab_leases: leases,
+        };
+        let bind_slot = |slot: usize, slab_idx: usize| ResolvedSlabSlotBinding {
+            allocation_id: 20 + slot as u32,
+            slot,
+            slab_idx,
+            byte_length: 65_536,
+        };
+
+        let mut inflight = VecDeque::new();
+        inflight.push_back(mk_frame(10, vec![mk_lease(2, false, Some(0))]));
+        inflight.push_back(mk_frame(11, vec![mk_lease(0, true, None)]));
+
+        // Next frame binds slot 1 -> zero conflict with slot 0 or resident lease.
+        assert_eq!(
+            conflicting_slab_lease_fence(&inflight, &[bind_slot(1, 3)]),
+            None
+        );
+        // Next frame binds slot 0 (different slab 4) -> must wait on fence 10 before releasing!
+        assert_eq!(
+            conflicting_slab_lease_fence(&inflight, &[bind_slot(0, 4)]),
+            Some(10)
+        );
+        // Second frame also pinning slot 0 -> returns the maximum conflicting fence.
+        inflight.push_back(mk_frame(12, vec![mk_lease(3, false, Some(0))]));
+        assert_eq!(
+            conflicting_slab_lease_fence(&inflight, &[bind_slot(0, 5)]),
+            Some(12)
+        );
+    }
 
     #[test]
     fn metal_commit_error_cb_wakes_wait_fence_or_poison_fast_without_signaling_shared_event() {

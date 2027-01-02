@@ -1194,6 +1194,39 @@ impl EngineHandle {
         let _ = self.cmd_tx.send(WorkerCommand::Cancel { request_id });
     }
 
+    /// Construct a lightweight CPU-only `EngineHandle` with no Metal worker thread for Axum
+    /// router-level HTTP validation / gating unit tests.
+    #[cfg(test)]
+    pub(crate) fn for_http_test(info: ModelInfo) -> Self {
+        let (cmd_tx, _cmd_rx) = mpsc::channel();
+        let vocab = info.vocab_size.max(257);
+        Self {
+            cmd_tx,
+            info: Arc::new(info),
+            tokenizer: Arc::new(NativeTokenizer::byte_fallback(vocab, vec![256])),
+            chat_template: Arc::new(
+                ChatTemplate::new("{% for m in messages %}{{ m.content }}{% endfor %}".to_string())
+                    .expect("test template"),
+            ),
+            metrics: ForgeMetrics::new(Arc::new(AtomicU64::new(0)), 0, 0),
+            poison: PoisonState::new(),
+            gpu_stall_reason: Arc::new(Mutex::new(None)),
+            draining: Arc::new(AtomicBool::new(false)),
+            next_request_id: Arc::new(AtomicU64::new(1)),
+            tracked_ingress: Arc::new(AtomicU64::new(0)),
+            sampling_temperature_clamped_total: Arc::new(AtomicU64::new(0)),
+            ingress_limit: 16,
+            max_image_tensor_bytes: 16 * 1024 * 1024,
+            max_vision_batch_bytes: 16 * 1024 * 1024,
+            vision_patch_bytes: 0,
+            api_key: None,
+            coordinator: Arc::new(SingleRankCoordinator::new(0)),
+            is_follower: false,
+            worker_join: Arc::new(Mutex::new(None)),
+            drain_timeout: Duration::from_secs(1),
+        }
+    }
+
     /// Initiate clean shutdown drain (`SIGTERM` handler): rejects new requests (`503`),
     /// drains active GPU fences and `temper` disk writes, and joins the P-core worker thread.
     pub fn shutdown_drain(&self) {
@@ -6509,15 +6542,57 @@ pub fn snap_video_media_bucket<'a>(
 }
 
 #[cfg(feature = "media-io")]
-static MP4_MUX_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+struct TempMp4DirGuard {
+    dir: std::path::PathBuf,
+    file: std::path::PathBuf,
+}
 
 #[cfg(feature = "media-io")]
-struct TempMp4Guard(std::path::PathBuf);
+impl TempMp4DirGuard {
+    /// Create a private `0o700` per-request temporary directory with a 128-bit CSPRNG name
+    /// (failing on `EEXIST` and retrying up to 8 times) and return `out.mp4` inside it.
+    ///
+    /// macOS `AVAssetWriter` requires a file URL and fails if the destination `.mp4` already
+    /// exists, so isolating `out.mp4` inside an exclusively-created `0o700` random directory
+    /// eliminates predictable-path symlink/TOCTOU races while remaining compatible with
+    /// `AVAssetWriter`.
+    fn create() -> Result<Self, ForgeError> {
+        #[cfg(unix)]
+        use std::os::unix::fs::DirBuilderExt;
+        let base = std::env::temp_dir();
+        let mut last_err = None;
+        for _ in 0..8 {
+            let token = crate::server_transport::random_hex(16);
+            let dir = base.join(format!("superalloy_mp4_{token}"));
+            let mut builder = std::fs::DirBuilder::new();
+            #[cfg(unix)]
+            builder.mode(0o700);
+            match builder.create(&dir) {
+                Ok(()) => {
+                    let file = dir.join("out.mp4");
+                    return Ok(Self { dir, file });
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    last_err = Some(e);
+                    continue;
+                }
+                Err(e) => return Err(ForgeError::Io(e)),
+            }
+        }
+        Err(ForgeError::Io(last_err.unwrap_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                "failed to create unique private temp directory for MP4 muxing",
+            )
+        })))
+    }
+}
 
 #[cfg(feature = "media-io")]
-impl Drop for TempMp4Guard {
+impl Drop for TempMp4DirGuard {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
+        let _ = std::fs::remove_file(&self.file);
+        let _ = std::fs::remove_dir_all(&self.dir);
     }
 }
 
@@ -6693,19 +6768,15 @@ pub fn encode_video_mp4(
         if audio_pcm.is_some() {
             cfg.audio_sample_rate = audio_sample_rate_hz;
         }
-        let seq = MP4_MUX_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let tmp_path = std::env::temp_dir().join(format!(
-            "superalloy_forge_mux_{}_{seq}.mp4",
-            std::process::id()
-        ));
-        let guard = TempMp4Guard(tmp_path);
+        // AVAssetWriter requires a file URL on macOS; isolate output inside a 0o700 CSPRNG dir.
+        let guard = TempMp4DirGuard::create()?;
         superalloy_quench::media::write_mp4_h264_aac(
-            &guard.0,
+            &guard.file,
             &rgb_frames,
             audio_pcm.as_deref(),
             &cfg,
         )?;
-        let mp4_bytes = std::fs::read(&guard.0)?;
+        let mp4_bytes = std::fs::read(&guard.file)?;
         drop(guard);
         Ok((mp4_bytes, "video/mp4"))
     }
@@ -11893,6 +11964,55 @@ mod tests {
         assert!(snap_video_media_bucket(&diff, None, None, Some(-1.0), None).is_err());
         assert!(snap_video_media_bucket(&diff, None, None, None, Some(0.0)).is_err());
         assert!(snap_video_media_bucket(&diff, Some("not-a-size"), None, None, None).is_err());
+
+        // Tie-breaking: equidistant spatial & temporal buckets deterministically prefer lower bucket_index.
+        let mut tie_diff = sample_audio_video_diffusion_contract();
+        tie_diff.buckets = vec![
+            MediaBucketSpec {
+                bucket_index: 0,
+                label: "640x360x24f@24fps".to_string(),
+                width: 640,
+                height: 360,
+                frames: 24,
+                fps_numerator: 24,
+                fps_denominator: 1,
+                audio_sample_rate_hz: 44_100,
+                audio_channels: 2,
+                audio_samples: 44_100,
+                visual_output_bytes: 640 * 360 * 24 * 3,
+                audio_output_bytes: 44_100 * 2 * 4,
+                required_state_row_bytes: 4096,
+            },
+            MediaBucketSpec {
+                bucket_index: 1,
+                label: "1280x720x96f@24fps".to_string(),
+                width: 1280,
+                height: 720,
+                frames: 96,
+                fps_numerator: 24,
+                fps_denominator: 1,
+                audio_sample_rate_hz: 44_100,
+                audio_channels: 2,
+                audio_samples: 44_100 * 4,
+                visual_output_bytes: 1280 * 720 * 96 * 3,
+                audio_output_bytes: 44_100 * 4 * 2 * 4,
+                required_state_row_bytes: 4096,
+            },
+        ];
+        // Geometric midpoint of 24 and 96 frames is 48 frames (equal log-distance to both).
+        assert_eq!(
+            snap_video_media_bucket(&tie_diff, None, Some(48), None, None)
+                .unwrap()
+                .bucket_index,
+            0
+        );
+        // Geometric midpoint of 1.0s and 4.0s is 2.0s (equal log-distance to both).
+        assert_eq!(
+            snap_video_media_bucket(&tie_diff, None, None, Some(2.0), None)
+                .unwrap()
+                .bucket_index,
+            0
+        );
     }
 
     #[test]
