@@ -21,30 +21,33 @@
 
 Superalloy is a native Metal 4 local inference engine for Apple silicon (M4 and
 M5 MacBook Pro and Mac Studio M5 Ultra), built for long conversations, coding
-agents, and repeated tool use. Its goal is to make unified memory, bandwidth,
-and Apple10 neural accelerators go further while keeping generation responsive.
+agents, multimodal vision, image generation/editing, and repeated tool use. Its
+goal is to make unified memory, bandwidth, and Apple10 neural accelerators go
+further while keeping generation responsive.
 
-**Run a prepared model:** serve an exported `ingot` directly with the `superalloy`
-binary, or manage a single Mac with [`superalloy-ctl`](control/README.md).
+**Pull and run a prepared model:** download a signed `ingot` directly from
+Hugging Face and serve it with the zero-Python `superalloy` binary, or manage
+multiple models on a single Mac with [`superalloy-ctl`](control/README.md).
 Serving requires no Python, PyTorch, or `smelt`.
 
 ```sh
-superalloy run ~/.cache/superalloy/ingots/MODEL_INGOT --memory-limit -10G
+superalloy models pull JMNI-Labs/MODEL_INGOT
+superalloy run ~/.cache/superalloy/ingots/JMNI-Labs--MODEL_INGOT --memory-limit -10G
 ```
 
 ## Design principles
 
 - **Prepare in Python with explicit Metal 4 kernels; serve from Rust.**
-  `smelt` and `alloys` load checkpoints, pack
-  Apple10-native weights, compile MSL 4.1 pipelines into a fat `MTL4Archive`,
-  and export a signed `ingot`. `forge`, the Rust runtime, serves that core with
-  no Python and no runtime shader JIT.
+  `smelt` and recipe repositories (`alloys` and `diffusion-alloys`) load
+  checkpoints, pack Apple10-native weights, compile MSL 4.1 pipelines into a
+  fat `MTL4Archive`, and export a signed `ingot`. `forge`, the Rust runtime,
+  serves that core with no Python and no runtime shader JIT.
 
 - **Build for Apple silicon's memory and compute.**
   Superalloy targets Metal 4 directly—`MTL4CommandQueue`, `MTLTensor`,
-  `MTL4Archive`, and `MTLResidencySet`—with unified-memory planning and
-  hardware-verified quantization formats rather than treating a Mac as a
-  generic fallback backend.
+  `MTL4Archive`, and `MTLResidencySet`—with unified-memory planning, native
+  multi-format image decoding, and hardware-verified quantization formats
+  rather than treating a Mac as a generic fallback backend.
 
 - **Make memory and state explicit.**
   Plan buffers, KV capacities, and memory headroom ahead of time. Treat
@@ -54,58 +57,63 @@ superalloy run ~/.cache/superalloy/ingots/MODEL_INGOT --memory-limit -10G
 
 - **Keep the runtime small and shared.**
   Model recipes own model math and checkpoint layouts; `forge` owns scheduling,
-  prefix caching, speculative verification, tokenization, and HTTP/SSE serving
-  with no model-family branches. Core `smelt` stays recipe-free. Model recipes
-  live in `alloys` and native MSL 4.1 kernels live in `grain` (both private for
-  now; pre-compiled kernels ship inside signed `ingot` files).
+  prefix caching, speculative verification, tokenization, vision/diffusion
+  execution, and OpenAI + Anthropic HTTP/SSE serving with no model-family
+  branches. Core `smelt` stays recipe-free. LLM/VLM recipes live in `alloys`
+  and native MSL 4.1 kernels live in `grain` (both private for now; pre-compiled
+  kernels ship inside signed `ingot` files). Diffusion recipes live publicly in
+  [`diffusion-alloys`](https://github.com/JMNI-labs/diffusion-alloys).
 
 General-purpose Apple silicon runtimes cover a much broader range of models,
 formats, and everyday workflows. Superalloy trades that breadth for a focused
 serving contract around selected frontier models, static `ingot` cores, and
-long-context agentic workloads on high-memory Macs.
+long-context agentic and multimodal workloads on high-memory Macs.
 
 Think of Superalloy as a specialized option when its hardware and model
 coverage fit your machine.
 
-## Three-repository layout
+## Repository ecosystem
 
-Dependencies flow strictly one way:
-`grain` *(private)* ← **superalloy** ← `alloys` *(private)*.
+Dependencies flow strictly one way across the engine DAG:
+`grain` *(private)* ← **superalloy** ← `alloys` *(private)* /
+[`diffusion-alloys`](https://github.com/JMNI-labs/diffusion-alloys) *(public)*.
 
 - **superalloy** (this repo) — core engine and tooling:
-  - `forge/` — pure Rust serving runtime (scheduler, `ContinuationPool`, streaming parsers, OpenAI and Anthropic HTTP/SSE APIs).
+  - `forge/` — pure Rust serving runtime (scheduler, `ContinuationPool`, streaming tool/reasoning parsers, multi-image vision, Diffusion Contract v4 image generation & editing, OpenAI `/v1/chat/completions`, `/v1/responses`, `/v1/images/{generations,edits}`, and Anthropic `/v1/messages` HTTP/SSE APIs, structured access logging, and request/queue timeouts).
   - `quench/` — thin Objective-C++ / C-ABI Metal 4 hardware layer.
-  - `ingot/` — signed `.safetensors` runtime core format, Protobuf contract, and embedded `MTL4Archive`.
+  - `ingot/` — signed `.safetensors` runtime core format, Protobuf contract, lossless compressed `.ple` containers, and embedded `MTL4Archive`.
   - `temper/`, `temper-mgr/`, `flux/` — tiered unified-memory and NVMe prefix cache plus macOS OS primitives.
-  - `lattice/` — multi-Mac control plane and Thunderbolt 5 transport.
-  - `smelt/` and `crucible/` — recipe-free Python preparation library, checkpoint loaders, and Rust PyO3 zero-copy exporter.
+  - `lattice/` — multi-Mac control plane and Thunderbolt 5 RDMA transport.
+  - `smelt/` and `crucible/` — recipe-free Python preparation library, checkpoint loaders, compact weight packing, and Rust PyO3 zero-copy exporter.
   - `control/` — [`superalloy-ctl`](control/README.md) single-host model controller and terminal dashboard.
-  - `pyrometer/` — pure-Rust live Apple silicon and serving telemetry TUI (`superalloy pyro`, zero-config local Mac or multi-Mac SSH fleet).
+  - `pyrometer/` — pure-Rust live Apple silicon, serving, and RDMA telemetry TUI (`superalloy pyro`, zero-config local Mac or multi-Mac SSH fleet).
   - `clink/` — standalone Rust benchmark and hardware telemetry tool ([`clink/README.md`](clink/README.md), Apache-2.0).
-- **`grain`** *(private for now)* — native MSL 4.1 GPU kernel library (467 kernels / 241+ PSOs) and hardware verification harness; pre-compiled kernels ship inside signed `ingot` `MTL4Archive` bundles.
-- **`alloys`** *(private for now)* — official model recipes, reusable Metal 4 components, FP64 references, and qualification drivers.
+- **[`diffusion-alloys`](https://github.com/JMNI-labs/diffusion-alloys)** *(public)* — image, image-edit, and audio-video diffusion model recipes, reusable offline components, and FP64 references targeting `superalloy`.
+- **[`sinter`](https://github.com/JMNI-labs/sinter)** *(public, Apache-2.0)* — standalone pure-NumPy trellis quantization and checkpoint interchange toolkit.
+- **`grain`** *(private for now)* — native MSL 4.1 GPU kernel library and hardware verification harness; pre-compiled kernels ship inside signed `ingot` `MTL4Archive` bundles.
+- **`alloys`** *(private for now)* — official LLM/VLM model recipes, reusable Metal 4 components, FP64 references, and qualification drivers.
 
 ## Documentation and playbooks
 
 - [QUICKSTART.md](QUICKSTART.md) — end-to-end setup: clone, build, `doctor`, trust store, download an ingot, run, and install `superalloy-ctl`.
+- [CHANGELOG.md](CHANGELOG.md) — release history and notable changes.
 - [PLAN.md](PLAN.md) — architecture, invariants, quantization hierarchy, and milestones.
 - [AGENTS.md](AGENTS.md) — contributor and coding-agent rules, invariants, build commands, and PR format.
-- [CONTRIBUTING.md](CONTRIBUTING.md) — pull request workflow, DCO/licensing, and verification checks.
+- [CONTRIBUTING.md](CONTRIBUTING.md) — pull request workflow, CLA sign-off, AI policy, and verification checks.
 - [control/README.md](control/README.md) — single-host serving and model switching with `superalloy-ctl`.
 - [clink/README.md](clink/README.md) — benchmarking and Apple silicon telemetry with `clink`.
-
 
 ## Contributing
 
 Changes land through focused, squash-merged pull requests to `main` from a
 linked worktree branch. Cross-repo changes merge bottom-up: `grain` →
-`superalloy` → `alloys`. See [AGENTS.md](AGENTS.md) for the required PR
-format, labels, and verification gates, and [CLA.md](CLA.md) for contributor
-licensing.
+`superalloy` → `alloys` / `diffusion-alloys`. See [CONTRIBUTING.md](CONTRIBUTING.md)
+and [CLA.md](CLA.md) for contributor sign-off and policy rules, and
+[AGENTS.md](AGENTS.md) for the required PR format and verification gates.
 
 ## License
 
-Copyright © 2026 **JMNI Labs LLC** (<https://superalloy.dev>).
+Copyright © 2026–2027 **JMNI Labs LLC** (<https://superalloy.dev>).
 
 Dual-licensed under the **GNU Affero General Public License v3.0 or later**
 ([`LICENSE`](LICENSE)) or a **Commercial License** from JMNI Labs LLC
