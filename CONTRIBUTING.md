@@ -22,19 +22,17 @@ zero Python and zero model-family branches.
   repositories. PRs or commits using Claude models or carrying Claude/Anthropic
   attribution (such as `Co-Authored-By: Claude` or `Generated with Claude Code`)
   are automatically rejected.
-- **License, CLA Sign-off & AI Disclosure:** This repository is dual-licensed
-  under `AGPL-3.0-or-later` and a Commercial License from JMNI Labs LLC (see
+- **License & CLA Sign-off:** This repository is dual-licensed under
+  `AGPL-3.0-or-later` and a Commercial License from JMNI Labs LLC (see
   [LICENSE](LICENSE), [COMMERCIAL_LICENSE.md](COMMERCIAL_LICENSE.md), and
   [CLA.md](CLA.md); `clink/` remains Apache-2.0). External contributors must
-  include the following in their PR description (or first PR comment) before
-  merge. `Signed-off-by:` must be a **human** name and email (a model cannot
-  legally sign `CLA.md`); disclose any permitted AI assistance on
-  `AI-assisted-by:`:
+  include a `Signed-off-by:` line in their PR description (or first PR comment)
+  before merge — a name, GitHub handle, or permitted AI model name is fine (no
+  email or contact info required; `Discord:` is optional):
 
   ```text
-  Signed-off-by: Your Name <you@example.com> (agreeing to CLA.md)
-  Discord: your_discord_handle
-  AI-assisted-by: none (or model name — Anthropic/Claude models are prohibited)
+  Signed-off-by: your_name_or_model (agreeing to CLA.md)
+  Discord: optional
   ```
 
   Maintainers commit as `Nero <7368070+nero-@users.noreply.github.com>`.

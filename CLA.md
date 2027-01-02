@@ -34,6 +34,8 @@ following terms before their pull request is merged:
 
 ## How to Sign
 
-When opening a pull request, sign the CLA prompt (or include
-`Signed-off-by: Your Name <your-email>` acknowledging this CLA in your commit
-message). For corporate CLA arrangements, contact `licensing@superalloy.dev`.
+When opening a pull request, include
+`Signed-off-by: your_name_or_model (agreeing to CLA.md)` in your pull request
+description or first comment (a name, GitHub handle, or permitted AI model name
+is fine; no email or contact info required; Anthropic/Claude models are
+prohibited). For corporate CLA arrangements, contact `licensing@superalloy.dev`.
