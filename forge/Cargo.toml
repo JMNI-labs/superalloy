@@ -12,6 +12,10 @@ description = "Zero-Python Metal 4 serving runtime for superalloy: NativeModel s
 name = "superalloy_forge"
 path = "src/lib.rs"
 
+[features]
+default = []
+media-io = ["superalloy-quench/media-io"]
+
 [dependencies]
 axum = { version = "0.8", features = ["ws"] }
 blake2 = "0.10"

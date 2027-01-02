@@ -281,6 +281,10 @@ pub struct NativeModel {
     /// Optional orthogonal `F_NOCACHE` tiered per-layer weight slab store owning pinned resident
     /// slabs and 2 ping-pong staging buffers (backing `ServingContract.slab_staging_allocation_ids`).
     tiered_slab_store: Option<TieredSlabStore>,
+    /// Subset of `slab_staging_allocation_ids` referenced by `TensorDescriptor`,
+    /// `TypedRelocation`, or `BufferCopy`/`BufferFill` ops, requiring resident slabs to be
+    /// materialized into the staging buffer rather than zero-copy GPU-address-remapped.
+    slab_staging_requires_copy: HashSet<u32>,
     /// Snapshot of `device.info().current_allocated_bytes` & `residency_set.allocated_bytes()`
     /// captured immediately after load completes (proves 0 B steady-state drift).
     pub post_load_residency_bytes: u64,
@@ -843,6 +847,11 @@ impl NativeModel {
 
         let post_load_residency_bytes = residency_set.allocated_bytes();
         let post_load_device_allocated_bytes = device.info()?.current_allocated_bytes;
+        let slab_staging_requires_copy = compute_slab_staging_copy_required_ids(
+            &serving,
+            &rank_body.allocations,
+            program_bundle.as_ref(),
+        );
         drop(slab_bufs);
         drop(slab_staging_bufs);
 
@@ -875,6 +884,7 @@ impl NativeModel {
             fallback_completion_buf,
             embedding_store,
             tiered_slab_store,
+            slab_staging_requires_copy,
             post_load_residency_bytes,
             post_load_device_allocated_bytes,
             fallback_cache_warning,
@@ -884,6 +894,16 @@ impl NativeModel {
 
     pub fn tiered_slab_store(&self) -> Option<&TieredSlabStore> {
         self.tiered_slab_store.as_ref()
+    }
+
+    #[inline]
+    pub fn slab_staging_allocation_ids(&self) -> &[u32] {
+        &self.contract.serving.slab_staging_allocation_ids
+    }
+
+    #[inline]
+    pub fn slab_staging_requires_copy(&self, alloc_id: u32) -> bool {
+        self.slab_staging_requires_copy.contains(&alloc_id)
     }
 
     pub fn tiered_slab_gpu_bytes(&self) -> u64 {
@@ -2602,6 +2622,69 @@ pub(crate) fn skipped_slab_staging_ids(serving: &ServingContract) -> HashSet<u32
     } else {
         serving.slab_staging_allocation_ids.iter().copied().collect()
     }
+}
+
+/// Determine which `slab_staging_allocation_ids` are referenced by `TensorDescriptor`s,
+/// `TypedRelocation`s, or `BufferCopy`/`BufferFill` ops (`BufferHandle` bindings).
+///
+/// Any staging allocation ID NOT in this set is referenced solely via `ArgKind::GpuAddress`
+/// compute bindings and can bind pinned resident slabs zero-copy via GPU address remapping.
+pub(crate) fn compute_slab_staging_copy_required_ids(
+    serving: &ServingContract,
+    allocs: &[Allocation],
+    bundle: Option<&SerializedProgramBundle>,
+) -> HashSet<u32> {
+    let staging_ids = skipped_slab_staging_ids(serving);
+    if staging_ids.is_empty() {
+        return HashSet::new();
+    }
+    let mut requires_copy = HashSet::new();
+    for td in &serving.tensors {
+        if staging_ids.contains(&td.data_allocation_id) {
+            requires_copy.insert(td.data_allocation_id);
+        }
+        if let Some(ref sp) = td.scale_plane {
+            if staging_ids.contains(&sp.scale_allocation_id) {
+                requires_copy.insert(sp.scale_allocation_id);
+            }
+        }
+    }
+    for alloc in allocs {
+        for reloc in &alloc.relocations {
+            if staging_ids.contains(&reloc.target_allocation_id) {
+                requires_copy.insert(reloc.target_allocation_id);
+            }
+        }
+    }
+    if let Some(bundle) = bundle {
+        for prog in &bundle.programs {
+            for op in &prog.ops {
+                match op {
+                    SymbolicOp::BufferCopy {
+                        src_allocation_id,
+                        dst_allocation_id,
+                        ..
+                    } => {
+                        if staging_ids.contains(src_allocation_id) {
+                            requires_copy.insert(*src_allocation_id);
+                        }
+                        if staging_ids.contains(dst_allocation_id) {
+                            requires_copy.insert(*dst_allocation_id);
+                        }
+                    }
+                    SymbolicOp::BufferFill {
+                        dst_allocation_id, ..
+                    } => {
+                        if staging_ids.contains(dst_allocation_id) {
+                            requires_copy.insert(*dst_allocation_id);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    requires_copy
 }
 
 fn build_slab_staging_buffer_map<'a>(
@@ -4747,6 +4830,86 @@ mod tests {
             &ids_from_contract,
             2
         ));
+    }
+
+    #[test]
+    fn slab_staging_copy_requirement_detects_tensors_relocations_and_blits() {
+        use superalloy_ingot::proto::{
+            RelocationKind, TensorDType, TensorDescriptor, TieredSlabDesc, TypedRelocation,
+        };
+        let mut serving = synthetic_serving(1, 256, 64);
+        serving.tiered_slabs.push(TieredSlabDesc {
+            id: 0,
+            name: "layer_0".to_string(),
+            layer_index: 0,
+            byte_length: 16_384,
+            data_offset: 0,
+            shard_filename: "layer_0.bin".to_string(),
+            shard_sha256: Vec::new(),
+            pin_resident: true,
+        });
+        serving.slab_staging_allocation_ids = vec![20, 21];
+
+        // Pure compute GpuAddress bindings -> neither slot requires staging copy.
+        let bundle_pure = SerializedProgramBundle {
+            version: crate::program_format::PROGRAM_BUNDLE_VERSION,
+            pipelines: Vec::new(),
+            programs: vec![SerializedProgram {
+                name: "p".to_string(),
+                ops: vec![SymbolicOp::ComputeDispatch {
+                    pipeline_idx: 0,
+                    grid: [1, 1, 1],
+                    tg: [32, 1, 1],
+                    tg_mem_bytes: 0,
+                    barrier_before: 0,
+                    bindings: vec![SymbolicArg::BufferOffset {
+                        slot: 0,
+                        allocation_id: 20,
+                        byte_offset: 0,
+                    }],
+                }],
+            }],
+        };
+        assert!(
+            compute_slab_staging_copy_required_ids(&serving, &[], Some(&bundle_pure)).is_empty()
+        );
+
+        // TensorDescriptor referencing slot 20 marks only 20 as requiring staging copy.
+        serving.tensors.push(TensorDescriptor {
+            id: 1,
+            name: "w_tensor".to_string(),
+            dtype: TensorDType::Fp16 as i32,
+            rank: 1,
+            dimensions: vec![16],
+            strides: vec![1],
+            data_allocation_id: 20,
+            data_byte_offset: 0,
+            scale_plane: None,
+        });
+        assert_eq!(
+            compute_slab_staging_copy_required_ids(&serving, &[], Some(&bundle_pure)),
+            HashSet::from([20])
+        );
+
+        // TypedRelocation referencing slot 21 marks 21 as well.
+        let allocs = vec![Allocation {
+            id: 1,
+            name: "param_table".to_string(),
+            storage_class: StorageClass::RetainedStorage as i32,
+            nbytes: 64,
+            alignment: 256,
+            sizing: None,
+            relocations: vec![TypedRelocation {
+                offset: 0,
+                target_allocation_id: 21,
+                target_offset: 0,
+                kind: RelocationKind::GpuAddress64 as i32,
+            }],
+        }];
+        assert_eq!(
+            compute_slab_staging_copy_required_ids(&serving, &allocs, Some(&bundle_pure)),
+            HashSet::from([20, 21])
+        );
     }
 }
 

@@ -14,22 +14,35 @@
 
 use std::fs;
 use std::path::PathBuf;
+use std::sync::atomic::AtomicU64;
 use std::sync::Arc;
+use std::time::Duration;
 
+use ed25519_dalek::SigningKey;
 use prost::Message;
 use sha2::{Digest, Sha256};
 use superalloy_flux::PAGE_SIZE_BYTES;
+use superalloy_forge::program_format::{
+    PipelineSpec, SerializedProgram, SerializedProgramBundle, SymbolicArg, SymbolicOp,
+    PROGRAM_BUNDLE_VERSION,
+};
 use superalloy_forge::{
-    ForgeError, TieredSlabConfig, TieredSlabStore, SLAB_PING_PONG_SLOTS,
+    ForgeError, ModelLoadConfig, NativeModel, PipeliningContext, PoisonState, ProgramExecutor,
+    TieredSlabConfig, TieredSlabStore, ALLOC_COMPLETION_RECORDS, ALLOC_FRAME_INDEX,
+    ALLOC_SUBMISSION_SEQUENCE, SLAB_PING_PONG_SLOTS,
 };
 use superalloy_ingot::proto::{
-    Allocation, AudioPcmFormat, CacheGeometry, ContinuationLayout, DiffusionContract,
-    DynamicCapacityGroup, DynamicSizing, FrontendContract, GraphContract, InputIndexing,
-    IterationBounds, MediaBucketSpec, MediaModality, MediaPixelFormat, ProgramKind,
-    ServingContract, StateRegion, StorageClass, TieredSlabDesc, ValueBinding, ValueSource,
-    VisionCapacity,
+    Allocation, AudioPcmFormat, CacheGeometry, ContinuationLayout, CoreBody,
+    DefaultSamplingParameters, DeploymentBody, DiffusionContract, DynamicCapacityGroup,
+    DynamicSizing, ExecutableKind, FrontendContract, GraphContract, InputIndexing, IterationBounds,
+    MediaBucketSpec, MediaModality, MediaPixelFormat, PagePlane, PayloadDescriptor, ProgramKind,
+    PublisherMetadata, RankBody, ServingContract, StateRegion, StorageClass, TieredSlabDesc,
+    ValueBinding, ValueSource, VisionCapacity, VocabContract,
 };
-use superalloy_ingot::PreparedContract;
+use superalloy_ingot::{
+    encode_executable, sign_protected_core, write_packed_ingot, NamedPayload, PreparedContract,
+    PublisherProfile, PublisherTrustStore, VerifiedCore, SUPPORTED_PAYLOAD_FORMAT_VERSION,
+};
 use superalloy_quench::{ArgBinding, BarrierMode, Buffer, Device, Program};
 
 const LAYER_ACCUM_MSL: &str = r#"
@@ -656,5 +669,463 @@ fn e2e_metal4_tiered_slab_cap_lazy_verify_and_slot_lease_guards() {
     assert!(data2.iter().all(|&b| b == 0x33));
     drop(view2);
 
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+const EXECUTOR_SLAB_ACCUM_MSL: &str = r#"
+#include <metal_stdlib>
+using namespace metal;
+
+kernel void executor_slab_accum_f32(
+    device const float* slab_weight [[buffer(0)]],
+    device float* accum             [[buffer(1)]],
+    uint gid                        [[thread_position_in_grid]])
+{
+    if (gid >= 4096u) return;
+    accum[gid] = accum[gid] + slab_weight[gid];
+}
+"#;
+
+#[test]
+fn e2e_metal4_executor_tiered_slab_slot_binding_and_consecutive_frame_handoff() {
+    let tmp = make_temp_dir("executor_bind_handoff");
+    let dev = Device::open(0).expect("open Metal 4 device");
+
+    // 1. Write 3 real 16 KiB-aligned external slabs:
+    //    slab 0: pinned resident (1.0f32)
+    //    slab 1: streamed (2.5f32)
+    //    slab 2: streamed (4.25f32)
+    const NUM_ELEMS: usize = 4096;
+    const SLAB_BYTES: usize = NUM_ELEMS * std::mem::size_of::<f32>(); // 16,384 B (1 page)
+    assert_eq!(SLAB_BYTES, PAGE_SIZE_BYTES);
+
+    let slab_vals: [(f32, bool); 3] = [(1.0, true), (2.5, false), (4.25, false)];
+    let mut slabs = Vec::new();
+    for (idx, &(val, pin)) in slab_vals.iter().enumerate() {
+        let fname = format!("exec_slab_{idx}.bin");
+        let mut raw = Vec::with_capacity(SLAB_BYTES);
+        for _ in 0..NUM_ELEMS {
+            raw.extend_from_slice(&val.to_le_bytes());
+        }
+        fs::write(tmp.join(&fname), &raw).expect("write slab");
+        slabs.push(TieredSlabDesc {
+            id: idx as u32,
+            name: format!("exec_slab_{idx}"),
+            layer_index: idx as u32,
+            byte_length: SLAB_BYTES as u64,
+            data_offset: 0,
+            shard_filename: fname,
+            shard_sha256: Sha256::digest(&raw).to_vec(),
+            pin_resident: pin,
+        });
+    }
+
+    // 2. Compile MSL 4.1 -> fat MTL4Archive offline.
+    let archive_path = tmp.join("exec_slab.mtlarchive");
+    {
+        let comp = dev.create_compiler(true).expect("create MTL4Compiler");
+        let lib = comp
+            .compile_library(EXECUTOR_SLAB_ACCUM_MSL, None)
+            .expect("compile MSL");
+        let _pso = comp
+            .build_pipeline(
+                &lib,
+                "executor_slab_accum_f32",
+                "executor_slab_accum_f32",
+                0,
+                false,
+            )
+            .expect("build PSO");
+        comp.flush_archive(&archive_path).expect("flush archive");
+    }
+    let archive_bytes = fs::read(&archive_path).expect("read archive");
+
+    // 3. Build 3 Decode programs ALL targeting ping-pong staging slot 0 (alloc 10) with
+    //    different `value_offset` slab indices (0 = resident, 1 = streamed, 2 = streamed).
+    let mk_slab_graph = |name: &str, slab_idx: i64| GraphContract {
+        name: name.to_string(),
+        kind: ProgramKind::Decode as i32,
+        batch_capacity: 1,
+        token_capacity: 1,
+        prefill_capacity: 0,
+        draft_tokens: None,
+        verify_tokens: None,
+        packed_token_capacity: 1,
+        state_rows_per_request: 1,
+        inputs: vec![ValueBinding {
+            allocation_id: 10,
+            byte_offset: 0,
+            source: ValueSource::TieredSlabSlot as i32,
+            indexing: InputIndexing::Scalar as i32,
+            value_offset: slab_idx,
+            padding: 0,
+            core_parameter_index: 0,
+            embedding_table_id: 0,
+        }],
+        state: Vec::new(),
+        draft_cursor: None,
+        embedding_tables: Vec::new(),
+        tuned_bindings: Vec::new(),
+        arg_bindings: Vec::new(),
+        media_bucket_index: None,
+        patch_target: String::new(),
+    };
+    let mk_sym_prog = |name: &str| SerializedProgram {
+        name: name.to_string(),
+        ops: vec![SymbolicOp::ComputeDispatch {
+            pipeline_idx: 0,
+            grid: [(NUM_ELEMS as u32).div_ceil(256), 1, 1],
+            tg: [256, 1, 1],
+            tg_mem_bytes: 0,
+            barrier_before: 2,
+            bindings: vec![
+                SymbolicArg::BufferOffset {
+                    slot: 0,
+                    allocation_id: 10,
+                    byte_offset: 0,
+                },
+                SymbolicArg::BufferOffset {
+                    slot: 1,
+                    allocation_id: 5,
+                    byte_offset: 0,
+                },
+            ],
+        }],
+    };
+
+    let bundle = SerializedProgramBundle {
+        version: PROGRAM_BUNDLE_VERSION,
+        pipelines: vec![PipelineSpec {
+            fn_name: "executor_slab_accum_f32".to_string(),
+            archive_label: "executor_slab_accum_f32".to_string(),
+            req_threads_x: 0,
+            support_icb: false,
+        }],
+        programs: vec![
+            mk_sym_prog("decode_slab0"),
+            mk_sym_prog("decode_slab1"),
+            mk_sym_prog("decode_slab2"),
+        ],
+    };
+    let bundle_bytes = bundle.to_bytes().expect("serialize bundle");
+    let enc_arch =
+        encode_executable(1, ExecutableKind::Mtl4Archive, &archive_bytes).expect("encode archive");
+    let enc_prog =
+        encode_executable(2, ExecutableKind::Program, &bundle_bytes).expect("encode program");
+
+    let serving = ServingContract {
+        model_id: "synthetic-exec-tiered-slabs".to_string(),
+        identity: "synthetic-exec-tiered-slabs-v1".to_string(),
+        execution_abi: 6,
+        model_contract_version: 4,
+        payload_format_version: SUPPORTED_PAYLOAD_FORMAT_VERSION,
+        vocab: Some(VocabContract {
+            vocabulary: 256,
+            input_vocabulary: 256,
+            eos_token_ids: vec![0],
+            rejected_tokens: Vec::new(),
+        }),
+        sampling_defaults: Some(DefaultSamplingParameters {
+            seed: None,
+            temperature: 0.7,
+            top_k: 40,
+            top_p: 0.95,
+            min_p: 0.0,
+            repetition_penalty: 1.0,
+            presence_penalty: 0.0,
+            frequency_penalty: 0.0,
+            ranges: None,
+        }),
+        vision: Some(VisionCapacity::text_only()),
+        frontend: Some(FrontendContract::default()),
+        cache_geometry: Some(CacheGeometry {
+            page_tokens: 16,
+            planes: vec![PagePlane {
+                name: "kv.k".to_string(),
+                unit_bytes: 16_384,
+            }],
+            row_plane_name: "state.rows".to_string(),
+            row_bytes: 256,
+        }),
+        continuation: Some(ContinuationLayout {
+            row_bytes: 256,
+            regions: vec![StateRegion {
+                name: "meta".to_string(),
+                offset_bytes: 0,
+                size_bytes: 256,
+            }],
+            state_rows_per_request: 1,
+        }),
+        max_active: 1,
+        max_sequence_tokens: 64,
+        prefill_chunk_size: 16,
+        page_tokens: 16,
+        completion_token_capacity: 8,
+        reserve_bytes: None,
+        embedding_tables: Vec::new(),
+        graphs: vec![
+            mk_slab_graph("decode_slab0", 0),
+            mk_slab_graph("decode_slab1", 1),
+            mk_slab_graph("decode_slab2", 2),
+        ],
+        startup_tuning: Vec::new(),
+        tensors: Vec::new(),
+        core_parameters: Vec::new(),
+        speculative: None,
+        diffusion: None,
+        adapter: None,
+        adapter_base_spans: Vec::new(),
+        tiered_slabs: slabs,
+        slab_staging_allocation_ids: vec![10, 11],
+    };
+
+    let allocs = vec![
+        Allocation {
+            id: 1,
+            name: "state.rows".to_string(),
+            storage_class: StorageClass::RetainedStorage as i32,
+            nbytes: 0,
+            alignment: 256,
+            sizing: Some(DynamicSizing {
+                group: DynamicCapacityGroup::StateRows as i32,
+                unit_bytes: 256,
+                maximum: 4,
+            }),
+            relocations: Vec::new(),
+        },
+        Allocation {
+            id: 2,
+            name: "kv.k".to_string(),
+            storage_class: StorageClass::RetainedStorage as i32,
+            nbytes: 0,
+            alignment: 256,
+            sizing: Some(DynamicSizing {
+                group: DynamicCapacityGroup::KvPages as i32,
+                unit_bytes: 16_384,
+                maximum: 8,
+            }),
+            relocations: Vec::new(),
+        },
+        Allocation {
+            id: 3,
+            name: ALLOC_FRAME_INDEX.to_string(),
+            storage_class: StorageClass::RetainedStorage as i32,
+            nbytes: 256,
+            alignment: 256,
+            sizing: None,
+            relocations: Vec::new(),
+        },
+        Allocation {
+            id: 4,
+            name: ALLOC_SUBMISSION_SEQUENCE.to_string(),
+            storage_class: StorageClass::RetainedStorage as i32,
+            nbytes: 256,
+            alignment: 256,
+            sizing: None,
+            relocations: Vec::new(),
+        },
+        Allocation {
+            id: 5,
+            name: "accum".to_string(),
+            storage_class: StorageClass::RetainedStorage as i32,
+            nbytes: SLAB_BYTES as u64,
+            alignment: PAGE_SIZE_BYTES as u64,
+            sizing: None,
+            relocations: Vec::new(),
+        },
+        Allocation {
+            id: 6,
+            name: ALLOC_COMPLETION_RECORDS.to_string(),
+            storage_class: StorageClass::RetainedStorage as i32,
+            nbytes: 4096,
+            alignment: 256,
+            sizing: None,
+            relocations: Vec::new(),
+        },
+        Allocation {
+            id: 10,
+            name: "slab.slot0".to_string(),
+            storage_class: StorageClass::ScratchArena as i32,
+            nbytes: SLAB_BYTES as u64,
+            alignment: PAGE_SIZE_BYTES as u64,
+            sizing: None,
+            relocations: Vec::new(),
+        },
+        Allocation {
+            id: 11,
+            name: "slab.slot1".to_string(),
+            storage_class: StorageClass::ScratchArena as i32,
+            nbytes: SLAB_BYTES as u64,
+            alignment: PAGE_SIZE_BYTES as u64,
+            sizing: None,
+            relocations: Vec::new(),
+        },
+    ];
+
+    let rank_body = RankBody {
+        rank: 0,
+        deployment_id: "apple10-tp1".to_string(),
+        allocations: allocs,
+        initializers: Vec::new(),
+        payloads: vec![
+            PayloadDescriptor {
+                id: enc_arch.payload_id.to_vec(),
+                nbytes: enc_arch.compressed_bytes.len() as u64,
+            },
+            PayloadDescriptor {
+                id: enc_prog.payload_id.to_vec(),
+                nbytes: enc_prog.compressed_bytes.len() as u64,
+            },
+        ],
+        resources: vec![enc_arch.resource, enc_prog.resource],
+    };
+
+    let dep = DeploymentBody {
+        deployment_id: "apple10-tp1".to_string(),
+        tensor_parallel: 1,
+        contract: Some(serving),
+        payloads: Vec::new(),
+        ranks: Vec::new(),
+    };
+
+    let signing_key = SigningKey::from_bytes(&[0x5Au8; 32]);
+    let pub_key = signing_key.verifying_key().to_bytes();
+    let namespace = "superalloy-test".to_string();
+    let core_body = CoreBody {
+        format_version: SUPPORTED_PAYLOAD_FORMAT_VERSION,
+        core_id: vec![0x11u8; 32],
+        model_identity: "synthetic-exec-tiered-slabs".to_string(),
+        hardware_identity: "apple10".to_string(),
+        publisher: Some(PublisherMetadata {
+            namespace: namespace.clone(),
+            official_source: "https://example.invalid/superalloy-test/exec-tiered-slabs"
+                .to_string(),
+            development: true,
+            license_name: "Apache-2.0".to_string(),
+            license_link: "https://www.apache.org/licenses/LICENSE-2.0".to_string(),
+            ranks: 1,
+        }),
+        payloads: Vec::new(),
+        deployments: Vec::new(),
+        assets: Vec::new(),
+    };
+    let protected =
+        sign_protected_core(&signing_key, core_body, vec![(dep, vec![rank_body])]).expect("sign");
+
+    let ingot_path = tmp.join("model.safetensors");
+    write_packed_ingot(
+        &ingot_path,
+        &protected,
+        vec!["apple10-tp1".to_string()],
+        &[
+            NamedPayload {
+                payload_id: enc_arch.payload_id,
+                directory_rel_path: String::new(),
+                packed_tensor_name: "exec.mtl4archive".to_string(),
+                bytes: &enc_arch.compressed_bytes,
+            },
+            NamedPayload {
+                payload_id: enc_prog.payload_id,
+                directory_rel_path: String::new(),
+                packed_tensor_name: "exec.program".to_string(),
+                bytes: &enc_prog.compressed_bytes,
+            },
+        ],
+    )
+    .expect("write packed ingot");
+
+    let mut trust = PublisherTrustStore::new();
+    trust
+        .add_profile(PublisherProfile {
+            name: "Tiered Slab Test".to_string(),
+            namespace: namespace.clone(),
+            public_key: pub_key,
+            development: true,
+        })
+        .expect("trust profile");
+    let verified = VerifiedCore::open(&ingot_path, &trust).expect("open verified ingot");
+    let authorized = verified.authorize(&namespace, true).expect("authorize ingot");
+
+    let model = NativeModel::load(
+        &authorized,
+        ModelLoadConfig {
+            cache_dir: tmp.join("cache"),
+            tiered_slab_dir: Some(tmp.clone()),
+            kv_pages_override: Some(4),
+            state_rows_override: Some(2),
+            ..ModelLoadConfig::default()
+        },
+    )
+    .expect("NativeModel::load with tiered slabs");
+    // Zero-init accum buffer and ABI 6 completion records (Inactive = 0).
+    let mut executor = ProgramExecutor::new(model, PoisonState::new(), Arc::new(AtomicU64::new(0)))
+        .expect("ProgramExecutor::new");
+    executor
+        .model_mut()
+        .write_allocation_bytes(5, 0, &vec![0u8; SLAB_BYTES])
+        .expect("zero accum");
+    executor
+        .model_mut()
+        .completion_records_buffer_mut()
+        .as_bytes_mut()
+        .fill(0);
+
+    let ctx = PipeliningContext {
+        program_kind: Some(ProgramKind::Decode),
+        ..PipeliningContext::default()
+    };
+
+    // Frame 0: bind streamed slab 1 (2.5) into slot 0 and submit WITHOUT draining first.
+    let bound1 = executor.bind_tiered_slab_slots(1).expect("bind slab 1");
+    assert_eq!(bound1, 1);
+    let f0 = executor.submit(1, ctx).expect("submit frame 0 (slab 1)");
+    assert_eq!(executor.inflight_count(), 1);
+
+    // Frame 1 (R1-SF1): bind DIFFERENT streamed slab 2 (4.25) into the SAME slot 0 while
+    // Frame 0 is still in `inflight`! Must wait on Frame 0's GPU fence, release Frame 0's
+    // SlotLease without discarding Frame 0's InflightFrame, and bind slab 2 cleanly.
+    let bound2 = executor
+        .bind_tiered_slab_slots(2)
+        .expect("consecutive bind slab 2 into slot 0 must succeed");
+    assert_eq!(bound2, 1);
+    let f1 = executor.submit(2, ctx).expect("submit frame 1 (slab 2)");
+    assert_eq!(executor.inflight_count(), 2);
+
+    // Both Frame 0 and Frame 1 must still complete cleanly via wait_next_completion().
+    let c0 = executor
+        .wait_next_completion(10_000)
+        .expect("wait frame 0")
+        .expect("frame 0 completion");
+    assert_eq!(c0.fence, f0);
+    let c1 = executor
+        .wait_next_completion(10_000)
+        .expect("wait frame 1")
+        .expect("frame 1 completion");
+    assert_eq!(c1.fence, f1);
+
+    // Frame 2: bind PINNED RESIDENT slab 0 (1.0) into slot 0 -> zero-copy GPU address remap!
+    let bound0 = executor.bind_tiered_slab_slots(0).expect("bind resident slab 0");
+    assert_eq!(bound0, 1);
+    let f2 = executor.submit(0, ctx).expect("submit frame 2 (resident slab 0)");
+    let c2 = executor
+        .wait_next_completion(10_000)
+        .expect("wait frame 2")
+        .expect("frame 2 completion");
+    assert_eq!(c2.fence, f2);
+
+    // Verify exact FP32 GPU accumulation: 2.5 + 4.25 + 1.0 == 7.75 across all 4096 elements!
+    let out_bytes = executor
+        .model()
+        .read_allocation_bytes(5, 0, SLAB_BYTES)
+        .expect("read accum");
+    for (idx, chunk) in out_bytes.chunks_exact(4).enumerate() {
+        let got = f32::from_le_bytes(chunk.try_into().unwrap());
+        assert!(
+            (got - 7.75).abs() < 1e-5,
+            "accum[{idx}] = {got} (expected 7.75 = 2.5 + 4.25 + 1.0)"
+        );
+    }
+
+    assert!(executor.shutdown_drain(Duration::from_secs(5)));
     let _ = fs::remove_dir_all(&tmp);
 }

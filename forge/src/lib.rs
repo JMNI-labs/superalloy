@@ -66,10 +66,10 @@ pub use program_format::{
     SymbolicArg, SymbolicOp, PROGRAM_BUNDLE_VERSION,
 };
 pub use runtime::{
-    compute_completion_digest, encode_media_pixels, parse_size_string, resolve_core_parameters,
-    resolve_core_parameters_with_defaults, snap_media_bucket, validate_core_parameter_overrides,
-    DiffusionEvent, DiffusionImageRequest, EngineConfig, EngineHandle, InferenceRequest, ModelInfo,
-    StreamEvent,
+    compute_completion_digest, encode_media_pixels, encode_video_mp4, parse_size_string,
+    resolve_core_parameters, resolve_core_parameters_with_defaults, snap_media_bucket,
+    snap_video_media_bucket, validate_core_parameter_overrides, DiffusionEvent,
+    DiffusionImageRequest, EngineConfig, EngineHandle, InferenceRequest, ModelInfo, StreamEvent,
 };
 pub use scheduler::cost::{CostCatalog, EstimateFreshness, GraphCostKey, DEFAULT_ESTIMATE_TTL_NS};
 pub use scheduler::policy::{PolicyConfig, PolicyPreset, ScheduledPlan, SelectionReason};
@@ -80,7 +80,8 @@ pub use scheduler::{
 pub use server::{build_router, serve};
 pub use server_transport::ServerTransportConfig;
 pub use slab_store::{
-    estimate_tiered_slab_gpu_bytes, select_resident_slab_indices, SlabBufferView,
+    estimate_tiered_slab_gpu_bytes, resolve_tiered_slab_slot_bindings,
+    select_resident_slab_indices, OwnedSlabLease, ResolvedSlabSlotBinding, SlabBufferView,
     TieredSlabConfig, TieredSlabStats, TieredSlabStore, DEFAULT_SLAB_IO_WORKERS,
     SLAB_IO_CHUNK_BYTES, SLAB_PING_PONG_SLOTS,
 };

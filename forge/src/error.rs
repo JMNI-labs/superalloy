@@ -26,6 +26,8 @@ pub enum ForgeError {
     Frontend(String),
     #[error("invalid request: {0}")]
     InvalidRequest(String),
+    #[error("not implemented: {0}")]
+    NotImplemented(String),
     #[error("service draining")]
     Draining,
     #[error("server overloaded")]

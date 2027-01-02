@@ -49,8 +49,8 @@ use crate::frontend::{
     DsmlToolChoiceMode, OutputStart, ParsedToolCall, StopConfig,
 };
 use crate::runtime::{
-    snap_media_bucket, DiffusionEvent, DiffusionImageRequest, EngineHandle, InferenceRequest,
-    StreamEvent,
+    snap_media_bucket, snap_video_media_bucket, DiffusionEvent, DiffusionImageRequest,
+    EngineHandle, InferenceRequest, StreamEvent,
 };
 use crate::scheduler::FinishReason;
 use superalloy_ingot::proto::{
@@ -138,6 +138,7 @@ fn build_router_with_state(engine: EngineHandle, state: Arc<ServerState>) -> Rou
         .route("/v1/messages/count_tokens", post(messages_count_tokens_handler))
         .route("/v1/images/generations", post(images_generations_handler))
         .route("/v1/images/edits", post(images_edits_handler))
+        .route("/v1/videos/generations", post(videos_generations_handler))
         .layer(DefaultBodyLimit::max(body_limit))
         .layer(Extension(Arc::clone(&state)))
         .layer(middleware::from_fn_with_state(state, browser_origin_guard))
@@ -766,6 +767,7 @@ fn error_response(err: ForgeError) -> Response {
         ForgeError::InvalidRequest(_) | ForgeError::Admission(_) => {
             (StatusCode::BAD_REQUEST, "invalid_request_error")
         }
+        ForgeError::NotImplemented(_) => (StatusCode::NOT_IMPLEMENTED, "not_implemented"),
         ForgeError::Unauthorized => (StatusCode::UNAUTHORIZED, "authentication_error"),
         ForgeError::Overloaded => (StatusCode::TOO_MANY_REQUESTS, "rate_limit_error"),
         ForgeError::Draining => (StatusCode::SERVICE_UNAVAILABLE, "service_unavailable"),
@@ -790,6 +792,21 @@ fn unsupported_feature_response(message: impl Into<String>) -> Response {
                 "message": message,
                 "type": "unsupported_feature",
                 "code": "unsupported_feature",
+            }
+        })),
+    )
+        .into_response()
+}
+
+fn not_implemented_response(message: impl Into<String>) -> Response {
+    let message = message.into();
+    (
+        StatusCode::NOT_IMPLEMENTED,
+        Json(json!({
+            "error": {
+                "message": message,
+                "type": "not_implemented",
+                "code": "not_implemented",
             }
         })),
     )
@@ -895,11 +912,22 @@ fn superalloy_model_metadata_for_info(info: &crate::runtime::ModelInfo) -> Value
     map.insert("prefill_chunk_size".to_string(), json!(info.prefill_chunk_size));
     map.insert("input_modalities".to_string(), json!(input_modalities));
     if let Some(ref diff) = info.diffusion {
-        let image_generation = MediaModality::try_from(diff.modality) == Ok(MediaModality::Image);
+        let modality = MediaModality::try_from(diff.modality);
+        let image_generation = modality == Ok(MediaModality::Image);
         let image_editing = image_generation && diff.supports_edits;
+        let video_generation = matches!(
+            modality,
+            Ok(MediaModality::Video | MediaModality::AudioVideo)
+        );
+        let audio_video_generation = modality == Ok(MediaModality::AudioVideo);
         let resolutions: Vec<&str> = diff.buckets.iter().map(|b| b.label.as_str()).collect();
         map.insert("image_generation".to_string(), json!(image_generation));
         map.insert("image_editing".to_string(), json!(image_editing));
+        map.insert("video_generation".to_string(), json!(video_generation));
+        map.insert(
+            "audio_video_generation".to_string(),
+            json!(audio_video_generation),
+        );
         map.insert("resolutions".to_string(), json!(resolutions));
         if let Some(it) = diff.iterations {
             map.insert(
@@ -6915,6 +6943,7 @@ async fn execute_image_request(
                             encode_ms,
                             denoise_ms,
                             decode_ms,
+                            ..
                         }) => {
                             guard.disarm();
                             log_guard.set_outcome("completed");
@@ -6996,6 +7025,7 @@ async fn execute_image_request(
                     encode_ms,
                     denoise_ms,
                     decode_ms,
+                    ..
                 } => {
                     guard.disarm();
                     last_mime = mime_type;
@@ -7155,6 +7185,633 @@ async fn images_edits_handler(
         true,
     )
     .await
+}
+
+// ============================================================================
+// POST /v1/videos/generations (`MediaModality::Video` & `MediaModality::AudioVideo`)
+// ============================================================================
+
+#[derive(Debug, Clone, Default, Deserialize)]
+struct VideoGenerationRequestBody {
+    #[serde(default)]
+    prompt: String,
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
+    n: Option<u32>,
+    #[serde(default)]
+    size: Option<String>,
+    #[serde(default)]
+    seconds: Option<f64>,
+    #[serde(default)]
+    frames: Option<u32>,
+    #[serde(default)]
+    fps: Option<f64>,
+    #[serde(default)]
+    response_format: Option<String>,
+    #[serde(default)]
+    output_format: Option<String>,
+    #[serde(default)]
+    steps: Option<u32>,
+    #[serde(default)]
+    num_inference_steps: Option<u32>,
+    #[serde(default)]
+    seed: Option<u64>,
+    #[serde(default)]
+    guidance_scale: Option<f32>,
+    #[serde(default)]
+    negative_prompt: Option<String>,
+    #[serde(default)]
+    stream: bool,
+    #[serde(default)]
+    core_parameters: Option<BTreeMap<String, f32>>,
+}
+
+#[derive(Debug, Clone)]
+struct ParsedVideoRequest {
+    prompt: String,
+    model: Option<String>,
+    n: u32,
+    size: Option<String>,
+    seconds: Option<f64>,
+    frames: Option<u32>,
+    fps: Option<f64>,
+    response_format: Option<String>,
+    output_format: Option<String>,
+    steps: Option<u32>,
+    seed: Option<u64>,
+    guidance_scale: Option<f32>,
+    negative_prompt: Option<String>,
+    stream: bool,
+    core_parameters: Option<BTreeMap<String, f32>>,
+}
+
+impl From<VideoGenerationRequestBody> for ParsedVideoRequest {
+    fn from(req: VideoGenerationRequestBody) -> Self {
+        Self {
+            prompt: req.prompt,
+            model: req.model,
+            n: req.n.unwrap_or(1),
+            size: req.size,
+            seconds: req.seconds,
+            frames: req.frames,
+            fps: req.fps,
+            response_format: req.response_format,
+            output_format: req.output_format,
+            steps: req.steps.or(req.num_inference_steps),
+            seed: req.seed,
+            guidance_scale: req.guidance_scale,
+            negative_prompt: req.negative_prompt,
+            stream: req.stream,
+            core_parameters: req.core_parameters,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VideoResponseFormat {
+    B64Json,
+    Mp4Binary,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct ValidatedVideoPlan {
+    bucket_index: u32,
+    width: u32,
+    height: u32,
+    frames: u32,
+    fps: f64,
+    has_audio: bool,
+    steps: u32,
+    seed: u64,
+    output_format: String,
+    response_format: VideoResponseFormat,
+    n: u32,
+    core_parameters: Vec<(String, f32)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum VideoValidationError {
+    UnsupportedFeature(String),
+    InvalidRequest(String),
+    NotImplemented(String),
+}
+
+impl VideoValidationError {
+    fn into_response(self) -> Response {
+        match self {
+            VideoValidationError::UnsupportedFeature(msg) => unsupported_feature_response(msg),
+            VideoValidationError::InvalidRequest(msg) => {
+                error_response(ForgeError::InvalidRequest(msg))
+            }
+            VideoValidationError::NotImplemented(msg) => not_implemented_response(msg),
+        }
+    }
+}
+
+fn validate_and_resolve_video_request(
+    info: &crate::runtime::ModelInfo,
+    req: &ParsedVideoRequest,
+) -> Result<ValidatedVideoPlan, VideoValidationError> {
+    validate_and_resolve_video_request_with_media_io(info, req, cfg!(feature = "media-io"))
+}
+
+fn validate_and_resolve_video_request_with_media_io(
+    info: &crate::runtime::ModelInfo,
+    req: &ParsedVideoRequest,
+    media_io_enabled: bool,
+) -> Result<ValidatedVideoPlan, VideoValidationError> {
+    let Some(ref diff) = info.diffusion else {
+        return Err(VideoValidationError::UnsupportedFeature(
+            "loaded core does not support video diffusion endpoints".to_string(),
+        ));
+    };
+    let modality = MediaModality::try_from(diff.modality);
+    if !matches!(
+        modality,
+        Ok(MediaModality::Video | MediaModality::AudioVideo)
+    ) {
+        return Err(VideoValidationError::UnsupportedFeature(
+            "loaded diffusion core does not support video or audio-video generation".to_string(),
+        ));
+    }
+    if req.prompt.trim().is_empty() && diff.requires_text_encoder {
+        return Err(VideoValidationError::InvalidRequest(
+            "prompt must be non-empty".to_string(),
+        ));
+    }
+    if req
+        .negative_prompt
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty())
+        && !diff.supports_negative_prompt
+    {
+        return Err(VideoValidationError::UnsupportedFeature(
+            "parameter `negative_prompt` is not supported by this core".to_string(),
+        ));
+    }
+
+    let response_format = match req
+        .response_format
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        None => VideoResponseFormat::B64Json,
+        Some(rf) if rf.eq_ignore_ascii_case("b64_json") => VideoResponseFormat::B64Json,
+        Some(rf) if rf.eq_ignore_ascii_case("mp4") || rf.eq_ignore_ascii_case("binary") => {
+            VideoResponseFormat::Mp4Binary
+        }
+        Some(other) => {
+            return Err(VideoValidationError::UnsupportedFeature(format!(
+                "response_format `{other}` is not supported (supported: b64_json, mp4)"
+            )));
+        }
+    };
+
+    if req.n == 0 || req.n > diff.max_batch_outputs {
+        return Err(VideoValidationError::UnsupportedFeature(format!(
+            "n={} exceeds core max_batch_outputs ({})",
+            req.n, diff.max_batch_outputs
+        )));
+    }
+    if response_format == VideoResponseFormat::Mp4Binary && (req.n > 1 || req.stream) {
+        return Err(VideoValidationError::UnsupportedFeature(
+            "response_format `mp4` requires n=1 and stream=false".to_string(),
+        ));
+    }
+    if req.stream && req.n > 1 {
+        return Err(VideoValidationError::UnsupportedFeature(
+            "SSE streaming currently supports n=1; omit `stream` or set `n=1`".to_string(),
+        ));
+    }
+
+    let output_format = match req
+        .output_format
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(fmt) => {
+            let lower = fmt.to_ascii_lowercase();
+            if !diff
+                .supported_output_formats
+                .iter()
+                .any(|f| f.eq_ignore_ascii_case(&lower))
+            {
+                return Err(VideoValidationError::UnsupportedFeature(format!(
+                    "output_format `{fmt}` is not supported (supported: {})",
+                    diff.supported_output_formats.join(", ")
+                )));
+            }
+            lower
+        }
+        None => diff.default_output_format.to_ascii_lowercase(),
+    };
+    if output_format != "mp4" {
+        return Err(VideoValidationError::UnsupportedFeature(format!(
+            "video output_format `{output_format}` is not supported (only `mp4` is supported)"
+        )));
+    }
+
+    let it = diff.iterations.ok_or_else(|| {
+        VideoValidationError::InvalidRequest("core missing IterationBounds".to_string())
+    })?;
+    let steps = req.steps.unwrap_or(it.default_steps);
+    if steps < it.min_steps || steps > it.max_steps {
+        return Err(VideoValidationError::UnsupportedFeature(format!(
+            "steps={steps} outside core iteration_bounds [{}..={}]",
+            it.min_steps, it.max_steps
+        )));
+    }
+
+    let mut merged_cp = req.core_parameters.clone().unwrap_or_default();
+    if let Some(gs) = req.guidance_scale {
+        if !gs.is_finite() {
+            return Err(VideoValidationError::InvalidRequest(
+                "guidance_scale must be finite".to_string(),
+            ));
+        }
+        if !info
+            .core_parameters
+            .iter()
+            .any(|spec| spec.name == "guidance_scale")
+        {
+            return Err(VideoValidationError::UnsupportedFeature(
+                "parameter `guidance_scale` is not supported by this core".to_string(),
+            ));
+        }
+        merged_cp.insert("guidance_scale".to_string(), gs);
+    }
+    let resolved_cp = crate::runtime::resolve_core_parameters_with_defaults(
+        &info.core_parameters,
+        &info.default_core_parameters,
+        (!merged_cp.is_empty()).then_some(&merged_cp),
+    )
+    .map_err(|e| VideoValidationError::UnsupportedFeature(e.to_string()))?;
+
+    let bucket = snap_video_media_bucket(diff, req.size.as_deref(), req.frames, req.seconds, req.fps)
+        .map_err(|e| VideoValidationError::InvalidRequest(e.to_string()))?;
+    if bucket.fps_numerator == 0 || bucket.fps_denominator == 0 {
+        return Err(VideoValidationError::InvalidRequest(format!(
+            "video bucket `{}` is missing positive fps_numerator/fps_denominator",
+            bucket.label
+        )));
+    }
+    if bucket.width < 16 || bucket.width % 2 != 0 || bucket.height < 16 || bucket.height % 2 != 0 {
+        return Err(VideoValidationError::InvalidRequest(format!(
+            "video bucket `{}` dimensions {}x{} must be even and >= 16 for H.264 MP4 muxing",
+            bucket.label, bucket.width, bucket.height
+        )));
+    }
+    let fps = f64::from(bucket.fps_numerator) / f64::from(bucket.fps_denominator);
+
+    if !media_io_enabled {
+        return Err(VideoValidationError::NotImplemented(
+            "MP4 video muxing is disabled in this build; rebuild superalloy with `--features media-io` to enable POST /v1/videos/generations"
+                .to_string(),
+        ));
+    }
+
+    Ok(ValidatedVideoPlan {
+        bucket_index: bucket.bucket_index,
+        width: bucket.width,
+        height: bucket.height,
+        frames: bucket.frames,
+        fps,
+        has_audio: bucket.audio_output_bytes > 0,
+        steps,
+        seed: req.seed.unwrap_or_else(default_request_seed),
+        output_format,
+        response_format,
+        n: req.n,
+        core_parameters: resolved_cp,
+    })
+}
+
+fn prepare_video_diffusion_submission(
+    engine: &EngineHandle,
+    parsed: ParsedVideoRequest,
+) -> Result<(String, ValidatedVideoPlan, DiffusionImageRequest), Response> {
+    let model_name = match resolve_requested_model(engine, parsed.model.as_deref()) {
+        Ok(m) => m,
+        Err(e) => return Err(error_response(e)),
+    };
+    let plan = match validate_and_resolve_video_request(&engine.info, &parsed) {
+        Ok(p) => p,
+        Err(e) => return Err(e.into_response()),
+    };
+
+    let prompt_tokens = if engine
+        .info
+        .diffusion
+        .as_ref()
+        .is_some_and(|d| d.requires_text_encoder)
+    {
+        engine.tokenizer.encode(&parsed.prompt)
+    } else {
+        Vec::new()
+    };
+    let negative_prompt_tokens = parsed
+        .negative_prompt
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| engine.tokenizer.encode(s))
+        .unwrap_or_default();
+
+    let diff_req = DiffusionImageRequest {
+        prompt: parsed.prompt,
+        prompt_tokens,
+        negative_prompt_tokens,
+        size: parsed.size,
+        bucket_index: plan.bucket_index,
+        steps: plan.steps,
+        seed: plan.seed,
+        output_format: plan.output_format.clone(),
+        reference_images: Vec::new(),
+        reference_image_tensor_bytes: None,
+        reference_vision_grid_thw: None,
+        reference_media_meta: Vec::new(),
+        stream: parsed.stream,
+        core_parameters: plan.core_parameters.clone(),
+    };
+    Ok((model_name, plan, diff_req))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_video_generation_response(
+    plan: &ValidatedVideoPlan,
+    items: Vec<Vec<u8>>,
+    mime_type: &str,
+    width: u32,
+    height: u32,
+    frames: u32,
+    fps: f64,
+    has_audio: bool,
+    steps: u32,
+    encode_ms: u64,
+    denoise_ms: u64,
+    decode_ms: u64,
+) -> Response {
+    if plan.response_format == VideoResponseFormat::Mp4Binary {
+        let body = items.into_iter().next().unwrap_or_default();
+        return (
+            StatusCode::OK,
+            [(header::CONTENT_TYPE, mime_type.to_string())],
+            body,
+        )
+            .into_response();
+    }
+
+    let data_items: Vec<Value> = items
+        .into_iter()
+        .map(|bytes| json!({ "b64_json": base64_encode(&bytes) }))
+        .collect();
+    Json(json!({
+        "created": unix_timestamp_s(),
+        "data": data_items,
+        "output_format": plan.output_format,
+        "mime_type": mime_type,
+        "size": format!("{width}x{height}"),
+        "width": width,
+        "height": height,
+        "frames": frames,
+        "fps": fps,
+        "has_audio": has_audio,
+        "usage": {
+            "encode_ms": encode_ms,
+            "denoise_ms": denoise_ms,
+            "decode_ms": decode_ms,
+            "steps": steps,
+            "seed": plan.seed,
+            "n": plan.n,
+        }
+    }))
+    .into_response()
+}
+
+async fn execute_video_request(
+    engine: EngineHandle,
+    request_id_str: String,
+    request_started: Instant,
+    parsed: ParsedVideoRequest,
+) -> Response {
+    let stream = parsed.stream;
+    let (_model_name, plan, diff_req) = match prepare_video_diffusion_submission(&engine, parsed) {
+        Ok(triple) => triple,
+        Err(resp) => return resp,
+    };
+
+    if stream {
+        let (req_id, rx) = match engine.submit_diffusion(diff_req) {
+            Ok(pair) => pair,
+            Err(e) => return error_response(e),
+        };
+        let guard = CancelGuard::new(req_id, engine.clone());
+        let log_guard = StreamLogGuard::new(
+            request_id_str,
+            "POST",
+            "/v1/videos/generations",
+            request_started,
+        );
+        let output_format = plan.output_format.clone();
+        let initial_state = Some((rx, guard, log_guard, output_format));
+        let sse_stream: std::pin::Pin<Box<dyn Stream<Item = Result<Event, Infallible>> + Send>> =
+            Box::pin(async_stream_unfold(
+                |state: Option<(
+                    tokio::sync::mpsc::UnboundedReceiver<DiffusionEvent>,
+                    CancelGuard,
+                    StreamLogGuard,
+                    String,
+                )>| async move {
+                    let Some((mut receiver, mut guard, mut log_guard, output_format)) = state
+                    else {
+                        return None;
+                    };
+                    match receiver.recv().await {
+                        Some(DiffusionEvent::Progress {
+                            stage,
+                            step,
+                            total_steps,
+                            elapsed_ms,
+                        }) => {
+                            let ev = Event::default().event("video_generation.progress").data(
+                                json!({
+                                    "type": "video_generation.progress",
+                                    "stage": stage,
+                                    "step": step,
+                                    "total_steps": total_steps,
+                                    "elapsed_ms": elapsed_ms,
+                                })
+                                .to_string(),
+                            );
+                            Some((Ok(ev), Some((receiver, guard, log_guard, output_format))))
+                        }
+                        Some(DiffusionEvent::Completed {
+                            mime_type,
+                            bytes,
+                            width,
+                            height,
+                            frames,
+                            fps,
+                            has_audio,
+                            steps,
+                            seed,
+                            encode_ms,
+                            denoise_ms,
+                            decode_ms,
+                        }) => {
+                            guard.disarm();
+                            log_guard.set_outcome("completed");
+                            let b64 = base64_encode(&bytes);
+                            let ev = Event::default().event("video_generation.completed").data(
+                                json!({
+                                    "type": "video_generation.completed",
+                                    "created_at": unix_timestamp_s(),
+                                    "b64_json": b64,
+                                    "output_format": output_format,
+                                    "mime_type": mime_type,
+                                    "size": format!("{width}x{height}"),
+                                    "width": width,
+                                    "height": height,
+                                    "frames": frames,
+                                    "fps": fps,
+                                    "has_audio": has_audio,
+                                    "steps": steps,
+                                    "seed": seed,
+                                    "usage": {
+                                        "encode_ms": encode_ms,
+                                        "denoise_ms": denoise_ms,
+                                        "decode_ms": decode_ms,
+                                    },
+                                })
+                                .to_string(),
+                            );
+                            Some((Ok(ev), None))
+                        }
+                        Some(DiffusionEvent::Error { message, .. }) => {
+                            guard.disarm();
+                            log_guard.set_outcome("error");
+                            let ev = Event::default().event("error").data(
+                                json!({
+                                    "error": {
+                                        "message": message,
+                                        "type": "server_error",
+                                    }
+                                })
+                                .to_string(),
+                            );
+                            Some((Ok(ev), None))
+                        }
+                        None => None,
+                    }
+                },
+                initial_state,
+            ));
+        return Sse::new(sse_stream)
+            .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
+            .into_response();
+    }
+
+    let mut raw_items: Vec<Vec<u8>> = Vec::with_capacity(plan.n as usize);
+    let mut total_encode_ms: u64 = 0;
+    let mut total_denoise_ms: u64 = 0;
+    let mut total_decode_ms: u64 = 0;
+    let mut last_mime = "video/mp4".to_string();
+    let mut last_width = plan.width;
+    let mut last_height = plan.height;
+    let mut last_frames = plan.frames;
+    let mut last_fps = plan.fps;
+    let mut last_has_audio = plan.has_audio;
+    let mut last_steps = plan.steps;
+
+    for idx in 0..plan.n {
+        let mut item_req = diff_req.clone();
+        item_req.seed = plan.seed.wrapping_add(u64::from(idx));
+        let (req_id, mut rx) = match engine.submit_diffusion(item_req) {
+            Ok(pair) => pair,
+            Err(e) => return error_response(e),
+        };
+        let mut guard = CancelGuard::new(req_id, engine.clone());
+        let mut completed = false;
+        while let Some(ev) = rx.recv().await {
+            match ev {
+                DiffusionEvent::Progress { .. } => {}
+                DiffusionEvent::Completed {
+                    mime_type,
+                    bytes,
+                    width,
+                    height,
+                    frames,
+                    fps,
+                    has_audio,
+                    steps,
+                    seed: _,
+                    encode_ms,
+                    denoise_ms,
+                    decode_ms,
+                } => {
+                    guard.disarm();
+                    last_mime = mime_type;
+                    last_width = width;
+                    last_height = height;
+                    last_frames = frames;
+                    last_fps = fps;
+                    last_has_audio = has_audio;
+                    last_steps = steps;
+                    total_encode_ms = total_encode_ms.saturating_add(encode_ms);
+                    total_denoise_ms = total_denoise_ms.saturating_add(denoise_ms);
+                    total_decode_ms = total_decode_ms.saturating_add(decode_ms);
+                    raw_items.push(bytes);
+                    completed = true;
+                    break;
+                }
+                DiffusionEvent::Error { message, poisoned } => {
+                    guard.disarm();
+                    let err = if poisoned {
+                        ForgeError::Poisoned(message)
+                    } else {
+                        ForgeError::InvalidRequest(message)
+                    };
+                    return error_response(err);
+                }
+            }
+        }
+        if !completed {
+            return error_response(ForgeError::Contract(
+                "diffusion stream closed before completion".to_string(),
+            ));
+        }
+    }
+
+    build_video_generation_response(
+        &plan,
+        raw_items,
+        &last_mime,
+        last_width,
+        last_height,
+        last_frames,
+        last_fps,
+        last_has_audio,
+        last_steps,
+        total_encode_ms,
+        total_denoise_ms,
+        total_decode_ms,
+    )
+}
+
+async fn videos_generations_handler(
+    State(engine): State<EngineHandle>,
+    request_id_ext: Option<Extension<RequestId>>,
+    headers: HeaderMap,
+    Json(req): Json<VideoGenerationRequestBody>,
+) -> Response {
+    let request_started = Instant::now();
+    if let Err(e) = check_auth(&engine, &headers) {
+        return error_response(e);
+    }
+    let request_id = request_id_from_extension(request_id_ext);
+    execute_video_request(engine, request_id, request_started, ParsedVideoRequest::from(req)).await
 }
 
 #[cfg(test)]
@@ -9284,6 +9941,439 @@ mod tests {
         assert_eq!(parsed_json.steps, Some(10));
         assert_eq!(parsed_json.output_format.as_deref(), Some("jpeg"));
         assert_eq!(parsed_json.reference_images, vec![img1, img2]);
+    }
+
+    fn test_audio_video_model_info() -> crate::runtime::ModelInfo {
+        use superalloy_ingot::proto::{
+            AudioPcmFormat, CoreParameterSpec, DefaultSamplingParameters, IterationBounds,
+            MediaBucketSpec, MediaPixelFormat, VisionCapacity,
+        };
+        crate::runtime::ModelInfo {
+            model_id: "org/test-diff-av".to_string(),
+            served_model_name: None,
+            identity: "test-diff-av-v1".to_string(),
+            deployment_id: "apple10-tp1".to_string(),
+            max_active: 1,
+            max_sequence_tokens: 512,
+            effective_max_context: 512,
+            total_kv_pages: 0,
+            kv_cache_limit: crate::limits::KvCacheLimit::Memory,
+            memory_limit: None,
+            prefill_chunk_size: 512,
+            page_tokens: 0,
+            vocab_size: 32_000,
+            speculative_method: "none".to_string(),
+            draft_tokens: 0,
+            mtp_adaptive_verification: false,
+            vision_capacity: VisionCapacity::text_only(),
+            sampling_defaults: DefaultSamplingParameters::default(),
+            frontend_contract: None,
+            core_parameters: vec![CoreParameterSpec {
+                name: "guidance_scale".to_string(),
+                default_value: 5.0,
+                min_value: 1.0,
+                max_value: 15.0,
+                affects_prefix_cache: false,
+                parameter_index: 0,
+            }],
+            default_core_parameters: BTreeMap::new(),
+            diffusion: Some(DiffusionContract {
+                modality: MediaModality::AudioVideo as i32,
+                iterations: Some(IterationBounds {
+                    min_steps: 1,
+                    default_steps: 8,
+                    max_steps: 50,
+                }),
+                pixel_format: MediaPixelFormat::Rgb8 as i32,
+                audio_format: AudioPcmFormat::PcmF32le as i32,
+                default_bucket_index: 0,
+                buckets: vec![
+                    MediaBucketSpec {
+                        bucket_index: 0,
+                        label: "768x432x24f@24fps".to_string(),
+                        width: 768,
+                        height: 432,
+                        frames: 24,
+                        fps_numerator: 24,
+                        fps_denominator: 1,
+                        audio_sample_rate_hz: 44_100,
+                        audio_channels: 2,
+                        audio_samples: 44_100,
+                        visual_output_bytes: 768 * 432 * 24 * 3,
+                        audio_output_bytes: 44_100 * 2 * 4,
+                        required_state_row_bytes: 4096,
+                    },
+                    MediaBucketSpec {
+                        bucket_index: 1,
+                        label: "1280x720x120f@24fps".to_string(),
+                        width: 1280,
+                        height: 720,
+                        frames: 120,
+                        fps_numerator: 24,
+                        fps_denominator: 1,
+                        audio_sample_rate_hz: 44_100,
+                        audio_channels: 2,
+                        audio_samples: 44_100 * 5,
+                        visual_output_bytes: 1280 * 720 * 120 * 3,
+                        audio_output_bytes: 44_100 * 5 * 2 * 4,
+                        required_state_row_bytes: 4096,
+                    },
+                ],
+                max_batch_outputs: 1,
+                supports_edits: false,
+                supports_mask: false,
+                supports_negative_prompt: true,
+                max_reference_media: 0,
+                max_reference_media_bytes: 0,
+                requires_text_encoder: true,
+                supported_output_formats: vec!["mp4".to_string()],
+                default_output_format: "mp4".to_string(),
+            }),
+            is_diffusion_only: true,
+        }
+    }
+
+    #[test]
+    fn video_generations_request_parsing_contract_gating_bucket_selection_and_media_io_gate() {
+        let av_info = test_audio_video_model_info();
+        let meta = superalloy_model_metadata_for_info(&av_info);
+        assert_eq!(meta["image_generation"], json!(false));
+        assert_eq!(meta["video_generation"], json!(true));
+        assert_eq!(meta["audio_video_generation"], json!(true));
+        assert_eq!(meta["default_output_format"], json!("mp4"));
+
+        // 1. JSON request parsing with aliases (`num_inference_steps`, `seconds`, `response_format`).
+        let body: VideoGenerationRequestBody = serde_json::from_value(json!({
+            "prompt": "ocean waves crashing at sunrise with stereo surf audio",
+            "size": "1280x720",
+            "seconds": 5.0,
+            "fps": 24.0,
+            "num_inference_steps": 16,
+            "seed": 12345,
+            "guidance_scale": 6.5,
+            "negative_prompt": "blurry",
+            "output_format": "mp4",
+            "response_format": "b64_json",
+        }))
+        .expect("parse VideoGenerationRequestBody");
+        let parsed = ParsedVideoRequest::from(body);
+        assert_eq!(parsed.n, 1);
+        assert_eq!(parsed.steps, Some(16));
+        assert_eq!(parsed.seconds, Some(5.0));
+
+        // 2. Contract gating rejects non-diffusion cores and image-only diffusion cores cleanly.
+        let image_info = test_diffusion_model_info(false);
+        let img_err = validate_and_resolve_video_request_with_media_io(&image_info, &parsed, true)
+            .expect_err("image-only core must be rejected by /v1/videos/generations");
+        assert!(matches!(img_err, VideoValidationError::UnsupportedFeature(_)));
+        assert_eq!(img_err.into_response().status(), StatusCode::BAD_REQUEST);
+
+        let mut llm_info = test_diffusion_model_info(false);
+        llm_info.diffusion = None;
+        let llm_err = validate_and_resolve_video_request_with_media_io(&llm_info, &parsed, true)
+            .expect_err("non-diffusion core must be rejected by /v1/videos/generations");
+        assert!(matches!(llm_err, VideoValidationError::UnsupportedFeature(_)));
+        assert_eq!(llm_err.into_response().status(), StatusCode::BAD_REQUEST);
+
+        // 3. Bucket selection picks bucket 1 (1280x720x120f@24fps) when enabled.
+        let plan = validate_and_resolve_video_request_with_media_io(&av_info, &parsed, true)
+            .expect("valid AudioVideo request must resolve");
+        assert_eq!(plan.bucket_index, 1);
+        assert_eq!((plan.width, plan.height, plan.frames), (1280, 720, 120));
+        assert!((plan.fps - 24.0).abs() < 1e-6);
+        assert!(plan.has_audio);
+        assert_eq!(plan.steps, 16);
+        assert_eq!(plan.output_format, "mp4");
+        assert_eq!(plan.response_format, VideoResponseFormat::B64Json);
+
+        // 4. Without `media-io`, valid AudioVideo requests fail closed with HTTP 501 Not Implemented.
+        let disabled_err =
+            validate_and_resolve_video_request_with_media_io(&av_info, &parsed, false)
+                .expect_err("disabled media-io must fail closed");
+        assert!(matches!(
+            disabled_err,
+            VideoValidationError::NotImplemented(ref m) if m.contains("media-io")
+        ));
+        assert_eq!(
+            disabled_err.into_response().status(),
+            StatusCode::NOT_IMPLEMENTED
+        );
+
+        // 5. Compile-time gate matches cfg!(feature = "media-io").
+        let compile_res = validate_and_resolve_video_request(&av_info, &parsed);
+        #[cfg(feature = "media-io")]
+        assert!(compile_res.is_ok());
+        #[cfg(not(feature = "media-io"))]
+        assert!(matches!(
+            compile_res,
+            Err(VideoValidationError::NotImplemented(_))
+        ));
+
+        // 6. Invalid / unsupported video request fields fail closed.
+        let mut bad_rf = parsed.clone();
+        bad_rf.response_format = Some("url".to_string());
+        assert!(matches!(
+            validate_and_resolve_video_request_with_media_io(&av_info, &bad_rf, true),
+            Err(VideoValidationError::UnsupportedFeature(_))
+        ));
+
+        let mut bad_mp4_stream = parsed.clone();
+        bad_mp4_stream.response_format = Some("mp4".to_string());
+        bad_mp4_stream.stream = true;
+        assert!(matches!(
+            validate_and_resolve_video_request_with_media_io(&av_info, &bad_mp4_stream, true),
+            Err(VideoValidationError::UnsupportedFeature(_))
+        ));
+
+        let mut bad_steps = parsed.clone();
+        bad_steps.steps = Some(999);
+        assert!(matches!(
+            validate_and_resolve_video_request_with_media_io(&av_info, &bad_steps, true),
+            Err(VideoValidationError::UnsupportedFeature(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn video_generations_mp4_mux_and_response_encoding_roundtrip() {
+        use superalloy_ingot::proto::{AudioPcmFormat, MediaPixelFormat};
+
+        let av_info = test_audio_video_model_info();
+        let req_b64 = ParsedVideoRequest::from(VideoGenerationRequestBody {
+            prompt: "a glowing crystal spinning".to_string(),
+            response_format: Some("b64_json".to_string()),
+            seed: Some(77),
+            ..Default::default()
+        });
+        let plan_b64 = validate_and_resolve_video_request_with_media_io(&av_info, &req_b64, true)
+            .expect("resolve b64 plan");
+
+        let req_bin = ParsedVideoRequest::from(VideoGenerationRequestBody {
+            prompt: "a glowing crystal spinning".to_string(),
+            response_format: Some("mp4".to_string()),
+            seed: Some(77),
+            ..Default::default()
+        });
+        let plan_bin = validate_and_resolve_video_request_with_media_io(&av_info, &req_bin, true)
+            .expect("resolve binary plan");
+
+        // Exercise actual MP4 muxing path (produces real ISO BMFF under `media-io`, 501 without).
+        let w = 32u32;
+        let h = 32u32;
+        let frames = 4u32;
+        let rgb = vec![0x42u8; (w * h * frames * 3) as usize];
+        let mux_res = crate::runtime::encode_video_mp4(
+            MediaPixelFormat::Rgb8,
+            &rgb,
+            w,
+            h,
+            frames,
+            24,
+            1,
+            AudioPcmFormat::Unspecified,
+            None,
+            0,
+            0,
+            "mp4",
+        );
+
+        #[cfg(not(feature = "media-io"))]
+        {
+            let err = mux_res.expect_err("default build without media-io must return NotImplemented");
+            let resp = error_response(err);
+            assert_eq!(resp.status(), StatusCode::NOT_IMPLEMENTED);
+            let body = http_body_util::BodyExt::collect(resp.into_body())
+                .await
+                .unwrap()
+                .to_bytes();
+            let val: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(val["error"]["type"], json!("not_implemented"));
+            let sample_mp4 = b"\x00\x00\x00\x18ftypmp42synthetic".to_vec();
+            let json_resp = build_video_generation_response(
+                &plan_b64,
+                vec![sample_mp4.clone()],
+                "video/mp4",
+                w,
+                h,
+                frames,
+                24.0,
+                true,
+                8,
+                10,
+                20,
+                5,
+            );
+            assert_eq!(json_resp.status(), StatusCode::OK);
+            let jbytes = http_body_util::BodyExt::collect(json_resp.into_body())
+                .await
+                .unwrap()
+                .to_bytes();
+            let jval: Value = serde_json::from_slice(&jbytes).unwrap();
+            assert_eq!(jval["mime_type"], json!("video/mp4"));
+            assert_eq!(jval["frames"], json!(frames));
+            assert_eq!(jval["has_audio"], json!(true));
+            assert_eq!(jval["data"][0]["b64_json"], json!(base64_encode(&sample_mp4)));
+
+            let bin_resp = build_video_generation_response(
+                &plan_bin,
+                vec![sample_mp4.clone()],
+                "video/mp4",
+                w,
+                h,
+                frames,
+                24.0,
+                true,
+                8,
+                10,
+                20,
+                5,
+            );
+            assert_eq!(bin_resp.status(), StatusCode::OK);
+            assert_eq!(
+                bin_resp.headers().get(header::CONTENT_TYPE).unwrap(),
+                "video/mp4"
+            );
+            let bbytes = http_body_util::BodyExt::collect(bin_resp.into_body())
+                .await
+                .unwrap()
+                .to_bytes();
+            assert_eq!(bbytes.as_ref(), sample_mp4.as_slice());
+        }
+
+        #[cfg(feature = "media-io")]
+        {
+            let (mp4_bytes, mime) = mux_res.expect("media-io build must mux valid H.264 MP4");
+            assert_eq!(mime, "video/mp4");
+            assert_eq!(&mp4_bytes[4..8], b"ftyp");
+
+            let json_resp = build_video_generation_response(
+                &plan_b64,
+                vec![mp4_bytes.clone()],
+                mime,
+                w,
+                h,
+                frames,
+                24.0,
+                false,
+                8,
+                10,
+                20,
+                5,
+            );
+            assert_eq!(json_resp.status(), StatusCode::OK);
+            let jbytes = http_body_util::BodyExt::collect(json_resp.into_body())
+                .await
+                .unwrap()
+                .to_bytes();
+            let jval: Value = serde_json::from_slice(&jbytes).unwrap();
+            assert_eq!(jval["mime_type"], json!("video/mp4"));
+            assert_eq!(jval["output_format"], json!("mp4"));
+            assert_eq!(jval["frames"], json!(frames));
+            assert_eq!(jval["data"][0]["b64_json"], json!(base64_encode(&mp4_bytes)));
+
+            let bin_resp = build_video_generation_response(
+                &plan_bin,
+                vec![mp4_bytes.clone()],
+                mime,
+                w,
+                h,
+                frames,
+                24.0,
+                false,
+                8,
+                10,
+                20,
+                5,
+            );
+            assert_eq!(bin_resp.status(), StatusCode::OK);
+            assert_eq!(
+                bin_resp.headers().get(header::CONTENT_TYPE).unwrap(),
+                "video/mp4"
+            );
+            let bbytes = http_body_util::BodyExt::collect(bin_resp.into_body())
+                .await
+                .unwrap()
+                .to_bytes();
+            assert_eq!(bbytes.as_ref(), mp4_bytes.as_slice());
+        }
+    }
+
+    #[tokio::test]
+    async fn videos_generations_router_enforces_modality_gating_validation_and_media_io_501() {
+        let post_videos = |info: crate::runtime::ModelInfo, payload: Value| async move {
+            let app = build_router(EngineHandle::for_http_test(info));
+            let req = Request::builder()
+                .method("POST")
+                .uri("/v1/videos/generations")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(axum::body::Body::from(payload.to_string()))
+                .unwrap();
+            let resp = app.oneshot(req).await.unwrap();
+            let status = resp.status();
+            let bytes = http_body_util::BodyExt::collect(resp.into_body())
+                .await
+                .unwrap()
+                .to_bytes();
+            let body: Value = serde_json::from_slice(&bytes).unwrap();
+            (status, body)
+        };
+
+        let valid_payload = json!({
+            "prompt": "a train crossing a misty mountain bridge",
+            "size": "768x432",
+            "steps": 8,
+            "output_format": "mp4",
+            "response_format": "b64_json",
+        });
+
+        // 1. Modality gating: non-diffusion, Image-only, and Audio-only cores all fail closed with HTTP 400.
+        let mut non_diff = test_diffusion_model_info(false);
+        non_diff.diffusion = None;
+        let (st, body) = post_videos(non_diff, valid_payload.clone()).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+        assert_eq!(body["error"]["type"], json!("unsupported_feature"));
+
+        let (st, body) = post_videos(test_diffusion_model_info(false), valid_payload.clone()).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+        assert_eq!(body["error"]["type"], json!("unsupported_feature"));
+
+        let mut audio_only = test_audio_video_model_info();
+        audio_only.diffusion.as_mut().unwrap().modality = MediaModality::Audio as i32;
+        let (st, body) = post_videos(audio_only, valid_payload.clone()).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+        assert_eq!(body["error"]["type"], json!("unsupported_feature"));
+
+        // 2. response_format / n / stream validation rejections on AudioVideo core (HTTP 400).
+        let mut batch2_av = test_audio_video_model_info();
+        batch2_av.diffusion.as_mut().unwrap().max_batch_outputs = 2;
+
+        for bad_payload in [
+            json!({ "prompt": "waves", "response_format": "url" }),
+            json!({ "prompt": "waves", "response_format": "mp4", "stream": true }),
+            json!({ "prompt": "waves", "response_format": "mp4", "n": 2 }),
+            json!({ "prompt": "waves", "stream": true, "n": 2 }),
+            json!({ "prompt": "waves", "n": 3 }),
+            json!({ "prompt": "waves", "n": 0 }),
+        ] {
+            let (st, body) = post_videos(batch2_av.clone(), bad_payload).await;
+            assert_eq!(st, StatusCode::BAD_REQUEST);
+            assert_eq!(body["error"]["type"], json!("unsupported_feature"));
+        }
+
+        // 3. Without `--features media-io`, a valid AudioVideo request fails closed at the router
+        //    with HTTP 501 Not Implemented before touching the worker channel.
+        #[cfg(not(feature = "media-io"))]
+        {
+            let (st, body) = post_videos(test_audio_video_model_info(), valid_payload).await;
+            assert_eq!(st, StatusCode::NOT_IMPLEMENTED);
+            assert_eq!(body["error"]["type"], json!("not_implemented"));
+            assert_eq!(body["error"]["code"], json!("not_implemented"));
+            assert!(
+                body["error"]["message"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains("media-io")
+            );
+        }
     }
 
     #[test]
