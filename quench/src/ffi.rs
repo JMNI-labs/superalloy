@@ -456,4 +456,61 @@ unsafe extern "C" {
         cb_ctx: *mut c_void,
     ) -> QuenchStatus;
     pub fn quench_icb_destroy(icb: *mut QuenchIndirectCommandBuffer);
+
+    #[cfg(feature = "media-io")]
+    #[allow(clippy::too_many_arguments)]
+    pub fn quench_mux_mp4_h264_aac(
+        out_path: *const c_char,
+        rgb_frames: *const u8,
+        num_frames: u32,
+        width: u32,
+        height: u32,
+        fps: f64,
+        video_bitrate: u32,
+        audio_pcm: *const f32,
+        audio_num_frames: u32,
+        audio_sample_rate: u32,
+        audio_bitrate: u32,
+        err_buf: *mut c_char,
+        err_buf_cap: usize,
+    ) -> QuenchStatus;
+
+    #[cfg(feature = "media-io")]
+    pub fn quench_free_media_buf(ptr: *mut c_void);
+
+    #[cfg(feature = "media-io")]
+    pub fn quench_read_image_rgb8(
+        in_path: *const c_char,
+        out_rgb: *mut *mut u8,
+        out_w: *mut u32,
+        out_h: *mut u32,
+        err_buf: *mut c_char,
+        err_cap: usize,
+    ) -> QuenchStatus;
+
+    #[cfg(feature = "media-io")]
+    pub fn quench_write_image_rgb8(
+        out_path: *const c_char,
+        rgb: *const u8,
+        w: u32,
+        h: u32,
+        err_buf: *mut c_char,
+        err_cap: usize,
+    ) -> QuenchStatus;
+
+    #[cfg(feature = "media-io")]
+    #[allow(clippy::too_many_arguments)]
+    pub fn quench_read_mp4_rgb8_audio(
+        in_path: *const c_char,
+        out_rgb: *mut *mut u8,
+        out_num_frames: *mut u32,
+        out_w: *mut u32,
+        out_h: *mut u32,
+        out_fps: *mut f64,
+        out_audio_f32: *mut *mut f32,
+        out_audio_frames: *mut u32,
+        out_audio_sr: *mut u32,
+        err_buf: *mut c_char,
+        err_cap: usize,
+    ) -> QuenchStatus;
 }

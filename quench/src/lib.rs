@@ -11,6 +11,8 @@
 
 pub mod error;
 pub mod ffi;
+#[cfg(feature = "media-io")]
+pub mod media;
 pub mod program;
 
 use std::ffi::{c_char, c_void, CStr, CString};
@@ -21,6 +23,12 @@ use std::slice;
 use serde::Serialize;
 
 pub use error::QuenchError;
+#[cfg(feature = "media-io")]
+pub use media::{
+    read_image_rgb8, read_mp4_rgb8_audio, write_image_rgb8, write_mp4_h264_aac, ImageRgb8,
+    Mp4MuxConfig, VideoMediaRgb8, DEFAULT_AUDIO_BITRATE, DEFAULT_AUDIO_SAMPLE_RATE,
+    DEFAULT_VIDEO_BITRATE,
+};
 pub use program::{ArgBinding, ArgKind, BarrierMode, IcbBatch, OpType, Program};
 
 use crate::ffi::{
