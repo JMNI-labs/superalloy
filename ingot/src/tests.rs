@@ -228,6 +228,8 @@ fn sample_serving_contract() -> ServingContract {
         core_parameters: vec![],
         speculative: None,
         diffusion: None,
+        tiered_slabs: Vec::new(),
+        slab_staging_allocation_ids: Vec::new(),
     }
 }
 

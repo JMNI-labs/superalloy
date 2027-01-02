@@ -539,6 +539,7 @@ impl ServingSession {
             embedding_table_config: embedding_cfg,
             embedding_shard_dir,
             skip_embedding_store: is_distributed_follower,
+            ..ModelLoadConfig::default()
         };
         let (model, tokenizer, chat_template) = match (|| -> Result<_, SuperalloyError> {
             let model = NativeModel::load(&authorized, load_cfg)?;

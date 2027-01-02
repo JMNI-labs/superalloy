@@ -4,6 +4,7 @@
 //! index bounds, and startup-tuning isolation.
 
 use std::collections::{HashMap, HashSet};
+use std::path::{Component, Path};
 
 use blake2::digest::{Update, VariableOutput};
 use blake2::Blake2bVar;
@@ -15,8 +16,8 @@ use crate::proto::{
     EmbeddingTableDesc, FrontendContract, GraphContract, ImageLayoutKind, ImagePreprocessorKind,
     Initializer, InputIndexing, MediaModality, MediaPixelFormat, ProgramKind, ReasoningParserKind,
     RelocationKind, SamplingFloatRange, SamplingIntRange, ServingContract, SpeculativeContract,
-    StateAccessKind, StorageClass, TensorDType, TensorDescriptor, ToolParserKind, ValueSource,
-    VisionCapacity, VocabContract,
+    StateAccessKind, StorageClass, TensorDType, TensorDescriptor, TieredSlabDesc, ToolParserKind,
+    ValueSource, VisionCapacity, VocabContract,
 };
 
 pub const MIN_MODEL_CONTRACT_VERSION: u32 = 1;
@@ -455,11 +456,22 @@ impl PreparedContract {
         // 9d. Validate declared EmbeddingTableDescs (positional id == index, heads, hashes, sha256).
         validate_embedding_tables(&s.embedding_tables)?;
 
+        // 9e. Validate orthogonal tiered weight slabs and ping-pong slab staging allocation IDs.
+        let initialized_allocs: HashSet<u32> =
+            self.initializers.iter().map(|i| i.allocation_id).collect();
+        let slab_staging_ids = validate_tiered_slabs(
+            &s.tiered_slabs,
+            &s.slab_staging_allocation_ids,
+            &alloc_by_id,
+            &initialized_allocs,
+        )?;
+
         // 10. Validate graphs & collect request input/state allocation IDs for startup-tuning isolation.
         let mut graphs_by_name: HashMap<&str, &GraphContract> = HashMap::new();
         let mut request_input_or_state_allocs: HashSet<u32> = HashSet::new();
         request_input_or_state_allocs.extend(state_row_allocs.iter().copied());
         request_input_or_state_allocs.extend(kv_page_allocs.iter().copied());
+        request_input_or_state_allocs.extend(slab_staging_ids.iter().copied());
 
         let mut tuning_names: HashSet<&str> = HashSet::new();
         for tp in &s.startup_tuning {
@@ -497,6 +509,8 @@ impl PreparedContract {
                 &tensor_ids,
                 &tuning_names,
                 &core_param_indices,
+                !s.tiered_slabs.is_empty(),
+                &slab_staging_ids,
                 diffusion_only,
             )?;
             for inp in &graph.inputs {
@@ -1789,6 +1803,136 @@ pub fn validate_embedding_tables(tables: &[EmbeddingTableDesc]) -> Result<(), In
     Ok(())
 }
 
+fn validate_safe_relative_slab_path(slab_name: &str, filename: &str) -> Result<(), IngotError> {
+    if filename.is_empty() || filename.trim().is_empty() {
+        return Err(IngotError::ContractValidation(format!(
+            "tiered_slab `{slab_name}` shard_filename must be non-empty"
+        )));
+    }
+    if filename.starts_with('/') || filename.contains('\\') || filename.contains('\0') {
+        return Err(IngotError::ContractValidation(format!(
+            "tiered_slab `{slab_name}` shard_filename `{filename}` must be a safe relative path"
+        )));
+    }
+    let rel = Path::new(filename);
+    if rel.is_absolute()
+        || rel.components().any(|c| {
+            matches!(
+                c,
+                Component::ParentDir | Component::RootDir | Component::Prefix(_)
+            )
+        })
+    {
+        return Err(IngotError::ContractValidation(format!(
+            "tiered_slab `{slab_name}` shard_filename `{filename}` must be a safe relative path"
+        )));
+    }
+    Ok(())
+}
+
+/// Validate orthogonal `tiered_slabs` descriptors and `slab_staging_allocation_ids`.
+pub fn validate_tiered_slabs(
+    tiered_slabs: &[TieredSlabDesc],
+    slab_staging_allocation_ids: &[u32],
+    alloc_by_id: &HashMap<u32, &Allocation>,
+    initialized_allocs: &HashSet<u32>,
+) -> Result<HashSet<u32>, IngotError> {
+    let mut staging_set: HashSet<u32> = HashSet::with_capacity(slab_staging_allocation_ids.len());
+    for &sid in slab_staging_allocation_ids {
+        if !staging_set.insert(sid) {
+            return Err(IngotError::ContractValidation(format!(
+                "duplicate slab_staging_allocation_id {sid}"
+            )));
+        }
+        let alloc = alloc_by_id.get(&sid).ok_or_else(|| {
+            IngotError::ContractValidation(format!(
+                "slab_staging_allocation_id {sid} does not exist in storage allocations"
+            ))
+        })?;
+        if alloc.sizing.is_some() {
+            return Err(IngotError::ContractValidation(format!(
+                "slab_staging_allocation_id {sid} (`{}`) cannot reference a dynamic allocation",
+                alloc.name
+            )));
+        }
+        if initialized_allocs.contains(&sid) {
+            return Err(IngotError::ContractValidation(format!(
+                "slab_staging_allocation_id {sid} (`{}`) cannot carry static initializers",
+                alloc.name
+            )));
+        }
+    }
+    if !slab_staging_allocation_ids.is_empty() && tiered_slabs.is_empty() {
+        return Err(IngotError::ContractValidation(
+            "slab_staging_allocation_ids requires at least one entry in tiered_slabs".to_string(),
+        ));
+    }
+
+    let page_align = superalloy_flux::PAGE_SIZE_BYTES as u64;
+    let mut slab_names: HashSet<&str> = HashSet::with_capacity(tiered_slabs.len());
+    let mut layer_indices: HashSet<u32> = HashSet::with_capacity(tiered_slabs.len());
+    for (idx, slab) in tiered_slabs.iter().enumerate() {
+        if slab.id as usize != idx {
+            return Err(IngotError::ContractValidation(format!(
+                "tiered_slabs[{idx}].id ({}) must equal positional index {idx}",
+                slab.id
+            )));
+        }
+        if slab.name.is_empty() || slab.name.trim().is_empty() {
+            return Err(IngotError::ContractValidation(format!(
+                "tiered_slabs[{idx}] name must be non-empty"
+            )));
+        }
+        if !slab_names.insert(slab.name.as_str()) {
+            return Err(IngotError::ContractValidation(format!(
+                "duplicate tiered_slab name `{}`",
+                slab.name
+            )));
+        }
+        if !layer_indices.insert(slab.layer_index) {
+            return Err(IngotError::ContractValidation(format!(
+                "duplicate tiered_slab layer_index {}",
+                slab.layer_index
+            )));
+        }
+        if slab.byte_length == 0 {
+            return Err(IngotError::ContractValidation(format!(
+                "tiered_slab `{}` byte_length must be > 0",
+                slab.name
+            )));
+        }
+        if slab.byte_length % page_align != 0 {
+            return Err(IngotError::ContractValidation(format!(
+                "tiered_slab `{}` byte_length ({}) must be 16 KiB aligned",
+                slab.name, slab.byte_length
+            )));
+        }
+        if slab.data_offset % page_align != 0 {
+            return Err(IngotError::ContractValidation(format!(
+                "tiered_slab `{}` data_offset ({}) must be 16 KiB aligned",
+                slab.name, slab.data_offset
+            )));
+        }
+        if slab.data_offset.checked_add(slab.byte_length).is_none() {
+            return Err(IngotError::ContractValidation(format!(
+                "tiered_slab `{}` data_offset + byte_length overflows u64",
+                slab.name
+            )));
+        }
+        validate_safe_relative_slab_path(&slab.name, &slab.shard_filename)?;
+        if !slab.shard_sha256.is_empty() && slab.shard_sha256.len() != 32 {
+            return Err(IngotError::ContractValidation(format!(
+                "tiered_slab `{}` shard_sha256 must be empty or 32 bytes (got {})",
+                slab.name,
+                slab.shard_sha256.len()
+            )));
+        }
+    }
+
+    Ok(staging_set)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn validate_graph_contract(
     g: &GraphContract,
     embedding_tables: &[EmbeddingTableDesc],
@@ -1797,6 +1941,8 @@ fn validate_graph_contract(
     tensor_ids: &HashSet<u32>,
     tuning_names: &HashSet<&str>,
     core_param_indices: &HashSet<u32>,
+    has_tiered_slabs: bool,
+    slab_staging_ids: &HashSet<u32>,
     diffusion_only: bool,
 ) -> Result<(), IngotError> {
     let embedding_catalog_len = embedding_tables.len();
@@ -1902,6 +2048,20 @@ fn validate_graph_contract(
                 )));
             }
             bound_core_params.insert(inp.core_parameter_index);
+        }
+        if src == ValueSource::TieredSlabSlot {
+            if !has_tiered_slabs {
+                return Err(IngotError::ContractValidation(format!(
+                    "graph `{}` binds ValueSource::TieredSlabSlot without any tiered_slabs",
+                    g.name
+                )));
+            }
+            if !slab_staging_ids.contains(&inp.allocation_id) {
+                return Err(IngotError::ContractValidation(format!(
+                    "graph `{}` ValueSource::TieredSlabSlot allocation {} is not listed in slab_staging_allocation_ids",
+                    g.name, inp.allocation_id
+                )));
+            }
         }
         if matches!(src, ValueSource::EmbeddingRows | ValueSource::EmbeddingScales) {
             if kind == ProgramKind::SpeculativeDraft {
@@ -2837,6 +2997,8 @@ mod tests {
             core_parameters: vec![],
             speculative: None,
             diffusion: None,
+            tiered_slabs: vec![],
+            slab_staging_allocation_ids: vec![],
         };
         let allocations = vec![
             Allocation {
@@ -3086,6 +3248,8 @@ mod tests {
             }],
             speculative: None,
             diffusion: None,
+            tiered_slabs: vec![],
+            slab_staging_allocation_ids: vec![],
         };
         let allocations = vec![
             Allocation {
@@ -3416,6 +3580,8 @@ mod tests {
             core_parameters: vec![],
             speculative: None,
             diffusion: None,
+            tiered_slabs: vec![],
+            slab_staging_allocation_ids: vec![],
         }
     }
 
@@ -3716,6 +3882,8 @@ mod tests {
                 supported_output_formats: vec!["png".to_string(), "jpeg".to_string(), "webp".to_string()],
                 default_output_format: "png".to_string(),
             }),
+            tiered_slabs: vec![],
+            slab_staging_allocation_ids: vec![],
         };
         (serving, minimal_diffusion_allocations(vis_bytes))
     }
@@ -3923,6 +4091,238 @@ mod tests {
         let mut bad_vis = base.clone();
         bad_vis.diffusion.as_mut().unwrap().buckets[0].visual_output_bytes += 1;
         assert!(PreparedContract::new(bad_vis, allocs, vec![])
+            .validate()
+            .is_err());
+    }
+
+    #[test]
+    fn orthogonal_tiered_slabs_validate_for_diffusion_and_autoregressive_cores() {
+        use prost::Message;
+
+        assert_eq!(ValueSource::TieredSlabSlot as i32, 63);
+
+        let slabs = vec![
+            TieredSlabDesc {
+                id: 0,
+                name: "layer00.weights".to_string(),
+                layer_index: 0,
+                byte_length: 32_768,
+                data_offset: 0,
+                shard_filename: "slabs/layer00.bin".to_string(),
+                shard_sha256: vec![0xAB; 32],
+                pin_resident: true,
+            },
+            TieredSlabDesc {
+                id: 1,
+                name: "layer01.weights".to_string(),
+                layer_index: 1,
+                byte_length: 32_768,
+                data_offset: 16_384,
+                shard_filename: "slabs/layer01.bin".to_string(),
+                shard_sha256: vec![0xCD; 32],
+                pin_resident: false,
+            },
+        ];
+
+        // 1. Works orthogonally with #63 DiffusionContract (diffusion core + tiered_slabs).
+        let (mut diff_serving, mut diff_allocs) = minimal_diffusion_contract();
+        diff_allocs.push(Allocation {
+            id: 20,
+            name: "slab.slot0".to_string(),
+            storage_class: StorageClass::ScratchArena as i32,
+            nbytes: 32_768,
+            alignment: 16_384,
+            sizing: None,
+            relocations: vec![],
+        });
+        diff_allocs.push(Allocation {
+            id: 21,
+            name: "slab.slot1".to_string(),
+            storage_class: StorageClass::ScratchArena as i32,
+            nbytes: 32_768,
+            alignment: 16_384,
+            sizing: None,
+            relocations: vec![],
+        });
+        diff_serving.tiered_slabs = slabs.clone();
+        diff_serving.slab_staging_allocation_ids = vec![20, 21];
+        diff_serving.graphs[1].inputs.push(diffusion_binding(20, ValueSource::TieredSlabSlot));
+
+        let encoded = diff_serving.encode_to_vec();
+        let decoded = ServingContract::decode(encoded.as_slice()).expect("decode diffusion+slabs");
+        assert_eq!(decoded, diff_serving);
+        PreparedContract::new(decoded, diff_allocs.clone(), vec![])
+            .validate()
+            .expect("diffusion core + orthogonal tiered_slabs must validate");
+
+        // 2. Works orthogonally with autoregressive LLM core (diffusion == None + tiered_slabs).
+        let mut llm_serving = minimal_encode_only_contract();
+        llm_serving.model_contract_version = 3;
+        llm_serving.vocab = Some(VocabContract {
+            vocabulary: 32_000,
+            input_vocabulary: 32_000,
+            eos_token_ids: vec![2],
+            rejected_tokens: vec![],
+        });
+        llm_serving.sampling_defaults = Some(DefaultSamplingParameters {
+            seed: None,
+            temperature: 0.7,
+            top_k: 40,
+            top_p: 0.95,
+            min_p: 0.0,
+            repetition_penalty: 1.0,
+            presence_penalty: 0.0,
+            frequency_penalty: 0.0,
+            ranges: None,
+        });
+        llm_serving.page_tokens = 16;
+        llm_serving.prefill_chunk_size = 512;
+        llm_serving.max_sequence_tokens = 8192;
+        llm_serving.cache_geometry = Some(CacheGeometry {
+            page_tokens: 16,
+            planes: vec![crate::proto::PagePlane {
+                name: "kv.k".to_string(),
+                unit_bytes: 16_384,
+            }],
+            row_plane_name: "state.rows".to_string(),
+            row_bytes: 256,
+        });
+        llm_serving.continuation = Some(ContinuationLayout {
+            row_bytes: 256,
+            regions: vec![crate::proto::StateRegion {
+                name: "pos".to_string(),
+                offset_bytes: 0,
+                size_bytes: 256,
+            }],
+            state_rows_per_request: 1,
+        });
+        llm_serving.graphs = vec![GraphContract {
+            name: "decode_b1".to_string(),
+            kind: ProgramKind::Decode as i32,
+            batch_capacity: 1,
+            token_capacity: 1,
+            prefill_capacity: 0,
+            draft_tokens: None,
+            verify_tokens: None,
+            packed_token_capacity: 0,
+            state_rows_per_request: 1,
+            inputs: vec![diffusion_binding(20, ValueSource::TieredSlabSlot)],
+            state: vec![],
+            draft_cursor: None,
+            embedding_tables: vec![],
+            tuned_bindings: vec![],
+            arg_bindings: vec![],
+            media_bucket_index: None,
+        }];
+        llm_serving.tiered_slabs = slabs;
+        llm_serving.slab_staging_allocation_ids = vec![20, 21];
+        let llm_allocs = vec![
+            Allocation {
+                id: 20,
+                name: "slab.slot0".to_string(),
+                storage_class: StorageClass::Transient as i32,
+                nbytes: 32_768,
+                alignment: 16_384,
+                sizing: None,
+                relocations: vec![],
+            },
+            Allocation {
+                id: 21,
+                name: "slab.slot1".to_string(),
+                storage_class: StorageClass::Transient as i32,
+                nbytes: 32_768,
+                alignment: 16_384,
+                sizing: None,
+                relocations: vec![],
+            },
+        ];
+        assert!(llm_serving.diffusion.is_none());
+        PreparedContract::new(llm_serving.clone(), llm_allocs.clone(), vec![])
+            .validate()
+            .expect("LLM core + orthogonal tiered_slabs must validate");
+
+        // 3. Fail-closed rejections:
+        // 3a. Dangling slab_staging_allocation_ids
+        let mut dangling = llm_serving.clone();
+        dangling.slab_staging_allocation_ids = vec![20, 999];
+        assert!(PreparedContract::new(dangling, llm_allocs.clone(), vec![])
+            .validate()
+            .is_err());
+
+        // 3b. Duplicate slab_staging_allocation_ids
+        let mut dup_stage = llm_serving.clone();
+        dup_stage.slab_staging_allocation_ids = vec![20, 20];
+        assert!(PreparedContract::new(dup_stage, llm_allocs.clone(), vec![])
+            .validate()
+            .is_err());
+
+        // 3c. slab_staging_allocation_ids without tiered_slabs
+        let mut no_slabs = llm_serving.clone();
+        no_slabs.tiered_slabs.clear();
+        no_slabs.graphs[0].inputs.clear();
+        assert!(PreparedContract::new(no_slabs, llm_allocs.clone(), vec![])
+            .validate()
+            .is_err());
+
+        // 3d. Path traversal, leading slash, NUL byte in shard_filename
+        for bad_path in ["../escape.bin", "/abs/path.bin", "sub/a\0b.bin", "sub\\win.bin"] {
+            let mut bad = llm_serving.clone();
+            bad.tiered_slabs[0].shard_filename = bad_path.to_string();
+            assert!(
+                PreparedContract::new(bad, llm_allocs.clone(), vec![])
+                    .validate()
+                    .is_err(),
+                "path `{bad_path}` must be rejected"
+            );
+        }
+
+        // 3e. Zero byte_length, unaligned byte_length, unaligned data_offset
+        let mut zero_len = llm_serving.clone();
+        zero_len.tiered_slabs[0].byte_length = 0;
+        assert!(PreparedContract::new(zero_len, llm_allocs.clone(), vec![])
+            .validate()
+            .is_err());
+
+        let mut unaligned_len = llm_serving.clone();
+        unaligned_len.tiered_slabs[0].byte_length = 4096;
+        assert!(PreparedContract::new(unaligned_len, llm_allocs.clone(), vec![])
+            .validate()
+            .is_err());
+
+        let mut unaligned_off = llm_serving.clone();
+        unaligned_off.tiered_slabs[0].data_offset = 4096;
+        assert!(PreparedContract::new(unaligned_off, llm_allocs.clone(), vec![])
+            .validate()
+            .is_err());
+
+        // 3f. Bad sha256 length
+        let mut bad_sha = llm_serving.clone();
+        bad_sha.tiered_slabs[0].shard_sha256 = vec![0xAA; 16];
+        assert!(PreparedContract::new(bad_sha, llm_allocs.clone(), vec![])
+            .validate()
+            .is_err());
+
+        // 3g. Duplicate layer_index
+        let mut dup_layer = llm_serving.clone();
+        dup_layer.tiered_slabs[1].layer_index = 0;
+        assert!(PreparedContract::new(dup_layer, llm_allocs.clone(), vec![])
+            .validate()
+            .is_err());
+
+        // 3h. ValueSource::TieredSlabSlot targeting allocation NOT in slab_staging_allocation_ids
+        let mut unlisted_allocs = llm_allocs.clone();
+        unlisted_allocs.push(Allocation {
+            id: 22,
+            name: "other.buf".to_string(),
+            storage_class: StorageClass::RetainedStorage as i32,
+            nbytes: 16_384,
+            alignment: 16_384,
+            sizing: None,
+            relocations: vec![],
+        });
+        let mut bad_slot_binding = llm_serving;
+        bad_slot_binding.graphs[0].inputs[0].allocation_id = 22;
+        assert!(PreparedContract::new(bad_slot_binding, unlisted_allocs, vec![])
             .validate()
             .is_err());
     }

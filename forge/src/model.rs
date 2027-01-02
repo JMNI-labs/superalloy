@@ -33,6 +33,7 @@ use crate::program_format::{
     CollectiveOpDtype, CollectiveOpKind, SerializedProgram, SerializedProgramBundle, SymbolicArg,
     SymbolicOp,
 };
+use crate::slab_store::{TieredSlabConfig, TieredSlabStore, SLAB_PING_PONG_SLOTS};
 
 /// Metal driver safety margin preserved when sizing dynamic `STATE_ROWS` and `KV_PAGES` (64 MiB).
 pub const METAL_DRIVER_MARGIN_BYTES: u64 = 64 * 1024 * 1024;
@@ -89,6 +90,11 @@ pub struct ModelLoadConfig {
     /// gathered auxiliary embedding rows via data-plane broadcast from rank 0 instead of reading
     /// local embedding shards.
     pub skip_embedding_store: bool,
+    /// Runtime configuration for orthogonal `F_NOCACHE` tiered per-layer weight slabs.
+    pub tiered_slab_config: TieredSlabConfig,
+    /// Optional directory containing external tiered slab shard files
+    /// (defaults to the ingot container's root directory when omitted).
+    pub tiered_slab_dir: Option<PathBuf>,
 }
 
 impl Default for ModelLoadConfig {
@@ -113,6 +119,8 @@ impl Default for ModelLoadConfig {
             embedding_table_config: EmbeddingTableRuntimeConfig::default(),
             embedding_shard_dir: None,
             skip_embedding_store: false,
+            tiered_slab_config: TieredSlabConfig::default(),
+            tiered_slab_dir: None,
         }
     }
 }
@@ -259,6 +267,9 @@ pub struct NativeModel {
     fallback_completion_buf: Option<Buffer>,
     /// Optional `F_NOCACHE` / RAM auxiliary embedding table store (PLE / n-gram lookup tables).
     embedding_store: Option<EmbeddingTableStore>,
+    /// Optional orthogonal `F_NOCACHE` tiered per-layer weight slab store owning pinned resident
+    /// slabs and 2 ping-pong staging buffers (backing `ServingContract.slab_staging_allocation_ids`).
+    tiered_slab_store: Option<TieredSlabStore>,
     /// Snapshot of `device.info().current_allocated_bytes` & `residency_set.allocated_bytes()`
     /// captured immediately after load completes (proves 0 B steady-state drift).
     pub post_load_residency_bytes: u64,
@@ -380,7 +391,10 @@ impl NativeModel {
             pipelines.iter().map(Pipeline::raw_ptr).collect();
 
         // 4. Allocate fixed 4-class CoreStorage (PersistentWeights, RetainedStorage, ScratchArena;
-        //    skip Transient).
+        //    skip Transient and any `slab_staging_allocation_ids` owned directly by `TieredSlabStore`
+        //    when `tiered_slabs` is non-empty, preventing UMA double-allocation).
+        let slab_staging_ids = skipped_slab_staging_ids(&serving);
+        let mut max_declared_slab_staging_bytes: usize = 0;
         let mut allocations: HashMap<u32, LiveAllocation> = HashMap::new();
         let mut scratch_alloc_ids: Vec<u32> = Vec::new();
         let mut draft_kv_ring_alloc_ids: Vec<u32> = Vec::new();
@@ -389,6 +403,18 @@ impl NativeModel {
         let mut fixed_bytes: u64 = 0;
 
         for alloc in &rank_body.allocations {
+            if slab_staging_ids.contains(&alloc.id) {
+                // Backed directly by `TieredSlabStore`'s ping-pong staging slots; do NOT
+                // allocate a separate GPU `MTLBuffer` here.
+                let nbytes = usize::try_from(alloc.nbytes).map_err(|_| {
+                    ForgeError::Capacity(format!(
+                        "slab staging allocation `{}` size ({}) overflows usize",
+                        alloc.name, alloc.nbytes
+                    ))
+                })?;
+                max_declared_slab_staging_bytes = max_declared_slab_staging_bytes.max(nbytes);
+                continue;
+            }
             let class = StorageClass::try_from(alloc.storage_class).map_err(|_| {
                 ForgeError::Contract(format!("unknown storage_class {}", alloc.storage_class))
             })?;
@@ -456,6 +482,31 @@ impl NativeModel {
             .map(EmbeddingTableStore::host_ram_bytes)
             .unwrap_or(0);
 
+        // 4c. Open orthogonal `TieredSlabStore` BEFORE dynamic KV sizing so resident slab buffers
+        //     and the 2 ping-pong staging buffers are accurately counted in `fixed_bytes` (with
+        //     ZERO duplicate allocation for `slab_staging_allocation_ids`).
+        let tiered_slab_store = if !serving.tiered_slabs.is_empty() {
+            let slab_dir = config
+                .tiered_slab_dir
+                .clone()
+                .unwrap_or_else(|| authorized.container().root_dir().to_path_buf());
+            let mut slab_cfg = config.tiered_slab_config;
+            if config.verify_weights {
+                slab_cfg.verify_on_open = true;
+            }
+            let store = TieredSlabStore::open_with_min_staging(
+                &device,
+                &slab_dir,
+                &serving.tiered_slabs,
+                slab_cfg,
+                max_declared_slab_staging_bytes,
+            )?;
+            fixed_bytes = fixed_bytes.saturating_add(store.total_gpu_bytes());
+            Some(store)
+        } else {
+            None
+        };
+
         // 5. Compute dynamic STATE_ROWS & KV_PAGES sizing respecting `--memory-limit`,
         //    `--kv-cache-limit`, `--max-concurrency`, auxiliary embedding host RAM, and Apple Silicon UMA headroom.
         let mut sizing = plan_dynamic_sizing(
@@ -514,14 +565,20 @@ impl NativeModel {
         }
 
         // 7. Create all declared `MTLTensor` handles (single-plane & multi-plane UE8M0).
+        let slab_staging_bufs = build_slab_staging_buffer_map(&serving, tiered_slab_store.as_ref());
         let mut tensors: HashMap<u32, Tensor> = HashMap::new();
         for td in &serving.tensors {
-            let tensor = build_live_tensor(&device, td, &allocations)?;
+            let tensor = build_live_tensor(&device, td, &allocations, &slab_staging_bufs)?;
             tensors.insert(td.id, tensor);
         }
 
         // 8. Apply all TypedRelocation patches (`GpuAddress64` / `TensorResourceId64`) into live buffers.
-        apply_typed_relocations(&rank_body.allocations, &mut allocations, &tensors)?;
+        apply_typed_relocations(
+            &rank_body.allocations,
+            &mut allocations,
+            &slab_staging_bufs,
+            &tensors,
+        )?;
 
         // 9. Resolve ABI 6 transport buffer locations & allocate fallback completion buffer if needed.
         let transport = resolve_transport_layout(&serving, &allocations);
@@ -536,12 +593,17 @@ impl NativeModel {
         };
 
         // 10. Register EVERY buffer, tensor, and pipeline on a queue-level `MTLResidencySet`.
+        let slab_bufs: Vec<&Buffer> = tiered_slab_store
+            .as_ref()
+            .map(TieredSlabStore::all_buffers)
+            .unwrap_or_default();
         let total_res_items =
-            (allocations.len() + tensors.len() + pipelines.len() + 2) as u32;
+            (allocations.len() + slab_bufs.len() + tensors.len() + pipelines.len() + 2) as u32;
         let residency_set =
             device.create_residency_set(total_res_items.max(16), "superalloy.forge.residency")?;
         {
             let mut buf_refs: Vec<&Buffer> = allocations.values().map(|a| &a.buffer).collect();
+            buf_refs.extend(slab_bufs.iter().copied());
             if let Some(fb) = &fallback_completion_buf {
                 buf_refs.push(fb);
             }
@@ -576,8 +638,13 @@ impl NativeModel {
 
             for tp in &serving.startup_tuning {
                 if let Some(sym_prog) = serialized_by_name.get(tp.name.as_str()) {
-                    let (live_prog, startup_collectives) =
-                        rebase_symbolic_program(sym_prog, &allocations, &tensors, pipelines.len())?;
+                    let (live_prog, startup_collectives) = rebase_symbolic_program(
+                        sym_prog,
+                        &allocations,
+                        &slab_staging_bufs,
+                        &tensors,
+                        pipelines.len(),
+                    )?;
                     if !startup_collectives.is_empty() {
                         return Err(ForgeError::Contract(format!(
                             "StartupTuning `{}` cannot contain SymbolicOp::Collective ops",
@@ -640,8 +707,13 @@ impl NativeModel {
                 fused_draft_ready_op,
                 fused_draft_tokens_binding,
             ) = if let Some(sym_prog) = serialized_by_name.get(graph.name.as_str()) {
-                let (qp, coll_stages) =
-                    rebase_symbolic_program(sym_prog, &allocations, &tensors, pipelines.len())?;
+                let (qp, coll_stages) = rebase_symbolic_program(
+                    sym_prog,
+                    &allocations,
+                    &slab_staging_bufs,
+                    &tensors,
+                    pipelines.len(),
+                )?;
                 let (stages, ready_op, dt_binding) = if coll_stages.is_empty() {
                     let stages =
                         compute_embedding_pipeline_stages(graph, sym_prog, &serving.tensors);
@@ -662,7 +734,7 @@ impl NativeModel {
                 (qp, coll_stages, stages, ready_op, dt_binding)
             } else {
                 // Rebase any graph-level symbolic arg bindings (validated contract metadata).
-                validate_graph_arg_bindings(graph, &allocations, &tensors)?;
+                validate_graph_arg_bindings(graph, &allocations, &slab_staging_bufs, &tensors)?;
                 (Program::new(), Vec::new(), Vec::new(), None, None)
             };
             let idx = programs.len();
@@ -744,6 +816,8 @@ impl NativeModel {
 
         let post_load_residency_bytes = residency_set.allocated_bytes();
         let post_load_device_allocated_bytes = device.info()?.current_allocated_bytes;
+        drop(slab_bufs);
+        drop(slab_staging_bufs);
 
         Ok(Self {
             device,
@@ -773,11 +847,23 @@ impl NativeModel {
             vision_programs,
             fallback_completion_buf,
             embedding_store,
+            tiered_slab_store,
             post_load_residency_bytes,
             post_load_device_allocated_bytes,
             fallback_cache_warning,
             sleeping: false,
         })
+    }
+
+    pub fn tiered_slab_store(&self) -> Option<&TieredSlabStore> {
+        self.tiered_slab_store.as_ref()
+    }
+
+    pub fn tiered_slab_gpu_bytes(&self) -> u64 {
+        self.tiered_slab_store
+            .as_ref()
+            .map(TieredSlabStore::total_gpu_bytes)
+            .unwrap_or(0)
     }
 
     pub fn embedding_store(&self) -> Option<&EmbeddingTableStore> {
@@ -2328,31 +2414,79 @@ fn map_tensor_dtype(dtype: TensorDType) -> Result<TensorDataType, ForgeError> {
     }
 }
 
+/// Return the set of allocation IDs skipped by `NativeModel::load` because they are backed
+/// directly by `TieredSlabStore`'s ping-pong staging slots (preventing UMA double-allocation).
+pub(crate) fn skipped_slab_staging_ids(serving: &ServingContract) -> HashSet<u32> {
+    if serving.tiered_slabs.is_empty() {
+        HashSet::new()
+    } else {
+        serving.slab_staging_allocation_ids.iter().copied().collect()
+    }
+}
+
+fn build_slab_staging_buffer_map<'a>(
+    serving: &ServingContract,
+    store: Option<&'a TieredSlabStore>,
+) -> HashMap<u32, &'a Buffer> {
+    let mut map = HashMap::new();
+    let Some(store) = store else {
+        return map;
+    };
+    if store.is_empty() {
+        return map;
+    }
+    for (idx, &alloc_id) in serving.slab_staging_allocation_ids.iter().enumerate() {
+        if let Some(pair) = store.staging_buffers() {
+            map.insert(alloc_id, &pair[idx % SLAB_PING_PONG_SLOTS]);
+        } else if let Some(buf) = store.resident_buffer(idx % store.len()) {
+            map.insert(alloc_id, buf);
+        }
+    }
+    map
+}
+
+#[inline]
+fn lookup_live_buffer<'a>(
+    allocation_id: u32,
+    allocations: &'a HashMap<u32, LiveAllocation>,
+    slab_staging_bufs: &'a HashMap<u32, &'a Buffer>,
+) -> Option<&'a Buffer> {
+    if let Some(live) = allocations.get(&allocation_id) {
+        Some(&live.buffer)
+    } else {
+        slab_staging_bufs.get(&allocation_id).copied()
+    }
+}
+
 fn build_live_tensor(
     device: &Device,
     td: &TensorDescriptor,
     allocations: &HashMap<u32, LiveAllocation>,
+    slab_staging_bufs: &HashMap<u32, &Buffer>,
 ) -> Result<Tensor, ForgeError> {
     let dtype = TensorDType::try_from(td.dtype)
         .map_err(|_| ForgeError::Contract(format!("unknown TensorDType {}", td.dtype)))?;
     let q_dtype = map_tensor_dtype(dtype)?;
-    let data_alloc = allocations.get(&td.data_allocation_id).ok_or_else(|| {
-        ForgeError::Contract(format!(
-            "tensor `{}` references unknown data allocation {}",
-            td.name, td.data_allocation_id
-        ))
-    })?;
+    let data_buf = lookup_live_buffer(td.data_allocation_id, allocations, slab_staging_bufs)
+        .ok_or_else(|| {
+            ForgeError::Contract(format!(
+                "tensor `{}` references unknown data allocation {}",
+                td.name, td.data_allocation_id
+            ))
+        })?;
     let dims: Vec<i64> = td.dimensions.iter().map(|&d| d as i64).collect();
     let strides: Vec<i64> = td.strides.iter().map(|&s| s as i64).collect();
     let scales_plane = match &td.scale_plane {
         Some(sp) => {
-            let scale_alloc = allocations.get(&sp.scale_allocation_id).ok_or_else(|| {
-                ForgeError::Contract(format!(
-                    "tensor `{}` references unknown scale allocation {}",
-                    td.name, sp.scale_allocation_id
-                ))
-            })?;
-            Some((&scale_alloc.buffer, sp.scale_byte_offset))
+            let scale_buf =
+                lookup_live_buffer(sp.scale_allocation_id, allocations, slab_staging_bufs)
+                    .ok_or_else(|| {
+                        ForgeError::Contract(format!(
+                            "tensor `{}` references unknown scale allocation {}",
+                            td.name, sp.scale_allocation_id
+                        ))
+                    })?;
+            Some((scale_buf, sp.scale_byte_offset))
         }
         None => None,
     };
@@ -2361,7 +2495,7 @@ fn build_live_tensor(
         data_type: q_dtype,
         dimensions: &dims,
         strides: &strides,
-        data_buffer: &data_alloc.buffer,
+        data_buffer: data_buf,
         data_offset: td.data_byte_offset,
         scales_plane,
     })?;
@@ -2371,13 +2505,17 @@ fn build_live_tensor(
 fn apply_typed_relocations(
     alloc_descs: &[Allocation],
     allocations: &mut HashMap<u32, LiveAllocation>,
+    slab_staging_bufs: &HashMap<u32, &Buffer>,
     tensors: &HashMap<u32, Tensor>,
 ) -> Result<(), ForgeError> {
     // Snapshot live GPU addresses first so self- or cross-buffer relocations borrow cleanly.
-    let gpu_addrs: HashMap<u32, u64> = allocations
+    let mut gpu_addrs: HashMap<u32, u64> = allocations
         .iter()
         .map(|(&id, a)| (id, a.buffer.gpu_address()))
         .collect();
+    for (&id, buf) in slab_staging_bufs {
+        gpu_addrs.entry(id).or_insert_with(|| buf.gpu_address());
+    }
 
     for desc in alloc_descs {
         if desc.relocations.is_empty() {
@@ -2449,6 +2587,7 @@ fn rebase_symbolic_bindings(
     program_name: &str,
     bindings: &[SymbolicArg],
     allocations: &HashMap<u32, LiveAllocation>,
+    slab_staging_bufs: &HashMap<u32, &Buffer>,
     tensors: &HashMap<u32, Tensor>,
 ) -> Result<Vec<ArgBinding>, ForgeError> {
     let mut resolved_args = Vec::with_capacity(bindings.len());
@@ -2466,19 +2605,19 @@ fn rebase_symbolic_bindings(
                     )));
                 }
                 used_slots.insert(slot);
-                let live = allocations.get(&allocation_id).ok_or_else(|| {
-                    ForgeError::Contract(format!(
-                        "program `{program_name}` references unknown allocation {allocation_id}"
-                    ))
-                })?;
-                if byte_offset > live.buffer.len() as u64 {
+                let buf = lookup_live_buffer(allocation_id, allocations, slab_staging_bufs)
+                    .ok_or_else(|| {
+                        ForgeError::Contract(format!(
+                            "program `{program_name}` references unknown allocation {allocation_id}"
+                        ))
+                    })?;
+                if byte_offset > buf.len() as u64 {
                     return Err(ForgeError::Contract(format!(
-                        "program `{program_name}` byte_offset {byte_offset} exceeds allocation `{}` len {}",
-                        live.name,
-                        live.buffer.len()
+                        "program `{program_name}` byte_offset {byte_offset} exceeds allocation {allocation_id} len {}",
+                        buf.len()
                     )));
                 }
-                resolved_args.push(ArgBinding::buffer(slot, &live.buffer, byte_offset));
+                resolved_args.push(ArgBinding::buffer(slot, buf, byte_offset));
             }
             SymbolicArg::TensorDesc {
                 slot,
@@ -2505,6 +2644,7 @@ fn rebase_symbolic_bindings(
 fn rebase_symbolic_program(
     sym: &SerializedProgram,
     allocations: &HashMap<u32, LiveAllocation>,
+    slab_staging_bufs: &HashMap<u32, &Buffer>,
     tensors: &HashMap<u32, Tensor>,
     pipeline_count: usize,
 ) -> Result<(Program, Vec<CollectiveStage>), ForgeError> {
@@ -2526,8 +2666,13 @@ fn rebase_symbolic_program(
                         sym.name
                     )));
                 }
-                let resolved_args =
-                    rebase_symbolic_bindings(&sym.name, bindings, allocations, tensors)?;
+                let resolved_args = rebase_symbolic_bindings(
+                    &sym.name,
+                    bindings,
+                    allocations,
+                    slab_staging_bufs,
+                    tensors,
+                )?;
                 prog.push_dispatch(
                     *pipeline_idx,
                     *grid,
@@ -2564,7 +2709,12 @@ fn rebase_symbolic_program(
                         sym.name
                     )));
                 }
-                let indirect = allocations.get(indirect_allocation_id).ok_or_else(|| {
+                let indirect = lookup_live_buffer(
+                    *indirect_allocation_id,
+                    allocations,
+                    slab_staging_bufs,
+                )
+                .ok_or_else(|| {
                     ForgeError::Contract(format!(
                         "program `{}` indirect dispatch allocation {indirect_allocation_id} missing",
                         sym.name
@@ -2577,19 +2727,23 @@ fn rebase_symbolic_program(
                         sym.name
                     ))
                 })?;
-                if indirect_end > indirect.buffer.len() as u64 {
+                if indirect_end > indirect.len() as u64 {
                     return Err(ForgeError::Contract(format!(
-                        "program `{}` indirect dispatch [{indirect_offset}..{indirect_end}) exceeds allocation `{}` len {}",
+                        "program `{}` indirect dispatch [{indirect_offset}..{indirect_end}) exceeds allocation {indirect_allocation_id} len {}",
                         sym.name,
-                        indirect.name,
-                        indirect.buffer.len()
+                        indirect.len()
                     )));
                 }
-                let resolved_args =
-                    rebase_symbolic_bindings(&sym.name, bindings, allocations, tensors)?;
+                let resolved_args = rebase_symbolic_bindings(
+                    &sym.name,
+                    bindings,
+                    allocations,
+                    slab_staging_bufs,
+                    tensors,
+                )?;
                 prog.push_compute_dispatch_indirect(
                     *pipeline_idx,
-                    &indirect.buffer,
+                    indirect,
                     *indirect_offset,
                     *tg,
                     *tg_mem_bytes,
@@ -2605,18 +2759,20 @@ fn rebase_symbolic_program(
                 size,
                 barrier_before,
             } => {
-                let src = allocations.get(src_allocation_id).ok_or_else(|| {
-                    ForgeError::Contract(format!(
-                        "program `{}` copy src allocation {src_allocation_id} missing",
-                        sym.name
-                    ))
-                })?;
-                let dst = allocations.get(dst_allocation_id).ok_or_else(|| {
-                    ForgeError::Contract(format!(
-                        "program `{}` copy dst allocation {dst_allocation_id} missing",
-                        sym.name
-                    ))
-                })?;
+                let src = lookup_live_buffer(*src_allocation_id, allocations, slab_staging_bufs)
+                    .ok_or_else(|| {
+                        ForgeError::Contract(format!(
+                            "program `{}` copy src allocation {src_allocation_id} missing",
+                            sym.name
+                        ))
+                    })?;
+                let dst = lookup_live_buffer(*dst_allocation_id, allocations, slab_staging_bufs)
+                    .ok_or_else(|| {
+                        ForgeError::Contract(format!(
+                            "program `{}` copy dst allocation {dst_allocation_id} missing",
+                            sym.name
+                        ))
+                    })?;
                 // M2: checked buffer-length bounds validation on BufferCopy.
                 let src_end = u64::from(*src_offset)
                     .checked_add(u64::from(*size))
@@ -2626,12 +2782,11 @@ fn rebase_symbolic_program(
                             sym.name
                         ))
                     })?;
-                if src_end > src.buffer.len() as u64 {
+                if src_end > src.len() as u64 {
                     return Err(ForgeError::Contract(format!(
-                        "program `{}` copy src [{src_offset}..{src_end}) exceeds allocation `{}` len {}",
+                        "program `{}` copy src [{src_offset}..{src_end}) exceeds allocation {src_allocation_id} len {}",
                         sym.name,
-                        src.name,
-                        src.buffer.len()
+                        src.len()
                     )));
                 }
                 let dst_end = u64::from(*dst_offset)
@@ -2642,18 +2797,17 @@ fn rebase_symbolic_program(
                             sym.name
                         ))
                     })?;
-                if dst_end > dst.buffer.len() as u64 {
+                if dst_end > dst.len() as u64 {
                     return Err(ForgeError::Contract(format!(
-                        "program `{}` copy dst [{dst_offset}..{dst_end}) exceeds allocation `{}` len {}",
+                        "program `{}` copy dst [{dst_offset}..{dst_end}) exceeds allocation {dst_allocation_id} len {}",
                         sym.name,
-                        dst.name,
-                        dst.buffer.len()
+                        dst.len()
                     )));
                 }
                 prog.push_buffer_copy(
-                    &src.buffer,
+                    src,
                     *src_offset,
-                    &dst.buffer,
+                    dst,
                     *dst_offset,
                     *size,
                     barrier_from_u16(*barrier_before)?,
@@ -2666,12 +2820,13 @@ fn rebase_symbolic_program(
                 byte_value,
                 barrier_before,
             } => {
-                let dst = allocations.get(dst_allocation_id).ok_or_else(|| {
-                    ForgeError::Contract(format!(
-                        "program `{}` fill dst allocation {dst_allocation_id} missing",
-                        sym.name
-                    ))
-                })?;
+                let dst = lookup_live_buffer(*dst_allocation_id, allocations, slab_staging_bufs)
+                    .ok_or_else(|| {
+                        ForgeError::Contract(format!(
+                            "program `{}` fill dst allocation {dst_allocation_id} missing",
+                            sym.name
+                        ))
+                    })?;
                 // M2: checked buffer-length bounds validation on BufferFill.
                 let dst_end = u64::from(*dst_offset)
                     .checked_add(u64::from(*size))
@@ -2681,16 +2836,15 @@ fn rebase_symbolic_program(
                             sym.name
                         ))
                     })?;
-                if dst_end > dst.buffer.len() as u64 {
+                if dst_end > dst.len() as u64 {
                     return Err(ForgeError::Contract(format!(
-                        "program `{}` fill dst [{dst_offset}..{dst_end}) exceeds allocation `{}` len {}",
+                        "program `{}` fill dst [{dst_offset}..{dst_end}) exceeds allocation {dst_allocation_id} len {}",
                         sym.name,
-                        dst.name,
-                        dst.buffer.len()
+                        dst.len()
                     )));
                 }
                 prog.push_buffer_fill(
-                    &dst.buffer,
+                    dst,
                     *dst_offset,
                     *size,
                     *byte_value,
@@ -3029,13 +3183,14 @@ pub(crate) fn compute_fused_draft_ready_op(
 fn validate_graph_arg_bindings(
     graph: &GraphContract,
     allocations: &HashMap<u32, LiveAllocation>,
+    slab_staging_bufs: &HashMap<u32, &Buffer>,
     tensors: &HashMap<u32, Tensor>,
 ) -> Result<(), ForgeError> {
     use superalloy_ingot::proto::ArgBindingTarget;
     for binding in &graph.arg_bindings {
         match binding.target {
             Some(ArgBindingTarget::BufferOffset(ao)) => {
-                if !allocations.contains_key(&ao.allocation_id) {
+                if lookup_live_buffer(ao.allocation_id, allocations, slab_staging_bufs).is_none() {
                     return Err(ForgeError::Contract(format!(
                         "graph `{}` arg binding references missing allocation {}",
                         graph.name, ao.allocation_id
@@ -3239,6 +3394,8 @@ mod tests {
             core_parameters: vec![],
             speculative: None,
             diffusion: None,
+            tiered_slabs: Vec::new(),
+            slab_staging_allocation_ids: Vec::new(),
         }
     }
 
@@ -3770,6 +3927,7 @@ mod tests {
         allocs.insert(1, make_rt(1, b1));
         allocs.insert(2, make_rt(2, b2));
         let tensors = HashMap::new();
+        let no_slabs = HashMap::new();
 
         let oob_copy = SerializedProgram {
             name: "oob_copy".to_string(),
@@ -3782,7 +3940,7 @@ mod tests {
                 barrier_before: 0,
             }],
         };
-        assert!(rebase_symbolic_program(&oob_copy, &allocs, &tensors, 0).is_err());
+        assert!(rebase_symbolic_program(&oob_copy, &allocs, &no_slabs, &tensors, 0).is_err());
 
         let oob_fill = SerializedProgram {
             name: "oob_fill".to_string(),
@@ -3794,7 +3952,7 @@ mod tests {
                 barrier_before: 0,
             }],
         };
-        assert!(rebase_symbolic_program(&oob_fill, &allocs, &tensors, 0).is_err());
+        assert!(rebase_symbolic_program(&oob_fill, &allocs, &no_slabs, &tensors, 0).is_err());
 
         let ok_copy = SerializedProgram {
             name: "ok_copy".to_string(),
@@ -3807,7 +3965,7 @@ mod tests {
                 barrier_before: 0,
             }],
         };
-        assert!(rebase_symbolic_program(&ok_copy, &allocs, &tensors, 0).is_ok());
+        assert!(rebase_symbolic_program(&ok_copy, &allocs, &no_slabs, &tensors, 0).is_ok());
 
         // ComputeDispatchIndirect alignment, bounds, overflow, and missing-allocation guards.
         let unaligned_ind = SerializedProgram {
@@ -3822,7 +3980,7 @@ mod tests {
                 bindings: vec![],
             }],
         };
-        let err = rebase_symbolic_program(&unaligned_ind, &allocs, &tensors, 1)
+        let err = rebase_symbolic_program(&unaligned_ind, &allocs, &no_slabs, &tensors, 1)
             .expect_err("unaligned indirect_offset must fail");
         assert!(err.to_string().contains("4-byte aligned"));
 
@@ -3838,7 +3996,7 @@ mod tests {
                 bindings: vec![],
             }],
         };
-        assert!(rebase_symbolic_program(&oob_ind, &allocs, &tensors, 1).is_err());
+        assert!(rebase_symbolic_program(&oob_ind, &allocs, &no_slabs, &tensors, 1).is_err());
 
         let overflow_ind = SerializedProgram {
             name: "overflow_ind".to_string(),
@@ -3852,7 +4010,7 @@ mod tests {
                 bindings: vec![],
             }],
         };
-        assert!(rebase_symbolic_program(&overflow_ind, &allocs, &tensors, 1).is_err());
+        assert!(rebase_symbolic_program(&overflow_ind, &allocs, &no_slabs, &tensors, 1).is_err());
 
         let missing_alloc_ind = SerializedProgram {
             name: "missing_ind".to_string(),
@@ -3866,7 +4024,7 @@ mod tests {
                 bindings: vec![],
             }],
         };
-        assert!(rebase_symbolic_program(&missing_alloc_ind, &allocs, &tensors, 1).is_err());
+        assert!(rebase_symbolic_program(&missing_alloc_ind, &allocs, &no_slabs, &tensors, 1).is_err());
 
         let ok_ind = SerializedProgram {
             name: "ok_ind".to_string(),
@@ -3884,8 +4042,9 @@ mod tests {
                 }],
             }],
         };
-        let (rebased, coll_stages) = rebase_symbolic_program(&ok_ind, &allocs, &tensors, 1)
-            .expect("exact-boundary indirect dispatch must succeed");
+        let (rebased, coll_stages) =
+            rebase_symbolic_program(&ok_ind, &allocs, &no_slabs, &tensors, 1)
+                .expect("exact-boundary indirect dispatch must succeed");
         assert!(coll_stages.is_empty());
         assert_eq!(rebased.ops().len(), 1);
         assert_eq!(
@@ -3929,8 +4088,8 @@ mod tests {
                 },
             ],
         };
-        let (coll_prog, stages) =
-            rebase_symbolic_program(&ok_coll, &allocs, &tensors, 0).expect("valid collective");
+        let (coll_prog, stages) = rebase_symbolic_program(&ok_coll, &allocs, &no_slabs, &tensors, 0)
+            .expect("valid collective");
         assert_eq!(coll_prog.len(), 2);
         assert_eq!(stages.len(), 1);
         assert_eq!(stages[0].before_gpu_op, 1);
@@ -3951,7 +4110,7 @@ mod tests {
                 barrier_before: 0,
             }],
         };
-        assert!(rebase_symbolic_program(&oob_coll, &allocs, &tensors, 0).is_err());
+        assert!(rebase_symbolic_program(&oob_coll, &allocs, &no_slabs, &tensors, 0).is_err());
 
         let odd_bf16_coll = SerializedProgram {
             name: "odd_coll".to_string(),
@@ -3967,7 +4126,7 @@ mod tests {
                 barrier_before: 0,
             }],
         };
-        assert!(rebase_symbolic_program(&odd_bf16_coll, &allocs, &tensors, 0).is_err());
+        assert!(rebase_symbolic_program(&odd_bf16_coll, &allocs, &no_slabs, &tensors, 0).is_err());
 
         let bad_barrier_coll = SerializedProgram {
             name: "bad_barrier_coll".to_string(),
@@ -3983,7 +4142,7 @@ mod tests {
                 barrier_before: 2,
             }],
         };
-        assert!(rebase_symbolic_program(&bad_barrier_coll, &allocs, &tensors, 0).is_err());
+        assert!(rebase_symbolic_program(&bad_barrier_coll, &allocs, &no_slabs, &tensors, 0).is_err());
     }
 
     #[test]
@@ -4303,6 +4462,31 @@ mod tests {
         assert_eq!(sizing.first_snapshot_row, 17);
         assert_eq!(sizing.total_state_rows, 21);
         assert_eq!(sizing.snapshot_rows, 4);
+    }
+
+    #[test]
+    fn skipped_slab_staging_ids_excludes_staging_allocs_only_when_tiered_slabs_present() {
+        use superalloy_ingot::proto::TieredSlabDesc;
+
+        let mut serving = synthetic_serving(1, 8192, 16);
+        serving.slab_staging_allocation_ids = vec![10, 11];
+        // No tiered_slabs -> nothing skipped.
+        assert!(skipped_slab_staging_ids(&serving).is_empty());
+
+        serving.tiered_slabs = vec![TieredSlabDesc {
+            id: 0,
+            name: "layer_00".to_string(),
+            layer_index: 0,
+            byte_length: 65_536,
+            data_offset: 0,
+            shard_filename: "layer_00.bin".to_string(),
+            shard_sha256: Vec::new(),
+            pin_resident: false,
+        }];
+        assert_eq!(
+            skipped_slab_staging_ids(&serving),
+            HashSet::from([10, 11])
+        );
     }
 }
 

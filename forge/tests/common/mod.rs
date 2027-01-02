@@ -505,6 +505,8 @@ pub fn build_real_metal4_ingot(
         }],
         speculative: None,
         diffusion: None,
+        tiered_slabs: Vec::new(),
+        slab_staging_allocation_ids: Vec::new(),
     };
 
     let allocations = vec![
@@ -1095,6 +1097,8 @@ pub fn build_pipelined_metal4_ingot(
         core_parameters: vec![],
         speculative: None,
         diffusion: None,
+        tiered_slabs: Vec::new(),
+        slab_staging_allocation_ids: Vec::new(),
     };
 
     let alloc = |id: u32, name: &str, class: StorageClass, nbytes: u64, align: u64| Allocation {

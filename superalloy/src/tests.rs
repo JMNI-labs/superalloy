@@ -204,6 +204,8 @@ fn build_test_ingot_core(
         core_parameters: vec![],
         speculative: None,
         diffusion: None,
+        tiered_slabs: Vec::new(),
+        slab_staging_allocation_ids: Vec::new(),
     };
     let rank_body = RankBody {
         rank: 0,
@@ -650,6 +652,8 @@ fn stage_cluster_ingot_verifies_multi_rank_directory_without_gpu_init() {
         core_parameters: vec![],
         speculative: None,
         diffusion: None,
+        tiered_slabs: Vec::new(),
+        slab_staging_allocation_ids: Vec::new(),
     };
     let dep_body = DeploymentBody {
         deployment_id: "tp2".to_string(),

@@ -469,6 +469,7 @@ pub enum ValueSource {
     ReferenceMediaMeta = 59,
     NegativePromptToken = 60,
     NegativeQueryLength = 61,
+    TieredSlabSlot = 63,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Enumeration, Serialize)]
@@ -799,6 +800,28 @@ pub struct DiffusionContract {
     pub default_output_format: String,
 }
 
+/// Declarative descriptor for a 16 KiB-aligned external per-layer weight slab
+/// streamed via `F_NOCACHE` direct I/O into pinned or double-buffered Metal 4 staging slots.
+#[derive(Clone, PartialEq, Eq, Message, Serialize)]
+pub struct TieredSlabDesc {
+    #[prost(uint32, tag = "1")]
+    pub id: u32,
+    #[prost(string, tag = "2")]
+    pub name: String,
+    #[prost(uint32, tag = "3")]
+    pub layer_index: u32,
+    #[prost(uint64, tag = "4")]
+    pub byte_length: u64,
+    #[prost(uint64, tag = "5")]
+    pub data_offset: u64,
+    #[prost(string, tag = "6")]
+    pub shard_filename: String,
+    #[prost(bytes = "vec", tag = "7")]
+    pub shard_sha256: Vec<u8>,
+    #[prost(bool, tag = "8")]
+    pub pin_resident: bool,
+}
+
 #[derive(Clone, PartialEq, Message, Serialize)]
 pub struct ServingContract {
     #[prost(string, tag = "1")]
@@ -854,6 +877,10 @@ pub struct ServingContract {
     pub speculative: Option<SpeculativeContract>,
     #[prost(message, optional, tag = "24")]
     pub diffusion: Option<DiffusionContract>,
+    #[prost(message, repeated, tag = "27")]
+    pub tiered_slabs: Vec<TieredSlabDesc>,
+    #[prost(uint32, repeated, tag = "28")]
+    pub slab_staging_allocation_ids: Vec<u32>,
 }
 
 // ============================================================================

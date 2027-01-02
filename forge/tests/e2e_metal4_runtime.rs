@@ -1653,6 +1653,8 @@ async fn e2e_metal4_speculative_multi_token_eos_trim_and_metrics() {
             valid_vocabulary: 512,
         }),
         diffusion: None,
+        tiered_slabs: Vec::new(),
+        slab_staging_allocation_ids: Vec::new(),
     };
 
     let allocations = vec![
@@ -2687,6 +2689,8 @@ async fn e2e_metal4_prompt_opened_think_and_multiturn_prefix_cache_hit() {
         core_parameters: vec![],
         speculative: None,
         diffusion: None,
+        tiered_slabs: Vec::new(),
+        slab_staging_allocation_ids: Vec::new(),
     };
 
     let allocations = vec![
@@ -3665,6 +3669,8 @@ kernel void indirect_worker(
         core_parameters: vec![],
         speculative: None,
         diffusion: None,
+        tiered_slabs: Vec::new(),
+        slab_staging_allocation_ids: Vec::new(),
     };
 
     let make_ret = |id: u32, name: &str, nbytes: u64| Allocation {
@@ -4146,6 +4152,8 @@ kernel void verify_emit_completion(
         core_parameters: vec![],
         speculative: None,
         diffusion: None,
+        tiered_slabs: Vec::new(),
+        slab_staging_allocation_ids: Vec::new(),
     };
 
     let make_ret = |id: u32, name: &str, nbytes: u64| Allocation {
@@ -4951,6 +4959,8 @@ kernel void vision_decode_step(
         core_parameters: vec![],
         speculative: None,
         diffusion: None,
+        tiered_slabs: Vec::new(),
+        slab_staging_allocation_ids: Vec::new(),
     };
 
     let make_ret = |id: u32, name: &str, nbytes: u64| Allocation {
@@ -5700,6 +5710,8 @@ kernel void mb_decode(
         core_parameters: vec![],
         speculative: None,
         diffusion: None,
+        tiered_slabs: Vec::new(),
+        slab_staging_allocation_ids: Vec::new(),
     };
 
     let make_ret = |id: u32, name: &str, nbytes: u64| Allocation {
@@ -6170,6 +6182,8 @@ kernel void verify_80mib_emb_step(
         core_parameters: vec![],
         speculative: None,
         diffusion: None,
+        tiered_slabs: Vec::new(),
+        slab_staging_allocation_ids: Vec::new(),
     };
 
     let make_ret = |id: u32, name: &str, nbytes: u64| Allocation {
@@ -8783,6 +8797,8 @@ fn e2e_metal4_two_rank_symbolic_collective_and_completion_digest() {
             core_parameters: vec![],
             speculative: None,
             diffusion: None,
+            tiered_slabs: Vec::new(),
+            slab_staging_allocation_ids: Vec::new(),
         };
 
         let alloc = |id: u32, name: &str| Allocation {
@@ -9166,6 +9182,8 @@ fn e2e_metal4_two_rank_multi_stage_interleaved_collectives() {
                 core_parameters: vec![],
                 speculative: None,
                 diffusion: None,
+                tiered_slabs: Vec::new(),
+                slab_staging_allocation_ids: Vec::new(),
             };
 
             let alloc = |id: u32, name: &str| Allocation {
@@ -9459,6 +9477,8 @@ fn e2e_metal4_single_tp2_directory_ingot_loads_rank0_and_rank1() {
         core_parameters: vec![],
         speculative: None,
         diffusion: None,
+        tiered_slabs: Vec::new(),
+        slab_staging_allocation_ids: Vec::new(),
     };
 
     let alloc = |id: u32, name: &str| Allocation {
@@ -10117,6 +10137,8 @@ kernel void verify_4mib_rdma_emb_step(
         core_parameters: vec![],
         speculative: None,
         diffusion: None,
+        tiered_slabs: Vec::new(),
+        slab_staging_allocation_ids: Vec::new(),
     };
 
     let make_ret = |id: u32, name: &str, nbytes: u64| Allocation {

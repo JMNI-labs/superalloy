@@ -22,8 +22,9 @@ use superalloy_ingot::proto::{
     PayloadUse, ProgramKind, PublisherMetadata, RankBody, ReasoningParser, ReasoningParserKind,
     RelocationKind, SamplingFloatRange, SamplingIntRange, SamplingRanges, ScalePlaneDescriptor,
     ServingContract, SpeculativeContract, StartupTuningProgram, StateAccess, StateAccessKind,
-    StateRegion, StorageClass, TensorDType, TensorDescriptor, ToolParser, ToolParserKind,
-    TunedBinding, TypedRelocation, ValueBinding, ValueSource, VisionCapacity, VocabContract,
+    StateRegion, StorageClass, TensorDType, TensorDescriptor, TieredSlabDesc, ToolParser,
+    ToolParserKind, TunedBinding, TypedRelocation, ValueBinding, ValueSource, VisionCapacity,
+    VocabContract,
 };
 use superalloy_ingot::{
     build_inspect_report, cache_geometry_fingerprint, collective_dtype_element_bytes,
@@ -1500,6 +1501,8 @@ fn parse_contract_and_rank(
         core_parameters,
         speculative,
         diffusion,
+        tiered_slabs: parse_vec_opt(obj, "tiered_slabs", parse_tiered_slab)?,
+        slab_staging_allocation_ids: parse_u32_vec(obj, "slab_staging_allocation_ids")?,
     };
 
     Ok((serving, allocations, initializers, meta))
@@ -1576,9 +1579,11 @@ fn parse_u32_vec(obj: &serde_json::Map<String, Value>, key: &str) -> Result<Vec<
     };
     arr.iter()
         .map(|v| {
-            v.as_u64()
-                .map(|n| n as u32)
-                .ok_or_else(|| CrucibleError::Contract(format!("`{key}` element must be uint")))
+            let n = v
+                .as_u64()
+                .ok_or_else(|| CrucibleError::Contract(format!("`{key}` element must be uint")))?;
+            u32::try_from(n)
+                .map_err(|_| CrucibleError::Contract(format!("`{key}` element ({n}) overflows u32")))
         })
         .collect()
 }
@@ -1939,6 +1944,58 @@ fn parse_continuation(
     })
 }
 
+fn parse_tiered_slab(obj: &serde_json::Map<String, Value>) -> Result<TieredSlabDesc, CrucibleError> {
+    let sha_bytes = match obj.get("shard_sha256") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::String(hex_str)) if hex_str.is_empty() => Vec::new(),
+        Some(Value::String(hex_str)) => {
+            if hex_str.len() != 64 {
+                return Err(CrucibleError::Contract(format!(
+                    "tiered_slab `shard_sha256` must be 64 hex chars (got len {})",
+                    hex_str.len()
+                )));
+            }
+            hex::decode(hex_str).map_err(|e| {
+                CrucibleError::Contract(format!("invalid tiered_slab shard_sha256: {e}"))
+            })?
+        }
+        Some(other) => {
+            return Err(CrucibleError::Contract(format!(
+                "tiered_slab `shard_sha256` must be a hex string, got {other}"
+            )))
+        }
+    };
+    let id_u64 = req_u64(obj, "id")?;
+    let id = u32::try_from(id_u64).map_err(|_| {
+        CrucibleError::Contract(format!("tiered_slab `id` ({id_u64}) overflows u32"))
+    })?;
+    let layer_index_u64 = opt_u64(obj, "layer_index")?.unwrap_or(0);
+    let layer_index = u32::try_from(layer_index_u64).map_err(|_| {
+        CrucibleError::Contract(format!(
+            "tiered_slab `layer_index` ({layer_index_u64}) overflows u32"
+        ))
+    })?;
+    let pin_resident = match obj.get("pin_resident") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(other) => {
+            return Err(CrucibleError::Contract(format!(
+                "tiered_slab `pin_resident` must be a boolean, got {other}"
+            )))
+        }
+    };
+    Ok(TieredSlabDesc {
+        id,
+        name: req_str(obj, "name")?,
+        layer_index,
+        byte_length: req_u64(obj, "byte_length")?,
+        data_offset: opt_u64(obj, "data_offset")?.unwrap_or(0),
+        shard_filename: req_str(obj, "shard_filename")?,
+        shard_sha256: sha_bytes,
+        pin_resident,
+    })
+}
+
 fn parse_embedding_table(
     obj: &serde_json::Map<String, Value>,
 ) -> Result<EmbeddingTableDesc, CrucibleError> {
@@ -2094,6 +2151,7 @@ fn parse_value_source(val: &Value) -> Result<i32, CrucibleError> {
             "reference_media_meta" => ValueSource::ReferenceMediaMeta,
             "negative_prompt_token" => ValueSource::NegativePromptToken,
             "negative_query_length" => ValueSource::NegativeQueryLength,
+            "tiered_slab_slot" => ValueSource::TieredSlabSlot,
             other => {
                 return Err(CrucibleError::Contract(format!(
                     "unknown ValueSource `{other}`"
@@ -2780,5 +2838,62 @@ mod diffusion_parse_tests {
         let mut bad_mod = good.clone();
         bad_mod["modality"] = json!(99);
         assert!(parse_diffusion_contract(bad_mod.as_object().unwrap()).is_err());
+    }
+
+    #[test]
+    fn parse_tiered_slab_and_u32_vec_fail_closed_on_overflow_and_bad_types() {
+        let valid_sha = "ab".repeat(32);
+        let good = json!({
+            "id": 0,
+            "name": "layer00.slab",
+            "layer_index": 0,
+            "byte_length": 32768,
+            "data_offset": 16384,
+            "shard_filename": "slabs/layer00.bin",
+            "shard_sha256": valid_sha,
+            "pin_resident": true
+        });
+        let parsed = parse_tiered_slab(good.as_object().unwrap()).expect("valid tiered slab");
+        assert_eq!(parsed.id, 0);
+        assert_eq!(parsed.layer_index, 0);
+        assert_eq!(parsed.byte_length, 32_768);
+        assert_eq!(parsed.data_offset, 16_384);
+        assert_eq!(parsed.shard_sha256, vec![0xAB; 32]);
+        assert!(parsed.pin_resident);
+
+        // id overflow fails closed
+        let mut bad_id = good.clone();
+        bad_id["id"] = json!(4294967296u64);
+        assert!(parse_tiered_slab(bad_id.as_object().unwrap()).is_err());
+
+        // layer_index overflow fails closed
+        let mut bad_layer = good.clone();
+        bad_layer["layer_index"] = json!(4294967296u64);
+        assert!(parse_tiered_slab(bad_layer.as_object().unwrap()).is_err());
+
+        // non-bool pin_resident fails closed
+        let mut bad_pin = good.clone();
+        bad_pin["pin_resident"] = json!("true");
+        assert!(parse_tiered_slab(bad_pin.as_object().unwrap()).is_err());
+
+        // wrong-length sha256 fails closed
+        let mut bad_sha = good.clone();
+        bad_sha["shard_sha256"] = json!("abcd");
+        assert!(parse_tiered_slab(bad_sha.as_object().unwrap()).is_err());
+
+        // parse_u32_vec fails closed on u32 overflow (preserving 7e6c5ce fix)
+        let overflow_staging = json!({
+            "slab_staging_allocation_ids": [4294967296u64]
+        });
+        let err = parse_u32_vec(
+            overflow_staging.as_object().unwrap(),
+            "slab_staging_allocation_ids",
+        )
+        .expect_err("slab_staging_allocation_ids u32 overflow must fail closed");
+        assert!(err.to_string().contains("overflows u32"));
+
+        // ValueSource::TieredSlabSlot string parsing
+        let vs = parse_value_source(&json!("tiered_slab_slot")).expect("parse tiered_slab_slot");
+        assert_eq!(vs, ValueSource::TieredSlabSlot as i32);
     }
 }

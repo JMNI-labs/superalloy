@@ -13,8 +13,9 @@ fn parse_major_minor(version: &str) -> Option<(u32, u32)> {
 
 fn check_darwin_metal4_toolchain() {
     let output = Command::new("xcrun")
-        .args(["--show-sdk-version"])
-        .output();
+        .args(["--sdk", "macosx", "--show-sdk-version"])
+        .output()
+        .or_else(|_| Command::new("xcrun").args(["--show-sdk-version"]).output());
 
     let sdk_version = match output {
         Ok(out) if out.status.success() => String::from_utf8_lossy(&out.stdout).trim().to_string(),
