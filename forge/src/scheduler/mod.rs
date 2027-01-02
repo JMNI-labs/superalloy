@@ -1010,262 +1010,305 @@ impl UsefulWorkScheduler {
                 idx += 1;
                 continue;
             }
+            if !self.try_admit_waiting_at(idx)? {
+                idx += 1;
+            }
+        }
+        Ok(())
+    }
 
-            let prompt_len = self.waiting[idx].req.prompt_tokens.len();
-            let max_lookup = if self.has_program_kind(ProgramKind::Resume) {
-                prompt_len
-            } else {
-                prompt_len.saturating_sub(1)
-            };
+    /// Attempt to admit `self.waiting[idx]`. Returns `Ok(true)` if the waiter was removed and
+    /// admitted into `self.resident`, or `Ok(false)` if it remains queued (e.g. parked on a host
+    /// restore ticket or waiting for free KV pages).
+    ///
+    /// Pins any matched GPU prefix checkpoint immediately after lookup so that eviction during
+    /// host-store restore initiation or page reservation can never evict or compact the matched
+    /// checkpoint out from under admission. Unpins cleanly on every non-admission exit path.
+    fn try_admit_waiting_at(&mut self, idx: usize) -> Result<bool, ForgeError> {
+        let prompt_len = self.waiting[idx].req.prompt_tokens.len();
+        let max_lookup = if self.has_program_kind(ProgramKind::Resume) {
+            prompt_len
+        } else {
+            prompt_len.saturating_sub(1)
+        };
 
-            // 1. Check UMA GPU prefix checkpoint tree first (capped to `prompt_len - 1` when no
-            //    `Resume` program exists so `TerminalPrefill` always populates hidden state).
-            //    Lazily hash & cache `PrefixHistory` ONCE per waiting request only when prefix
-            //    caching is enabled (prevents BLAKE2b re-hashing storm for queued waiters!).
-            let gpu_match = if self.prefix_cache_enabled && max_lookup > 0 {
-                if self.waiting[idx].prefix_history.is_none() {
-                    let hist = self.prefix_history_for_salt(
-                        &self.waiting[idx].req.prompt_tokens,
-                        &self.waiting[idx].req.core_parameters,
-                        self.waiting[idx].req.cache_salt.as_deref(),
-                    );
-                    self.waiting[idx].prefix_history = Some(hist);
+        // 1. Check UMA GPU prefix checkpoint tree first (capped to `prompt_len - 1` when no
+        //    `Resume` program exists so `TerminalPrefill` always populates hidden state).
+        //    Lazily hash & cache `PrefixHistory` ONCE per waiting request only when prefix
+        //    caching is enabled (prevents BLAKE2b re-hashing storm for queued waiters!).
+        let gpu_match = if self.prefix_cache_enabled && max_lookup > 0 {
+            if self.waiting[idx].prefix_history.is_none() {
+                let hist = self.prefix_history_for_salt(
+                    &self.waiting[idx].req.prompt_tokens,
+                    &self.waiting[idx].req.core_parameters,
+                    self.waiting[idx].req.cache_salt.as_deref(),
+                );
+                self.waiting[idx].prefix_history = Some(hist);
+            }
+            let history = self.waiting[idx].prefix_history.as_ref().expect("cached");
+            self.prefix_tree.lookup_up_to(history, max_lookup)
+        } else {
+            None
+        };
+
+        // Pin the matched GPU checkpoint BEFORE any eviction (`initiate_temper_restore` or
+        // `ensure_free_pages`) so GDSF leaf removal / single-child ancestor compaction cannot
+        // invalidate `gpu_match` before admission commits.
+        let mut tentative_pin = if let Some(m) = gpu_match.as_ref() {
+            self.prefix_tree.pin(m.id)?;
+            Some(m.id)
+        } else {
+            None
+        };
+
+        let result = self.try_admit_waiting_with_pin(
+            idx,
+            prompt_len,
+            max_lookup,
+            gpu_match,
+            &mut tentative_pin,
+        );
+        if let Some(cp_id) = tentative_pin {
+            let _ = self.prefix_tree.unpin(cp_id);
+        }
+        result
+    }
+
+    fn try_admit_waiting_with_pin(
+        &mut self,
+        idx: usize,
+        prompt_len: usize,
+        max_lookup: usize,
+        gpu_match: Option<superalloy_temper::CheckpointMatch>,
+        tentative_pin: &mut Option<CheckpointId>,
+    ) -> Result<bool, ForgeError> {
+        let resident_consumed = gpu_match
+            .as_ref()
+            .map(|m| m.key.consumed_tokens)
+            .unwrap_or(0);
+
+        // 2. If `temper` NVMe store has a deeper prefix that passes WaitBudgetPolicy,
+        //    attach/create a coalesced RestoreTicket instead of recomputing!
+        //    Before paying KV page I/O, check whether a deeper compacted ancestor's KV pages
+        //    are already resident inside a live heir: then restore ONLY the continuation row
+        //    (zero KV page allocation, zero KV page I/O) and split the ancestor in place!
+        if self.prefix_cache_enabled && max_lookup > 0 {
+            // 2a. Find deepest compacted ancestor matching this prompt prefix, capped to
+            //     `max_lookup` and strictly deeper than any direct GPU checkpoint hit.
+            let split_match = if self.host_store.is_some() {
+                if let Some(history) = self.waiting[idx].prefix_history.as_ref() {
+                    self.lookup_compacted_for_prefix(history, max_lookup, resident_consumed)
+                } else {
+                    None
                 }
-                let history = self.waiting[idx].prefix_history.as_ref().expect("cached");
-                self.prefix_tree.lookup_up_to(history, max_lookup)
             } else {
                 None
             };
-            let resident_consumed = gpu_match
-                .as_ref()
-                .map(|m| m.key.consumed_tokens)
-                .unwrap_or(0);
+            // 2b. Raw host-store lookup (deepest record > resident_consumed, <= max_lookup).
+            let raw_host_hit = if let (Some(store), Some(history)) = (
+                self.host_store.as_mut(),
+                self.waiting[idx].prefix_history.as_ref(),
+            ) {
+                store
+                    .lookup(history, resident_consumed)
+                    .filter(|hit| (hit.consumed_tokens as usize) <= max_lookup)
+            } else {
+                None
+            };
 
-            // 2. If `temper` NVMe store has a deeper prefix that passes WaitBudgetPolicy,
-            //    attach/create a coalesced RestoreTicket instead of recomputing!
-            //    Before paying KV page I/O, check whether a deeper compacted ancestor's KV pages
-            //    are already resident inside a live heir: then restore ONLY the continuation row
-            //    (zero KV page allocation, zero KV page I/O) and split the ancestor in place!
-            if self.prefix_cache_enabled && max_lookup > 0 {
-                // 2a. Find deepest compacted ancestor matching this prompt prefix, capped to
-                //     `max_lookup` and strictly deeper than any direct GPU checkpoint hit.
-                let split_match = if self.host_store.is_some() {
-                    if let Some(history) = self.waiting[idx].prefix_history.as_ref() {
-                        self.lookup_compacted_for_prefix(history, max_lookup, resident_consumed)
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                };
-                // 2b. Raw host-store lookup (deepest record > resident_consumed, <= max_lookup).
-                let raw_host_hit = if let (Some(store), Some(history)) = (
-                    self.host_store.as_mut(),
-                    self.waiting[idx].prefix_history.as_ref(),
-                ) {
-                    store
-                        .lookup(history, resident_consumed)
-                        .filter(|hit| (hit.consumed_tokens as usize) <= max_lookup)
-                } else {
-                    None
-                };
-
-                // 2c. Zero-copy compacted-ancestor split path.
-                //
-                // Cost tradeoff: a strictly deeper host record (`split_hit.consumed_tokens >
-                // m.consumed_tokens`) recovers more prefix tokens than the compacted ancestor,
-                // avoiding prefill of `m.consumed_tokens..split_hit.consumed_tokens`; that saved
-                // compute outweighs the KV page I/O of a full host restore, so we fall through to
-                // 2d. When the deepest host record IS the compacted ancestor (same key/depth),
-                // restore only its continuation row and split it in place with zero KV page
-                // allocation/I/O. A shallower host record cannot supply the ancestor's row, so it
-                // also falls through to the normal restore path.
-                if let (Some(m), Some(mut split_hit)) = (split_match, raw_host_hit.clone()) {
-                    let host_is_strictly_deeper =
-                        split_hit.consumed_tokens > m.consumed_tokens;
-                    let host_is_the_compacted_ancestor =
-                        split_hit.key == m.key && split_hit.consumed_tokens == m.consumed_tokens;
-                    if m.consumed_tokens > resident_consumed
-                        && !host_is_strictly_deeper
-                        && host_is_the_compacted_ancestor
-                    {
-                        split_hit.restore_pages = 0;
-                        split_hit.transfer_bytes = self.row_bytes;
-                        let allowed = self
-                            .wait_budget
-                            .evaluate(
-                                split_hit.transfer_bytes,
-                                split_hit.consumed_tokens.saturating_sub(resident_consumed),
-                            )
-                            .allowed;
-                        if allowed {
-                            let req_id = self.waiting[idx].req.id;
-                            let history = self
-                                .waiting[idx]
-                                .prefix_history
-                                .clone()
-                                .expect("cached prefix history");
-                            let plan = CompactedSplitPlan {
-                                key: m.key,
-                                heir_id: m.heir_id,
-                                consumed_tokens: m.consumed_tokens,
-                                retention_role: m.retention_role,
-                            };
-                            if let Some(tid) = self.initiate_temper_restore(
-                                req_id,
-                                &history,
-                                &split_hit,
-                                gpu_match.as_ref().map(|m| m.id),
-                                Some(plan),
-                            )? {
-                                self.waiting[idx].waiting_ticket = Some(tid);
-                                idx += 1;
-                                continue;
-                            }
+            // 2c. Zero-copy compacted-ancestor split path.
+            //
+            // Cost tradeoff: a strictly deeper host record (`split_hit.consumed_tokens >
+            // m.consumed_tokens`) recovers more prefix tokens than the compacted ancestor,
+            // avoiding prefill of `m.consumed_tokens..split_hit.consumed_tokens`; that saved
+            // compute outweighs the KV page I/O of a full host restore, so we fall through to
+            // 2d. When the deepest host record IS the compacted ancestor (same key/depth),
+            // restore only its continuation row and split it in place with zero KV page
+            // allocation/I/O. A shallower host record cannot supply the ancestor's row, so it
+            // also falls through to the normal restore path.
+            if let (Some(m), Some(mut split_hit)) = (split_match, raw_host_hit.clone()) {
+                let host_is_strictly_deeper =
+                    split_hit.consumed_tokens > m.consumed_tokens;
+                let host_is_the_compacted_ancestor =
+                    split_hit.key == m.key && split_hit.consumed_tokens == m.consumed_tokens;
+                if m.consumed_tokens > resident_consumed
+                    && !host_is_strictly_deeper
+                    && host_is_the_compacted_ancestor
+                {
+                    split_hit.restore_pages = 0;
+                    split_hit.transfer_bytes = self.row_bytes;
+                    let allowed = self
+                        .wait_budget
+                        .evaluate(
+                            split_hit.transfer_bytes,
+                            split_hit.consumed_tokens.saturating_sub(resident_consumed),
+                        )
+                        .allowed;
+                    if allowed {
+                        let req_id = self.waiting[idx].req.id;
+                        let history = self
+                            .waiting[idx]
+                            .prefix_history
+                            .clone()
+                            .expect("cached prefix history");
+                        let plan = CompactedSplitPlan {
+                            key: m.key,
+                            heir_id: m.heir_id,
+                            consumed_tokens: m.consumed_tokens,
+                            retention_role: m.retention_role,
+                        };
+                        if let Some(tid) = self.initiate_temper_restore(
+                            req_id,
+                            &history,
+                            &split_hit,
+                            gpu_match.as_ref().map(|m| m.id),
+                            Some(plan),
+                        )? {
+                            self.waiting[idx].waiting_ticket = Some(tid);
+                            return Ok(false);
                         }
                     }
                 }
-
-                // 2d. Normal restore path (or transparent fallback after split failure).
-                let host_hit = raw_host_hit.filter(|hit| {
-                    self.wait_budget
-                        .evaluate(
-                            hit.transfer_bytes,
-                            hit.consumed_tokens.saturating_sub(resident_consumed),
-                        )
-                        .allowed
-                });
-                if let Some(hit) = host_hit {
-                    let req_id = self.waiting[idx].req.id;
-                    let history = self
-                        .waiting[idx]
-                        .prefix_history
-                        .clone()
-                        .expect("cached prefix history");
-                    if let Some(tid) = self.initiate_temper_restore(
-                        req_id,
-                        &history,
-                        &hit,
-                        gpu_match.as_ref().map(|m| m.id),
-                        None,
-                    )? {
-                        self.waiting[idx].waiting_ticket = Some(tid);
-                        idx += 1;
-                        continue;
-                    }
-                }
             }
 
-            // 3. Reserve uncached prompt pages + 1 output page, evicting unpinned GDSF victims as needed.
-            let pinned_pages = gpu_match
-                .as_ref()
-                .map(|m| m.full_page_chain.len())
-                .unwrap_or(0);
-            let needed_pages = (self.pages_for_tokens(prompt_len) + 1)
-                .saturating_sub(pinned_pages)
-                .max(1);
-            if !self.ensure_free_pages(needed_pages)? {
-                // Non-blocking: skip this request and inspect smaller requests behind it!
-                idx += 1;
-                continue;
-            }
-
-            let Some(owned_pages) = self.prefix_tree.pages.alloc(needed_pages) else {
-                idx += 1;
-                continue;
-            };
-
-            let waiting_item = self.waiting.remove(idx).expect("valid index");
-            let slot = self.free_slots.pop_front().expect("checked non-empty");
-            let generation = self.next_generation;
-            self.next_generation += 1;
-
-            let handle = RequestHandle {
-                id: waiting_item.req.id,
-                slot,
-                generation,
-            };
-
-            let mut pinned_cp = None;
-            let mut pinned_pages_cache = Vec::new();
-            let mut needs_restore = false;
-            let mut restore_snapshot = None;
-            let mut needs_uma_restore = None;
-            let mut needs_resume = false;
-            if let Some(m) = gpu_match {
-                self.prefix_tree.pin(m.id)?;
-                let _ = self.prefix_tree.touch(m.id);
-                pinned_cp = Some(m.id);
-                pinned_pages_cache = m.full_page_chain.iter().map(|p| p.0).collect();
-                self.prefix_hits_total += 1;
-                self.prefix_cache_reused_tokens_total = self
-                    .prefix_cache_reused_tokens_total
-                    .saturating_add(resident_consumed);
-                if self.has_program_kind(ProgramKind::Restore) {
-                    needs_restore = true;
-                    restore_snapshot = Some(m.snapshot);
-                } else {
-                    needs_uma_restore = Some(m.snapshot);
+            // 2d. Normal restore path (or transparent fallback after split failure).
+            let host_hit = raw_host_hit.filter(|hit| {
+                self.wait_budget
+                    .evaluate(
+                        hit.transfer_bytes,
+                        hit.consumed_tokens.saturating_sub(resident_consumed),
+                    )
+                    .allowed
+            });
+            if let Some(hit) = host_hit {
+                let req_id = self.waiting[idx].req.id;
+                let history = self
+                    .waiting[idx]
+                    .prefix_history
+                    .clone()
+                    .expect("cached prefix history");
+                if let Some(tid) = self.initiate_temper_restore(
+                    req_id,
+                    &history,
+                    &hit,
+                    gpu_match.as_ref().map(|m| m.id),
+                    None,
+                )? {
+                    self.waiting[idx].waiting_ticket = Some(tid);
+                    return Ok(false);
                 }
-                if m.key.consumed_tokens as usize == prompt_len
-                    && self.has_program_kind(ProgramKind::Resume)
-                {
-                    needs_resume = true;
-                }
-            } else {
-                self.prefix_misses_total += 1;
             }
-
-            let needs_init =
-                !needs_restore && needs_uma_restore.is_none() && self.has_program_kind(ProgramKind::Init);
-            let checkpoint_targets = if waiting_item.req.skip_prefix_cache_write {
-                Vec::new()
-            } else {
-                self.compute_checkpoint_targets(
-                    prompt_len,
-                    resident_consumed as usize,
-                    &waiting_item.req.message_cuts,
-                )
-            };
-            let core_parameters_staged =
-                self.stage_core_parameters(&waiting_item.req.core_parameters);
-            let resident = ResidentRequest {
-                handle,
-                prompt_tokens: waiting_item.req.prompt_tokens,
-                message_cuts: waiting_item.req.message_cuts,
-                generated_tokens: Vec::new(),
-                max_output_tokens: waiting_item.req.max_output_tokens,
-                seed: waiting_item.req.seed,
-                sampling: waiting_item.req.sampling,
-                core_parameters: waiting_item.req.core_parameters,
-                core_parameters_staged,
-                cache_salt: waiting_item.req.cache_salt,
-                skip_prefix_cache_write: waiting_item.req.skip_prefix_cache_write,
-                consumed_tokens: resident_consumed as usize,
-                cached_prompt_tokens: resident_consumed as usize,
-                checkpoint_targets,
-                constrained: waiting_item.req.constrained,
-                has_host_stops: waiting_item.req.has_host_stops,
-                needs_init,
-                needs_restore,
-                restore_snapshot,
-                needs_uma_restore,
-                needs_resume,
-                needs_terminal_snapshot: false,
-                terminal_snapshot: None,
-                preempting: false,
-                terminal_since_ns: 0,
-                pinned_checkpoint: pinned_cp,
-                pinned_pages: pinned_pages_cache,
-                owned_pages,
-                service: RequestServiceState::new(self.now_ns),
-                acceptance: AcceptanceProfile::from_population(&self.population_prior),
-                last_submitted_fence: 0,
-                cancelled: false,
-            };
-            self.resident.insert(slot, resident);
         }
-        Ok(())
+
+        // 3. Reserve uncached prompt pages + 1 output page, evicting unpinned GDSF victims as needed.
+        let pinned_pages = gpu_match
+            .as_ref()
+            .map(|m| m.full_page_chain.len())
+            .unwrap_or(0);
+        let needed_pages = (self.pages_for_tokens(prompt_len) + 1)
+            .saturating_sub(pinned_pages)
+            .max(1);
+        if !self.ensure_free_pages(needed_pages)? {
+            // Non-blocking: skip this request and inspect smaller requests behind it!
+            return Ok(false);
+        }
+
+        let Some(owned_pages) = self.prefix_tree.pages.alloc(needed_pages) else {
+            return Ok(false);
+        };
+
+        let waiting_item = self.waiting.remove(idx).expect("valid index");
+        let slot = self.free_slots.pop_front().expect("checked non-empty");
+        let generation = self.next_generation;
+        self.next_generation += 1;
+
+        let handle = RequestHandle {
+            id: waiting_item.req.id,
+            slot,
+            generation,
+        };
+
+        let mut pinned_cp = None;
+        let mut pinned_pages_cache = Vec::new();
+        let mut needs_restore = false;
+        let mut restore_snapshot = None;
+        let mut needs_uma_restore = None;
+        let mut needs_resume = false;
+        if let Some(m) = gpu_match {
+            // Transfer ownership of the tentative pin acquired before eviction.
+            let cp_id = tentative_pin.take().expect("gpu_match was tentatively pinned");
+            debug_assert_eq!(cp_id, m.id);
+            let _ = self.prefix_tree.touch(cp_id);
+            pinned_cp = Some(cp_id);
+            pinned_pages_cache = m.full_page_chain.iter().map(|p| p.0).collect();
+            self.prefix_hits_total += 1;
+            self.prefix_cache_reused_tokens_total = self
+                .prefix_cache_reused_tokens_total
+                .saturating_add(resident_consumed);
+            if self.has_program_kind(ProgramKind::Restore) {
+                needs_restore = true;
+                restore_snapshot = Some(m.snapshot);
+            } else {
+                needs_uma_restore = Some(m.snapshot);
+            }
+            if m.key.consumed_tokens as usize == prompt_len
+                && self.has_program_kind(ProgramKind::Resume)
+            {
+                needs_resume = true;
+            }
+        } else {
+            self.prefix_misses_total += 1;
+        }
+
+        let needs_init =
+            !needs_restore && needs_uma_restore.is_none() && self.has_program_kind(ProgramKind::Init);
+        let checkpoint_targets = if waiting_item.req.skip_prefix_cache_write {
+            Vec::new()
+        } else {
+            self.compute_checkpoint_targets(
+                prompt_len,
+                resident_consumed as usize,
+                &waiting_item.req.message_cuts,
+            )
+        };
+        let core_parameters_staged =
+            self.stage_core_parameters(&waiting_item.req.core_parameters);
+        let resident = ResidentRequest {
+            handle,
+            prompt_tokens: waiting_item.req.prompt_tokens,
+            message_cuts: waiting_item.req.message_cuts,
+            generated_tokens: Vec::new(),
+            max_output_tokens: waiting_item.req.max_output_tokens,
+            seed: waiting_item.req.seed,
+            sampling: waiting_item.req.sampling,
+            core_parameters: waiting_item.req.core_parameters,
+            core_parameters_staged,
+            cache_salt: waiting_item.req.cache_salt,
+            skip_prefix_cache_write: waiting_item.req.skip_prefix_cache_write,
+            consumed_tokens: resident_consumed as usize,
+            cached_prompt_tokens: resident_consumed as usize,
+            checkpoint_targets,
+            constrained: waiting_item.req.constrained,
+            has_host_stops: waiting_item.req.has_host_stops,
+            needs_init,
+            needs_restore,
+            restore_snapshot,
+            needs_uma_restore,
+            needs_resume,
+            needs_terminal_snapshot: false,
+            terminal_snapshot: None,
+            preempting: false,
+            terminal_since_ns: 0,
+            pinned_checkpoint: pinned_cp,
+            pinned_pages: pinned_pages_cache,
+            owned_pages,
+            service: RequestServiceState::new(self.now_ns),
+            acceptance: AcceptanceProfile::from_population(&self.population_prior),
+            last_submitted_fence: 0,
+            cancelled: false,
+        };
+        self.resident.insert(slot, resident);
+        Ok(true)
     }
 
     /// Find the deepest compacted ancestor for `history` up to `max_lookup` tokens that is
@@ -4760,5 +4803,350 @@ mod tests {
 
         // Release held row so Drop/sanity is clean.
         sched.prefix_tree.snapshots.free(held);
+    }
+
+    struct RejectingFetchHostStore {
+        hit: Option<HostHit>,
+    }
+
+    impl HostStore for RejectingFetchHostStore {
+        fn lookup(&mut self, history: &PrefixHistory, resident_consumed: u64) -> Option<HostHit> {
+            self.hit.clone().filter(|h| {
+                h.consumed_tokens > resident_consumed
+                    && history.key_at(h.consumed_tokens) == Some(h.key)
+            })
+        }
+        fn fetch(&mut self, _hit: &HostHit, _ticket_id: TicketId) -> Result<(), TemperError> {
+            Err(TemperError::Checkpoint("simulated fetch failure".to_string()))
+        }
+        fn store(&mut self, _offer: StoreOffer) -> Result<StoreOutcome, TemperError> {
+            Ok(StoreOutcome::Present)
+        }
+        fn poll(&mut self, _out: &mut Vec<StoreEvent>) -> Result<(), TemperError> {
+            Ok(())
+        }
+        fn stats(&self) -> superalloy_temper::StoreStats {
+            superalloy_temper::StoreStats::default()
+        }
+        fn close_with_drain(&mut self, _timeout: Duration) -> Result<(), TemperError> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn admit_pins_matched_prefix_before_evicting_other_victim() {
+        let graphs = simple_graphs();
+        let mut sched = UsefulWorkScheduler::new(
+            "test-pin-evict-other",
+            &graphs,
+            2,
+            256,
+            64,
+            1024,
+            256,
+            4, // tight 4-page KV pool
+            4,
+            4,
+            8,
+            PolicyConfig::balanced(),
+            None,
+        )
+        .unwrap();
+
+        // Publish a 2-page matched checkpoint (larger -> lower GDSF priority than 1-page victims)
+        // and two 1-page unrelated checkpoints so free_count == 0.
+        let matched_prefix: Vec<u32> = (1..=128).collect();
+        let p_match = sched.prefix_tree.pages.alloc(2).unwrap();
+        let s_match = sched.prefix_tree.snapshots.alloc().unwrap();
+        let cid_match = sched
+            .publish_checkpoint(
+                None,
+                &matched_prefix,
+                &[],
+                p_match,
+                s_match,
+                RetentionRole::Message,
+            )
+            .unwrap();
+
+        let other_a: Vec<u32> = (1000..1064).collect();
+        let p_a = sched.prefix_tree.pages.alloc(1).unwrap();
+        let s_a = sched.prefix_tree.snapshots.alloc().unwrap();
+        let cid_a = sched
+            .publish_checkpoint(None, &other_a, &[], p_a, s_a, RetentionRole::Message)
+            .unwrap();
+
+        let other_b: Vec<u32> = (2000..2064).collect();
+        let p_b = sched.prefix_tree.pages.alloc(1).unwrap();
+        let s_b = sched.prefix_tree.snapshots.alloc().unwrap();
+        let cid_b = sched
+            .publish_checkpoint(None, &other_b, &[], p_b, s_b, RetentionRole::Message)
+            .unwrap();
+
+        // Touch unrelated checkpoints so matched_prefix strictly ranks lowest for GDSF eviction.
+        sched.prefix_tree.touch(cid_a).unwrap();
+        sched.prefix_tree.touch(cid_b).unwrap();
+        assert_eq!(sched.prefix_tree.pages.free_count(), 0);
+
+        // Request extends matched_prefix by 10 tokens -> needs 3 prompt pages + 1 output = 4 total
+        // (2 pinned from cid_match + 2 newly allocated by evicting cid_a and cid_b).
+        let mut req_tokens = matched_prefix.clone();
+        req_tokens.extend(5000..5010);
+        sched.enqueue_request(make_req(1, req_tokens)).unwrap();
+
+        sched.try_admit_waiting().unwrap();
+        assert_eq!(sched.active_count(), 1);
+        assert_eq!(sched.prefix_hits_total, 1);
+        let r = sched.resident.values().next().unwrap();
+        assert_eq!(r.pinned_checkpoint, Some(cid_match));
+        assert_eq!(r.cached_prompt_tokens, 128);
+        assert_eq!(sched.prefix_tree.get(cid_match).unwrap().direct_pins, 1);
+        assert!(sched.prefix_tree.get(cid_a).is_none());
+        assert!(sched.prefix_tree.get(cid_b).is_none());
+    }
+
+    #[test]
+    fn admit_pins_matched_prefix_preventing_ancestor_compaction() {
+        let graphs = simple_graphs();
+        // 4-page pool with parent(1 page) -> single child(2 pages) + pinned_other(1 page) = 4.
+        let mut sched = UsefulWorkScheduler::new(
+            "test-pin-no-compact",
+            &graphs,
+            2,
+            256,
+            64,
+            1024,
+            256,
+            4,
+            4,
+            4,
+            8,
+            PolicyConfig::balanced(),
+            None,
+        )
+        .unwrap();
+
+        let parent_tokens: Vec<u32> = (1..=64).collect();
+        let p_parent = sched.prefix_tree.pages.alloc(1).unwrap();
+        let s_parent = sched.prefix_tree.snapshots.alloc().unwrap();
+        let cid_parent = sched
+            .publish_checkpoint(
+                None,
+                &parent_tokens,
+                &[],
+                p_parent,
+                s_parent,
+                RetentionRole::Message,
+            )
+            .unwrap();
+        let mut child2_tokens = parent_tokens.clone();
+        child2_tokens.extend(65..=192);
+        let p_child = sched.prefix_tree.pages.alloc(2).unwrap();
+        let s_child = sched.prefix_tree.snapshots.alloc().unwrap();
+        let cid_child = sched
+            .publish_checkpoint(
+                Some(cid_parent),
+                &child2_tokens,
+                &[],
+                p_child,
+                s_child,
+                RetentionRole::Message,
+            )
+            .unwrap();
+        // Give child higher GDSF priority than parent so parent would be compacted first if unpinned.
+        for _ in 0..4 {
+            sched.prefix_tree.touch(cid_child).unwrap();
+        }
+        let other_tokens: Vec<u32> = (9000..9064).collect();
+        let p_other = sched.prefix_tree.pages.alloc(1).unwrap();
+        let s_other = sched.prefix_tree.snapshots.alloc().unwrap();
+        let cid_other = sched
+            .publish_checkpoint(
+                None,
+                &other_tokens,
+                &[],
+                p_other,
+                s_other,
+                RetentionRole::Message,
+            )
+            .unwrap();
+        sched.prefix_tree.pin(cid_other).unwrap();
+        assert_eq!(sched.prefix_tree.pages.free_count(), 0);
+
+        // Request matches parent (64 tok) + 10 divergent tokens -> needs 2 prompt + 1 output = 3
+        // pages total (1 pinned from parent + 2 newly allocated from evicting child).
+        let mut req_tokens = parent_tokens.clone();
+        req_tokens.extend(7000..7010);
+        sched.enqueue_request(make_req(2, req_tokens)).unwrap();
+
+        sched.try_admit_waiting().unwrap();
+        assert_eq!(sched.active_count(), 1);
+        assert_eq!(sched.prefix_hits_total, 1);
+        let r = sched.resident.values().next().unwrap();
+        assert_eq!(r.pinned_checkpoint, Some(cid_parent));
+        assert!(sched.prefix_tree.get(cid_parent).is_some());
+        assert_eq!(sched.prefix_tree.get(cid_parent).unwrap().direct_pins, 1);
+        assert!(sched.prefix_tree.get(cid_child).is_none());
+        sched.prefix_tree.unpin(cid_other).unwrap();
+    }
+
+    #[test]
+    fn admit_unpins_matched_prefix_when_only_matched_pages_exist_and_waits() {
+        let graphs = simple_graphs();
+        let mut sched = UsefulWorkScheduler::new(
+            "test-pin-wait-no-leak",
+            &graphs,
+            2,
+            256,
+            64,
+            1024,
+            256,
+            4,
+            4,
+            4,
+            8,
+            PolicyConfig::balanced(),
+            None,
+        )
+        .unwrap();
+
+        // Matched checkpoint holds 2 pages (unpinned), pinned unrelated checkpoint holds 1 page,
+        // leaving 1 free page.
+        let matched_prefix: Vec<u32> = (1..=128).collect();
+        let p_match = sched.prefix_tree.pages.alloc(2).unwrap();
+        let s_match = sched.prefix_tree.snapshots.alloc().unwrap();
+        let cid_match = sched
+            .publish_checkpoint(
+                None,
+                &matched_prefix,
+                &[],
+                p_match,
+                s_match,
+                RetentionRole::Message,
+            )
+            .unwrap();
+
+        let held_tokens: Vec<u32> = (8000..8064).collect();
+        let p_held = sched.prefix_tree.pages.alloc(1).unwrap();
+        let s_held = sched.prefix_tree.snapshots.alloc().unwrap();
+        let cid_held = sched
+            .publish_checkpoint(
+                None,
+                &held_tokens,
+                &[],
+                p_held,
+                s_held,
+                RetentionRole::Message,
+            )
+            .unwrap();
+        sched.prefix_tree.pin(cid_held).unwrap();
+        assert_eq!(sched.prefix_tree.pages.free_count(), 1);
+
+        // Request needs 3 prompt + 1 output = 4 pages (2 pinned from cid_match + 2 owned).
+        // Only 1 page is free and cid_match is the only unpinned node -> must wait, not crash or leak pin.
+        let mut req_tokens = matched_prefix.clone();
+        req_tokens.extend(5000..5010);
+        sched.enqueue_request(make_req(3, req_tokens)).unwrap();
+
+        sched.try_admit_waiting().unwrap();
+        assert_eq!(sched.active_count(), 0);
+        assert_eq!(sched.queued_count(), 1);
+        assert_eq!(
+            sched.prefix_tree.get(cid_match).unwrap().direct_pins,
+            0,
+            "tentative pin must be released when admission defers"
+        );
+
+        // Release cid_held so its page becomes evictable -> waiting request now admits and reuses cid_match.
+        sched.prefix_tree.unpin(cid_held).unwrap();
+        sched.try_admit_waiting().unwrap();
+        assert_eq!(sched.active_count(), 1);
+        assert_eq!(sched.queued_count(), 0);
+        assert_eq!(sched.prefix_hits_total, 1);
+        let r = sched.resident.values().next().unwrap();
+        assert_eq!(r.pinned_checkpoint, Some(cid_match));
+        assert_eq!(sched.prefix_tree.get(cid_match).unwrap().direct_pins, 1);
+    }
+
+    #[test]
+    fn admit_preserves_matched_prefix_when_host_restore_fetch_fails_after_eviction() {
+        let graphs = simple_graphs();
+        let prompt: Vec<u32> = (1..=135).collect(); // 2 full 64-tok pages + 7 tail tokens
+        let offload = OffloadIdentity::derive("test-host-fail-pin", StateMode::Ordinary);
+        let hist = PrefixHistory::new(offload, &prompt);
+        let key_128 = hist.key_at(128).unwrap();
+
+        let store = RejectingFetchHostStore {
+            hit: Some(HostHit {
+                key: key_128,
+                consumed_tokens: 128,
+                restore_pages: 1,
+                transfer_bytes: 1024 + 256,
+                disk_hit: None,
+            }),
+        };
+        let mut sched = UsefulWorkScheduler::new(
+            "test-host-fail-pin",
+            &graphs,
+            2,
+            256,
+            64,
+            1024,
+            256,
+            4,
+            4,
+            4,
+            8,
+            PolicyConfig::balanced(),
+            Some(Box::new(store)),
+        )
+        .unwrap();
+
+        // Publish 1-page GPU prefix (64 tokens) plus a 3-page unrelated checkpoint so free_count == 0.
+        // Touch the unrelated checkpoint so the 1-page GPU prefix would rank lowest if unpinned.
+        let p_anc = sched.prefix_tree.pages.alloc(1).unwrap();
+        let s_anc = sched.prefix_tree.snapshots.alloc().unwrap();
+        let cid_anc = sched
+            .publish_checkpoint(
+                None,
+                &prompt[..64],
+                &[],
+                p_anc,
+                s_anc,
+                RetentionRole::Message,
+            )
+            .unwrap();
+
+        let other_tokens: Vec<u32> = (4000..4192).collect();
+        let p_other = sched.prefix_tree.pages.alloc(3).unwrap();
+        let s_other = sched.prefix_tree.snapshots.alloc().unwrap();
+        let cid_other = sched
+            .publish_checkpoint(
+                None,
+                &other_tokens,
+                &[],
+                p_other,
+                s_other,
+                RetentionRole::Message,
+            )
+            .unwrap();
+        for _ in 0..8 {
+            sched.prefix_tree.touch(cid_other).unwrap();
+        }
+        assert_eq!(sched.prefix_tree.pages.free_count(), 0);
+
+        // Request matches cid_anc (64 tok) on GPU and sees deeper 128-tok host hit.
+        // Host restore calls ensure_free_pages(1), then fetch() fails and rolls back ->
+        // fallback admission must still find cid_anc intact and reuse it without error!
+        sched.enqueue_request(make_req(4, prompt)).unwrap();
+        sched.try_admit_waiting().unwrap();
+
+        assert_eq!(sched.active_count(), 1);
+        assert_eq!(sched.prefix_hits_total, 1);
+        let r = sched.resident.values().next().unwrap();
+        assert_eq!(r.pinned_checkpoint, Some(cid_anc));
+        assert_eq!(r.cached_prompt_tokens, 64);
+        assert_eq!(sched.prefix_tree.get(cid_anc).unwrap().direct_pins, 1);
+        assert!(sched.prefix_tree.get(cid_other).is_none());
     }
 }
