@@ -551,14 +551,26 @@ fn poison_error(poison: &PoisonState) -> ForgeError {
     )
 }
 
+/// Outcome of a sliced GPU fence wait that distinguishes a host deadline expiry (with no Metal
+/// error) from GPU completion.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FenceWaitOutcome {
+    Signaled,
+    TimedOut,
+}
+
 /// Wait for `event` to reach `fence`, polling in `<= 100 ms` slices so a Metal 4 async commit
 /// error poisoning `poison` surfaces promptly without ever mutating `event`'s GPU-signaled value.
-fn wait_fence_or_poison(
+///
+/// Unlike [`wait_fence_or_poison`], a host-side `QuenchError::Timeout` when `poison` is NOT set
+/// returns `Ok(FenceWaitOutcome::TimedOut)` WITHOUT permanently poisoning `poison`. Any real
+/// Metal error (async commit callback or non-timeout `QuenchError`) still poisons immediately.
+fn wait_fence_recoverable(
     event: &SharedEvent,
     poison: &PoisonState,
     fence: u64,
     timeout_ms: u64,
-) -> Result<(), ForgeError> {
+) -> Result<FenceWaitOutcome, ForgeError> {
     if poison.is_poisoned() {
         return Err(poison_error(poison));
     }
@@ -571,17 +583,15 @@ fn wait_fence_or_poison(
                 if poison.is_poisoned() {
                     return Err(poison_error(poison));
                 }
-                return Ok(());
+                return Ok(FenceWaitOutcome::Signaled);
             }
-            Err(e @ QuenchError::Timeout(_)) => {
+            Err(QuenchError::Timeout(_)) => {
                 if poison.is_poisoned() {
                     return Err(poison_error(poison));
                 }
                 let elapsed_ms = started.elapsed().as_millis() as u64;
                 if elapsed_ms >= timeout_ms {
-                    let msg = format!("GPU fence {fence} wait failed: {e}");
-                    poison.poison(&msg);
-                    return Err(ForgeError::Poisoned(msg));
+                    return Ok(FenceWaitOutcome::TimedOut);
                 }
                 remaining_ms = timeout_ms.saturating_sub(elapsed_ms);
             }
@@ -590,6 +600,25 @@ fn wait_fence_or_poison(
                 poison.poison(&msg);
                 return Err(ForgeError::Poisoned(msg));
             }
+        }
+    }
+}
+
+/// Wait for `event` to reach `fence`, poisoning `poison` if `timeout_ms` elapses without signaling.
+fn wait_fence_or_poison(
+    event: &SharedEvent,
+    poison: &PoisonState,
+    fence: u64,
+    timeout_ms: u64,
+) -> Result<(), ForgeError> {
+    match wait_fence_recoverable(event, poison, fence, timeout_ms)? {
+        FenceWaitOutcome::Signaled => Ok(()),
+        FenceWaitOutcome::TimedOut => {
+            let msg = format!(
+                "GPU fence {fence} wait failed: GPU timeout: timed out after {timeout_ms} ms"
+            );
+            poison.poison(&msg);
+            Err(ForgeError::Poisoned(msg))
         }
     }
 }
@@ -2470,13 +2499,28 @@ impl ProgramExecutor {
     /// Wait for the oldest in-flight frame to finish on GPU, resolve its GPU timestamp interval,
     /// verify null-row immutability (in poisoned-scratch mode), and strictly validate all ABI 6
     /// completion records.
+    ///
+    /// If `timeout_ms` elapses without any Metal async commit error (`!self.poison.is_poisoned()`),
+    /// leaves the in-flight entry intact at the front of `self.inflight` and returns
+    /// `Err(ForgeError::GpuFenceTimeout { .. })` WITHOUT permanently poisoning the executor so the
+    /// caller can continue polling until the delayed frame completes (or drain safely on shutdown).
     pub fn wait_next_completion(&mut self, timeout_ms: u64) -> Result<Option<CompletedFrame>, ForgeError> {
         self.check_not_poisoned()?;
-        let Some(entry) = self.inflight.pop_front() else {
+        let Some(fence) = self.inflight.front().map(|e| e.fence) else {
             return Ok(None);
         };
 
-        wait_fence_or_poison(&self.shared_event, &self.poison, entry.fence, timeout_ms)?;
+        if matches!(
+            wait_fence_recoverable(&self.shared_event, &self.poison, fence, timeout_ms)?,
+            FenceWaitOutcome::TimedOut
+        ) {
+            return Err(ForgeError::GpuFenceTimeout { fence, timeout_ms });
+        }
+
+        let entry = self
+            .inflight
+            .pop_front()
+            .expect("front inflight entry verified present");
 
         // Check if Metal async commit feedback handler observed a GPU error.
         self.check_not_poisoned()?;
@@ -2885,6 +2929,68 @@ mod tests {
             "metal_commit_error_cb must NEVER signal shared_event, signaled_value={}",
             event.signaled_value()
         );
+        assert_eq!(event.signaled_value(), 0);
+    }
+
+    #[test]
+    fn wait_fence_recoverable_timeout_does_not_poison_and_recovers_after_late_signal() {
+        let device = superalloy_quench::Device::open(0).expect("Metal 4 device required");
+        let event = device.create_shared_event(0).expect("create shared event");
+        let poison = PoisonState::new();
+
+        // Host deadline expires before the GPU signals fence 1 -> recoverable TimedOut, NOT poisoned.
+        let first = wait_fence_recoverable(&event, &poison, 1, 50)
+            .expect("host deadline expiry without Metal error must not error/poison");
+        assert_eq!(first, FenceWaitOutcome::TimedOut);
+        assert!(
+            !poison.is_poisoned(),
+            "pure host timeout must NOT permanently poison the executor"
+        );
+
+        // GPU completes shortly afterward and signals fence 1 -> subsequent wait succeeds cleanly.
+        event.signal(1).expect("signal shared event");
+        let second = wait_fence_recoverable(&event, &poison, 1, 500)
+            .expect("late-signaled fence must complete cleanly");
+        assert_eq!(second, FenceWaitOutcome::Signaled);
+        assert!(!poison.is_poisoned());
+    }
+
+    #[test]
+    fn wait_fence_recoverable_still_poisons_fast_on_metal_commit_error() {
+        let device = superalloy_quench::Device::open(0).expect("Metal 4 device required");
+        let event = device.create_shared_event(0).expect("create shared event");
+        let poison = PoisonState::new();
+        let ctx = Box::new(AsyncErrorContext {
+            poison: Arc::clone(&poison),
+        });
+        let ctx_addr = ((&*ctx as *const AsyncErrorContext) as *mut c_void) as usize;
+        let waiter = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(40));
+            metal_commit_error_cb(
+                QuenchStatus::Timeout,
+                b"MTL4CommandQueueErrorTimeout\0".as_ptr() as *const c_char,
+                ctx_addr as *mut c_void,
+            );
+        });
+
+        let err = wait_fence_recoverable(&event, &poison, 1, 5_000)
+            .expect_err("real Metal async commit error must still poison and return Err");
+        waiter.join().expect("callback thread");
+        assert!(poison.is_poisoned());
+        assert!(matches!(err, ForgeError::Poisoned(_)));
+        assert_eq!(event.signaled_value(), 0);
+    }
+
+    #[test]
+    fn wait_fence_or_poison_still_poisons_on_host_timeout() {
+        let device = superalloy_quench::Device::open(0).expect("Metal 4 device required");
+        let event = device.create_shared_event(0).expect("create shared event");
+        let poison = PoisonState::new();
+
+        let err = wait_fence_or_poison(&event, &poison, 1, 50)
+            .expect_err("wait_fence_or_poison must still fail closed on timeout");
+        assert!(poison.is_poisoned());
+        assert!(matches!(err, ForgeError::Poisoned(_)));
         assert_eq!(event.signaled_value(), 0);
     }
 }

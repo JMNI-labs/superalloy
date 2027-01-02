@@ -18,6 +18,8 @@ pub enum ForgeError {
     Capacity(String),
     #[error("executor permanently poisoned: {0}")]
     Poisoned(String),
+    #[error("GPU fence {fence} wait timed out after {timeout_ms} ms without Metal error")]
+    GpuFenceTimeout { fence: u64, timeout_ms: u64 },
     #[error("request admission error: {0}")]
     Admission(String),
     #[error("frontend error: {0}")]
