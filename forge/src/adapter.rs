@@ -244,6 +244,16 @@ pub trait AdapterTargetHost {
     fn base_buffer(&self, alloc_id: u32) -> Option<&Buffer>;
     /// Exclusive mutable view of live base Metal 4 buffer for signed `Allocation.id`.
     fn base_buffer_mut(&mut self, alloc_id: u32) -> Option<&mut Buffer>;
+    /// Verify that live base allocation `alloc_id` is backed by a writable Metal shared buffer
+    /// (NOT a read-only `PROT_READ | MAP_SHARED` `zero_copy_mmap`) before any CPU restore or GPU
+    /// patch dispatch runs.
+    ///
+    /// `PROT_READ | MAP_SHARED` zero-copy mmaps cannot be CPU-restored or GPU-patched without
+    /// SIGSEGV or corrupting the signed ingot file.
+    fn ensure_base_buffer_writable(&self, alloc_id: u32) -> Result<(), ForgeError> {
+        let _ = alloc_id;
+        Ok(())
+    }
     /// Restore `[byte_offset, byte_offset + byte_length)` of `alloc_id` directly into the
     /// host's exclusive base weight buffer from the authenticated base weight source
     /// (e.g., `F_NOCACHE` `IngotContainer`).
@@ -357,6 +367,10 @@ impl AdapterTargetHost for NativeModelAdapterHost<'_> {
 
     fn base_buffer_mut(&mut self, alloc_id: u32) -> Option<&mut Buffer> {
         self.model.buffer_mut(alloc_id)
+    }
+
+    fn ensure_base_buffer_writable(&self, alloc_id: u32) -> Result<(), ForgeError> {
+        self.model.ensure_buffer_writable(alloc_id)
     }
 
     fn restore_base_span(
@@ -699,6 +713,9 @@ impl AdapterController {
                     )));
                 }
                 for span in &input.contract.serving.adapter_base_spans {
+                    // Fail closed BEFORE any restore or GPU dispatch if the target base buffer is
+                    // backed by a read-only `PROT_READ | MAP_SHARED` zero_copy_mmap.
+                    host.ensure_base_buffer_writable(span.base_allocation_id)?;
                     let base_buf = host.base_buffer(span.base_allocation_id).ok_or_else(|| {
                         ForgeError::Contract(format!(
                             "adapter `{}` references base_allocation_id {} not resident in host",
@@ -744,6 +761,7 @@ impl AdapterController {
         let mut dirty_spans_restored = 0usize;
         let mut dirty_bytes_restored = 0u64;
         for span in &self.dirty_spans {
+            host.ensure_base_buffer_writable(span.base_allocation_id)?;
             {
                 let base_buf = host.base_buffer_mut(span.base_allocation_id).ok_or_else(|| {
                     ForgeError::Contract(format!(
@@ -1937,5 +1955,96 @@ mod tests {
         assert!(validate_indirect_dispatch_offset(&base_spans, 99, 2, 16, "ind").is_err());
         assert!(validate_indirect_dispatch_offset(&base_spans, 99, 4, 12, "ind").is_err());
         assert!(validate_indirect_dispatch_offset(&base_spans, 99, 12, 12, "ind").is_err());
+    }
+
+    /// Pure CPU stub host simulating a read-only `zero_copy_mmap` base allocation.
+    struct ReadOnlyMmapCpuHost {
+        contract: PreparedContract,
+    }
+
+    impl AdapterTargetHost for ReadOnlyMmapCpuHost {
+        fn device(&self) -> &Device {
+            unreachable!("read-only zero_copy_mmap rejection must fail before touching Metal device")
+        }
+
+        fn base_contract(&self) -> &PreparedContract {
+            &self.contract
+        }
+
+        fn base_buffer(&self, _alloc_id: u32) -> Option<&Buffer> {
+            unreachable!("ensure_base_buffer_writable must reject read-only mmap first")
+        }
+
+        fn base_buffer_mut(&mut self, _alloc_id: u32) -> Option<&mut Buffer> {
+            None
+        }
+
+        fn ensure_base_buffer_writable(&self, alloc_id: u32) -> Result<(), ForgeError> {
+            Err(ForgeError::Contract(format!(
+                "allocation (id={alloc_id}) is backed by a read-only zero_copy_mmap"
+            )))
+        }
+
+        fn restore_base_span(
+            &mut self,
+            _alloc_id: u32,
+            _byte_offset: u64,
+            _byte_length: u64,
+        ) -> Result<(), ForgeError> {
+            unreachable!("read-only zero_copy_mmap rejection must fail before restoring spans")
+        }
+    }
+
+    #[test]
+    fn apply_cohort_rejects_readonly_zero_copy_mmap_target_fail_closed() {
+        let base = make_base_contract(None);
+        let commit = compute_base_span_metadata_commitment(&base, 1, 0, 4_096).unwrap();
+        let adapter = make_adapter_contract(
+            "ro_guard",
+            "test-base-v1",
+            0,
+            4_096,
+            commit,
+            &[
+                ("layer0.qkv", ProgramKind::PatchBegin),
+                ("layer0.qkv", ProgramKind::PatchAccumulate),
+                ("layer0.qkv", ProgramKind::PatchCommit),
+            ],
+        );
+        let bundle = SerializedProgramBundle {
+            version: crate::program_format::PROGRAM_BUNDLE_VERSION,
+            pipelines: vec![],
+            programs: adapter
+                .serving
+                .graphs
+                .iter()
+                .map(|g| SerializedProgram {
+                    name: g.name.clone(),
+                    ops: vec![],
+                })
+                .collect(),
+        };
+        let empty_weights: HashMap<u32, Vec<u8>> = HashMap::new();
+        let mut host = ReadOnlyMmapCpuHost { contract: base };
+        let mut ctrl = AdapterController::new();
+
+        let err = ctrl
+            .apply_cohort(
+                &mut host,
+                &[LoadedAdapterInput {
+                    contract: &adapter,
+                    archive_path: Path::new("/nonexistent.mtl4archive"),
+                    program_bundle: &bundle,
+                    payload_source: &empty_weights,
+                    scale_override: None,
+                }],
+            )
+            .expect_err("read-only zero_copy_mmap target must fail closed");
+        assert!(
+            matches!(err, ForgeError::Contract(_)) && err.to_string().contains("zero_copy_mmap"),
+            "unexpected error: {err}"
+        );
+        assert!(!ctrl.has_active_adapters());
+        assert!(!ctrl.is_poisoned());
     }
 }

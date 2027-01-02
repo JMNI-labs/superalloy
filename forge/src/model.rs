@@ -95,6 +95,15 @@ pub struct ModelLoadConfig {
     /// Optional directory containing external tiered slab shard files
     /// (defaults to the ingot container's root directory when omitted).
     pub tiered_slab_dir: Option<PathBuf>,
+    /// When true, allocate ALL `PersistentWeights` into writable Metal shared buffers
+    /// (`zero_copy_mmap == false`) instead of read-only `PROT_READ | MAP_SHARED` zero-copy mmaps.
+    /// Required when dynamically patching arbitrary base weights via [`crate::AdapterController`].
+    pub writable_persistent_weights: bool,
+    /// Specific base weight `Allocation.id`s that must skip the read-only `zero_copy_mmap` fast
+    /// path and allocate writable Metal shared buffers (`zero_copy_mmap == false`) so dynamic
+    /// adapters can safely GPU-patch and CPU-restore them while leaving untouched weights
+    /// zero-copy mmap'd.
+    pub patchable_weight_alloc_ids: HashSet<u32>,
 }
 
 impl Default for ModelLoadConfig {
@@ -121,6 +130,8 @@ impl Default for ModelLoadConfig {
             skip_embedding_store: false,
             tiered_slab_config: TieredSlabConfig::default(),
             tiered_slab_dir: None,
+            writable_persistent_weights: false,
+            patchable_weight_alloc_ids: HashSet::new(),
         }
     }
 }
@@ -398,9 +409,13 @@ impl NativeModel {
 
         // 4. Allocate fixed 4-class CoreStorage (PersistentWeights, RetainedStorage, ScratchArena;
         //    skip Transient and any `slab_staging_allocation_ids` owned directly by `TieredSlabStore`
-        //    when `tiered_slabs` is non-empty, preventing UMA double-allocation).
+        //    when `tiered_slabs` is non-empty, preventing UMA double-allocation). Also collect any
+        //    patchable weight allocation IDs upfront so they skip the read-only
+        //    `PROT_READ | MAP_SHARED` `zero_copy_mmap` fast path and allocate writable Metal shared
+        //    buffers (`zero_copy_mmap == false`).
         let slab_staging_ids = skipped_slab_staging_ids(&serving);
         let mut max_declared_slab_staging_bytes: usize = 0;
+        let patchable_alloc_ids = collect_patchable_weight_alloc_ids(&config, &serving);
         let mut allocations: HashMap<u32, LiveAllocation> = HashMap::new();
         let mut scratch_alloc_ids: Vec<u32> = Vec::new();
         let mut draft_kv_ring_alloc_ids: Vec<u32> = Vec::new();
@@ -434,12 +449,15 @@ impl NativeModel {
                 dynamic_specs.push(alloc);
                 continue;
             }
+            let allow_zero_copy_mmap =
+                allow_zero_copy_mmap_for_alloc(&config, &patchable_alloc_ids, alloc.id);
             let live = allocate_fixed_buffer(
                 &device,
                 alloc,
                 class,
                 &rank_body.initializers,
                 authorized,
+                allow_zero_copy_mmap,
             )?;
             fixed_bytes = fixed_bytes.saturating_add(live.buffer.allocated_size());
             if class == StorageClass::ScratchArena {
@@ -915,18 +933,47 @@ impl NativeModel {
         self.allocations.get(&alloc_id).map(|a| &a.buffer)
     }
 
-    /// Exclusive mutable lookup of a live Metal 4 buffer by signed `Allocation.id`.
+    /// Verify that live allocation `alloc_id` exists and is backed by a writable Metal shared
+    /// buffer (`zero_copy_mmap == false`).
+    ///
+    /// `PROT_READ | MAP_SHARED` zero-copy mmaps cannot be CPU-restored or GPU-patched without
+    /// SIGSEGV or corrupting the signed ingot file.
+    pub fn ensure_buffer_writable(&self, alloc_id: u32) -> Result<(), ForgeError> {
+        let live = self.allocations.get(&alloc_id).ok_or_else(|| {
+            ForgeError::Contract(format!(
+                "NativeModel missing live Metal 4 buffer for allocation id {alloc_id}"
+            ))
+        })?;
+        if live.zero_copy_mmap {
+            return Err(ForgeError::Contract(format!(
+                "allocation `{}` (id={alloc_id}) is backed by a read-only zero_copy_mmap (`PROT_READ | MAP_SHARED` mappings cannot be CPU-restored or GPU-patched without SIGSEGV or corrupting the signed ingot file; reload NativeModel with writable_persistent_weights or patchable_weight_alloc_ids)",
+                live.name
+            )));
+        }
+        Ok(())
+    }
+
+    /// Exclusive mutable lookup of a live writable Metal 4 buffer by signed `Allocation.id`.
     ///
     /// Requiring `&mut self` statically guarantees via Rust's borrow checker that no
-    /// concurrent inference readers exist while the buffer is mutated.
+    /// concurrent inference readers exist while the buffer is mutated. Returns `None` for
+    /// read-only `zero_copy_mmap` buffers (`PROT_READ | MAP_SHARED` zero-copy mmaps cannot be
+    /// CPU-restored or GPU-patched without SIGSEGV or corrupting the signed ingot file).
     #[inline]
     pub fn buffer_mut(&mut self, alloc_id: u32) -> Option<&mut Buffer> {
-        self.allocations.get_mut(&alloc_id).map(|a| &mut a.buffer)
+        self.allocations
+            .get_mut(&alloc_id)
+            .filter(|a| !a.zero_copy_mmap)
+            .map(|a| &mut a.buffer)
     }
 
     /// Restore `[byte_offset, byte_offset + byte_length)` of base weight allocation `alloc_id`
     /// directly from an authenticated [`superalloy_ingot::IngotContainer`] via `F_NOCACHE`
     /// direct `pread` using safe exclusive `&mut [u8]` buffer access.
+    ///
+    /// Fails closed with [`ForgeError::Contract`] if the live buffer is backed by a read-only
+    /// `zero_copy_mmap` (`PROT_READ | MAP_SHARED` zero-copy mmaps cannot be CPU-restored or
+    /// GPU-patched without SIGSEGV or corrupting the signed ingot file).
     pub fn restore_base_span_from_container(
         &mut self,
         container: &superalloy_ingot::IngotContainer,
@@ -944,6 +991,7 @@ impl NativeModel {
                     "NativeModel unknown base allocation id {alloc_id}"
                 ))
             })?;
+        self.ensure_buffer_writable(alloc_id)?;
         let live = self.allocations.get_mut(&alloc_id).ok_or_else(|| {
             ForgeError::Contract(format!(
                 "NativeModel missing live Metal 4 buffer for allocation id {alloc_id}"
@@ -1744,12 +1792,33 @@ fn decode_program_bundle(
     Ok(Some(bundle))
 }
 
+fn collect_patchable_weight_alloc_ids(
+    config: &ModelLoadConfig,
+    serving: &ServingContract,
+) -> HashSet<u32> {
+    let mut ids = config.patchable_weight_alloc_ids.clone();
+    for span in &serving.adapter_base_spans {
+        ids.insert(span.base_allocation_id);
+    }
+    ids
+}
+
+#[inline]
+fn allow_zero_copy_mmap_for_alloc(
+    config: &ModelLoadConfig,
+    patchable_alloc_ids: &HashSet<u32>,
+    alloc_id: u32,
+) -> bool {
+    !config.writable_persistent_weights && !patchable_alloc_ids.contains(&alloc_id)
+}
+
 fn allocate_fixed_buffer(
     device: &Device,
     alloc: &Allocation,
     class: StorageClass,
     initializers: &[superalloy_ingot::proto::Initializer],
     authorized: &AuthorizedCore,
+    allow_zero_copy_mmap: bool,
 ) -> Result<LiveAllocation, ForgeError> {
     let matching: Vec<&superalloy_ingot::proto::Initializer> = initializers
         .iter()
@@ -1758,7 +1827,11 @@ fn allocate_fixed_buffer(
 
     // Fast path for PersistentWeights with zero relocations and a single full-tensor 16 KiB-aligned
     // primary payload: zero-copy `mmap` + `wrap_mapped_region` (no duplicate RAM copy!).
-    if class == StorageClass::PersistentWeights
+    // Skipped whenever `allow_zero_copy_mmap == false` (patchable base weight allocations),
+    // because `PROT_READ | MAP_SHARED` zero-copy mmaps cannot be CPU-restored or GPU-patched
+    // without SIGSEGV or corrupting the signed ingot file.
+    if allow_zero_copy_mmap
+        && class == StorageClass::PersistentWeights
         && alloc.relocations.is_empty()
         && matching.len() == 1
     {
@@ -4628,6 +4701,52 @@ mod tests {
             Err(e) => e,
         };
         assert!(matches!(err, ForgeError::Contract(_)), "got {err:?}");
+    }
+
+    #[test]
+    fn patchable_alloc_skips_zero_copy_mmap_while_untouched_weights_keep_fast_path() {
+        let mut serving = synthetic_serving(1, 256, 64);
+
+        // Default config: all non-targeted weight allocations allow zero-copy mmap.
+        let default_cfg = ModelLoadConfig::default();
+        let ids_default = collect_patchable_weight_alloc_ids(&default_cfg, &serving);
+        assert!(allow_zero_copy_mmap_for_alloc(&default_cfg, &ids_default, 1));
+        assert!(allow_zero_copy_mmap_for_alloc(&default_cfg, &ids_default, 2));
+
+        // Surgical opt-in via patchable_weight_alloc_ids skips only the targeted allocation.
+        let mut surgical_cfg = ModelLoadConfig::default();
+        surgical_cfg.patchable_weight_alloc_ids.insert(1);
+        let ids_surgical = collect_patchable_weight_alloc_ids(&surgical_cfg, &serving);
+        assert!(!allow_zero_copy_mmap_for_alloc(&surgical_cfg, &ids_surgical, 1));
+        assert!(allow_zero_copy_mmap_for_alloc(&surgical_cfg, &ids_surgical, 2));
+
+        // Global writable_persistent_weights skips zero-copy mmap for every weight allocation.
+        let global_cfg = ModelLoadConfig {
+            writable_persistent_weights: true,
+            ..ModelLoadConfig::default()
+        };
+        let ids_global = collect_patchable_weight_alloc_ids(&global_cfg, &serving);
+        assert!(!allow_zero_copy_mmap_for_alloc(&global_cfg, &ids_global, 1));
+        assert!(!allow_zero_copy_mmap_for_alloc(&global_cfg, &ids_global, 2));
+
+        // Any span declared in serving.adapter_base_spans also forces writable allocation.
+        serving.adapter_base_spans.push(superalloy_ingot::proto::AdapterBaseSpan {
+            base_allocation_id: 7,
+            byte_offset: 0,
+            byte_length: 4_096,
+            base_payload_sha256: vec![0xAA; 32],
+        });
+        let ids_from_contract = collect_patchable_weight_alloc_ids(&default_cfg, &serving);
+        assert!(!allow_zero_copy_mmap_for_alloc(
+            &default_cfg,
+            &ids_from_contract,
+            7
+        ));
+        assert!(allow_zero_copy_mmap_for_alloc(
+            &default_cfg,
+            &ids_from_contract,
+            2
+        ));
     }
 }
 
