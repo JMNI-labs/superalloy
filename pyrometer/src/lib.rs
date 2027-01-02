@@ -18,7 +18,7 @@ pub mod ui;
 pub use app::{AppState, ClusterView, TopOptions, run_once, run_tui};
 /// Backwards-compatible alias for [`TopOptions`].
 pub type PyroOptions = TopOptions;
-pub use config::{AlertThresholds, NodeConfig, TopConfig};
+pub use config::{AUTO_METRICS_URL, AlertThresholds, NodeConfig, TopConfig};
 pub use graph::{
     BrailleAreaChart, DualBrailleChart, GraphPalette, MultiSeriesChart, fmt_bytes,
     fmt_bytes_per_sec, fmt_pct, fmt_rate_short, nice_ceiling,

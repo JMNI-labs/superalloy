@@ -19,6 +19,8 @@ pub const DEFAULT_INTERVAL_SECS: f64 = 1.0;
 pub const LOCAL_PYRO_CONFIG_FILE_NAME: &str = "superalloy-pyro.toml";
 /// Default cluster name when a node omits its `cluster` field.
 pub const DEFAULT_CLUSTER: &str = "local";
+/// Sentinel `metrics_url` that auto-discovers local `superalloy` / `vllm` serving endpoints.
+pub const AUTO_METRICS_URL: &str = "auto";
 
 /// Thresholds that turn dashboard values warn/crit.
 #[derive(Debug, Clone, Copy, PartialEq, Deserialize, Serialize)]
@@ -85,7 +87,7 @@ pub struct NodeConfig {
     /// Serving group / lattice rank group; defaults to `"local"` when omitted.
     #[serde(default)]
     pub cluster: Option<String>,
-    /// Serving metrics base URL, for example `"http://127.0.0.1:8080"`.
+    /// Serving metrics base URL, e.g. `"http://127.0.0.1:8080"` or `"auto"` for local discovery.
     #[serde(default)]
     pub metrics_url: Option<String>,
 }
@@ -360,6 +362,9 @@ fn validate_metrics_url(url: &str) -> anyhow::Result<()> {
     if url.is_empty() {
         bail!("metrics_url must not be empty");
     }
+    if url.eq_ignore_ascii_case(AUTO_METRICS_URL) {
+        return Ok(());
+    }
     if url.chars().any(|c| c.is_control() || c.is_whitespace()) {
         bail!("metrics_url must not contain whitespace or control characters");
     }
@@ -534,7 +539,7 @@ theme = "nord"
 
 [[nodes]]
 name = "local"
-metrics_url = "http://127.0.0.1:8080"
+metrics_url = "auto"
 
 [[nodes]]
 name = "studio-r0"

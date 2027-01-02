@@ -85,13 +85,25 @@ pub fn poll_node_once(node: &NodeConfig, start_instant: Instant) -> anyhow::Resu
     Ok(parse_macos_probe_output(&raw, timestamp_unix, monotonic_ms))
 }
 
+/// Maximum safe `sun_path` length on macOS (`sizeof(sockaddr_un.sun_path) - 1`).
+const MAX_UNIX_SOCKET_PATH: usize = 103;
+/// OpenSSH expands `%C` (2 chars) to a 40-char SHA-1 hex digest (+38) and
+/// appends a `.XXXXXXXXXXXXXXXX` (17-char) temp suffix while binding.
+const SSH_CONTROL_PATH_EXPANSION_BYTES: usize = 38 + 17;
+
+fn control_path_for_dir(temp_dir: &std::path::Path) -> String {
+    let candidate = temp_dir.join("pyro-%C").to_string_lossy().into_owned();
+    if candidate.len() + SSH_CONTROL_PATH_EXPANSION_BYTES <= MAX_UNIX_SOCKET_PATH {
+        candidate
+    } else {
+        "/tmp/pyro-%C".to_string()
+    }
+}
+
 fn control_path() -> String {
     // `%C` is an ssh ControlPath token hashing local host, remote host, port,
     // and user, keeping the socket name short and unique per target.
-    std::env::temp_dir()
-        .join("superalloy-pyrometer-%C.sock")
-        .to_string_lossy()
-        .into_owned()
+    control_path_for_dir(&std::env::temp_dir())
 }
 
 struct Captured {
@@ -401,11 +413,22 @@ mod tests {
     }
 
     #[test]
-    fn control_path_lives_in_temp_dir() {
+    fn control_path_fits_macos_unix_socket_limit() {
         let path = control_path();
-        let temp = std::env::temp_dir();
-        assert!(path.starts_with(temp.to_string_lossy().as_ref()));
         assert!(path.contains("%C"));
+        assert!(
+            path.len() + SSH_CONTROL_PATH_EXPANSION_BYTES <= MAX_UNIX_SOCKET_PATH,
+            "control path {path:?} would exceed macOS sun_path limit after SSH %C expansion"
+        );
+
+        let short = control_path_for_dir(std::path::Path::new("/tmp"));
+        assert_eq!(short, "/tmp/pyro-%C");
+
+        let long_macos_tmpdir =
+            std::path::Path::new("/var/folders/zz/zyxvpxvq6csfxvn_n0000000000000/T");
+        let fallback = control_path_for_dir(long_macos_tmpdir);
+        assert_eq!(fallback, "/tmp/pyro-%C");
+        assert!(fallback.len() + SSH_CONTROL_PATH_EXPANSION_BYTES <= MAX_UNIX_SOCKET_PATH);
     }
 
     #[test]

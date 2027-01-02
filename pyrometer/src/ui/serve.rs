@@ -298,12 +298,34 @@ fn draw_groups(
                 base.fg(state_color).add_modifier(ratatui::style::Modifier::BOLD),
             ),
             Span::styled(
-                format!("{:>8}", rate_cell(group.prefill_smooth)),
-                base.fg(theme.series[0]),
+                format!(
+                    "{:>8}",
+                    if group.serving_ranks() > 0 {
+                        rate_cell(group.prefill_smooth)
+                    } else {
+                        "—".to_string()
+                    }
+                ),
+                base.fg(if group.serving_ranks() > 0 {
+                    theme.series[0]
+                } else {
+                    theme.dim
+                }),
             ),
             Span::styled(
-                format!("{:>9}", rate_cell(group.decode_smooth)),
-                base.fg(theme.series[2]),
+                format!(
+                    "{:>9}",
+                    if group.serving_ranks() > 0 {
+                        rate_cell(group.decode_smooth)
+                    } else {
+                        "—".to_string()
+                    }
+                ),
+                base.fg(if group.serving_ranks() > 0 {
+                    theme.series[2]
+                } else {
+                    theme.dim
+                }),
             ),
             Span::styled(
                 format!("{:>7}", group.active),

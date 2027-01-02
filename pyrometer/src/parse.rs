@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 
+use crate::config::AUTO_METRICS_URL;
 use crate::sample::{
     CpuSample, DiskCounters, GpuProcess, GpuSample, NetIface, Sample, ServeSample, UmaMemory,
 };
@@ -50,19 +51,64 @@ pub fn build_macos_probe_script(metrics_url: Option<&str>) -> String {
     script.push_str("ps -axo pid=,rss=,%cpu=,comm= 2>/dev/null || true\n");
 
     if let Some(url) = metrics_url {
-        let base = url.trim_end_matches('/');
-        let metrics_url = shell_quote(&format!("{base}/metrics"));
-        let models_url = shell_quote(&format!("{base}/v1/models"));
+        if url.eq_ignore_ascii_case(AUTO_METRICS_URL) {
+            script.push_str(
+                "_pyro_ports='8080 8000'\n\
+                 if command -v lsof >/dev/null 2>&1; then\n\
+                   _pyro_pids=\"\"\n\
+                   if command -v pgrep >/dev/null 2>&1; then\n\
+                     _pyro_pids=$(pgrep -x superalloy 2>/dev/null | paste -sd, -)\n\
+                   fi\n\
+                   if [ -n \"$_pyro_pids\" ]; then\n\
+                     _pyro_extra=$(lsof -nP -a -iTCP -sTCP:LISTEN -p \"$_pyro_pids\" -Fn 2>/dev/null | sed -n 's/^n.*:\\([0-9][0-9]*\\)$/\\1/p' | sort -nu)\n\
+                   else\n\
+                     _pyro_extra=$(lsof -nP -a -iTCP -sTCP:LISTEN -c superalloy -Fn 2>/dev/null | sed -n 's/^n.*:\\([0-9][0-9]*\\)$/\\1/p' | sort -nu)\n\
+                   fi\n\
+                   for _p in $_pyro_extra; do\n\
+                     case \" $_pyro_ports \" in *\" $_p \"*) ;; *) _pyro_ports=\"$_pyro_ports $_p\" ;; esac\n\
+                   done\n\
+                 fi\n\
+                 _pyro_best_port=\"\"\n\
+                 _pyro_best_body=\"\"\n\
+                 for _p in $_pyro_ports; do\n\
+                   _body=$(curl -sf --max-time 0.5 \"http://127.0.0.1:${_p}/metrics\" 2>/dev/null || true)\n\
+                   [ -n \"$_body\" ] || continue\n\
+                   if printf '%s\\n' \"$_body\" | grep -qE '^(superalloy_|vllm:)'; then\n\
+                     if [ -z \"$_pyro_best_port\" ]; then\n\
+                       _pyro_best_port=\"$_p\"\n\
+                       _pyro_best_body=\"$_body\"\n\
+                     fi\n\
+                     if printf '%s\\n' \"$_body\" | grep -qE '^(superalloy_(requests_active|active_requests|kv_pages_total) [1-9]|vllm:)'; then\n\
+                       _pyro_best_port=\"$_p\"\n\
+                       _pyro_best_body=\"$_body\"\n\
+                       break\n\
+                     fi\n\
+                   fi\n\
+                 done\n",
+            );
+            push_probe_section(&mut script, "METRICS");
+            script.push_str(
+                "if [ -n \"$_pyro_best_body\" ]; then printf '%s\\n' \"$_pyro_best_body\"; fi\n",
+            );
+            push_probe_section(&mut script, "MODELS");
+            script.push_str(
+                "if [ -n \"$_pyro_best_port\" ]; then curl -sf --max-time 1.5 \"http://127.0.0.1:${_pyro_best_port}/v1/models\" 2>/dev/null || true; fi\nprintf '\\n'\n",
+            );
+        } else {
+            let base = url.trim_end_matches('/');
+            let metrics_url = shell_quote(&format!("{base}/metrics"));
+            let models_url = shell_quote(&format!("{base}/v1/models"));
 
-        push_probe_section(&mut script, "METRICS");
-        script.push_str(&format!(
-            "curl -sf --max-time 1.5 {metrics_url} 2>/dev/null || true\nprintf '\\n'\n"
-        ));
+            push_probe_section(&mut script, "METRICS");
+            script.push_str(&format!(
+                "curl -sf --max-time 1.5 {metrics_url} 2>/dev/null || true\nprintf '\\n'\n"
+            ));
 
-        push_probe_section(&mut script, "MODELS");
-        script.push_str(&format!(
-            "curl -sf --max-time 1.5 {models_url} 2>/dev/null || true\nprintf '\\n'\n"
-        ));
+            push_probe_section(&mut script, "MODELS");
+            script.push_str(&format!(
+                "curl -sf --max-time 1.5 {models_url} 2>/dev/null || true\nprintf '\\n'\n"
+            ));
+        }
     }
 
     script
@@ -1068,6 +1114,21 @@ mod tests {
         assert!(with_metrics.contains("curl -sf --max-time 1.5 'http://127.0.0.1:8080/metrics'"));
         assert!(with_metrics.contains("curl -sf --max-time 1.5 'http://127.0.0.1:8080/v1/models'"));
         assert!(!with_metrics.contains("8080//metrics"));
+
+        let auto = build_macos_probe_script(Some(AUTO_METRICS_URL));
+        assert!(auto.contains("===PYRO:METRICS==="));
+        assert!(auto.contains("===PYRO:MODELS==="));
+        assert!(auto.contains("_pyro_ports='8080 8000'"));
+        assert!(auto.contains("lsof -nP -a -iTCP -sTCP:LISTEN"));
+        assert!(auto.contains("http://127.0.0.1:${_p}/metrics"));
+        assert!(auto.contains("http://127.0.0.1:${_pyro_best_port}/v1/models"));
+        let syntax = std::process::Command::new("sh")
+            .arg("-n")
+            .arg("-c")
+            .arg(&auto)
+            .status()
+            .expect("spawn sh -n");
+        assert!(syntax.success(), "auto-discovery probe script must be valid sh");
     }
 
     #[test]

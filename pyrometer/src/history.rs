@@ -156,7 +156,7 @@ impl NodeHistory {
 
     /// Derives rates for `sample`, appends it, prunes past [`MAX_HISTORY_SECS`],
     /// and refreshes the window-dependent rolling metrics.
-    pub fn push_sample(&mut self, sample: Sample) {
+    pub fn push_sample(&mut self, mut sample: Sample) {
         let mut derived = Derived {
             timestamp_unix: sample.timestamp_unix,
             monotonic_ms: sample.monotonic_ms,
@@ -218,12 +218,20 @@ impl NodeHistory {
                 });
             }
 
-            if let (Some((prev, _)), Some(dt)) = (self.points.back(), prev_dt) {
+            let mut carried_model: Option<String> = None;
+            if let (Some((prev, prev_derived)), Some(dt)) = (self.points.back(), prev_dt) {
                 if let Some(prev_serve) = prev.serve.as_ref() {
                     if !rate_segment_break(prev, &sample) {
+                        if derived.model.is_none() {
+                            carried_model = prev_derived.model.clone();
+                            derived.model = carried_model.clone();
+                        }
                         derive_serve_rates(prev_serve, serve, dt, &mut derived);
                     }
                 }
+            }
+            if let (Some(model), Some(serve_mut)) = (carried_model, sample.serve.as_mut()) {
+                serve_mut.model = Some(model);
             }
         }
 
@@ -656,7 +664,11 @@ fn rate_segment_break(prev: &Sample, curr: &Sample) -> bool {
     match (prev.serve.as_ref(), curr.serve.as_ref()) {
         (None, None) => false,
         (Some(p), Some(c)) => {
-            p.stack != c.stack || p.model != c.model || serve_counter_reset(p, c)
+            let model_changed = matches!(
+                (p.model.as_deref(), c.model.as_deref()),
+                (Some(pm), Some(cm)) if pm != cm
+            );
+            p.stack != c.stack || model_changed || serve_counter_reset(p, c)
         }
         _ => true,
     }
@@ -941,6 +953,18 @@ mod tests {
         let d = h.latest().unwrap().1;
         assert_eq!(d.prefill_raw, 0.0);
         assert_eq!(d.decode_raw, 0.0);
+        assert_eq!(d.model.as_deref(), Some("other-model"));
+
+        // Transient /v1/models timeout (model = None) must NOT break rates or drop model name.
+        let mut missing_model = serving_sample(5, 4000, 1200, 950);
+        if let Some(serve) = missing_model.serve.as_mut() {
+            serve.stack = "vllm".to_string();
+            serve.model = None;
+        }
+        h.push_sample(missing_model);
+        let d = h.latest().unwrap().1;
+        assert_eq!(d.prefill_raw, 300.0);
+        assert_eq!(d.decode_raw, 150.0);
         assert_eq!(d.model.as_deref(), Some("other-model"));
     }
 
