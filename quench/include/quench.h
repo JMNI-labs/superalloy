@@ -427,6 +427,60 @@ QuenchStatus quench_icb_execute(
 
 void quench_icb_destroy(QuenchIndirectCommandBuffer* icb);
 
+// ============================================================================
+// Native macOS AVAssetWriter H.264 + AAC MP4 Muxer
+// ============================================================================
+
+QuenchStatus quench_mux_mp4_h264_aac(
+    const char* out_path,
+    const uint8_t* rgb_frames,
+    uint32_t num_frames,
+    uint32_t width,
+    uint32_t height,
+    double fps,
+    uint32_t video_bitrate,
+    const float* audio_pcm,
+    uint32_t audio_num_frames,
+    uint32_t audio_sample_rate,
+    uint32_t audio_bitrate,
+    char* err_buf,
+    size_t err_buf_cap);
+
+// ============================================================================
+// Native macOS ImageIO & AVAssetReader Media I/O
+// ============================================================================
+
+void quench_free_media_buf(void* ptr);
+
+QuenchStatus quench_read_image_rgb8(
+    const char* in_path,
+    uint8_t** out_rgb,
+    uint32_t* out_w,
+    uint32_t* out_h,
+    char* err_buf,
+    size_t err_cap);
+
+QuenchStatus quench_write_image_rgb8(
+    const char* out_path,
+    const uint8_t* rgb,
+    uint32_t w,
+    uint32_t h,
+    char* err_buf,
+    size_t err_cap);
+
+QuenchStatus quench_read_mp4_rgb8_audio(
+    const char* in_path,
+    uint8_t** out_rgb,
+    uint32_t* out_num_frames,
+    uint32_t* out_w,
+    uint32_t* out_h,
+    double* out_fps,
+    float** out_audio_f32,
+    uint32_t* out_audio_frames,
+    uint32_t* out_audio_sr,
+    char* err_buf,
+    size_t err_cap);
+
 #ifdef __cplusplus
 } // extern "C"
 #endif

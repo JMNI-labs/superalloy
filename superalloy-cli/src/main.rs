@@ -6,6 +6,8 @@
 
 mod lattice_cmd;
 mod logging;
+#[cfg(feature = "media-io")]
+mod media_cmd;
 
 use logging::{init_logging, LogFormat, LogLevel};
 
@@ -187,6 +189,9 @@ enum Command {
     Pyro(PyroArgs),
     /// Multi-Mac Thunderbolt 5 fabric diagnostics and collective microbenchmarks.
     Lattice(lattice_cmd::LatticeArgs),
+    /// Encode raw RGB8 frames (and optional stereo f32 PCM audio) into an H.264 + AAC MP4 via native AVAssetWriter.
+    #[cfg(feature = "media-io")]
+    MuxMedia(media_cmd::MuxMediaArgs),
 }
 
 #[derive(Debug, Args)]
@@ -2375,6 +2380,8 @@ async fn dispatch(cli: Cli) -> Result<(), SuperalloyError> {
             Ok(())
         }
         Command::Lattice(args) => lattice_cmd::run_lattice(args),
+        #[cfg(feature = "media-io")]
+        Command::MuxMedia(args) => media_cmd::run_mux_media(&args),
     }
 }
 

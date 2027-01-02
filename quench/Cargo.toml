@@ -12,6 +12,14 @@ description = "Thin ObjC++20 / C-ABI Metal 4 HAL and Rust wrapper for superalloy
 name = "superalloy_quench"
 path = "src/lib.rs"
 
+[features]
+default = []
+media-io = []
+
+[[test]]
+name = "e2e_media_mux"
+required-features = ["media-io"]
+
 [[bin]]
 name = "m0-archive-verify"
 path = "src/bin/m0_archive_verify.rs"

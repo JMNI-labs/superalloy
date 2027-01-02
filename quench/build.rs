@@ -13,8 +13,9 @@ fn parse_major_minor(version: &str) -> Option<(u32, u32)> {
 
 fn check_darwin_metal4_toolchain() {
     let output = Command::new("xcrun")
-        .args(["--show-sdk-version"])
-        .output();
+        .args(["--sdk", "macosx", "--show-sdk-version"])
+        .output()
+        .or_else(|_| Command::new("xcrun").args(["--show-sdk-version"]).output());
 
     let sdk_version = match output {
         Ok(out) if out.status.success() => String::from_utf8_lossy(&out.stdout).trim().to_string(),
@@ -78,10 +79,17 @@ fn main() {
     let manifest_dir = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
     let include_dir = manifest_dir.join("include");
     let src_mm = manifest_dir.join("csrc/quench.mm");
+    let media_mm = manifest_dir.join("objc/quench_media_mux.mm");
+    let media_io_mm = manifest_dir.join("objc/quench_media_io.mm");
     let hdr_h = include_dir.join("quench.h");
+    let enable_media_io = std::env::var_os("CARGO_FEATURE_MEDIA_IO").is_some();
 
     println!("cargo:rerun-if-changed={}", src_mm.display());
     println!("cargo:rerun-if-changed={}", hdr_h.display());
+    if enable_media_io {
+        println!("cargo:rerun-if-changed={}", media_mm.display());
+        println!("cargo:rerun-if-changed={}", media_io_mm.display());
+    }
 
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
         check_darwin_metal4_toolchain();
@@ -96,7 +104,11 @@ fn main() {
     build
         .cpp(true)
         .compiler("clang++")
-        .file(&src_mm)
+        .file(&src_mm);
+    if enable_media_io {
+        build.file(&media_mm).file(&media_io_mm);
+    }
+    build
         .include(&include_dir)
         .flag("-std=c++20")
         .flag("-fobjc-arc")
@@ -108,4 +120,12 @@ fn main() {
 
     println!("cargo:rustc-link-lib=framework=Metal");
     println!("cargo:rustc-link-lib=framework=Foundation");
+    if enable_media_io {
+        println!("cargo:rustc-link-lib=framework=AVFoundation");
+        println!("cargo:rustc-link-lib=framework=CoreMedia");
+        println!("cargo:rustc-link-lib=framework=CoreVideo");
+        println!("cargo:rustc-link-lib=framework=AudioToolbox");
+        println!("cargo:rustc-link-lib=framework=ImageIO");
+        println!("cargo:rustc-link-lib=framework=CoreGraphics");
+    }
 }

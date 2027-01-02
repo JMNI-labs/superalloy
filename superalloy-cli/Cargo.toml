@@ -12,6 +12,10 @@ description = "Zero-Python Metal 4 inference CLI (`superalloy` binary: run, plan
 name = "superalloy"
 path = "src/main.rs"
 
+[features]
+default = []
+media-io = ["superalloy-quench/media-io"]
+
 [dependencies]
 clap = { version = "4", features = ["derive"] }
 hex = "0.4"
