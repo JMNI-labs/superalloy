@@ -1763,27 +1763,20 @@ fn run_follower_loop(
                 executor
                     .submit(program_index as usize, pipe_ctx)
                     .map_err(|e| format!("follower submit failed: {e}"))?;
-                let mut follower_stalled = false;
+                let mut logged_stall = false;
                 let frame = loop {
-                    let wait_ms = if follower_stalled { 100 } else { gpu_timeout_ms };
-                    match executor.wait_next_completion(wait_ms) {
+                    match executor.wait_next_completion(gpu_timeout_ms) {
                         Ok(Some(frame)) => break frame,
                         Ok(None) => {
                             return Err("follower wait_next_completion returned None".to_string());
                         }
                         Err(ForgeError::GpuFenceTimeout { fence, timeout_ms }) => {
-                            if !follower_stalled {
-                                follower_stalled = true;
+                            if !logged_stall {
+                                logged_stall = true;
                                 tracing::warn!(
                                     fence,
                                     timeout_ms,
                                     "follower GPU fence wait timed out without Metal error; continuing to wait"
-                                );
-                            }
-                            if executor.is_poisoned() {
-                                return Err(
-                                    "follower executor poisoned while waiting for delayed GPU fence"
-                                        .to_string(),
                                 );
                             }
                         }
@@ -3177,6 +3170,11 @@ fn run_worker_loop(
                                     executor.inject_fault(reason);
                                 }
                                 Ok(WorkerCommand::Cancel { request_id }) => {
+                                    let deferred_removed =
+                                        cancel_deferred_command(&mut deferred_cmds, request_id);
+                                    if deferred_removed > 0 {
+                                        tracked_ingress.fetch_sub(deferred_removed, Ordering::AcqRel);
+                                    }
                                     scheduler.cancel_request(request_id);
                                     streams.remove(&request_id);
                                     let before = diffusion_queue.len();
@@ -3558,6 +3556,18 @@ fn run_worker_loop(
     let _ = scheduler.drain_temper(shutdown_timeout);
     coordinator.shutdown();
     let _ = executor.shutdown_drain(shutdown_timeout);
+}
+
+/// Remove any deferred `Submit` / `SubmitDiffusion` matching `request_id` queued during a
+/// recoverable GPU stall and return the number of ingress slots to release.
+fn cancel_deferred_command(deferred: &mut VecDeque<WorkerCommand>, request_id: u64) -> u64 {
+    let before = deferred.len();
+    deferred.retain(|cmd| match cmd {
+        WorkerCommand::Submit { request_id: id, .. }
+        | WorkerCommand::SubmitDiffusion { request_id: id, .. } => *id != request_id,
+        _ => true,
+    });
+    (before - deferred.len()) as u64
 }
 
 /// RAII guard for at most one active background next-chunk SSD embedding prefetch thread.
@@ -11081,6 +11091,87 @@ mod tests {
             &specs,
             &[],
             &mut buf,
+        ));
+    }
+
+    #[test]
+    fn cancel_deferred_command_prunes_matching_submit_and_diffusion_requests() {
+        let (tx1, _rx1) = tokio_mpsc::unbounded_channel();
+        let (tx2, _rx2) = tokio_mpsc::unbounded_channel();
+        let (tx3, _rx3) = tokio_mpsc::unbounded_channel();
+        let mk_inf = || InferenceRequest {
+            prompt_tokens: vec![1, 2, 3],
+            message_cuts: vec![],
+            initial_start: OutputStart::Content,
+            max_output_tokens: 4,
+            sampling: ResolvedSamplingRequest {
+                temperature: 0.0,
+                top_k: 0,
+                top_p: 1.0,
+                min_p: 0.0,
+                repetition_penalty: 1.0,
+                presence_penalty: 0.0,
+                frequency_penalty: 0.0,
+            },
+            core_parameters: vec![],
+            cache_salt: None,
+            skip_prefix_cache_write: false,
+            thinking_token_budget: None,
+            disable_tool_parsing: false,
+            registered_tool_names: vec![],
+            initial_recipient: None,
+            seed: 0,
+            verbatim: false,
+            stops: StopConfig::default(),
+            grammar: None,
+            image_tensor_bytes: None,
+            vision_grid_thw: None,
+        };
+        let mk_diff = || DiffusionImageRequest {
+            prompt: "test".to_string(),
+            prompt_tokens: vec![1],
+            negative_prompt_tokens: vec![],
+            size: None,
+            bucket_index: 0,
+            steps: 1,
+            seed: 0,
+            output_format: "png".to_string(),
+            reference_images: vec![],
+            reference_image_tensor_bytes: None,
+            reference_vision_grid_thw: None,
+            reference_media_meta: vec![],
+            stream: false,
+            core_parameters: vec![],
+        };
+
+        let mut deferred = VecDeque::new();
+        deferred.push_back(WorkerCommand::Submit {
+            request_id: 10,
+            req: mk_inf(),
+            tx: tx1,
+        });
+        deferred.push_back(WorkerCommand::SubmitDiffusion {
+            request_id: 20,
+            req: mk_diff(),
+            tx: tx2,
+        });
+        deferred.push_back(WorkerCommand::Submit {
+            request_id: 30,
+            req: mk_inf(),
+            tx: tx3,
+        });
+
+        assert_eq!(cancel_deferred_command(&mut deferred, 99), 0);
+        assert_eq!(deferred.len(), 3);
+
+        assert_eq!(cancel_deferred_command(&mut deferred, 10), 1);
+        assert_eq!(deferred.len(), 2);
+
+        assert_eq!(cancel_deferred_command(&mut deferred, 20), 1);
+        assert_eq!(deferred.len(), 1);
+        assert!(matches!(
+            deferred.front(),
+            Some(WorkerCommand::Submit { request_id: 30, .. })
         ));
     }
 }
