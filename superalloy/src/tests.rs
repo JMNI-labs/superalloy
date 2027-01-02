@@ -204,6 +204,8 @@ fn build_test_ingot_core(
         core_parameters: vec![],
         speculative: None,
         diffusion: None,
+        adapter: None,
+        adapter_base_spans: Vec::new(),
         tiered_slabs: Vec::new(),
         slab_staging_allocation_ids: Vec::new(),
     };
@@ -652,6 +654,8 @@ fn stage_cluster_ingot_verifies_multi_rank_directory_without_gpu_init() {
         core_parameters: vec![],
         speculative: None,
         diffusion: None,
+        adapter: None,
+        adapter_base_spans: Vec::new(),
         tiered_slabs: Vec::new(),
         slab_staging_allocation_ids: Vec::new(),
     };

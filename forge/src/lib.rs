@@ -3,6 +3,7 @@
 //! Strictly ZERO Python, ZERO `MTL4Compiler`, ZERO shader source strings in serving paths,
 //! ZERO environment-variable behavior toggles, and ZERO model/recipe policy branches.
 
+pub mod adapter;
 pub mod error;
 pub mod executor;
 pub mod frontend;
@@ -17,6 +18,11 @@ pub mod server;
 pub(crate) mod server_transport;
 pub mod slab_store;
 
+pub use adapter::{
+    merge_dirty_spans, plan_cohort_execution, restore_span_from_ingot_container,
+    verify_adapter_compatibility, AdapterController, AdapterPayloadSource, AdapterSwitchReport,
+    AdapterTargetHost, DirtySpan, LoadedAdapterInput, NativeModelAdapterHost, PlannedPatchStep,
+};
 pub use error::ForgeError;
 pub use executor::{
     validate_completion_frame, CompletedFrame, CompletionRecord, CompletionStatus, EventStageGuard,

@@ -7,9 +7,10 @@ use serde::Serialize;
 use crate::contract::{cache_geometry_fingerprint_for_ranks, resolve_completion_token_capacity};
 use crate::error::IngotError;
 use crate::proto::{
-    AudioPcmFormat, CoreParameterSpec, DefaultSamplingParameters, DiffusionContract,
-    DynamicCapacityGroup, EmbeddingTableDesc, FrontendContract, MediaModality, MediaPixelFormat,
-    ProgramKind, SpeculativeContract, StorageClass, TensorDType, VisionCapacity, VocabContract,
+    AdapterBaseSpan, AdapterInfo, AudioPcmFormat, CoreParameterSpec, DefaultSamplingParameters,
+    DiffusionContract, DynamicCapacityGroup, EmbeddingTableDesc, FrontendContract, MediaModality,
+    MediaPixelFormat, ProgramKind, SpeculativeContract, StorageClass, TensorDType, VisionCapacity,
+    VocabContract,
 };
 use crate::safetensors::ContainerForm;
 use crate::signing::{CoreClaim, VerifiedCore};
@@ -78,6 +79,70 @@ impl SpeculativeInspect {
                 ple_storage: "none".to_string(),
                 valid_vocabulary: 0,
             },
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct AdapterBaseSpanInspect {
+    pub base_allocation_id: u32,
+    pub byte_offset: u64,
+    pub byte_length: u64,
+    pub base_payload_sha256_hex: String,
+}
+
+impl AdapterBaseSpanInspect {
+    pub fn from_proto(span: &AdapterBaseSpan) -> Self {
+        Self {
+            base_allocation_id: span.base_allocation_id,
+            byte_offset: span.byte_offset,
+            byte_length: span.byte_length,
+            base_payload_sha256_hex: hex::encode(&span.base_payload_sha256),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct AdapterInspect {
+    pub base_model_identity: String,
+    pub adapter_name: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub source_base_core_id_hex: String,
+    pub default_scale: f32,
+    pub staging_allocation_id: u32,
+    pub staging_nbytes: u64,
+    pub span_count: usize,
+    pub total_span_bytes: u64,
+    pub patch_targets: Vec<String>,
+    pub base_spans: Vec<AdapterBaseSpanInspect>,
+}
+
+impl AdapterInspect {
+    pub fn from_contract(
+        info: &AdapterInfo,
+        spans: &[AdapterBaseSpan],
+        graphs: &[crate::proto::GraphContract],
+    ) -> Self {
+        let mut patch_targets = Vec::new();
+        for g in graphs {
+            if !g.patch_target.is_empty() && !patch_targets.contains(&g.patch_target) {
+                patch_targets.push(g.patch_target.clone());
+            }
+        }
+        let total_span_bytes = spans
+            .iter()
+            .fold(0u64, |acc, s| acc.saturating_add(s.byte_length));
+        Self {
+            base_model_identity: info.base_model_identity.clone(),
+            adapter_name: info.adapter_name.clone(),
+            source_base_core_id_hex: hex::encode(&info.source_base_core_id),
+            default_scale: info.default_scale,
+            staging_allocation_id: info.staging_allocation_id,
+            staging_nbytes: info.staging_nbytes,
+            span_count: spans.len(),
+            total_span_bytes,
+            patch_targets,
+            base_spans: spans.iter().map(AdapterBaseSpanInspect::from_proto).collect(),
         }
     }
 }
@@ -229,6 +294,8 @@ pub struct GraphInspect {
     pub embedding_tables: Vec<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub media_bucket_index: Option<u32>,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub patch_target: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -267,6 +334,9 @@ pub struct DeploymentInspect {
     pub tiered_slab_count: usize,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub slab_staging_allocation_ids: Vec<u32>,
+    pub is_adapter_core: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub adapter: Option<AdapterInspect>,
     pub supported_reasoning_efforts: Vec<String>,
     pub default_reasoning_effort: String,
     pub cache_geometry_fingerprint: String,
@@ -427,6 +497,7 @@ pub fn build_inspect_report_with_options(
                         arg_binding_count: g.arg_bindings.len(),
                         embedding_tables: g.embedding_tables.clone(),
                         media_bucket_index: g.media_bucket_index,
+                        patch_target: g.patch_target.clone(),
                     })
                     .collect(),
             )
@@ -502,6 +573,14 @@ pub fn build_inspect_report_with_options(
             is_omni: contract.is_omni(),
             tiered_slab_count: contract.tiered_slabs.len(),
             slab_staging_allocation_ids: contract.slab_staging_allocation_ids.clone(),
+            is_adapter_core: contract.is_adapter_core(),
+            adapter: contract.adapter.as_ref().map(|info| {
+                AdapterInspect::from_contract(
+                    info,
+                    &contract.adapter_base_spans,
+                    &contract.graphs,
+                )
+            }),
             supported_reasoning_efforts,
             default_reasoning_effort,
             cache_geometry_fingerprint: hex::encode(cache_geometry_fingerprint_for_ranks(

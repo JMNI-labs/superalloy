@@ -9,10 +9,14 @@ from smelt.preparation.compact import (
     validate_compact_mode,
 )
 from smelt.preparation.contract import (
+    ADAPTER_BASE_SPAN_COMMITMENT_DOMAIN,
     EXECUTION_ABI_VERSION,
     MODEL_CONTRACT_VERSION,
+    PATCH_PROGRAM_KINDS,
     PAYLOAD_FORMAT_VERSION,
     SUPPORTED_MODEL_CONTRACT_VERSIONS,
+    AdapterBaseSpanSpec,
+    AdapterInfoSpec,
     CacheGeometryContract,
     EmbeddingTableDesc,
     FrontendContract,
@@ -27,6 +31,7 @@ from smelt.preparation.contract import (
     ToolParserContract,
     ToolParserKind,
     VocabContract,
+    compute_base_span_metadata_commitment,
     encode_serving_contract_pb,
 )
 from smelt.preparation.core_storage import (
@@ -199,8 +204,11 @@ from smelt.preparation.tuning import (
 )
 
 __all__ = [
+    "ADAPTER_BASE_SPAN_COMMITMENT_DOMAIN",
     "ATTN_LORA_MAX_RANK",
     "ATTN_LORA_MIN_RANK",
+    "AdapterBaseSpanSpec",
+    "AdapterInfoSpec",
     "AllocationId",
     "AllocationRecord",
     "ArgBindingKind",
@@ -256,6 +264,7 @@ __all__ = [
     "OpType",
     "OverlayContractError",
     "OverlayEntry",
+    "PATCH_PROGRAM_KINDS",
     "PAYLOAD_FORMAT_VERSION",
     "PLE_ALIGNMENT_BYTES",
     "POISON_PATTERN_BYTES",
@@ -341,6 +350,7 @@ __all__ = [
     "apply_valid_vocabulary_mask_fp64",
     "build_steering_core_parameter_spec",
     "compose_sidecar_with_rotation",
+    "compute_base_span_metadata_commitment",
     "compute_compile_cache_key",
     "compute_file_sha256",
     "compute_kernel_source_hash",

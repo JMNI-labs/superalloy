@@ -232,7 +232,7 @@ pub struct FrontendContract {
 }
 
 /// All 11 serving program kinds plus `StartupTuning`, split-speculative `SpeculativeDraft`,
-/// and stateless `Encode` programs.
+/// stateless `Encode`, iterative `DiffusionDenoise`, and dynamic weight-patching adapter ops.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Enumeration, Serialize)]
 #[repr(i32)]
 pub enum ProgramKind {
@@ -254,6 +254,21 @@ pub enum ProgramKind {
     DiffusionEncode = 17,
     DiffusionDenoise = 18,
     DiffusionDecode = 19,
+    PatchBegin = 20,
+    PatchAccumulate = 21,
+    PatchCommit = 22,
+}
+
+impl ProgramKind {
+    /// Returns `true` for dynamic weight-patching adapter op kinds
+    /// (`PatchBegin`, `PatchAccumulate`, `PatchCommit`).
+    #[inline]
+    pub const fn is_patch_op(self) -> bool {
+        matches!(
+            self,
+            Self::PatchBegin | Self::PatchAccumulate | Self::PatchCommit
+        )
+    }
 }
 
 /// The 4 explicit `CoreStorage` preparation/fixed lifetime classes.
@@ -469,6 +484,7 @@ pub enum ValueSource {
     ReferenceMediaMeta = 59,
     NegativePromptToken = 60,
     NegativeQueryLength = 61,
+    AdapterScale = 62,
     TieredSlabSlot = 63,
 }
 
@@ -578,6 +594,8 @@ pub struct GraphContract {
     pub arg_bindings: Vec<ArgBinding>,
     #[prost(uint32, optional, tag = "16")]
     pub media_bucket_index: Option<u32>,
+    #[prost(string, tag = "17")]
+    pub patch_target: String,
 }
 
 #[derive(Clone, PartialEq, Eq, Message, Serialize)]
@@ -800,6 +818,37 @@ pub struct DiffusionContract {
     pub default_output_format: String,
 }
 
+/// Declarative metadata for a dynamic weight-patching adapter core.
+#[derive(Clone, PartialEq, Message, Serialize)]
+pub struct AdapterInfo {
+    #[prost(string, tag = "1")]
+    pub base_model_identity: String,
+    #[prost(string, tag = "2")]
+    pub adapter_name: String,
+    #[prost(bytes = "vec", tag = "3")]
+    pub source_base_core_id: Vec<u8>,
+    #[prost(float, tag = "4")]
+    pub default_scale: f32,
+    #[prost(uint32, tag = "5")]
+    pub staging_allocation_id: u32,
+    #[prost(uint64, tag = "6")]
+    pub staging_nbytes: u64,
+}
+
+/// Declarative base-model byte span mutated by an adapter core, authenticated via
+/// zero-I/O metadata commitment over overlapping base initializers.
+#[derive(Clone, PartialEq, Eq, Message, Serialize)]
+pub struct AdapterBaseSpan {
+    #[prost(uint32, tag = "1")]
+    pub base_allocation_id: u32,
+    #[prost(uint64, tag = "2")]
+    pub byte_offset: u64,
+    #[prost(uint64, tag = "3")]
+    pub byte_length: u64,
+    #[prost(bytes = "vec", tag = "4")]
+    pub base_payload_sha256: Vec<u8>,
+}
+
 /// Declarative descriptor for a 16 KiB-aligned external per-layer weight slab
 /// streamed via `F_NOCACHE` direct I/O into pinned or double-buffered Metal 4 staging slots.
 #[derive(Clone, PartialEq, Eq, Message, Serialize)]
@@ -877,6 +926,10 @@ pub struct ServingContract {
     pub speculative: Option<SpeculativeContract>,
     #[prost(message, optional, tag = "24")]
     pub diffusion: Option<DiffusionContract>,
+    #[prost(message, optional, tag = "25")]
+    pub adapter: Option<AdapterInfo>,
+    #[prost(message, repeated, tag = "26")]
+    pub adapter_base_spans: Vec<AdapterBaseSpan>,
     #[prost(message, repeated, tag = "27")]
     pub tiered_slabs: Vec<TieredSlabDesc>,
     #[prost(uint32, repeated, tag = "28")]

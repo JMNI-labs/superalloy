@@ -159,6 +159,7 @@ fn e2e_metal4_orthogonal_tiered_slabs_and_ping_pong_prefetch() {
                 tuned_bindings: Vec::new(),
                 arg_bindings: Vec::new(),
                 media_bucket_index: Some(0),
+                patch_target: String::new(),
             },
             GraphContract {
                 name: "diff_denoise".to_string(),
@@ -181,6 +182,7 @@ fn e2e_metal4_orthogonal_tiered_slabs_and_ping_pong_prefetch() {
                 tuned_bindings: Vec::new(),
                 arg_bindings: Vec::new(),
                 media_bucket_index: Some(0),
+                patch_target: String::new(),
             },
             GraphContract {
                 name: "diff_decode".to_string(),
@@ -199,6 +201,7 @@ fn e2e_metal4_orthogonal_tiered_slabs_and_ping_pong_prefetch() {
                 tuned_bindings: Vec::new(),
                 arg_bindings: Vec::new(),
                 media_bucket_index: Some(0),
+                patch_target: String::new(),
             },
         ],
         startup_tuning: Vec::new(),
@@ -240,6 +243,8 @@ fn e2e_metal4_orthogonal_tiered_slabs_and_ping_pong_prefetch() {
             supported_output_formats: vec!["png".to_string()],
             default_output_format: "png".to_string(),
         }),
+        adapter: None,
+        adapter_base_spans: Vec::new(),
         tiered_slabs: slab_descs.clone(),
         slab_staging_allocation_ids: vec![4, 5],
     };

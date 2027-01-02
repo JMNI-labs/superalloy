@@ -1404,6 +1404,9 @@ pub fn select_plan(
             | ProgramKind::DiffusionEncode
             | ProgramKind::DiffusionDenoise
             | ProgramKind::DiffusionDecode
+            | ProgramKind::PatchBegin
+            | ProgramKind::PatchAccumulate
+            | ProgramKind::PatchCommit
             | ProgramKind::Unspecified => {}
         }
     }
@@ -1975,6 +1978,7 @@ mod tests {
             tuned_bindings: vec![],
             arg_bindings: vec![],
             media_bucket_index: None,
+            patch_target: String::new(),
         };
         let cost_key = GraphCostKey::from_contract(&contract);
         CatalogProgram {
@@ -2129,6 +2133,7 @@ mod tests {
             tuned_bindings: vec![],
             arg_bindings: vec![],
             media_bucket_index: None,
+            patch_target: String::new(),
         };
         let cost_key = GraphCostKey::from_contract(&contract);
         CatalogProgram {
@@ -2520,6 +2525,7 @@ mod tests {
             tuned_bindings: vec![],
             arg_bindings: vec![],
             media_bucket_index: None,
+            patch_target: String::new(),
         };
         let mixed_p = CatalogProgram {
             program_index: 0,
@@ -2925,6 +2931,7 @@ mod tests {
             tuned_bindings: vec![],
             arg_bindings: vec![],
             media_bucket_index: None,
+            patch_target: String::new(),
         };
         let cost_key = GraphCostKey::from_contract(&contract);
         CatalogProgram {

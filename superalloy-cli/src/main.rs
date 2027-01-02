@@ -4,6 +4,7 @@
 //! Strictly ZERO environment-variable behavior toggles — all configuration comes from explicit
 //! CLI arguments or on-disk config/trust files (`~/.config/superalloy/config.toml`).
 
+mod adapter_cmd;
 mod lattice_cmd;
 mod logging;
 #[cfg(feature = "media-io")]
@@ -192,6 +193,8 @@ enum Command {
     /// Encode raw RGB8 frames (and optional stereo f32 PCM audio) into an H.264 + AAC MP4 via native AVAssetWriter.
     #[cfg(feature = "media-io")]
     MuxMedia(media_cmd::MuxMediaArgs),
+    /// Inspect a signed dynamic weight-patching adapter core (target base identity, dirty spans, patch targets, graphs).
+    InspectAdapter(adapter_cmd::InspectAdapterArgs),
 }
 
 #[derive(Debug, Args)]
@@ -2402,6 +2405,7 @@ async fn dispatch(cli: Cli) -> Result<(), SuperalloyError> {
         Command::Lattice(args) => lattice_cmd::run_lattice(args),
         #[cfg(feature = "media-io")]
         Command::MuxMedia(args) => media_cmd::run_mux_media(&args),
+        Command::InspectAdapter(args) => adapter_cmd::run_inspect_adapter(&args, &file_cfg),
     }
 }
 
@@ -3281,6 +3285,8 @@ mod tests {
             core_parameters: vec![],
             speculative: None,
             diffusion: None,
+            adapter: None,
+            adapter_base_spans: Vec::new(),
             tiered_slabs: vec![],
             slab_staging_allocation_ids: vec![],
         };
@@ -3490,6 +3496,8 @@ mod tests {
             core_parameters: vec![],
             speculative: None,
             diffusion: None,
+            adapter: None,
+            adapter_base_spans: Vec::new(),
             tiered_slabs: vec![],
             slab_staging_allocation_ids: vec![],
         };

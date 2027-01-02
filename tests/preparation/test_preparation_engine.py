@@ -266,8 +266,9 @@ def test_programs_recorder_catalog_validation_and_banned_kinds() -> None:
         with pytest.raises(ValueError, match="Banned program kind"):
             validate_program_kind(banned)
 
-    # All 11 serving kinds + StartupTuning + SpeculativeDraft + ENCODE + 3 DIFFUSION_* kinds validate cleanly.
-    assert len(list(ProgramKind)) == 17
+    # All 11 serving kinds + StartupTuning + SpeculativeDraft + ENCODE + 3 DIFFUSION_* kinds
+    # + 3 dynamic weight-patching adapter kinds (PATCH_BEGIN / PATCH_ACCUMULATE / PATCH_COMMIT).
+    assert len(list(ProgramKind)) == 20
     for kind in ProgramKind:
         assert validate_program_kind(kind.value) is kind
 

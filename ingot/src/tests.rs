@@ -183,6 +183,7 @@ fn sample_serving_contract() -> ServingContract {
                     },
                 ],
                 media_bucket_index: None,
+                patch_target: String::new(),
             },
             GraphContract {
                 name: "mixed_b2_p128".to_string(),
@@ -201,6 +202,7 @@ fn sample_serving_contract() -> ServingContract {
                 tuned_bindings: vec![],
                 arg_bindings: vec![],
                 media_bucket_index: None,
+                patch_target: String::new(),
             },
         ],
         startup_tuning: vec![StartupTuningProgram {
@@ -228,6 +230,8 @@ fn sample_serving_contract() -> ServingContract {
         core_parameters: vec![],
         speculative: None,
         diffusion: None,
+        adapter: None,
+        adapter_base_spans: Vec::new(),
         tiered_slabs: Vec::new(),
         slab_staging_allocation_ids: Vec::new(),
     }
@@ -1084,6 +1088,7 @@ fn core_parameter_spec_validation_and_protobuf_roundtrip() {
         tuned_bindings: vec![],
         arg_bindings: vec![],
         media_bucket_index: None,
+        patch_target: String::new(),
     });
     assert!(legacy.core_parameters.is_empty());
     PreparedContract::from_serving_contract(legacy, sample_allocations(), vec![])
@@ -1133,6 +1138,7 @@ fn resume_graph_missing_core_parameter_binding_rejected() {
         tuned_bindings: vec![],
         arg_bindings: vec![],
         media_bucket_index: None,
+        patch_target: String::new(),
     });
 
     // Resume graph missing the declared CoreParameter binding MUST be rejected!
@@ -1153,6 +1159,7 @@ fn resume_graph_missing_core_parameter_binding_rejected() {
         tuned_bindings: vec![],
         arg_bindings: vec![],
         media_bucket_index: None,
+        patch_target: String::new(),
     });
 
     let err = PreparedContract::from_serving_contract(s.clone(), sample_allocations(), vec![])

@@ -17,7 +17,7 @@ from __future__ import annotations
 import hashlib
 import math
 import struct
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import IntEnum
 from pathlib import PurePosixPath
@@ -101,6 +101,9 @@ _register_enum_member(ProgramKind, "ENCODE", "encode")
 _register_enum_member(ProgramKind, "DIFFUSION_ENCODE", "diffusion_encode")
 _register_enum_member(ProgramKind, "DIFFUSION_DENOISE", "diffusion_denoise")
 _register_enum_member(ProgramKind, "DIFFUSION_DECODE", "diffusion_decode")
+_register_enum_member(ProgramKind, "PATCH_BEGIN", "patch_begin")
+_register_enum_member(ProgramKind, "PATCH_ACCUMULATE", "patch_accumulate")
+_register_enum_member(ProgramKind, "PATCH_COMMIT", "patch_commit")
 _register_enum_member(ValueSourceKind, "SHARED_PREFIX_LENGTH", 48)
 _register_enum_member(ValueSourceKind, "EMBEDDING_F32", 49)
 _register_enum_member(ValueSourceKind, "SCORE_F32", 50)
@@ -115,6 +118,7 @@ _register_enum_member(ValueSourceKind, "AUDIO_OUTPUT_BYTES", 58)
 _register_enum_member(ValueSourceKind, "REFERENCE_MEDIA_META", 59)
 _register_enum_member(ValueSourceKind, "NEGATIVE_PROMPT_TOKEN", 60)
 _register_enum_member(ValueSourceKind, "NEGATIVE_QUERY_LENGTH", 61)
+_register_enum_member(ValueSourceKind, "ADAPTER_SCALE", 62)
 _register_enum_member(ValueSourceKind, "TIERED_SLAB_SLOT", 63)
 
 DIFFUSION_PROGRAM_KINDS: frozenset[ProgramKind] = frozenset(
@@ -127,6 +131,14 @@ DIFFUSION_PROGRAM_KINDS: frozenset[ProgramKind] = frozenset(
 
 # Canonical proto-name alias for the value-source enum.
 ValueSource = ValueSourceKind
+
+PATCH_PROGRAM_KINDS: frozenset[ProgramKind] = frozenset(
+    {
+        ProgramKind.PATCH_BEGIN,
+        ProgramKind.PATCH_ACCUMULATE,
+        ProgramKind.PATCH_COMMIT,
+    }
+)
 
 TEXT_FORWARD_PROGRAM_KINDS: frozenset[ProgramKind] = frozenset(
     {
@@ -200,6 +212,9 @@ _PROGRAM_KIND_TO_PROTO: dict[ProgramKind, int] = {
     ProgramKind.DIFFUSION_ENCODE: 17,
     ProgramKind.DIFFUSION_DENOISE: 18,
     ProgramKind.DIFFUSION_DECODE: 19,
+    ProgramKind.PATCH_BEGIN: 20,
+    ProgramKind.PATCH_ACCUMULATE: 21,
+    ProgramKind.PATCH_COMMIT: 22,
 }
 
 _TENSOR_DTYPE_TO_PROTO: dict[str, int] = {
@@ -728,6 +743,206 @@ class TieredSlabDesc:
         }
 
 
+ADAPTER_BASE_SPAN_COMMITMENT_DOMAIN: bytes = b"superalloy-adapter-base-span-v1\x00"
+
+
+@dataclass(frozen=True, slots=True)
+class AdapterInfoSpec:
+    """Declarative metadata for a dynamic weight-patching adapter core.
+
+    Dynamic weight-patching adapter core design (``AdapterInfo``, ``AdapterBaseSpan``,
+    ``PatchBegin`` / ``PatchAccumulate`` / ``PatchCommit``, selective dirty-span restore,
+    and zero-idle-VRAM transient staging) inspired by Luke Alonso (``@lukealonso``) and
+    NVIDIA Hyperflare (``NVIDIA/hyperflare-inference#1676``, ``#1695``, Apache-2.0), adapted
+    natively for Apple Silicon Metal 4 symbolic ``(AllocationId, byte_offset)`` rebasing and
+    ``F_NOCACHE`` direct-I/O restore.
+    """
+
+    base_model_identity: str
+    adapter_name: str
+    source_base_core_id: bytes | str = b""
+    default_scale: float = 1.0
+    staging_allocation_id: int = 0
+    staging_nbytes: int = 0
+
+    def source_base_core_id_bytes(self) -> bytes:
+        if not self.source_base_core_id:
+            return b""
+        if isinstance(self.source_base_core_id, bytes):
+            return self.source_base_core_id
+        return bytes.fromhex(self.source_base_core_id)
+
+    def validate(self) -> None:
+        if not self.base_model_identity or not self.base_model_identity.strip():
+            raise ValueError("AdapterInfoSpec.base_model_identity must be non-empty")
+        if not self.adapter_name or not self.adapter_name.strip():
+            raise ValueError("AdapterInfoSpec.adapter_name must be non-empty")
+        raw_id = self.source_base_core_id_bytes()
+        if raw_id and len(raw_id) != 32:
+            raise ValueError(
+                f"AdapterInfoSpec.source_base_core_id must be 0 or 32 bytes (got {len(raw_id)})"
+            )
+        if not math.isfinite(self.default_scale):
+            raise ValueError(f"AdapterInfoSpec.default_scale must be finite (got {self.default_scale})")
+        if self.staging_allocation_id < 0 or self.staging_nbytes < 0:
+            raise ValueError("AdapterInfoSpec staging_allocation_id and staging_nbytes must be >= 0")
+        if (self.staging_allocation_id == 0) != (self.staging_nbytes == 0):
+            raise ValueError(
+                "AdapterInfoSpec staging_allocation_id and staging_nbytes must both be 0 or both non-zero"
+            )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "base_model_identity": self.base_model_identity,
+            "adapter_name": self.adapter_name,
+            "source_base_core_id": self.source_base_core_id_bytes().hex(),
+            "default_scale": float(self.default_scale),
+            "staging_allocation_id": int(self.staging_allocation_id),
+            "staging_nbytes": int(self.staging_nbytes),
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class AdapterBaseSpanSpec:
+    """Base-model weight byte span mutated by an adapter core."""
+
+    base_allocation_id: int
+    byte_offset: int
+    byte_length: int
+    base_payload_sha256: bytes | str
+
+    def base_payload_sha256_bytes(self) -> bytes:
+        if isinstance(self.base_payload_sha256, bytes):
+            return self.base_payload_sha256
+        return bytes.fromhex(self.base_payload_sha256)
+
+    def validate(self) -> None:
+        if self.base_allocation_id < 0:
+            raise ValueError("AdapterBaseSpanSpec.base_allocation_id must be >= 0")
+        if self.byte_offset < 0:
+            raise ValueError("AdapterBaseSpanSpec.byte_offset must be >= 0")
+        if self.byte_length <= 0:
+            raise ValueError("AdapterBaseSpanSpec.byte_length must be > 0")
+        if self.byte_offset + self.byte_length >= (1 << 64):
+            raise ValueError("AdapterBaseSpanSpec byte_offset + byte_length overflows u64")
+        sha = self.base_payload_sha256_bytes()
+        if len(sha) != 32:
+            raise ValueError(
+                f"AdapterBaseSpanSpec.base_payload_sha256 must be 32 bytes (got {len(sha)})"
+            )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "base_allocation_id": int(self.base_allocation_id),
+            "byte_offset": int(self.byte_offset),
+            "byte_length": int(self.byte_length),
+            "base_payload_sha256": self.base_payload_sha256_bytes().hex(),
+        }
+
+
+def compute_base_span_metadata_commitment(
+    *,
+    base_allocation_id: int,
+    base_allocation_nbytes: int,
+    byte_offset: int,
+    byte_length: int,
+    initializers: Sequence[Mapping[str, Any]],
+    relocations: Sequence[Mapping[str, Any]] = (),
+    is_dynamic: bool = False,
+    storage_class: Any,
+) -> bytes:
+    """Compute the deterministic 32-byte SHA-256 metadata commitment matching
+    ``superalloy_ingot::compute_base_span_metadata_commitment`` byte-for-byte with zero disk I/O.
+
+    Rejects spans exceeding ``base_allocation_nbytes``, targeting dynamic or non-``PERSISTENT_WEIGHTS``
+    allocations, or overlapping any 8-byte relocation slot ``[reloc.offset, reloc.offset + 8)``.
+    """
+    if is_dynamic:
+        raise ValueError(
+            f"adapter base span cannot target dynamic allocation id {base_allocation_id}"
+        )
+    sc_norm = storage_class.value if hasattr(storage_class, "value") else storage_class
+    if sc_norm not in ("persistent_weights", 1):
+        raise ValueError(
+            f"adapter base span can only target PersistentWeights allocations "
+            f"(allocation id {base_allocation_id} has storage_class={storage_class!r})"
+        )
+    if byte_length <= 0 or byte_offset < 0:
+        raise ValueError("adapter base span requires byte_offset >= 0 and byte_length > 0")
+    span_end = byte_offset + byte_length
+    if span_end >= (1 << 64):
+        raise ValueError("adapter base span byte_offset + byte_length overflows u64")
+    if span_end > base_allocation_nbytes:
+        raise ValueError(
+            f"adapter base span [{byte_offset}, {span_end}) exceeds base allocation "
+            f"{base_allocation_id} length {base_allocation_nbytes}"
+        )
+
+    for reloc in relocations:
+        r_off = int(reloc["offset"])
+        r_end = r_off + 8
+        if byte_offset < r_end and r_off < span_end:
+            raise ValueError(
+                f"adapter base span [{byte_offset}, {span_end}) on base allocation "
+                f"{base_allocation_id} overlaps 8-byte relocation slot [{r_off}, {r_end})"
+            )
+
+    overlapping: list[tuple[int, int, bytes, int]] = []
+    for raw_init in initializers:
+        init = raw_init.to_dict() if hasattr(raw_init, "to_dict") else raw_init
+        if int(init["allocation_id"]) != base_allocation_id:
+            continue
+        # Canonical proto/contract shape nests payload slice under `source.slice`;
+        # also accept flat dicts for backwards compatibility.
+        source_obj = init.get("source")
+        if isinstance(source_obj, Mapping):
+            slice_obj = source_obj.get("slice")
+            if not isinstance(slice_obj, Mapping):
+                continue
+        else:
+            slice_obj = init
+        raw_pid = slice_obj.get("payload_id")
+        if raw_pid is None:
+            pid_hex = slice_obj.get("payload_id_hex", "")
+            pid = bytes.fromhex(str(pid_hex))
+        elif isinstance(raw_pid, bytes):
+            pid = raw_pid
+        else:
+            pid = bytes.fromhex(str(raw_pid))
+        if len(pid) != 32:
+            raise ValueError(f"initializer payload_id must be 32 bytes (got {len(pid)})")
+        init_start = int(init.get("destination_offset", 0))
+        init_nbytes = int(slice_obj["nbytes"])
+        src_base_off = int(slice_obj.get("offset", 0))
+        init_end = init_start + init_nbytes
+        ov_start = max(init_start, byte_offset)
+        ov_end = min(init_end, span_end)
+        if ov_start < ov_end:
+            rel_dst = ov_start - byte_offset
+            ov_len = ov_end - ov_start
+            src_off = src_base_off + (ov_start - init_start)
+            overlapping.append((rel_dst, ov_len, pid, src_off))
+
+    overlapping.sort(key=lambda item: (item[0], item[1], item[3], item[2]))
+
+    h = hashlib.sha256()
+    h.update(ADAPTER_BASE_SPAN_COMMITMENT_DOMAIN)
+    h.update(
+        struct.pack(
+            "<IQQQ",
+            base_allocation_id,
+            byte_offset,
+            byte_length,
+            len(overlapping),
+        )
+    )
+    for rel_dst, ov_len, pid, src_off in overlapping:
+        h.update(struct.pack("<QQ", rel_dst, ov_len))
+        h.update(pid)
+        h.update(struct.pack("<Q", src_off))
+    return h.digest()
+
+
 @dataclass(slots=True)
 class ServingContractSpec:
     """Complete validated ``ServingContract`` / ``PreparedContract``."""
@@ -758,6 +973,8 @@ class ServingContractSpec:
     core_parameters: tuple[CoreParameterSpec, ...] = ()
     speculative: SpeculativeContractSpec | None = None
     diffusion: DiffusionDeliveryContract | None = None
+    adapter: AdapterInfoSpec | None = None
+    adapter_base_spans: tuple[AdapterBaseSpanSpec, ...] = ()
     tiered_slabs: tuple[TieredSlabDesc, ...] = ()
     slab_staging_allocation_ids: tuple[int, ...] = ()
 
@@ -787,6 +1004,10 @@ class ServingContractSpec:
     def is_omni(self) -> bool:
         return self.has_diffusion_graphs() and self.has_autoregressive_graphs()
 
+    def is_adapter_core(self) -> bool:
+        """Return True when this contract describes a dynamic weight-patching adapter core."""
+        return self.adapter is not None
+
     def validate(self, storage: CoreStorage | None = None) -> None:
         if not self.model_id or not self.identity:
             raise ValueError("ServingContractSpec requires non-empty model_id and identity")
@@ -803,7 +1024,8 @@ class ServingContractSpec:
         encode_only = self.is_encode_only()
         has_diff_graphs = self.has_diffusion_graphs()
         diffusion_only = self.is_diffusion_only()
-        allow_zero_kv = encode_only or diffusion_only
+        adapter_core = self.is_adapter_core()
+        allow_zero_kv = encode_only or diffusion_only or adapter_core
 
         if self.diffusion is not None or has_diff_graphs:
             if self.model_contract_version < 4:
@@ -819,7 +1041,7 @@ class ServingContractSpec:
         self.vision.validate()
         requires_vocab = (
             False
-            if encode_only
+            if (encode_only or adapter_core)
             else (self.diffusion.requires_text_encoder if (diffusion_only and self.diffusion is not None) else True)
         )
         if self.vocab is not None:
@@ -835,8 +1057,11 @@ class ServingContractSpec:
         self.frontend.validate(vision_enabled=self.vision.max_images_per_request > 0)
         if self.cache_geometry is None:  # type: ignore[comparison-overlap]
             raise ValueError("CacheGeometryContract must be non-null")
-        self.cache_geometry.validate(encode_only=encode_only, diffusion_only=diffusion_only)
-        if encode_only:
+        self.cache_geometry.validate(
+            encode_only=encode_only or adapter_core,
+            diffusion_only=diffusion_only,
+        )
+        if encode_only or adapter_core:
             cont = self.continuation
             if cont.row_bytes == 0:
                 if cont.regions:
@@ -1112,13 +1337,119 @@ class ServingContractSpec:
                     )
         if self.diffusion is not None:
             self._validate_diffusion_contract(storage)
+        external_alloc_ids: set[int] = set()
+        if self.adapter is not None:
+            self.adapter.validate()
+            if self.diffusion is not None:
+                raise ValueError("adapter core cannot declare DiffusionDeliveryContract")
+            if self.catalog.tensor_descriptors:
+                raise ValueError(
+                    f"adapter core cannot declare TensorDescriptors (got {len(self.catalog.tensor_descriptors)})"
+                )
+            if not self.adapter_base_spans:
+                raise ValueError("adapter core must declare at least one AdapterBaseSpanSpec")
+            if not self.catalog.programs:
+                raise ValueError("adapter core must declare at least one patch program")
+            spans_by_alloc: dict[int, list[tuple[int, int]]] = {}
+            for span in self.adapter_base_spans:
+                span.validate()
+                external_alloc_ids.add(span.base_allocation_id)
+                spans_by_alloc.setdefault(span.base_allocation_id, []).append(
+                    (span.byte_offset, span.byte_offset + span.byte_length)
+                )
+            for base_alloc_id, spans in spans_by_alloc.items():
+                spans.sort()
+                for idx in range(1, len(spans)):
+                    if spans[idx][0] < spans[idx - 1][1]:
+                        raise ValueError(
+                            f"overlapping or duplicate AdapterBaseSpan on base_allocation_id "
+                            f"{base_alloc_id}: {spans[idx - 1]} overlaps {spans[idx]}"
+                        )
+            if self.adapter.staging_allocation_id:
+                if self.adapter.staging_allocation_id in external_alloc_ids:
+                    raise ValueError(
+                        f"AdapterInfoSpec.staging_allocation_id ({self.adapter.staging_allocation_id}) "
+                        "collides with a base_allocation_id in adapter_base_spans"
+                    )
+                external_alloc_ids.add(self.adapter.staging_allocation_id)
+            if storage is not None:
+                for alloc in storage.exportable_allocations():
+                    if alloc.relocations:
+                        raise ValueError(
+                            f"adapter local allocation {alloc.name!r} (id={alloc.id}) cannot "
+                            f"declare relocations (got {len(alloc.relocations)})"
+                        )
+                    if alloc.id in external_alloc_ids:
+                        raise ValueError(
+                            f"adapter local allocation {alloc.name!r} (id={alloc.id}) collides with "
+                            "a base_allocation_id or staging_allocation_id"
+                        )
+            target_phases: dict[str, list[ProgramKind]] = {}
+            for prog in self.catalog.programs:
+                if prog.signature.kind not in PATCH_PROGRAM_KINDS:
+                    raise ValueError(
+                        f"adapter core program {prog.name!r} must use a patch ProgramKind "
+                        f"(got {prog.signature.kind.value!r})"
+                    )
+                target_phases.setdefault(prog.signature.patch_target, []).append(prog.signature.kind)
+            for target, phases in target_phases.items():
+                label = target if target else "<ungrouped>"
+                saw_begin = False
+                saw_commit = False
+                for kind in phases:
+                    if kind is ProgramKind.PATCH_BEGIN:
+                        if saw_begin:
+                            raise ValueError(
+                                f"adapter patch_target {label!r} declares duplicate PATCH_BEGIN"
+                            )
+                        if saw_commit:
+                            raise ValueError(
+                                f"adapter patch_target {label!r} declares PATCH_BEGIN after PATCH_COMMIT"
+                            )
+                        saw_begin = True
+                    elif kind is ProgramKind.PATCH_ACCUMULATE:
+                        if not saw_begin:
+                            raise ValueError(
+                                f"adapter patch_target {label!r} declares PATCH_ACCUMULATE without preceding PATCH_BEGIN"
+                            )
+                        if saw_commit:
+                            raise ValueError(
+                                f"adapter patch_target {label!r} declares PATCH_ACCUMULATE after PATCH_COMMIT"
+                            )
+                    elif kind is ProgramKind.PATCH_COMMIT:
+                        if not saw_begin:
+                            raise ValueError(
+                                f"adapter patch_target {label!r} declares PATCH_COMMIT without matching PATCH_BEGIN"
+                            )
+                        if saw_commit:
+                            raise ValueError(
+                                f"adapter patch_target {label!r} declares duplicate PATCH_COMMIT"
+                            )
+                        saw_commit = True
+                if not saw_begin or not saw_commit:
+                    raise ValueError(
+                        f"adapter patch_target {label!r} must pair PATCH_BEGIN and PATCH_COMMIT "
+                        f"(saw_begin={saw_begin}, saw_commit={saw_commit})"
+                    )
+        else:
+            if self.adapter_base_spans:
+                raise ValueError("non-adapter core cannot declare adapter_base_spans")
+            for prog in self.catalog.programs:
+                if prog.signature.kind in PATCH_PROGRAM_KINDS:
+                    raise ValueError(
+                        f"non-adapter core cannot declare patch program {prog.name!r}"
+                    )
         if self.speculative is not None:
             self.speculative.validate(
                 completion_token_capacity=self.resolved_completion_token_capacity(),
                 vocabulary=self.vocab.vocabulary if self.vocab is not None else 0,
             )
         if storage is not None:
-            self.catalog.validate(storage, embedding_table_count=len(self.embedding_tables))
+            self.catalog.validate(
+                storage,
+                embedding_table_count=len(self.embedding_tables),
+                external_allocation_ids=external_alloc_ids,
+            )
         else:
             for prog in self.catalog.programs:
                 for tbl_idx in prog.embedding_tables:
@@ -1380,6 +1711,8 @@ class ServingContractSpec:
             "diffusion": (
                 self.diffusion.to_dict() if self.diffusion is not None else None
             ),
+            "adapter": self.adapter.to_dict() if self.adapter is not None else None,
+            "adapter_base_spans": [s.to_dict() for s in self.adapter_base_spans],
             "tiered_slabs": [s.to_dict() for s in self.tiered_slabs],
             "slab_staging_allocation_ids": list(self.slab_staging_allocation_ids),
             "rebuild_manifest": self.rebuild_manifest.to_dict(),
@@ -1630,6 +1963,7 @@ def _encode_graph_pb(prog: RecordedProgram) -> bytes:
             buf += _pb_bytes(15, bytes(bbuf))
     if sig.media_bucket_index is not None:
         buf += _pb_uint(16, sig.media_bucket_index, emit_zero=True)
+    buf += _pb_string(17, sig.patch_target)
     return bytes(buf)
 
 
@@ -1726,6 +2060,10 @@ def encode_serving_contract_pb(contract: ServingContractSpec) -> bytes:
         buf += _pb_bytes(23, _encode_speculative_pb(contract.speculative), emit_empty=True)
     if contract.diffusion is not None:
         buf += _pb_bytes(24, _encode_diffusion_pb(contract.diffusion), emit_empty=True)
+    if contract.adapter is not None:
+        buf += _pb_bytes(25, _encode_adapter_info_pb(contract.adapter), emit_empty=True)
+    for span in contract.adapter_base_spans:
+        buf += _pb_bytes(26, _encode_adapter_base_span_pb(span), emit_empty=True)
     for slab in contract.tiered_slabs:
         sbuf = bytearray()
         sbuf += _pb_uint(1, slab.id)
@@ -1743,6 +2081,28 @@ def encode_serving_contract_pb(contract: ServingContractSpec) -> bytes:
     if contract.slab_staging_allocation_ids:
         packed = b"".join(_pb_varint(int(x)) for x in contract.slab_staging_allocation_ids)
         buf += _pb_bytes(28, packed)
+    return bytes(buf)
+
+
+def _encode_adapter_info_pb(info: AdapterInfoSpec) -> bytes:
+    buf = bytearray()
+    buf += _pb_string(1, info.base_model_identity)
+    buf += _pb_string(2, info.adapter_name)
+    raw_id = info.source_base_core_id_bytes()
+    if raw_id:
+        buf += _pb_bytes(3, raw_id)
+    buf += _pb_float(4, info.default_scale)
+    buf += _pb_uint(5, info.staging_allocation_id)
+    buf += _pb_uint(6, info.staging_nbytes)
+    return bytes(buf)
+
+
+def _encode_adapter_base_span_pb(span: AdapterBaseSpanSpec) -> bytes:
+    buf = bytearray()
+    buf += _pb_uint(1, span.base_allocation_id)
+    buf += _pb_uint(2, span.byte_offset)
+    buf += _pb_uint(3, span.byte_length)
+    buf += _pb_bytes(4, span.base_payload_sha256_bytes())
     return bytes(buf)
 
 
@@ -1965,6 +2325,9 @@ def decode_diffusion_contract_pb(data: bytes) -> DiffusionDeliveryContract:
 
 
 __all__ = [
+    "ADAPTER_BASE_SPAN_COMMITMENT_DOMAIN",
+    "AdapterBaseSpanSpec",
+    "AdapterInfoSpec",
     "AudioPcmFormat",
     "CacheGeometryContract",
     "CoreParameterSpec",
@@ -1980,6 +2343,7 @@ __all__ = [
     "MediaBucketSpec",
     "MediaModality",
     "MediaPixelFormat",
+    "PATCH_PROGRAM_KINDS",
     "PAYLOAD_FORMAT_VERSION",
     "ProgramKind",
     "PagePlaneContract",
@@ -1996,6 +2360,7 @@ __all__ = [
     "ValueSource",
     "ValueSourceKind",
     "VocabContract",
+    "compute_base_span_metadata_commitment",
     "decode_diffusion_contract_pb",
     "encode_serving_contract_pb",
     "minimum_pages_for_request",

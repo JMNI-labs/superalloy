@@ -8,6 +8,7 @@ use std::path::{Component, Path};
 
 use blake2::digest::{Update, VariableOutput};
 use blake2::Blake2bVar;
+use sha2::{Digest, Sha256};
 
 use crate::error::IngotError;
 use crate::proto::{
@@ -104,7 +105,8 @@ impl PreparedContract {
         let encode_only = s.is_encode_only();
         let has_diffusion_graphs = s.has_diffusion_graphs();
         let diffusion_only = s.is_diffusion_only();
-        let allow_zero_kv = encode_only || diffusion_only;
+        let adapter_core = s.is_adapter_core();
+        let allow_zero_kv = encode_only || diffusion_only || adapter_core;
 
         // 1. Independent version domains:
         //    - execution_abi is strictly descriptive and NEVER gates loading.
@@ -173,8 +175,8 @@ impl PreparedContract {
         }
 
         // 2. Vocab contract (autoregressive / omni / text-conditioned diffusion contracts require it;
-        //    encode-only and non-text-conditioned diffusion-only contracts do not).
-        let requires_vocab = if encode_only {
+        //    encode-only, adapter cores, and non-text-conditioned diffusion-only contracts do not).
+        let requires_vocab = if encode_only || adapter_core {
             false
         } else if diffusion_only {
             s.diffusion
@@ -227,12 +229,17 @@ impl PreparedContract {
         let cache_geo = s.cache_geometry.as_ref().ok_or_else(|| {
             IngotError::ContractValidation("missing required CacheGeometry".to_string())
         })?;
-        validate_cache_geometry(cache_geo, s.page_tokens, encode_only, diffusion_only)?;
+        validate_cache_geometry(
+            cache_geo,
+            s.page_tokens,
+            encode_only || adapter_core,
+            diffusion_only,
+        )?;
 
         let continuation = s.continuation.as_ref().ok_or_else(|| {
             IngotError::ContractValidation("missing required ContinuationLayout".to_string())
         })?;
-        validate_continuation_layout(continuation, cache_geo.row_bytes, encode_only)?;
+        validate_continuation_layout(continuation, cache_geo.row_bytes, encode_only || adapter_core)?;
 
         // 7. Allocations (4 storage classes + 2 dynamic groups + unique IDs/names).
         let mut alloc_by_id: HashMap<u32, &Allocation> = HashMap::new();
@@ -466,6 +473,223 @@ impl PreparedContract {
             &initialized_allocs,
         )?;
 
+        // 9f. Validate adapter-core invariants (or forbid adapter-only fields on non-adapter cores)
+        //     and collect external base/staging allocation IDs permitted in patch graph arg_bindings.
+        let mut extra_arg_alloc_ids: HashSet<u32> = HashSet::new();
+        if let Some(adapter) = s.adapter.as_ref() {
+            if adapter.base_model_identity.trim().is_empty() {
+                return Err(IngotError::ContractValidation(
+                    "AdapterInfo.base_model_identity must be non-empty".to_string(),
+                ));
+            }
+            if adapter.adapter_name.trim().is_empty() {
+                return Err(IngotError::ContractValidation(
+                    "AdapterInfo.adapter_name must be non-empty".to_string(),
+                ));
+            }
+            if !adapter.source_base_core_id.is_empty() && adapter.source_base_core_id.len() != 32 {
+                return Err(IngotError::ContractValidation(format!(
+                    "AdapterInfo.source_base_core_id must be empty or 32 bytes (got {})",
+                    adapter.source_base_core_id.len()
+                )));
+            }
+            if !adapter.default_scale.is_finite() {
+                return Err(IngotError::ContractValidation(format!(
+                    "AdapterInfo.default_scale must be finite (got {})",
+                    adapter.default_scale
+                )));
+            }
+            if (adapter.staging_allocation_id == 0) != (adapter.staging_nbytes == 0) {
+                return Err(IngotError::ContractValidation(format!(
+                    "AdapterInfo staging_allocation_id ({}) and staging_nbytes ({}) must both be 0 or both be non-zero",
+                    adapter.staging_allocation_id, adapter.staging_nbytes
+                )));
+            }
+            if s.diffusion.is_some() {
+                return Err(IngotError::ContractValidation(
+                    "adapter core cannot declare DiffusionContract".to_string(),
+                ));
+            }
+            if !s.tensors.is_empty() {
+                return Err(IngotError::ContractValidation(format!(
+                    "adapter core cannot declare TensorDescriptors (got {})",
+                    s.tensors.len()
+                )));
+            }
+            if s.adapter_base_spans.is_empty() {
+                return Err(IngotError::ContractValidation(
+                    "adapter core must declare at least one AdapterBaseSpan".to_string(),
+                ));
+            }
+            if s.graphs.is_empty() {
+                return Err(IngotError::ContractValidation(
+                    "adapter core must declare at least one patch graph".to_string(),
+                ));
+            }
+            let mut spans_by_base_alloc: HashMap<u32, Vec<(u64, u64)>> = HashMap::new();
+            for (idx, span) in s.adapter_base_spans.iter().enumerate() {
+                if span.byte_length == 0 {
+                    return Err(IngotError::ContractValidation(format!(
+                        "adapter_base_spans[{idx}] byte_length must be > 0"
+                    )));
+                }
+                let end = span.byte_offset.checked_add(span.byte_length).ok_or_else(|| {
+                    IngotError::ContractValidation(format!(
+                        "adapter_base_spans[{idx}] byte_offset + byte_length overflows u64"
+                    ))
+                })?;
+                if span.base_payload_sha256.len() != 32 {
+                    return Err(IngotError::ContractValidation(format!(
+                        "adapter_base_spans[{idx}] base_payload_sha256 must be 32 bytes (got {})",
+                        span.base_payload_sha256.len()
+                    )));
+                }
+                extra_arg_alloc_ids.insert(span.base_allocation_id);
+                spans_by_base_alloc
+                    .entry(span.base_allocation_id)
+                    .or_default()
+                    .push((span.byte_offset, end));
+            }
+            for (base_alloc_id, mut spans) in spans_by_base_alloc {
+                spans.sort_unstable_by_key(|&(start, end)| (start, end));
+                for w in spans.windows(2) {
+                    let (s0, e0) = w[0];
+                    let (s1, _e1) = w[1];
+                    if s1 < e0 {
+                        return Err(IngotError::ContractValidation(format!(
+                            "overlapping or duplicate AdapterBaseSpan on base_allocation_id {base_alloc_id}: [{s0}, {e0}) overlaps start {s1}"
+                        )));
+                    }
+                }
+            }
+            if adapter.staging_allocation_id != 0 {
+                if extra_arg_alloc_ids.contains(&adapter.staging_allocation_id) {
+                    return Err(IngotError::ContractValidation(format!(
+                        "AdapterInfo.staging_allocation_id ({}) collides with a base_allocation_id in adapter_base_spans",
+                        adapter.staging_allocation_id
+                    )));
+                }
+                extra_arg_alloc_ids.insert(adapter.staging_allocation_id);
+            }
+            for alloc in &self.allocations {
+                if !alloc.relocations.is_empty() {
+                    return Err(IngotError::ContractValidation(format!(
+                        "adapter local allocation `{}` (id={}) cannot declare relocations (got {})",
+                        alloc.name,
+                        alloc.id,
+                        alloc.relocations.len()
+                    )));
+                }
+                if extra_arg_alloc_ids.contains(&alloc.id) {
+                    return Err(IngotError::ContractValidation(format!(
+                        "adapter local allocation `{}` (id={}) collides with a base_allocation_id or staging_allocation_id",
+                        alloc.name, alloc.id
+                    )));
+                }
+            }
+            for init in &self.initializers {
+                if extra_arg_alloc_ids.contains(&init.allocation_id) {
+                    return Err(IngotError::ContractValidation(format!(
+                        "adapter initializer cannot target base or staging allocation_id {}",
+                        init.allocation_id
+                    )));
+                }
+            }
+            // Group patch graphs by patch_target (or "" when ungrouped) and validate
+            // Begin -> Accumulate* -> Commit pairing & order per target so a Commit-only
+            // adapter can never write an uninitialized staging buffer into base weights.
+            let mut target_phases: HashMap<&str, Vec<ProgramKind>> = HashMap::new();
+            for g in &s.graphs {
+                let kind = ProgramKind::try_from(g.kind).map_err(|_| {
+                    IngotError::ContractValidation(format!(
+                        "graph `{}` has unknown ProgramKind {}",
+                        g.name, g.kind
+                    ))
+                })?;
+                if !kind.is_patch_op() {
+                    return Err(IngotError::ContractValidation(format!(
+                        "adapter core graph `{}` must have a patch ProgramKind (got {kind:?})",
+                        g.name
+                    )));
+                }
+                target_phases
+                    .entry(g.patch_target.as_str())
+                    .or_default()
+                    .push(kind);
+            }
+            for (target, phases) in &target_phases {
+                let label = if target.is_empty() {
+                    "<ungrouped>"
+                } else {
+                    *target
+                };
+                let mut saw_begin = false;
+                let mut saw_commit = false;
+                for &kind in phases {
+                    match kind {
+                        ProgramKind::PatchBegin => {
+                            if saw_begin {
+                                return Err(IngotError::ContractValidation(format!(
+                                    "adapter patch_target `{label}` declares duplicate PatchBegin"
+                                )));
+                            }
+                            if saw_commit {
+                                return Err(IngotError::ContractValidation(format!(
+                                    "adapter patch_target `{label}` declares PatchBegin after PatchCommit"
+                                )));
+                            }
+                            saw_begin = true;
+                        }
+                        ProgramKind::PatchAccumulate => {
+                            if !saw_begin {
+                                return Err(IngotError::ContractValidation(format!(
+                                    "adapter patch_target `{label}` declares PatchAccumulate without a preceding PatchBegin"
+                                )));
+                            }
+                            if saw_commit {
+                                return Err(IngotError::ContractValidation(format!(
+                                    "adapter patch_target `{label}` declares PatchAccumulate after PatchCommit"
+                                )));
+                            }
+                        }
+                        ProgramKind::PatchCommit => {
+                            if !saw_begin {
+                                return Err(IngotError::ContractValidation(format!(
+                                    "adapter patch_target `{label}` declares PatchCommit without a matching PatchBegin"
+                                )));
+                            }
+                            if saw_commit {
+                                return Err(IngotError::ContractValidation(format!(
+                                    "adapter patch_target `{label}` declares duplicate PatchCommit"
+                                )));
+                            }
+                            saw_commit = true;
+                        }
+                        _ => {}
+                    }
+                }
+                if !saw_begin || !saw_commit {
+                    return Err(IngotError::ContractValidation(format!(
+                        "adapter patch_target `{label}` must pair PatchBegin and PatchCommit (saw_begin={saw_begin}, saw_commit={saw_commit})"
+                    )));
+                }
+            }
+        } else {
+            if !s.adapter_base_spans.is_empty() {
+                return Err(IngotError::ContractValidation(
+                    "non-adapter core cannot declare adapter_base_spans".to_string(),
+                ));
+            }
+            for g in &s.graphs {
+                if ProgramKind::try_from(g.kind).is_ok_and(ProgramKind::is_patch_op) {
+                    return Err(IngotError::ContractValidation(format!(
+                        "non-adapter core cannot declare patch graph `{}`",
+                        g.name
+                    )));
+                }
+            }
+        }
+
         // 10. Validate graphs & collect request input/state allocation IDs for startup-tuning isolation.
         let mut graphs_by_name: HashMap<&str, &GraphContract> = HashMap::new();
         let mut request_input_or_state_allocs: HashSet<u32> = HashSet::new();
@@ -506,6 +730,7 @@ impl PreparedContract {
                 &s.embedding_tables,
                 resolved_t,
                 &alloc_by_id,
+                &extra_arg_alloc_ids,
                 &tensor_ids,
                 &tuning_names,
                 &core_param_indices,
@@ -729,6 +954,157 @@ impl ServingContract {
         self.supports_image_generation()
             && self.diffusion.as_ref().is_some_and(|d| d.supports_edits)
     }
+
+    /// Returns `true` when this contract describes a dynamic weight-patching adapter core.
+    #[inline]
+    pub fn is_adapter_core(&self) -> bool {
+        self.adapter.is_some()
+    }
+}
+
+/// Domain separation prefix for [`compute_base_span_metadata_commitment`].
+pub const ADAPTER_BASE_SPAN_COMMITMENT_DOMAIN: &[u8; 32] = b"superalloy-adapter-base-span-v1\0";
+
+/// Compute the deterministic 32-byte SHA-256 metadata commitment for a base-model byte span
+/// `[byte_offset, byte_offset + byte_length)` on `base_allocation_id` with **zero disk I/O**.
+///
+/// Dynamic weight-patching adapter core design (`AdapterInfo`, `AdapterBaseSpan`,
+/// `PatchBegin`/`PatchAccumulate`/`PatchCommit`, selective dirty-span restore, and
+/// zero-idle-VRAM transient staging) inspired by Luke Alonso (`@lukealonso`) and NVIDIA
+/// Hyperflare (`NVIDIA/hyperflare-inference#1676`, `#1695`, Apache-2.0), adapted natively for
+/// Apple Silicon Metal 4 symbolic `(AllocationId, byte_offset)` rebasing and `F_NOCACHE`
+/// direct-I/O restore.
+///
+/// This helper closes the relocation-overlap safety gap from Day 1 by rejecting any span that
+/// overlaps an 8-byte `TypedRelocation` slot on `base_allocation_id`.
+pub fn compute_base_span_metadata_commitment(
+    base: &PreparedContract,
+    base_allocation_id: u32,
+    byte_offset: u64,
+    byte_length: u64,
+) -> Result<[u8; 32], IngotError> {
+    if byte_length == 0 {
+        return Err(IngotError::ContractValidation(format!(
+            "adapter base span on allocation {base_allocation_id} must have byte_length > 0"
+        )));
+    }
+    let span_end = byte_offset.checked_add(byte_length).ok_or_else(|| {
+        IngotError::ContractValidation(format!(
+            "adapter base span [{byte_offset} + {byte_length}) overflows u64"
+        ))
+    })?;
+    let alloc = base
+        .allocations
+        .iter()
+        .find(|a| a.id == base_allocation_id)
+        .ok_or_else(|| {
+            IngotError::ContractValidation(format!(
+                "adapter base span references unknown base allocation id {base_allocation_id}"
+            ))
+        })?;
+    if alloc.sizing.is_some() {
+        return Err(IngotError::ContractValidation(format!(
+            "adapter base span cannot target runtime-sized dynamic allocation `{}` (id={base_allocation_id})",
+            alloc.name
+        )));
+    }
+    if StorageClass::try_from(alloc.storage_class) != Ok(StorageClass::PersistentWeights) {
+        return Err(IngotError::ContractValidation(format!(
+            "adapter base span can only target PersistentWeights allocations (allocation `{}` id={base_allocation_id} has storage_class={})",
+            alloc.name, alloc.storage_class
+        )));
+    }
+    if span_end > alloc.nbytes {
+        return Err(IngotError::ContractValidation(format!(
+            "adapter base span [{byte_offset}, {span_end}) exceeds base allocation `{}` (id={base_allocation_id}) length {}",
+            alloc.name, alloc.nbytes
+        )));
+    }
+    for reloc in &alloc.relocations {
+        let reloc_end = reloc.offset.checked_add(8).ok_or_else(|| {
+            IngotError::ContractValidation(format!(
+                "base allocation `{}` relocation offset {} overflows u64",
+                alloc.name, reloc.offset
+            ))
+        })?;
+        if byte_offset < reloc_end && reloc.offset < span_end {
+            return Err(IngotError::ContractValidation(format!(
+                "adapter base span [{byte_offset}, {span_end}) on base allocation `{}` (id={base_allocation_id}) overlaps 8-byte relocation slot [{}, {reloc_end})",
+                alloc.name, reloc.offset
+            )));
+        }
+    }
+
+    let mut overlapping: Vec<(u64, u64, [u8; 32], u64)> = Vec::new();
+    for init in &base.initializers {
+        if init.allocation_id != base_allocation_id {
+            continue;
+        }
+        let slice = init
+            .source
+            .as_ref()
+            .and_then(|u| u.slice.as_ref())
+            .ok_or_else(|| {
+                IngotError::ContractValidation(format!(
+                    "base initializer on allocation `{}` missing PayloadSlice",
+                    alloc.name
+                ))
+            })?;
+        let pid: [u8; 32] = slice.payload_id.as_slice().try_into().map_err(|_| {
+            IngotError::ContractValidation(format!(
+                "base initializer on allocation `{}` has invalid payload_id length {}",
+                alloc.name,
+                slice.payload_id.len()
+            ))
+        })?;
+        let init_start = init.destination_offset;
+        let init_end = init_start.checked_add(slice.nbytes).ok_or_else(|| {
+            IngotError::ContractValidation(format!(
+                "base initializer on allocation `{}` destination overflow",
+                alloc.name
+            ))
+        })?;
+        let ov_start = init_start.max(byte_offset);
+        let ov_end = init_end.min(span_end);
+        if ov_start < ov_end {
+            let rel_dst = ov_start - byte_offset;
+            let ov_len = ov_end - ov_start;
+            let src_off = slice
+                .offset
+                .checked_add(ov_start - init_start)
+                .ok_or_else(|| {
+                    IngotError::ContractValidation(format!(
+                        "base initializer on allocation `{}` source offset overflow",
+                        alloc.name
+                    ))
+                })?;
+            overlapping.push((rel_dst, ov_len, pid, src_off));
+        }
+    }
+
+    overlapping.sort_unstable_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| a.1.cmp(&b.1))
+            .then_with(|| a.3.cmp(&b.3))
+            .then_with(|| a.2.cmp(&b.2))
+    });
+
+    let mut hasher = Sha256::new();
+    Digest::update(&mut hasher, ADAPTER_BASE_SPAN_COMMITMENT_DOMAIN);
+    Digest::update(&mut hasher, base_allocation_id.to_le_bytes());
+    Digest::update(&mut hasher, byte_offset.to_le_bytes());
+    Digest::update(&mut hasher, byte_length.to_le_bytes());
+    Digest::update(&mut hasher, (overlapping.len() as u64).to_le_bytes());
+    for (rel_dst, ov_len, pid, src_off) in overlapping {
+        Digest::update(&mut hasher, rel_dst.to_le_bytes());
+        Digest::update(&mut hasher, ov_len.to_le_bytes());
+        Digest::update(&mut hasher, pid);
+        Digest::update(&mut hasher, src_off.to_le_bytes());
+    }
+    let digest = hasher.finalize();
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&digest);
+    Ok(out)
 }
 
 /// Compute the deterministic 16-byte BLAKE2b-128 geometry fingerprint over
@@ -1948,6 +2324,7 @@ fn validate_graph_contract(
     embedding_tables: &[EmbeddingTableDesc],
     resolved_completion_tokens: u64,
     allocs: &HashMap<u32, &Allocation>,
+    extra_arg_allocs: &HashSet<u32>,
     tensor_ids: &HashSet<u32>,
     tuning_names: &HashSet<&str>,
     core_param_indices: &HashSet<u32>,
@@ -1968,7 +2345,13 @@ fn validate_graph_contract(
             g.name
         )));
     }
-    if g.state_rows_per_request == 0 && kind != ProgramKind::Encode {
+    if !kind.is_patch_op() && !g.patch_target.is_empty() {
+        return Err(IngotError::ContractValidation(format!(
+            "non-patch graph `{}` (kind={kind:?}) must not declare patch_target `{}`",
+            g.name, g.patch_target
+        )));
+    }
+    if g.state_rows_per_request == 0 && kind != ProgramKind::Encode && !kind.is_patch_op() {
         return Err(IngotError::ContractValidation(format!(
             "graph `{}` state_rows_per_request must be >= 1",
             g.name
@@ -2161,7 +2544,9 @@ fn validate_graph_contract(
         }
         match arg.target {
             Some(ArgBindingTarget::BufferOffset(ao)) => {
-                if !allocs.contains_key(&ao.allocation_id) {
+                if !allocs.contains_key(&ao.allocation_id)
+                    && !extra_arg_allocs.contains(&ao.allocation_id)
+                {
                     return Err(IngotError::ContractValidation(format!(
                         "graph `{}` arg slot {} references unknown allocation {}",
                         g.name, arg.slot, ao.allocation_id
@@ -2946,6 +3331,7 @@ mod tests {
                     tuned_bindings: vec![],
                     arg_bindings: vec![],
                     media_bucket_index: None,
+                    patch_target: String::new(),
                 },
                 GraphContract {
                     name: "spec_b1_d3".to_string(),
@@ -2973,6 +3359,7 @@ mod tests {
                     tuned_bindings: vec![],
                     arg_bindings: vec![],
                     media_bucket_index: None,
+                    patch_target: String::new(),
                 },
                 GraphContract {
                     name: "spec_b1_d3__draft".to_string(),
@@ -3000,6 +3387,7 @@ mod tests {
                     tuned_bindings: vec![],
                     arg_bindings: vec![],
                     media_bucket_index: None,
+                    patch_target: String::new(),
                 },
             ],
             startup_tuning: vec![],
@@ -3007,6 +3395,8 @@ mod tests {
             core_parameters: vec![],
             speculative: None,
             diffusion: None,
+            adapter: None,
+            adapter_base_spans: Vec::new(),
             tiered_slabs: vec![],
             slab_staging_allocation_ids: vec![],
         };
@@ -3217,6 +3607,7 @@ mod tests {
                     tuned_bindings: vec![],
                     arg_bindings: vec![],
                     media_bucket_index: None,
+                    patch_target: String::new(),
                 },
                 GraphContract {
                     name: "decode_b1".to_string(),
@@ -3244,6 +3635,7 @@ mod tests {
                     tuned_bindings: vec![],
                     arg_bindings: vec![],
                     media_bucket_index: None,
+                    patch_target: String::new(),
                 },
             ],
             startup_tuning: vec![],
@@ -3258,6 +3650,8 @@ mod tests {
             }],
             speculative: None,
             diffusion: None,
+            adapter: None,
+            adapter_base_spans: Vec::new(),
             tiered_slabs: vec![],
             slab_staging_allocation_ids: vec![],
         };
@@ -3584,12 +3978,15 @@ mod tests {
                 tuned_bindings: vec![],
                 arg_bindings: vec![],
                 media_bucket_index: None,
+                patch_target: String::new(),
             }],
             startup_tuning: vec![],
             tensors: vec![],
             core_parameters: vec![],
             speculative: None,
             diffusion: None,
+            adapter: None,
+            adapter_base_spans: Vec::new(),
             tiered_slabs: vec![],
             slab_staging_allocation_ids: vec![],
         }
@@ -3666,6 +4063,7 @@ mod tests {
             tuned_bindings: vec![],
             arg_bindings: vec![],
             media_bucket_index: None,
+            patch_target: String::new(),
         });
         assert!(!with_decode.is_encode_only());
         assert!(
@@ -3679,6 +4077,474 @@ mod tests {
         let mut empty_graphs = base;
         empty_graphs.graphs.clear();
         assert!(!empty_graphs.is_encode_only());
+    }
+
+    fn minimal_base_for_adapter_commitment() -> PreparedContract {
+        use crate::proto::{PayloadRole, PayloadSlice, PayloadUse, TypedRelocation};
+
+        let mut serving = minimal_encode_only_contract();
+        serving.identity = "base-target-model-v1".to_string();
+        let mut allocs = encode_allocations();
+        allocs.push(Allocation {
+            id: 10,
+            name: "weights.layer0".to_string(),
+            storage_class: StorageClass::PersistentWeights as i32,
+            nbytes: 16_384,
+            alignment: 16_384,
+            sizing: None,
+            relocations: vec![TypedRelocation {
+                offset: 8_192,
+                target_allocation_id: 1,
+                target_offset: 0,
+                kind: RelocationKind::GpuAddress64 as i32,
+            }],
+        });
+        let inits = vec![
+            Initializer {
+                allocation_id: 10,
+                destination_offset: 0,
+                source: Some(PayloadUse {
+                    slice: Some(PayloadSlice {
+                        payload_id: vec![0xAA; 32],
+                        offset: 0,
+                        nbytes: 4_096,
+                    }),
+                    role: PayloadRole::Weights as i32,
+                }),
+            },
+            Initializer {
+                allocation_id: 10,
+                destination_offset: 4_096,
+                source: Some(PayloadUse {
+                    slice: Some(PayloadSlice {
+                        payload_id: vec![0xBB; 32],
+                        offset: 256,
+                        nbytes: 4_096,
+                    }),
+                    role: PayloadRole::Weights as i32,
+                }),
+            },
+        ];
+        let prepared = PreparedContract::new(serving, allocs, inits);
+        prepared.validate().expect("base contract valid");
+        prepared
+    }
+
+    fn minimal_adapter_contract(base_commitment: [u8; 32]) -> PreparedContract {
+        use crate::proto::{
+            AdapterBaseSpan, AdapterInfo, AllocationOffset, ArgBinding, ValueBinding,
+        };
+
+        let serving = ServingContract {
+            model_id: "org/test-adapter".to_string(),
+            identity: "test-adapter-v1".to_string(),
+            execution_abi: 6,
+            model_contract_version: 3,
+            payload_format_version: 2,
+            vocab: None,
+            sampling_defaults: None,
+            vision: Some(VisionCapacity::text_only()),
+            frontend: None,
+            cache_geometry: Some(CacheGeometry {
+                page_tokens: 0,
+                planes: vec![],
+                row_plane_name: String::new(),
+                row_bytes: 0,
+            }),
+            continuation: Some(ContinuationLayout {
+                row_bytes: 0,
+                regions: vec![],
+                state_rows_per_request: 0,
+            }),
+            max_active: 1,
+            max_sequence_tokens: 1,
+            prefill_chunk_size: 0,
+            page_tokens: 0,
+            completion_token_capacity: 0,
+            reserve_bytes: None,
+            embedding_tables: vec![],
+            graphs: vec![
+                GraphContract {
+                    name: "patch_begin_t0".to_string(),
+                    kind: ProgramKind::PatchBegin as i32,
+                    batch_capacity: 1,
+                    token_capacity: 0,
+                    prefill_capacity: 0,
+                    draft_tokens: None,
+                    verify_tokens: None,
+                    packed_token_capacity: 0,
+                    state_rows_per_request: 0,
+                    inputs: vec![],
+                    state: vec![],
+                    draft_cursor: None,
+                    embedding_tables: vec![],
+                    tuned_bindings: vec![],
+                    arg_bindings: vec![
+                        ArgBinding {
+                            slot: 0,
+                            target: Some(ArgBindingTarget::BufferOffset(AllocationOffset {
+                                allocation_id: 10, // base weight allocation
+                                byte_offset: 0,
+                            })),
+                        },
+                        ArgBinding {
+                            slot: 1,
+                            target: Some(ArgBindingTarget::BufferOffset(AllocationOffset {
+                                allocation_id: 900, // shared staging allocation
+                                byte_offset: 0,
+                            })),
+                        },
+                    ],
+                    media_bucket_index: None,
+                    patch_target: "layer0.qkv".to_string(),
+                },
+                GraphContract {
+                    name: "patch_acc_t0".to_string(),
+                    kind: ProgramKind::PatchAccumulate as i32,
+                    batch_capacity: 1,
+                    token_capacity: 0,
+                    prefill_capacity: 0,
+                    draft_tokens: None,
+                    verify_tokens: None,
+                    packed_token_capacity: 0,
+                    state_rows_per_request: 0,
+                    inputs: vec![ValueBinding {
+                        allocation_id: 102,
+                        byte_offset: 0,
+                        source: ValueSource::AdapterScale as i32,
+                        indexing: InputIndexing::Scalar as i32,
+                        value_offset: 0,
+                        padding: 0,
+                        core_parameter_index: 0,
+                        embedding_table_id: 0,
+                    }],
+                    state: vec![],
+                    draft_cursor: None,
+                    embedding_tables: vec![],
+                    tuned_bindings: vec![],
+                    arg_bindings: vec![
+                        ArgBinding {
+                            slot: 0,
+                            target: Some(ArgBindingTarget::BufferOffset(AllocationOffset {
+                                allocation_id: 900,
+                                byte_offset: 0,
+                            })),
+                        },
+                        ArgBinding {
+                            slot: 1,
+                            target: Some(ArgBindingTarget::BufferOffset(AllocationOffset {
+                                allocation_id: 101,
+                                byte_offset: 0,
+                            })),
+                        },
+                        ArgBinding {
+                            slot: 2,
+                            target: Some(ArgBindingTarget::BufferOffset(AllocationOffset {
+                                allocation_id: 102,
+                                byte_offset: 0,
+                            })),
+                        },
+                    ],
+                    media_bucket_index: None,
+                    patch_target: "layer0.qkv".to_string(),
+                },
+                GraphContract {
+                    name: "patch_commit_t0".to_string(),
+                    kind: ProgramKind::PatchCommit as i32,
+                    batch_capacity: 1,
+                    token_capacity: 0,
+                    prefill_capacity: 0,
+                    draft_tokens: None,
+                    verify_tokens: None,
+                    packed_token_capacity: 0,
+                    state_rows_per_request: 0,
+                    inputs: vec![],
+                    state: vec![],
+                    draft_cursor: None,
+                    embedding_tables: vec![],
+                    tuned_bindings: vec![],
+                    arg_bindings: vec![
+                        ArgBinding {
+                            slot: 0,
+                            target: Some(ArgBindingTarget::BufferOffset(AllocationOffset {
+                                allocation_id: 900,
+                                byte_offset: 0,
+                            })),
+                        },
+                        ArgBinding {
+                            slot: 1,
+                            target: Some(ArgBindingTarget::BufferOffset(AllocationOffset {
+                                allocation_id: 10,
+                                byte_offset: 0,
+                            })),
+                        },
+                    ],
+                    media_bucket_index: None,
+                    patch_target: "layer0.qkv".to_string(),
+                },
+            ],
+            startup_tuning: vec![],
+            tensors: vec![],
+            core_parameters: vec![],
+            speculative: None,
+            diffusion: None,
+            adapter: Some(AdapterInfo {
+                base_model_identity: "base-target-model-v1".to_string(),
+                adapter_name: "style-alpha".to_string(),
+                source_base_core_id: vec![0x42; 32],
+                default_scale: 0.75,
+                staging_allocation_id: 900,
+                staging_nbytes: 8_192,
+            }),
+            adapter_base_spans: vec![AdapterBaseSpan {
+                base_allocation_id: 10,
+                byte_offset: 0,
+                byte_length: 8_192,
+                base_payload_sha256: base_commitment.to_vec(),
+            }],
+            tiered_slabs: vec![],
+            slab_staging_allocation_ids: vec![],
+        };
+
+        let allocations = vec![
+            Allocation {
+                id: 101,
+                name: "adapter.delta".to_string(),
+                storage_class: StorageClass::PersistentWeights as i32,
+                nbytes: 16_384,
+                alignment: 16_384,
+                sizing: None,
+                relocations: vec![],
+            },
+            Allocation {
+                id: 102,
+                name: "adapter.scale_uniform".to_string(),
+                storage_class: StorageClass::RetainedStorage as i32,
+                nbytes: 256,
+                alignment: 256,
+                sizing: None,
+                relocations: vec![],
+            },
+        ];
+
+        PreparedContract::new(serving, allocations, vec![])
+    }
+
+    #[test]
+    fn adapter_core_proto_roundtrip_validation_and_commitment_relocation_guard() {
+        use crate::proto::TypedRelocation;
+        use prost::Message;
+
+        // Enum tag invariants (cleanly contiguous on main after #63 Diffusion Contract v4).
+        assert_eq!(ProgramKind::PatchBegin as i32, 20);
+        assert_eq!(ProgramKind::PatchAccumulate as i32, 21);
+        assert_eq!(ProgramKind::PatchCommit as i32, 22);
+        assert_eq!(ValueSource::AdapterScale as i32, 62);
+        assert!(ProgramKind::PatchBegin.is_patch_op());
+        assert!(ProgramKind::PatchAccumulate.is_patch_op());
+        assert!(ProgramKind::PatchCommit.is_patch_op());
+        assert!(!ProgramKind::Decode.is_patch_op());
+        assert!(!ProgramKind::DiffusionDenoise.is_patch_op());
+
+        // Zero-I/O metadata commitment on [0, 8192) (strictly before relocation at [8192, 8200)).
+        let base = minimal_base_for_adapter_commitment();
+        let digest = compute_base_span_metadata_commitment(&base, 10, 0, 8_192)
+            .expect("commitment strictly before relocation must succeed");
+        // Deterministic across repeated calls and distinct for sub-span.
+        assert_eq!(
+            digest,
+            compute_base_span_metadata_commitment(&base, 10, 0, 8_192).unwrap()
+        );
+        let sub_digest = compute_base_span_metadata_commitment(&base, 10, 0, 4_096).unwrap();
+        assert_ne!(digest, sub_digest);
+        // Span strictly after relocation [8200, 16384) also succeeds.
+        compute_base_span_metadata_commitment(&base, 10, 8_200, 8_184)
+            .expect("commitment strictly after relocation must succeed");
+
+        // Relocation-overlap safety guard: ANY overlap with [8192, 8200) must be rejected!
+        for (off, len) in [
+            (0u64, 8_193u64),    // overlaps first byte of relocation
+            (8_192, 8),          // exact relocation slot
+            (8_199, 16),         // overlaps last byte of relocation
+            (4_096, 8_192),      // straddles relocation
+            (0, 16_384),         // full allocation containing relocation
+        ] {
+            let err = compute_base_span_metadata_commitment(&base, 10, off, len)
+                .expect_err("span overlapping relocation must be rejected");
+            assert!(
+                err.to_string().contains("relocation"),
+                "expected relocation error for [{off}, {}), got: {err}",
+                off + len
+            );
+        }
+
+        // Bounds & zero-length checks.
+        assert!(compute_base_span_metadata_commitment(&base, 10, 0, 0).is_err());
+        assert!(compute_base_span_metadata_commitment(&base, 10, 8_200, 8_185).is_err());
+        assert!(compute_base_span_metadata_commitment(&base, 999, 0, 64).is_err());
+
+        // Non-PersistentWeights allocation (e.g. RetainedStorage) MUST be rejected.
+        let mut retained_base = base.clone();
+        retained_base
+            .allocations
+            .iter_mut()
+            .find(|a| a.id == 10)
+            .unwrap()
+            .storage_class = StorageClass::RetainedStorage as i32;
+        let err = compute_base_span_metadata_commitment(&retained_base, 10, 0, 4_096)
+            .expect_err("RetainedStorage base span must fail closed");
+        assert!(
+            err.to_string().contains("PersistentWeights"),
+            "expected PersistentWeights error, got: {err}"
+        );
+
+        // Valid adapter contract validates & round-trips through protobuf cleanly.
+        let adapter = minimal_adapter_contract(digest);
+        assert!(adapter.serving.is_adapter_core());
+        adapter.validate().expect("valid adapter contract");
+
+        // Local allocation colliding with base_allocation_id or staging_allocation_id MUST fail closed.
+        let mut colliding_base = adapter.clone();
+        colliding_base.allocations.push(Allocation {
+            id: 10,
+            name: "adapter.bad_base_collision".to_string(),
+            storage_class: StorageClass::PersistentWeights as i32,
+            nbytes: 4_096,
+            alignment: 16_384,
+            sizing: None,
+            relocations: vec![],
+        });
+        assert!(colliding_base.validate().is_err());
+
+        let mut colliding_staging = adapter.clone();
+        let stg_id = colliding_staging.serving.adapter.as_ref().unwrap().staging_allocation_id;
+        colliding_staging.allocations.push(Allocation {
+            id: stg_id,
+            name: "adapter.bad_staging_collision".to_string(),
+            storage_class: StorageClass::Transient as i32,
+            nbytes: 4_096,
+            alignment: 16_384,
+            sizing: None,
+            relocations: vec![],
+        });
+        assert!(colliding_staging.validate().is_err());
+
+        // Adapter core declaring TensorDescriptors MUST fail closed up front.
+        let mut with_tensors = adapter.clone();
+        with_tensors.serving.tensors.push(TensorDescriptor {
+            id: 1,
+            name: "adapter.bad_tensor".to_string(),
+            dtype: TensorDType::Fp32 as i32,
+            rank: 2,
+            dimensions: vec![64, 64],
+            strides: vec![1, 64],
+            data_allocation_id: 101,
+            data_byte_offset: 0,
+            scale_plane: None,
+        });
+        let err = with_tensors
+            .validate()
+            .expect_err("adapter core with tensors must fail closed");
+        assert!(
+            err.to_string().contains("TensorDescriptors"),
+            "expected TensorDescriptors error, got: {err}"
+        );
+
+        // Adapter core declaring local alloc.relocations MUST fail closed up front.
+        let mut with_relocs = adapter.clone();
+        with_relocs.allocations[0].relocations.push(TypedRelocation {
+            offset: 0,
+            target_allocation_id: 102,
+            target_offset: 0,
+            kind: RelocationKind::GpuAddress64 as i32,
+        });
+        let err = with_relocs
+            .validate()
+            .expect_err("adapter core with local relocations must fail closed");
+        assert!(
+            err.to_string().contains("relocations"),
+            "expected relocations error, got: {err}"
+        );
+
+        let encoded = adapter.serving.encode_to_vec();
+        let decoded = ServingContract::decode(encoded.as_slice()).expect("decode adapter contract");
+        assert_eq!(decoded, adapter.serving);
+        assert!(decoded.is_adapter_core());
+        assert_eq!(decoded.graphs[0].patch_target, "layer0.qkv");
+        assert_eq!(
+            decoded.adapter.as_ref().unwrap().adapter_name,
+            "style-alpha"
+        );
+        assert_eq!(decoded.adapter_base_spans.len(), 1);
+
+        // Negative validation tests on adapter cores.
+        let mut empty_base_id = adapter.clone();
+        empty_base_id.serving.adapter.as_mut().unwrap().base_model_identity.clear();
+        assert!(empty_base_id.validate().is_err());
+
+        let mut empty_name = adapter.clone();
+        empty_name.serving.adapter.as_mut().unwrap().adapter_name.clear();
+        assert!(empty_name.validate().is_err());
+
+        let mut nan_scale = adapter.clone();
+        nan_scale.serving.adapter.as_mut().unwrap().default_scale = f32::NAN;
+        assert!(nan_scale.validate().is_err());
+
+        let mut empty_spans = adapter.clone();
+        empty_spans.serving.adapter_base_spans.clear();
+        assert!(empty_spans.validate().is_err());
+
+        let mut bad_sha = adapter.clone();
+        bad_sha.serving.adapter_base_spans[0].base_payload_sha256 = vec![0u8; 16];
+        assert!(bad_sha.validate().is_err());
+
+        let mut overlap_spans = adapter.clone();
+        let mut dup = overlap_spans.serving.adapter_base_spans[0].clone();
+        dup.byte_offset = 4_096;
+        dup.byte_length = 4_096;
+        overlap_spans.serving.adapter_base_spans.push(dup);
+        assert!(overlap_spans.validate().is_err());
+
+        let mut non_patch_graph = adapter.clone();
+        non_patch_graph.serving.graphs[0].kind = ProgramKind::Decode as i32;
+        assert!(non_patch_graph.validate().is_err());
+
+        // Commit-only, Begin-only, Accumulate-only, and misordered Begin/Commit must fail.
+        let mut commit_only = adapter.clone();
+        commit_only.serving.graphs.retain(|g| g.kind == ProgramKind::PatchCommit as i32);
+        assert!(commit_only.validate().is_err());
+
+        let mut begin_only = adapter.clone();
+        begin_only.serving.graphs.retain(|g| g.kind == ProgramKind::PatchBegin as i32);
+        assert!(begin_only.validate().is_err());
+
+        let mut acc_only = adapter.clone();
+        acc_only.serving.graphs.retain(|g| g.kind == ProgramKind::PatchAccumulate as i32);
+        assert!(acc_only.validate().is_err());
+
+        let mut wrong_order = adapter.clone();
+        wrong_order.serving.graphs.reverse();
+        assert!(wrong_order.validate().is_err());
+
+        // Adapter core declaring DiffusionContract must fail closed.
+        let (diff_sample, _) = minimal_diffusion_contract();
+        let mut with_diffusion = adapter.clone();
+        with_diffusion.serving.model_contract_version = 4;
+        with_diffusion.serving.diffusion = diff_sample.diffusion;
+        assert!(with_diffusion.validate().is_err());
+
+        // Non-adapter core rejecting adapter_base_spans and patch graphs.
+        let mut non_adapter_spans = minimal_encode_only_contract();
+        non_adapter_spans.adapter_base_spans = adapter.serving.adapter_base_spans.clone();
+        assert!(PreparedContract::new(non_adapter_spans, encode_allocations(), vec![])
+            .validate()
+            .is_err());
+
+        let mut non_adapter_patch = minimal_encode_only_contract();
+        non_adapter_patch.graphs[0].kind = ProgramKind::PatchAccumulate as i32;
+        assert!(PreparedContract::new(non_adapter_patch, encode_allocations(), vec![])
+            .validate()
+            .is_err());
     }
 
     fn diffusion_binding(alloc_id: u32, src: ValueSource) -> crate::proto::ValueBinding {
@@ -3804,6 +4670,7 @@ mod tests {
                     tuned_bindings: vec![],
                     arg_bindings: vec![],
                     media_bucket_index: Some(0),
+                    patch_target: String::new(),
                 },
                 GraphContract {
                     name: "diff_denoise_64".to_string(),
@@ -3826,6 +4693,7 @@ mod tests {
                     tuned_bindings: vec![],
                     arg_bindings: vec![],
                     media_bucket_index: Some(0),
+                    patch_target: String::new(),
                 },
                 GraphContract {
                     name: "diff_decode_64".to_string(),
@@ -3844,6 +4712,7 @@ mod tests {
                     tuned_bindings: vec![],
                     arg_bindings: vec![],
                     media_bucket_index: Some(0),
+                    patch_target: String::new(),
                 },
             ],
             startup_tuning: vec![],
@@ -3892,6 +4761,8 @@ mod tests {
                 supported_output_formats: vec!["png".to_string(), "jpeg".to_string(), "webp".to_string()],
                 default_output_format: "png".to_string(),
             }),
+            adapter: None,
+            adapter_base_spans: Vec::new(),
             tiered_slabs: vec![],
             slab_staging_allocation_ids: vec![],
         };
@@ -3981,6 +4852,7 @@ mod tests {
             tuned_bindings: vec![],
             arg_bindings: vec![],
             media_bucket_index: None,
+            patch_target: String::new(),
         });
         assert!(edit.supports_image_editing());
         PreparedContract::new(edit.clone(), allocs.clone(), vec![])
@@ -4029,6 +4901,7 @@ mod tests {
             tuned_bindings: vec![],
             arg_bindings: vec![],
             media_bucket_index: None,
+            patch_target: String::new(),
         });
         assert!(omni.is_omni());
         assert!(!omni.is_diffusion_only());
@@ -4223,6 +5096,7 @@ mod tests {
             tuned_bindings: vec![],
             arg_bindings: vec![],
             media_bucket_index: None,
+            patch_target: String::new(),
         }];
         llm_serving.tiered_slabs = slabs;
         llm_serving.slab_staging_allocation_ids = vec![20, 21];

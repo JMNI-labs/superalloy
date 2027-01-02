@@ -156,6 +156,9 @@ enum ProgramKind {
   PROGRAM_KIND_DIFFUSION_ENCODE = 17;
   PROGRAM_KIND_DIFFUSION_DENOISE = 18;
   PROGRAM_KIND_DIFFUSION_DECODE = 19;
+  PROGRAM_KIND_PATCH_BEGIN = 20;
+  PROGRAM_KIND_PATCH_ACCUMULATE = 21;
+  PROGRAM_KIND_PATCH_COMMIT = 22;
 }
 
 enum StorageClass {
@@ -309,6 +312,7 @@ enum ValueSource {
   VALUE_SOURCE_REFERENCE_MEDIA_META = 59;
   VALUE_SOURCE_NEGATIVE_PROMPT_TOKEN = 60;
   VALUE_SOURCE_NEGATIVE_QUERY_LENGTH = 61;
+  VALUE_SOURCE_ADAPTER_SCALE = 62;
   VALUE_SOURCE_TIERED_SLAB_SLOT = 63;
 }
 
@@ -375,6 +379,7 @@ message GraphContract {
   repeated TunedBinding tuned_bindings = 14;
   repeated ArgBinding arg_bindings = 15;
   optional uint32 media_bucket_index = 16;
+  string patch_target = 17;
 }
 
 message StartupTuningProgram {
@@ -480,6 +485,25 @@ message DiffusionContract {
   string default_output_format = 15;
 }
 
+// Dynamic weight-patching adapter core metadata (design inspired by Luke Alonso /
+// NVIDIA Hyperflare #1676/#1695, Apache-2.0, adapted for Metal 4 symbolic rebasing).
+message AdapterInfo {
+  string base_model_identity = 1;
+  string adapter_name = 2;
+  bytes source_base_core_id = 3;
+  float default_scale = 4;
+  uint32 staging_allocation_id = 5;
+  uint64 staging_nbytes = 6;
+}
+
+// Base weight byte span mutated by an adapter core, authenticated via metadata commitment.
+message AdapterBaseSpan {
+  uint32 base_allocation_id = 1;
+  uint64 byte_offset = 2;
+  uint64 byte_length = 3;
+  bytes base_payload_sha256 = 4;
+}
+
 message TieredSlabDesc {
   uint32 id = 1;
   string name = 2;
@@ -516,6 +540,8 @@ message ServingContract {
   repeated CoreParameterSpec core_parameters = 22;
   SpeculativeContract speculative = 23;
   DiffusionContract diffusion = 24;
+  AdapterInfo adapter = 25;
+  repeated AdapterBaseSpan adapter_base_spans = 26;
   repeated TieredSlabDesc tiered_slabs = 27;
   repeated uint32 slab_staging_allocation_ids = 28;
 }

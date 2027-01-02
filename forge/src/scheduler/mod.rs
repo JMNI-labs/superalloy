@@ -4550,6 +4550,7 @@ mod tests {
                 tuned_bindings: vec![],
                 arg_bindings: vec![],
                 media_bucket_index: None,
+                patch_target: String::new(),
             }
         };
         let graphs = vec![
