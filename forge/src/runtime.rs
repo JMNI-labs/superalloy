@@ -321,6 +321,7 @@ pub struct EngineHandle {
     pub chat_template: Arc<ChatTemplate>,
     pub metrics: Arc<ForgeMetrics>,
     pub poison: Arc<PoisonState>,
+    gpu_stall_reason: Arc<Mutex<Option<String>>>,
     draining: Arc<AtomicBool>,
     next_request_id: Arc<AtomicU64>,
     tracked_ingress: Arc<AtomicU64>,
@@ -579,8 +580,10 @@ impl EngineHandle {
         let chat_template_arc = Arc::new(chat_template);
         let tracked_ingress = Arc::new(AtomicU64::new(0));
         let draining = Arc::new(AtomicBool::new(false));
+        let gpu_stall_reason: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
 
         let worker_poison = Arc::clone(&poison);
+        let worker_gpu_stall_reason = Arc::clone(&gpu_stall_reason);
         let worker_metrics = Arc::clone(&metrics);
         let worker_tok = Arc::clone(&tokenizer_arc);
         let worker_info = Arc::clone(&info);
@@ -630,6 +633,7 @@ impl EngineHandle {
                             worker_info,
                             worker_metrics,
                             worker_tracked,
+                            worker_gpu_stall_reason,
                             gpu_timeout_ms,
                         );
                     }
@@ -655,6 +659,7 @@ impl EngineHandle {
             chat_template: chat_template_arc,
             metrics,
             poison,
+            gpu_stall_reason,
             draining,
             next_request_id: Arc::new(AtomicU64::new(1)),
             tracked_ingress,
@@ -713,12 +718,27 @@ impl EngineHandle {
     }
 
     #[inline]
+    pub fn is_gpu_stalled(&self) -> bool {
+        self.gpu_stall_reason
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some()
+    }
+
+    pub fn gpu_stall_reason(&self) -> Option<String> {
+        self.gpu_stall_reason
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    #[inline]
     pub fn is_healthy(&self) -> bool {
-        !self.is_poisoned() && !self.is_draining()
+        !self.is_poisoned() && !self.is_draining() && !self.is_gpu_stalled()
     }
 
     pub fn poison_reason(&self) -> Option<String> {
-        self.poison.reason()
+        self.poison.reason().or_else(|| self.gpu_stall_reason())
     }
 
     /// Inject a permanent executor fault (for Gate G7 fail-stop verification).
@@ -1743,10 +1763,33 @@ fn run_follower_loop(
                 executor
                     .submit(program_index as usize, pipe_ctx)
                     .map_err(|e| format!("follower submit failed: {e}"))?;
-                let frame = executor
-                    .wait_next_completion(gpu_timeout_ms)
-                    .map_err(|e| format!("follower wait_next_completion failed: {e}"))?
-                    .ok_or_else(|| "follower wait_next_completion returned None".to_string())?;
+                let mut follower_stalled = false;
+                let frame = loop {
+                    let wait_ms = if follower_stalled { 100 } else { gpu_timeout_ms };
+                    match executor.wait_next_completion(wait_ms) {
+                        Ok(Some(frame)) => break frame,
+                        Ok(None) => {
+                            return Err("follower wait_next_completion returned None".to_string());
+                        }
+                        Err(ForgeError::GpuFenceTimeout { fence, timeout_ms }) => {
+                            if !follower_stalled {
+                                follower_stalled = true;
+                                tracing::warn!(
+                                    fence,
+                                    timeout_ms,
+                                    "follower GPU fence wait timed out without Metal error; continuing to wait"
+                                );
+                            }
+                            if executor.is_poisoned() {
+                                return Err(
+                                    "follower executor poisoned while waiting for delayed GPU fence"
+                                        .to_string(),
+                                );
+                            }
+                        }
+                        Err(e) => return Err(format!("follower wait_next_completion failed: {e}")),
+                    }
+                };
                 let vote = RankConsensus {
                     sequence: frame.fence,
                     status_code: 0,
@@ -1848,6 +1891,7 @@ fn run_worker_loop(
     info: Arc<ModelInfo>,
     metrics: Arc<ForgeMetrics>,
     tracked_ingress: Arc<AtomicU64>,
+    gpu_stall_reason: Arc<Mutex<Option<String>>>,
     gpu_timeout_ms: u64,
 ) {
     let start_instant = Instant::now();
@@ -1873,6 +1917,8 @@ fn run_worker_loop(
     // GPU executes Chunk `c`. Joined cleanly before the next `upload_plan_inputs`, on poison,
     // on shutdown, and on Drop (including unwind).
     let mut inflight_embed_prefetch = InflightEmbedPrefetch::default();
+    let mut deferred_cmds: VecDeque<WorkerCommand> = VecDeque::new();
+    let mut gpu_stall: Option<(u64, Instant)> = None;
     let mut shutting_down = false;
     let mut shutdown_timeout = Duration::from_secs(5);
 
@@ -1883,8 +1929,11 @@ fn run_worker_loop(
         let is_idle = scheduler.total_tracked_requests() == 0
             && executor.inflight_count() == 0
             && diffusion_queue.is_empty()
-            && active_diffusion.is_none();
-        let first_cmd = if is_idle && !shutting_down {
+            && active_diffusion.is_none()
+            && deferred_cmds.is_empty();
+        let first_cmd = if !deferred_cmds.is_empty() {
+            deferred_cmds.pop_front()
+        } else if is_idle && !shutting_down {
             match cmd_rx.recv_timeout(Duration::from_millis(5)) {
                 Ok(c) => Some(c),
                 Err(mpsc::RecvTimeoutError::Timeout) => None,
@@ -1906,6 +1955,9 @@ fn run_worker_loop(
 
         let mut cmds = Vec::new();
         if let Some(c) = first_cmd {
+            cmds.push(c);
+        }
+        while let Some(c) = deferred_cmds.pop_front() {
             cmds.push(c);
         }
         while let Ok(c) = cmd_rx.try_recv() {
@@ -2051,6 +2103,9 @@ fn run_worker_loop(
 
         // 2. If permanently poisoned, fail every active stream cleanly and wait for shutdown.
         if executor.is_poisoned() {
+            if gpu_stall.take().is_some() {
+                *gpu_stall_reason.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            }
             inflight_embed_prefetch.join_if_active();
             let reason = executor
                 .poison_state()
@@ -3089,7 +3144,81 @@ fn run_worker_loop(
         // `inflight_count > 0` we can immediately block on the oldest frame while GPU overlaps
         // execution of frame 1 (if pipelined).
         let completed_res = if executor.inflight_count() > 0 {
-            executor.wait_next_completion(gpu_timeout_ms)
+            loop {
+                let wait_ms = if gpu_stall.is_some() {
+                    100
+                } else {
+                    gpu_timeout_ms
+                };
+                match executor.wait_next_completion(wait_ms) {
+                    Err(ForgeError::GpuFenceTimeout { fence, timeout_ms }) => {
+                        if gpu_stall.is_none() {
+                            gpu_stall = Some((fence, Instant::now()));
+                            *gpu_stall_reason.lock().unwrap_or_else(|e| e.into_inner()) = Some(
+                                format!(
+                                    "GPU fence {fence} delayed past {timeout_ms} ms; waiting for completion"
+                                ),
+                            );
+                            tracing::warn!(
+                                fence,
+                                timeout_ms,
+                                "GPU fence wait timed out without Metal error; entering recoverable stall wait"
+                            );
+                        }
+                        // Keep control channel responsive while waiting for the delayed GPU frame
+                        // without submitting any new GPU work or reusing in-flight allocators.
+                        loop {
+                            match cmd_rx.try_recv() {
+                                Ok(WorkerCommand::Shutdown { timeout }) => {
+                                    shutting_down = true;
+                                    shutdown_timeout = timeout;
+                                }
+                                Ok(WorkerCommand::InjectFault { reason }) => {
+                                    executor.inject_fault(reason);
+                                }
+                                Ok(WorkerCommand::Cancel { request_id }) => {
+                                    scheduler.cancel_request(request_id);
+                                    streams.remove(&request_id);
+                                    let before = diffusion_queue.len();
+                                    diffusion_queue.retain(|p| p.request_id != request_id);
+                                    let removed = (before - diffusion_queue.len()) as u64;
+                                    if removed > 0 {
+                                        tracked_ingress.fetch_sub(removed, Ordering::AcqRel);
+                                    } else if active_diffusion
+                                        .as_ref()
+                                        .is_some_and(|job| job.request_id == request_id)
+                                    {
+                                        cancelled_diffusion.insert(request_id);
+                                    }
+                                }
+                                Ok(other) => deferred_cmds.push_back(other),
+                                Err(mpsc::TryRecvError::Empty) => break,
+                                Err(mpsc::TryRecvError::Disconnected) => {
+                                    shutting_down = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if shutting_down || executor.is_poisoned() {
+                            break Err(ForgeError::GpuFenceTimeout { fence, timeout_ms });
+                        }
+                    }
+                    other => {
+                        if let Some((stalled_fence, stalled_since)) = gpu_stall.take() {
+                            *gpu_stall_reason.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                            if matches!(other, Ok(Some(_))) {
+                                tracing::warn!(
+                                    fence = stalled_fence,
+                                    recovered_after_ms =
+                                        stalled_since.elapsed().as_millis() as u64,
+                                    "GPU fence recovered after host wait timeout"
+                                );
+                            }
+                        }
+                        break other;
+                    }
+                }
+            }
         } else {
             executor.try_poll_completion()
         };
@@ -3352,6 +3481,55 @@ fn run_worker_loop(
                 }
             }
             Ok(None) => {}
+            Err(ForgeError::GpuFenceTimeout { .. }) => {
+                if gpu_stall.take().is_some() {
+                    *gpu_stall_reason.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                }
+                if shutting_down {
+                    for (_req_id, st) in streams.drain() {
+                        let _ = st.tx.send(StreamEvent::Error {
+                            message: "service draining".to_string(),
+                            poisoned: false,
+                        });
+                    }
+                    if let Some(job) = active_diffusion.take() {
+                        let _ = job.tx.send(DiffusionWorkerEvent::Error {
+                            message: "service draining".to_string(),
+                            poisoned: false,
+                        });
+                        tracked_ingress.fetch_sub(1, Ordering::AcqRel);
+                    }
+                    while let Some(pending) = diffusion_queue.pop_front() {
+                        let _ = pending.tx.send(DiffusionWorkerEvent::Error {
+                            message: "service draining".to_string(),
+                            poisoned: false,
+                        });
+                        tracked_ingress.fetch_sub(1, Ordering::AcqRel);
+                    }
+                    while let Some(cmd) = deferred_cmds.pop_front() {
+                        match cmd {
+                            WorkerCommand::Submit { tx, .. } => {
+                                let _ = tx.send(StreamEvent::Error {
+                                    message: "service draining".to_string(),
+                                    poisoned: false,
+                                });
+                                tracked_ingress.fetch_sub(1, Ordering::AcqRel);
+                            }
+                            WorkerCommand::SubmitDiffusion { tx, .. } => {
+                                let _ = tx.send(DiffusionWorkerEvent::Error {
+                                    message: "service draining".to_string(),
+                                    poisoned: false,
+                                });
+                                tracked_ingress.fetch_sub(1, Ordering::AcqRel);
+                            }
+                            _ => {}
+                        }
+                    }
+                    break;
+                }
+                // Poisoned while waiting on the delayed fence; Step 2 drains all streams cleanly.
+                continue;
+            }
             Err(e) => {
                 executor.inject_fault(format!("executor completion failed: {e}"));
                 continue;
