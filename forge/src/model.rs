@@ -323,6 +323,12 @@ impl NativeModel {
                     .to_string(),
             ));
         }
+        if serving.is_adapter_core() {
+            return Err(ForgeError::Contract(
+                "dynamic weight-patching adapter cores must be applied via superalloy_forge::AdapterController"
+                    .to_string(),
+            ));
+        }
         let prepared = PreparedContract::new(
             serving.clone(),
             rank_body.allocations.clone(),
@@ -901,6 +907,98 @@ impl NativeModel {
 
     pub fn contract(&self) -> &PreparedContract {
         &self.contract
+    }
+
+    /// Look up a live Metal 4 buffer by signed `Allocation.id`.
+    #[inline]
+    pub fn buffer(&self, alloc_id: u32) -> Option<&Buffer> {
+        self.allocations.get(&alloc_id).map(|a| &a.buffer)
+    }
+
+    /// Exclusive mutable lookup of a live Metal 4 buffer by signed `Allocation.id`.
+    ///
+    /// Requiring `&mut self` statically guarantees via Rust's borrow checker that no
+    /// concurrent inference readers exist while the buffer is mutated.
+    #[inline]
+    pub fn buffer_mut(&mut self, alloc_id: u32) -> Option<&mut Buffer> {
+        self.allocations.get_mut(&alloc_id).map(|a| &mut a.buffer)
+    }
+
+    /// Restore `[byte_offset, byte_offset + byte_length)` of base weight allocation `alloc_id`
+    /// directly from an authenticated [`superalloy_ingot::IngotContainer`] via `F_NOCACHE`
+    /// direct `pread` using safe exclusive `&mut [u8]` buffer access.
+    pub fn restore_base_span_from_container(
+        &mut self,
+        container: &superalloy_ingot::IngotContainer,
+        alloc_id: u32,
+        byte_offset: u64,
+        byte_length: u64,
+    ) -> Result<(), ForgeError> {
+        let alloc = self
+            .contract
+            .allocations
+            .iter()
+            .find(|a| a.id == alloc_id)
+            .ok_or_else(|| {
+                ForgeError::Contract(format!(
+                    "NativeModel unknown base allocation id {alloc_id}"
+                ))
+            })?;
+        let live = self.allocations.get_mut(&alloc_id).ok_or_else(|| {
+            ForgeError::Contract(format!(
+                "NativeModel missing live Metal 4 buffer for allocation id {alloc_id}"
+            ))
+        })?;
+        let start = usize::try_from(byte_offset).map_err(|_| {
+            ForgeError::InvalidRequest("base restore byte_offset exceeds usize".to_string())
+        })?;
+        let len = usize::try_from(byte_length).map_err(|_| {
+            ForgeError::InvalidRequest("base restore byte_length exceeds usize".to_string())
+        })?;
+        let end = start.checked_add(len).ok_or_else(|| {
+            ForgeError::InvalidRequest("base restore range overflow".to_string())
+        })?;
+        if end > live.buffer.len() {
+            return Err(ForgeError::Contract(format!(
+                "base restore span [{start}, {end}) exceeds live buffer len {} for alloc {alloc_id}",
+                live.buffer.len()
+            )));
+        }
+        crate::adapter::restore_span_from_ingot_container(
+            alloc,
+            &self.contract.initializers,
+            container,
+            byte_offset,
+            &mut live.buffer.as_bytes_mut()[start..end],
+        )
+    }
+
+    /// Exclusively apply a cohort of dynamic weight-patching adapters (or unload all adapters
+    /// when `cohort` is empty) on this quiescent [`NativeModel`].
+    ///
+    /// Taking `&mut self` statically enforces via Rust's borrow checker that NO concurrent
+    /// inference command buffers can be encoding or reading `self` while base weights are
+    /// restored or patched. When owned by a [`crate::ProgramExecutor`], call
+    /// [`crate::ProgramExecutor::apply_adapter_cohort`] instead so in-flight GPU quiescence
+    /// (`is_strictly_idle()`) is also verified dynamically.
+    pub fn apply_adapter_cohort(
+        &mut self,
+        controller: &mut crate::adapter::AdapterController,
+        base_container: &superalloy_ingot::IngotContainer,
+        cohort: &[crate::adapter::LoadedAdapterInput<'_>],
+    ) -> Result<crate::adapter::AdapterSwitchReport, ForgeError> {
+        let mut host = crate::adapter::NativeModelAdapterHost::new(self, base_container);
+        controller.apply_cohort(&mut host, cohort)
+    }
+
+    /// Exclusively restore all adapter-mutated base weight spans on this quiescent [`NativeModel`].
+    pub fn restore_all_adapters(
+        &mut self,
+        controller: &mut crate::adapter::AdapterController,
+        base_container: &superalloy_ingot::IngotContainer,
+    ) -> Result<crate::adapter::AdapterSwitchReport, ForgeError> {
+        let mut host = crate::adapter::NativeModelAdapterHost::new(self, base_container);
+        controller.restore_all(&mut host)
     }
 
     pub fn serving_contract(&self) -> &ServingContract {
@@ -1852,6 +1950,12 @@ pub fn plan_serving_capacity(
     if serving.is_encode_only() {
         return Err(ForgeError::Contract(
             "stateless Encode-only cores are not yet supported by the autoregressive runtime"
+                .to_string(),
+        ));
+    }
+    if serving.is_adapter_core() {
+        return Err(ForgeError::Contract(
+            "dynamic weight-patching adapter cores must be applied via superalloy_forge::AdapterController"
                 .to_string(),
         ));
     }
@@ -3407,6 +3511,8 @@ mod tests {
             core_parameters: vec![],
             speculative: None,
             diffusion: None,
+            adapter: None,
+            adapter_base_spans: Vec::new(),
             tiered_slabs: Vec::new(),
             slab_staging_allocation_ids: Vec::new(),
         }

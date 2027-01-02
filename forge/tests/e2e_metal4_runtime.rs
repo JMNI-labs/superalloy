@@ -383,6 +383,7 @@ fn scheduler_median9_ledgers_speculation_preemption_and_temper_integration() {
             tuned_bindings: vec![],
             arg_bindings: vec![],
             media_bucket_index: None,
+            patch_target: String::new(),
         },
         GraphContract {
             name: "decode_b2".to_string(),
@@ -401,6 +402,7 @@ fn scheduler_median9_ledgers_speculation_preemption_and_temper_integration() {
             tuned_bindings: vec![],
             arg_bindings: vec![],
             media_bucket_index: None,
+            patch_target: String::new(),
         },
     ];
     let mut sched = UsefulWorkScheduler::new(
@@ -1603,6 +1605,7 @@ async fn e2e_metal4_speculative_multi_token_eos_trim_and_metrics() {
                 tuned_bindings: vec![],
                 arg_bindings: vec![],
                 media_bucket_index: None,
+                patch_target: String::new(),
             },
             GraphContract {
                 name: "decode_b4".to_string(),
@@ -1621,6 +1624,7 @@ async fn e2e_metal4_speculative_multi_token_eos_trim_and_metrics() {
                 tuned_bindings: vec![],
                 arg_bindings: vec![],
                 media_bucket_index: None,
+                patch_target: String::new(),
             },
             GraphContract {
                 name: "speculative_b4_k3".to_string(),
@@ -1639,6 +1643,7 @@ async fn e2e_metal4_speculative_multi_token_eos_trim_and_metrics() {
                 tuned_bindings: vec![],
                 arg_bindings: vec![],
                 media_bucket_index: None,
+                patch_target: String::new(),
             },
         ],
         startup_tuning: vec![],
@@ -1653,6 +1658,8 @@ async fn e2e_metal4_speculative_multi_token_eos_trim_and_metrics() {
             valid_vocabulary: 512,
         }),
         diffusion: None,
+        adapter: None,
+        adapter_base_spans: Vec::new(),
         tiered_slabs: Vec::new(),
         slab_staging_allocation_ids: Vec::new(),
     };
@@ -2646,6 +2653,7 @@ async fn e2e_metal4_prompt_opened_think_and_multiturn_prefix_cache_hit() {
                 tuned_bindings: vec![],
                 arg_bindings: vec![],
                 media_bucket_index: None,
+                patch_target: String::new(),
             },
             GraphContract {
                 name: "terminal_prefill_256".to_string(),
@@ -2664,6 +2672,7 @@ async fn e2e_metal4_prompt_opened_think_and_multiturn_prefix_cache_hit() {
                 tuned_bindings: vec![],
                 arg_bindings: vec![],
                 media_bucket_index: None,
+                patch_target: String::new(),
             },
             GraphContract {
                 name: "decode_b1".to_string(),
@@ -2682,6 +2691,7 @@ async fn e2e_metal4_prompt_opened_think_and_multiturn_prefix_cache_hit() {
                 tuned_bindings: vec![],
                 arg_bindings: vec![],
                 media_bucket_index: None,
+                patch_target: String::new(),
             },
         ],
         startup_tuning: vec![],
@@ -2689,6 +2699,8 @@ async fn e2e_metal4_prompt_opened_think_and_multiturn_prefix_cache_hit() {
         core_parameters: vec![],
         speculative: None,
         diffusion: None,
+        adapter: None,
+        adapter_base_spans: Vec::new(),
         tiered_slabs: Vec::new(),
         slab_staging_allocation_ids: Vec::new(),
     };
@@ -3663,12 +3675,15 @@ kernel void indirect_worker(
             tuned_bindings: vec![],
             arg_bindings: vec![],
             media_bucket_index: None,
+            patch_target: String::new(),
         }],
         startup_tuning: vec![],
         tensors: vec![],
         core_parameters: vec![],
         speculative: None,
         diffusion: None,
+        adapter: None,
+        adapter_base_spans: Vec::new(),
         tiered_slabs: Vec::new(),
         slab_staging_allocation_ids: Vec::new(),
     };
@@ -4118,6 +4133,7 @@ kernel void verify_emit_completion(
                 tuned_bindings: vec![],
                 arg_bindings: vec![],
                 media_bucket_index: None,
+                patch_target: String::new(),
             },
             GraphContract {
                 name: "spec_b1_d3__draft".to_string(),
@@ -4145,6 +4161,7 @@ kernel void verify_emit_completion(
                 tuned_bindings: vec![],
                 arg_bindings: vec![],
                 media_bucket_index: None,
+                patch_target: String::new(),
             },
         ],
         startup_tuning: vec![],
@@ -4152,6 +4169,8 @@ kernel void verify_emit_completion(
         core_parameters: vec![],
         speculative: None,
         diffusion: None,
+        adapter: None,
+        adapter_base_spans: Vec::new(),
         tiered_slabs: Vec::new(),
         slab_staging_allocation_ids: Vec::new(),
     };
@@ -4874,6 +4893,7 @@ kernel void vision_decode_step(
                 tuned_bindings: vec![],
                 arg_bindings: vec![],
                 media_bucket_index: None,
+                patch_target: String::new(),
             },
             GraphContract {
                 name: "vision_encode_large".to_string(),
@@ -4898,6 +4918,7 @@ kernel void vision_decode_step(
                 tuned_bindings: vec![],
                 arg_bindings: vec![],
                 media_bucket_index: None,
+                patch_target: String::new(),
             },
             GraphContract {
                 name: "prefill_4".to_string(),
@@ -4916,6 +4937,7 @@ kernel void vision_decode_step(
                 tuned_bindings: vec![],
                 arg_bindings: vec![],
                 media_bucket_index: None,
+                patch_target: String::new(),
             },
             GraphContract {
                 name: "terminal_prefill_4".to_string(),
@@ -4934,6 +4956,7 @@ kernel void vision_decode_step(
                 tuned_bindings: vec![],
                 arg_bindings: vec![],
                 media_bucket_index: None,
+                patch_target: String::new(),
             },
             GraphContract {
                 name: "decode_b1".to_string(),
@@ -4952,6 +4975,7 @@ kernel void vision_decode_step(
                 tuned_bindings: vec![],
                 arg_bindings: vec![],
                 media_bucket_index: None,
+                patch_target: String::new(),
             },
         ],
         startup_tuning: vec![],
@@ -4959,6 +4983,8 @@ kernel void vision_decode_step(
         core_parameters: vec![],
         speculative: None,
         diffusion: None,
+        adapter: None,
+        adapter_base_spans: Vec::new(),
         tiered_slabs: Vec::new(),
         slab_staging_allocation_ids: Vec::new(),
     };
@@ -5649,6 +5675,7 @@ kernel void mb_decode(
                 tuned_bindings: vec![],
                 arg_bindings: vec![],
                 media_bucket_index: None,
+                patch_target: String::new(),
             },
             GraphContract {
                 name: "vision_large".to_string(),
@@ -5667,6 +5694,7 @@ kernel void mb_decode(
                 tuned_bindings: vec![],
                 arg_bindings: vec![],
                 media_bucket_index: None,
+                patch_target: String::new(),
             },
             GraphContract {
                 name: "terminal_prefill_4".to_string(),
@@ -5685,6 +5713,7 @@ kernel void mb_decode(
                 tuned_bindings: vec![],
                 arg_bindings: vec![],
                 media_bucket_index: None,
+                patch_target: String::new(),
             },
             GraphContract {
                 name: "decode_b1".to_string(),
@@ -5703,6 +5732,7 @@ kernel void mb_decode(
                 tuned_bindings: vec![],
                 arg_bindings: vec![],
                 media_bucket_index: None,
+                patch_target: String::new(),
             },
         ],
         startup_tuning: vec![],
@@ -5710,6 +5740,8 @@ kernel void mb_decode(
         core_parameters: vec![],
         speculative: None,
         diffusion: None,
+        adapter: None,
+        adapter_base_spans: Vec::new(),
         tiered_slabs: Vec::new(),
         slab_staging_allocation_ids: Vec::new(),
     };
@@ -6176,12 +6208,15 @@ kernel void verify_80mib_emb_step(
             tuned_bindings: vec![],
             arg_bindings: vec![],
             media_bucket_index: None,
+            patch_target: String::new(),
         }],
         startup_tuning: vec![],
         tensors: vec![],
         core_parameters: vec![],
         speculative: None,
         diffusion: None,
+        adapter: None,
+        adapter_base_spans: Vec::new(),
         tiered_slabs: Vec::new(),
         slab_staging_allocation_ids: Vec::new(),
     };
@@ -8797,6 +8832,8 @@ fn e2e_metal4_two_rank_symbolic_collective_and_completion_digest() {
             core_parameters: vec![],
             speculative: None,
             diffusion: None,
+            adapter: None,
+            adapter_base_spans: Vec::new(),
             tiered_slabs: Vec::new(),
             slab_staging_allocation_ids: Vec::new(),
         };
@@ -9182,6 +9219,8 @@ fn e2e_metal4_two_rank_multi_stage_interleaved_collectives() {
                 core_parameters: vec![],
                 speculative: None,
                 diffusion: None,
+                adapter: None,
+                adapter_base_spans: Vec::new(),
                 tiered_slabs: Vec::new(),
                 slab_staging_allocation_ids: Vec::new(),
             };
@@ -9477,6 +9516,8 @@ fn e2e_metal4_single_tp2_directory_ingot_loads_rank0_and_rank1() {
         core_parameters: vec![],
         speculative: None,
         diffusion: None,
+        adapter: None,
+        adapter_base_spans: Vec::new(),
         tiered_slabs: Vec::new(),
         slab_staging_allocation_ids: Vec::new(),
     };
@@ -10131,12 +10172,15 @@ kernel void verify_4mib_rdma_emb_step(
             tuned_bindings: vec![],
             arg_bindings: vec![],
             media_bucket_index: None,
+            patch_target: String::new(),
         }],
         startup_tuning: vec![],
         tensors: vec![],
         core_parameters: vec![],
         speculative: None,
         diffusion: None,
+        adapter: None,
+        adapter_base_spans: Vec::new(),
         tiered_slabs: Vec::new(),
         slab_staging_allocation_ids: Vec::new(),
     };

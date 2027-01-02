@@ -953,6 +953,53 @@ impl ProgramExecutor {
         self.inflight.is_empty() && !self.aux_inflight && self.completed_fence == self.next_fence
     }
 
+    /// Exclusively apply a dynamic weight-patching adapter cohort (or unload all adapters when
+    /// `cohort` is empty) on the executor's owned [`NativeModel`].
+    ///
+    /// Enforces BOTH static `&mut self` exclusivity AND dynamic GPU quiescence
+    /// (`self.is_strictly_idle()`), rejecting any call if inference or auxiliary frames are
+    /// still in flight or if the executor is poisoned. Propagates any adapter GPU fence fault
+    /// into the executor's permanent [`PoisonState`].
+    pub fn apply_adapter_cohort(
+        &mut self,
+        controller: &mut crate::adapter::AdapterController,
+        base_container: &superalloy_ingot::IngotContainer,
+        cohort: &[crate::adapter::LoadedAdapterInput<'_>],
+    ) -> Result<crate::adapter::AdapterSwitchReport, ForgeError> {
+        if self.poison.is_poisoned() {
+            return Err(poison_error(&self.poison));
+        }
+        if !self.is_strictly_idle() {
+            return Err(ForgeError::InvalidRequest(format!(
+                "cannot patch or restore adapter weights while GPU frames are in flight (inflight={}, aux_inflight={}, completed_fence={}, next_fence={})",
+                self.inflight.len(),
+                self.aux_inflight,
+                self.completed_fence,
+                self.next_fence
+            )));
+        }
+        let res = self
+            .model_mut()
+            .apply_adapter_cohort(controller, base_container, cohort);
+        if controller.is_poisoned() {
+            self.poison.poison(
+                controller
+                    .poison_reason()
+                    .unwrap_or("adapter patch GPU fault poisoned executor"),
+            );
+        }
+        res
+    }
+
+    /// Exclusively restore all adapter-mutated base weight spans once the executor is strictly idle.
+    pub fn restore_all_adapters(
+        &mut self,
+        controller: &mut crate::adapter::AdapterController,
+        base_container: &superalloy_ingot::IngotContainer,
+    ) -> Result<crate::adapter::AdapterSwitchReport, ForgeError> {
+        self.apply_adapter_cohort(controller, base_container, &[])
+    }
+
     #[inline]
     pub fn pipelined_embed_signaled_value(&self) -> u64 {
         self.pipelined_embed_event.signaled_value()

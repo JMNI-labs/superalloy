@@ -17,13 +17,15 @@ pub mod signing;
 pub use cache::{CachedIngotEntry, VerifiedBlobCache, VERIFIED_MARKER_FILENAME};
 pub use contract::{
     cache_geometry_fingerprint, cache_geometry_fingerprint_for_ranks,
-    collective_dtype_element_bytes, resolve_completion_token_capacity, validate_core_parameters,
+    collective_dtype_element_bytes, compute_base_span_metadata_commitment,
+    resolve_completion_token_capacity, validate_core_parameters,
     validate_embedding_tables, validate_frontend_contract, validate_safe_relative_slab_path,
     validate_sampling_defaults, validate_speculative_contract, validate_tiered_slabs,
-    validate_vision_capacity, PreparedContract, ResolvedSamplingRequest, COLLECTIVE_OP_KINDS,
-    DEFAULT_COMPLETION_TOKEN_CAPACITY, MAX_MODEL_CONTRACT_VERSION, MAX_SLAB_STAGING_ALLOCATIONS,
-    METAL_ARG_TABLE_MAX_SLOT, MIN_MODEL_CONTRACT_VERSION, STATE_ALIGNMENT_BYTES,
-    SUPPORTED_PAYLOAD_FORMAT_VERSION, TENSOR_STRIDE_ALIGN_BYTES,
+    validate_vision_capacity, PreparedContract, ResolvedSamplingRequest,
+    ADAPTER_BASE_SPAN_COMMITMENT_DOMAIN, COLLECTIVE_OP_KINDS, DEFAULT_COMPLETION_TOKEN_CAPACITY,
+    MAX_MODEL_CONTRACT_VERSION, MAX_SLAB_STAGING_ALLOCATIONS, METAL_ARG_TABLE_MAX_SLOT,
+    MIN_MODEL_CONTRACT_VERSION, STATE_ALIGNMENT_BYTES, SUPPORTED_PAYLOAD_FORMAT_VERSION,
+    TENSOR_STRIDE_ALIGN_BYTES,
 };
 pub use error::IngotError;
 pub use executable::{
@@ -32,9 +34,10 @@ pub use executable::{
 };
 pub use inspect::{
     build_inspect_report, build_inspect_report_with_options, inspect_json,
-    inspect_json_with_options, AllocationInspect, DeploymentInspect, DiffusionInspect,
-    FrontendInspect, GraphInspect, InspectOptions, InspectReport, IterationBoundsInspect,
-    MediaBucketInspect, RankInspect, SpeculativeInspect, TensorInspect,
+    inspect_json_with_options, AdapterBaseSpanInspect, AdapterInspect, AllocationInspect,
+    DeploymentInspect, DiffusionInspect, FrontendInspect, GraphInspect, InspectOptions,
+    InspectReport, IterationBoundsInspect, MediaBucketInspect, RankInspect, SpeculativeInspect,
+    TensorInspect,
 };
 #[doc(hidden)]
 pub use ple::ple_test_support;

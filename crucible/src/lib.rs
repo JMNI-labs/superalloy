@@ -29,8 +29,9 @@ use crate::arena::{
 };
 use crate::error::CrucibleError;
 use crate::export::{
-    export_ingot_native_slices, export_multi_rank_ingot_native_slices,
-    generate_ed25519_keypair_native, verify_ingot_native, RankExportInput,
+    compute_base_span_metadata_commitment_native, export_ingot_native_slices,
+    export_multi_rank_ingot_native_slices, generate_ed25519_keypair_native, verify_ingot_native,
+    RankExportInput,
 };
 use crate::rebuild::inspect_authenticated_weights;
 #[cfg(test)]
@@ -1518,6 +1519,31 @@ impl QualificationReplay {
     }
 }
 
+#[pyfunction]
+#[pyo3(signature = (base_ingot_path, base_allocation_id, byte_offset, byte_length, deployment_id=None, rank=0))]
+fn compute_base_span_metadata_commitment(
+    py: Python<'_>,
+    base_ingot_path: String,
+    base_allocation_id: u32,
+    byte_offset: u64,
+    byte_length: u64,
+    deployment_id: Option<String>,
+    rank: u32,
+) -> PyResult<String> {
+    let path = PathBuf::from(base_ingot_path);
+    py.detach(|| {
+        compute_base_span_metadata_commitment_native(
+            &path,
+            base_allocation_id,
+            byte_offset,
+            byte_length,
+            deployment_id.as_deref(),
+            rank,
+        )
+    })
+    .map_err(Into::into)
+}
+
 /// Python extension module `superalloy_crucible`.
 #[pymodule]
 fn superalloy_crucible(m: &Bound<'_, PyModule>) -> PyResult<()> {
@@ -1533,6 +1559,7 @@ fn superalloy_crucible(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(export_multi_rank_ingot, m)?)?;
     m.add_function(wrap_pyfunction!(verify_ingot, m)?)?;
     m.add_function(wrap_pyfunction!(inspect_ingot_weights, m)?)?;
+    m.add_function(wrap_pyfunction!(compute_base_span_metadata_commitment, m)?)?;
     m.add_function(wrap_pyfunction!(generate_ed25519_keypair, m)?)?;
     m.add_function(wrap_pyfunction!(release_page_cache, m)?)?;
     m.add_function(wrap_pyfunction!(write_ple_shard, m)?)?;

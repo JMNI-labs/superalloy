@@ -529,6 +529,7 @@ class ProgramSignature:
     allows_dual_frame_pipeline: bool = False
     binds_prefill_row: bool = False
     media_bucket_index: int | None = None
+    patch_target: str = ""
 
     def __post_init__(self) -> None:
         if not self.name:
@@ -539,8 +540,24 @@ class ProgramSignature:
             raise ValueError(f"batch_capacity must be > 0, got {self.batch_capacity}")
         if self.token_capacity < 0 or self.prefill_capacity < 0 or self.packed_token_capacity < 0:
             raise ValueError("token/prefill capacities must be >= 0")
-        if self.state_rows_per_request <= 0:
+        is_stateless_kind = resolved_kind.value in (
+            "encode",
+            "patch_begin",
+            "patch_accumulate",
+            "patch_commit",
+        )
+        if self.state_rows_per_request < 0 or (
+            self.state_rows_per_request == 0 and not is_stateless_kind
+        ):
             raise ValueError("state_rows_per_request must be > 0")
+        if self.patch_target and resolved_kind.value not in (
+            "patch_begin",
+            "patch_accumulate",
+            "patch_commit",
+        ):
+            raise ValueError(
+                f"patch_target is only valid for patch programs, not {resolved_kind.value}"
+            )
 
         if self.allows_dual_frame_pipeline and self.kind not in (
             ProgramKind.DECODE,
@@ -651,6 +668,7 @@ class RecordedProgram:
             "state_accesses": [st.to_dict() for st in self.state_accesses],
             "embedding_tables": list(self.embedding_tables),
             "scratch_peak_bytes": self.scratch_plan.peak_bytes if self.scratch_plan else 0,
+            "patch_target": self.signature.patch_target,
         }
 
 
@@ -991,7 +1009,13 @@ class ProgramCatalog:
                 totals[k] = totals.get(k, 0) + count
         return dict(sorted(totals.items(), key=lambda kv: (-kv[1], kv[0])))
 
-    def validate(self, storage: CoreStorage, *, embedding_table_count: int = 0) -> None:
+    def validate(
+        self,
+        storage: CoreStorage,
+        *,
+        embedding_table_count: int = 0,
+        external_allocation_ids: set[int] | frozenset[int] = frozenset(),
+    ) -> None:
         """Strictly validate all programs, symbolic bindings, tensor descriptors, and scratch bounds."""
         storage.assert_no_active_transients()
         if not self.programs:
@@ -1044,8 +1068,8 @@ class ProgramCatalog:
                     )
 
             # Serving programs must bind executor-owned frame_index and submission_sequence.
-            # Auxiliary StartupTuning, SpeculativeDraft, Vision, Encode, and Diffusion programs
-            # do not emit ABI 6 autoregressive completion records.
+            # Auxiliary StartupTuning, SpeculativeDraft, Vision, Encode, Diffusion, and
+            # dynamic weight-patching adapter programs do not emit ABI 6 autoregressive records.
             if prog.kind.value not in (
                 "startup_tuning",
                 "speculative_draft",
@@ -1054,6 +1078,9 @@ class ProgramCatalog:
                 "diffusion_encode",
                 "diffusion_denoise",
                 "diffusion_decode",
+                "patch_begin",
+                "patch_accumulate",
+                "patch_commit",
             ):
                 input_sources = {inp.source for inp in prog.inputs}
                 if ValueSourceKind.FRAME_INDEX not in input_sources:
@@ -1083,6 +1110,8 @@ class ProgramCatalog:
                 for b in op.bindings:
                     if b.kind is ArgBindingKind.BUFFER_OFFSET:
                         assert b.allocation_id is not None
+                        if b.allocation_id in external_allocation_ids:
+                            continue
                         rec = storage.get(b.allocation_id)
                         if rec.storage_class is StorageClass.TRANSIENT or rec.retired:
                             raise ValueError(

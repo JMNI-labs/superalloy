@@ -388,6 +388,7 @@ fn build_diffusion_ingot(
             tuned_bindings: vec![],
             arg_bindings: vec![],
             media_bucket_index: None,
+            patch_target: String::new(),
         });
         programs.push(SerializedProgram {
             name: "vision_p16".to_string(),
@@ -450,6 +451,7 @@ fn build_diffusion_ingot(
             tuned_bindings: vec![],
             arg_bindings: vec![],
             media_bucket_index: Some(bi),
+            patch_target: String::new(),
         });
         programs.push(SerializedProgram {
             name: enc_name,
@@ -495,6 +497,7 @@ fn build_diffusion_ingot(
             tuned_bindings: vec![],
             arg_bindings: vec![],
             media_bucket_index: Some(bi),
+            patch_target: String::new(),
         });
         programs.push(SerializedProgram {
             name: den_name,
@@ -535,6 +538,7 @@ fn build_diffusion_ingot(
             tuned_bindings: vec![],
             arg_bindings: vec![],
             media_bucket_index: Some(bi),
+            patch_target: String::new(),
         });
         programs.push(SerializedProgram {
             name: dec_name,
@@ -696,6 +700,8 @@ fn build_diffusion_ingot(
             supported_output_formats: vec!["png".to_string(), "jpeg".to_string(), "webp".to_string()],
             default_output_format: "png".to_string(),
         }),
+        adapter: None,
+        adapter_base_spans: Vec::new(),
         tiered_slabs: Vec::new(),
         slab_staging_allocation_ids: Vec::new(),
     };

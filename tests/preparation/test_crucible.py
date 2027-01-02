@@ -835,3 +835,357 @@ def test_crucible_orthogonal_tiered_slabs_export_and_verify(tmp_path: Path) -> N
     verified = superalloy_crucible.verify_ingot(str(res.output_path), pk_hex)
     assert verified["signature_verified"] is True
     assert verified["alignment_verified"] is True
+
+
+def test_dynamic_adapter_core_crucible_roundtrip_and_commitment_parity(tmp_path: Path) -> None:
+    """100% CPU-only end-to-end test for dynamic weight-patching adapter cores:
+    1. Export a base ingot with persistent weights + an 8-byte TypedRelocation.
+    2. Verify exact byte-for-byte SHA-256 parity between pure-Python
+       ``compute_base_span_metadata_commitment`` and Rust ``superalloy-ingot`` via crucible.
+    3. Verify relocation-overlap and non-PersistentWeights rejection on BOTH Python and Rust sides.
+    4. Verify adapter cores reject non-empty ``tensor_descriptors`` and local ``alloc.relocations``.
+    5. Export & Ed25519-sign an adapter core via ``superalloy_crucible.export_ingot``
+       and verify via ``superalloy_crucible.verify_ingot``.
+    """
+    import hashlib
+    from dataclasses import replace
+
+    from smelt.preparation import (
+        AdapterBaseSpanSpec,
+        AdapterInfoSpec,
+        RelocationKind,
+        TypedRelocation,
+        compute_base_span_metadata_commitment,
+        encode_serving_contract_pb,
+    )
+
+    sk_hex, pk_hex = superalloy_crucible.generate_ed25519_keypair()
+
+    # 1. Build and export a minimal CPU-only base ingot (no archive needed).
+    base_weights = bytes((i * 31 + 7) & 0xFF for i in range(16_384))
+    base_pid = hashlib.sha256(base_weights).digest()
+
+    base_storage = CoreStorage(rank=0)
+    base_w = base_storage.allocate_persistent("w.layer0", 16_384, dtype="fp32")
+    base_emb = base_storage.allocate_retained("encode.emb", 4096, dtype="fp32")
+    base_frame = base_storage.allocate_retained("abi.frame_index", 256, dtype="i32")
+    base_seq = base_storage.allocate_retained("abi.submission_sequence", 256, dtype="i64")
+    # Place an 8-byte relocation at offset 8192 inside base_w.
+    base_storage.add_relocation(
+        base_w.id,
+        TypedRelocation(
+            offset=8_192,
+            target_allocation_id=base_emb.id,
+            target_offset=0,
+            kind=RelocationKind.GPU_ADDRESS_64,
+        ),
+    )
+
+    base_cat = ProgramCatalog()
+    base_rec = ProgramRecorder(
+        ProgramSignature(
+            name="encode_b1",
+            kind=ProgramKind.ENCODE,
+            batch_capacity=1,
+            token_capacity=1,
+            state_rows_per_request=0,
+        )
+    )
+    base_rec.bind_input(base_frame.id, ValueSourceKind.FRAME_INDEX)
+    base_rec.bind_input(base_seq.id, ValueSourceKind.SUBMISSION_SEQUENCE)
+    base_rec.bind_input(base_emb.id, ValueSourceKind.EMBEDDING_F32)
+    base_rec.buffer_fill(SymbolicArgBinding.buffer(0, base_emb.id, 0), 16, 0)
+    base_cat.add_program(base_rec.finalize())
+
+    base_contract = ServingContractSpec(
+        model_id="org/base-target-model",
+        identity="base-target-model-v1",
+        vocab=None,
+        sampling_defaults=None,
+        vision=VisionCapacity(),
+        frontend=FrontendContract(),
+        cache_geometry=CacheGeometryContract(
+            page_tokens=0, planes=(), row_plane_name="", row_bytes=0
+        ),
+        continuation=ContinuationPoolLayout(total_rows=1, execution_rows=0, row_bytes=0),
+        max_active=1,
+        max_sequence_tokens=256,
+        prefill_chunk_size=0,
+        page_tokens=0,
+        completion_token_capacity=0,
+        state_rows_per_request=0,
+        catalog=base_cat,
+        rebuild_manifest=RebuildManifest(
+            reproduction_args=("export", "--recipe", "base_smoke"),
+            recipe_name="base_smoke",
+            arm_name="fp32",
+            model_id="org/base-target-model",
+            hardware_identity=M5_PRO_ROOFLINE_PROFILE.hardware_identity,
+        ),
+    )
+    base_contract.validate(base_storage)
+    base_dict = base_contract.to_dict()
+    base_dict["rank"] = 0
+    base_dict["hardware_identity"] = M5_PRO_ROOFLINE_PROFILE.hardware_identity
+    base_dict["allocations"] = [r.to_dict() for r in base_storage.exportable_allocations()]
+
+    base_path = tmp_path / "base_core.safetensors"
+    base_export = superalloy_crucible.export_ingot(
+        json.dumps(base_dict, sort_keys=True),
+        {"w.layer0": base_weights},
+        None,
+        str(base_path),
+        "packed",
+        sk_hex,
+        "superalloy-adapter-test",
+    )
+
+    # 2. Compute metadata commitment on [0, 8192) in BOTH Python and Rust and assert bit-exact match.
+    canonical_inits = [
+        {
+            "allocation_id": base_w.id,
+            "destination_offset": 0,
+            "source": {
+                "slice": {
+                    "payload_id": base_pid,
+                    "offset": 0,
+                    "nbytes": 16_384,
+                }
+            },
+        }
+    ]
+    py_commit = compute_base_span_metadata_commitment(
+        base_allocation_id=base_w.id,
+        base_allocation_nbytes=16_384,
+        byte_offset=0,
+        byte_length=8_192,
+        initializers=canonical_inits,
+        relocations=[{"offset": 8_192}],
+        storage_class="persistent_weights",
+    )
+    rs_commit_hex = superalloy_crucible.compute_base_span_metadata_commitment(
+        str(base_path), base_w.id, 0, 8_192
+    )
+    assert py_commit.hex() == rs_commit_hex
+
+    # Sub-span after relocation [8200, 16384) also agrees bit-for-bit.
+    py_commit_after = compute_base_span_metadata_commitment(
+        base_allocation_id=base_w.id,
+        base_allocation_nbytes=16_384,
+        byte_offset=8_200,
+        byte_length=8_184,
+        initializers=canonical_inits,
+        relocations=[{"offset": 8_192}],
+        storage_class="persistent_weights",
+    )
+    rs_commit_after_hex = superalloy_crucible.compute_base_span_metadata_commitment(
+        str(base_path), base_w.id, 8_200, 8_184
+    )
+    assert py_commit_after.hex() == rs_commit_after_hex
+
+    # 3. Relocation-overlap rejection on BOTH Python and Rust!
+    with pytest.raises(ValueError, match="relocation"):
+        compute_base_span_metadata_commitment(
+            base_allocation_id=base_w.id,
+            base_allocation_nbytes=16_384,
+            byte_offset=4_096,
+            byte_length=8_192,
+            initializers=canonical_inits,
+            relocations=[{"offset": 8_192}],
+            storage_class="persistent_weights",
+        )
+    with pytest.raises(ValueError, match="relocation"):
+        superalloy_crucible.compute_base_span_metadata_commitment(
+            str(base_path), base_w.id, 4_096, 8_192
+        )
+
+    # 3b. Non-PersistentWeights allocation (RetainedStorage) MUST be rejected on BOTH Python and Rust!
+    with pytest.raises(ValueError, match="PersistentWeights"):
+        compute_base_span_metadata_commitment(
+            base_allocation_id=base_emb.id,
+            base_allocation_nbytes=4_096,
+            byte_offset=0,
+            byte_length=4_096,
+            initializers=canonical_inits,
+            storage_class="retained_storage",
+        )
+    with pytest.raises(ValueError, match="PersistentWeights"):
+        superalloy_crucible.compute_base_span_metadata_commitment(
+            str(base_path), base_emb.id, 0, 4_096
+        )
+
+    # 4. Build, validate, protobuf-encode, export, and Ed25519-verify an adapter core.
+    adapter_storage = CoreStorage(rank=0)
+    # Advance adapter allocation IDs past base_w.id (1) via a retired transient scope.
+    with adapter_storage.transient_scope("pad") as scope:
+        for i in range(10):
+            scope.allocate(f"pad_{i}", 256)
+    delta_alloc = adapter_storage.allocate_persistent("adapter.delta", 16_384, dtype="fp32")
+    scale_alloc = adapter_storage.allocate_retained("adapter.scale", 256, dtype="fp32")
+    staging_id = 900
+
+    adapter_cat = ProgramCatalog()
+    for name, kind in (
+        ("patch_begin_l0", ProgramKind.PATCH_BEGIN),
+        ("patch_acc_l0", ProgramKind.PATCH_ACCUMULATE),
+        ("patch_commit_l0", ProgramKind.PATCH_COMMIT),
+    ):
+        rec = ProgramRecorder(
+            ProgramSignature(
+                name=name,
+                kind=kind,
+                batch_capacity=1,
+                token_capacity=0,
+                state_rows_per_request=0,
+                patch_target="layer0.proj",
+            )
+        )
+        if kind is ProgramKind.PATCH_ACCUMULATE:
+            rec.bind_input(scale_alloc.id, ValueSourceKind.ADAPTER_SCALE)
+            rec.dispatch(
+                "patch_kernels",
+                "accumulate_delta_f32",
+                grid=(4, 1, 1),
+                tg=(64, 1, 1),
+                bindings=(
+                    SymbolicArgBinding.buffer(0, staging_id, 0),
+                    SymbolicArgBinding.buffer(1, delta_alloc.id, 0),
+                    SymbolicArgBinding.buffer(2, scale_alloc.id, 0),
+                ),
+            )
+        elif kind is ProgramKind.PATCH_BEGIN:
+            rec.buffer_copy(
+                SymbolicArgBinding.buffer(0, staging_id, 0),
+                SymbolicArgBinding.buffer(1, base_w.id, 0),
+                8_192,
+            )
+        else:
+            rec.buffer_copy(
+                SymbolicArgBinding.buffer(0, base_w.id, 0),
+                SymbolicArgBinding.buffer(1, staging_id, 0),
+                8_192,
+            )
+        adapter_cat.add_program(rec.finalize())
+
+    adapter_contract = ServingContractSpec(
+        model_id="org/style-alpha-adapter",
+        identity="style-alpha-adapter-v1",
+        vocab=None,
+        sampling_defaults=None,
+        vision=VisionCapacity(),
+        frontend=FrontendContract(),
+        cache_geometry=CacheGeometryContract(
+            page_tokens=0, planes=(), row_plane_name="", row_bytes=0
+        ),
+        continuation=ContinuationPoolLayout(total_rows=1, execution_rows=0, row_bytes=0),
+        max_active=1,
+        max_sequence_tokens=1,
+        prefill_chunk_size=0,
+        page_tokens=0,
+        completion_token_capacity=0,
+        state_rows_per_request=0,
+        catalog=adapter_cat,
+        rebuild_manifest=RebuildManifest(
+            reproduction_args=("export", "--adapter", "style-alpha"),
+            recipe_name="adapter_smoke",
+            arm_name="fp32",
+            model_id="org/style-alpha-adapter",
+            hardware_identity=M5_PRO_ROOFLINE_PROFILE.hardware_identity,
+        ),
+        adapter=AdapterInfoSpec(
+            base_model_identity="base-target-model-v1",
+            adapter_name="style-alpha",
+            source_base_core_id=base_export["core_id_hex"],
+            default_scale=0.5,
+            staging_allocation_id=staging_id,
+            staging_nbytes=8_192,
+        ),
+        adapter_base_spans=(
+            AdapterBaseSpanSpec(
+                base_allocation_id=base_w.id,
+                byte_offset=0,
+                byte_length=8_192,
+                base_payload_sha256=py_commit,
+            ),
+        ),
+    )
+    assert adapter_contract.is_adapter_core() is True
+    adapter_contract.validate(adapter_storage)
+    pb_bytes = encode_serving_contract_pb(adapter_contract)
+    assert len(pb_bytes) > 0
+
+    adapter_dict = adapter_contract.to_dict()
+    adapter_dict["rank"] = 0
+    adapter_dict["hardware_identity"] = M5_PRO_ROOFLINE_PROFILE.hardware_identity
+    adapter_dict["allocations"] = [r.to_dict() for r in adapter_storage.exportable_allocations()]
+
+    adapter_delta_bytes = bytes(16_384)
+    adapter_path = tmp_path / "style_alpha_adapter.safetensors"
+    superalloy_crucible.export_ingot(
+        json.dumps(adapter_dict, sort_keys=True),
+        {"adapter.delta": adapter_delta_bytes},
+        None,
+        str(adapter_path),
+        "packed",
+        sk_hex,
+        "superalloy-adapter-test",
+    )
+
+    verified = superalloy_crucible.verify_ingot(str(adapter_path), pk_hex)
+    assert verified["signature_verified"] is True
+    assert verified["contract_verified"] is True
+    dep0 = verified["deployments"][0]
+    assert dep0["is_adapter_core"] is True
+    assert dep0["adapter"]["adapter_name"] == "style-alpha"
+    assert dep0["adapter"]["base_model_identity"] == "base-target-model-v1"
+    assert dep0["adapter"]["staging_allocation_id"] == staging_id
+    assert dep0["adapter"]["staging_nbytes"] == 8_192
+    assert dep0["adapter"]["patch_targets"] == ["layer0.proj"]
+    assert dep0["adapter"]["base_spans"][0]["base_payload_sha256_hex"] == rs_commit_hex
+
+    # 5. Negative pairing validation: Commit-only, Begin-only, and wrong-order must fail.
+    all_progs = tuple(adapter_cat.programs)
+    for bad_progs in (
+        tuple(p for p in all_progs if p.signature.kind is ProgramKind.PATCH_COMMIT),
+        tuple(p for p in all_progs if p.signature.kind is ProgramKind.PATCH_BEGIN),
+        tuple(reversed(all_progs)),
+    ):
+        bad_cat = ProgramCatalog()
+        for p in bad_progs:
+            bad_cat.add_program(p)
+        bad_contract = replace(adapter_contract, catalog=bad_cat)
+        with pytest.raises(ValueError, match="PATCH_BEGIN|PATCH_COMMIT"):
+            bad_contract.validate(adapter_storage)
+
+    # 6. Adapter core declaring TensorDescriptors or local alloc.relocations MUST fail closed up front.
+    bad_tensor_cat = ProgramCatalog()
+    for p in all_progs:
+        bad_tensor_cat.add_program(p)
+    bad_tensor_cat.register_tensor_desc(
+        name="adapter.bad_tensor",
+        dtype="fp32",
+        dimensions=(64, 64),
+        strides=(1, 64),
+        data_allocation_id=delta_alloc.id,
+    )
+    bad_tensor_contract = replace(adapter_contract, catalog=bad_tensor_cat)
+    with pytest.raises(ValueError, match="TensorDescriptors"):
+        bad_tensor_contract.validate(adapter_storage)
+
+    reloc_storage = CoreStorage(rank=0)
+    with reloc_storage.transient_scope("pad") as scope:
+        for i in range(10):
+            scope.allocate(f"pad_{i}", 256)
+    r_delta = reloc_storage.allocate_persistent("adapter.delta", 16_384, dtype="fp32")
+    r_scale = reloc_storage.allocate_retained("adapter.scale", 256, dtype="fp32")
+    reloc_storage.add_relocation(
+        r_delta.id,
+        TypedRelocation(
+            offset=0,
+            target_allocation_id=r_scale.id,
+            target_offset=0,
+            kind=RelocationKind.GPU_ADDRESS_64,
+        ),
+    )
+    with pytest.raises(ValueError, match="relocations"):
+        adapter_contract.validate(reloc_storage)

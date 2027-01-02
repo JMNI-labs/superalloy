@@ -13,23 +13,24 @@ use serde::Serialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use superalloy_ingot::proto::{
-    Allocation, AllocationOffset, ArgBinding, ArgBindingTarget, AudioPcmFormat, CacheGeometry,
-    CompletionCursor, ContinuationLayout, CoreBody, CoreParameterSpec, DefaultSamplingParameters,
-    DeploymentBody, DiffusionContract, DynamicCapacityGroup, DynamicSizing, EmbeddingTableDesc,
-    ExecutableKind, FrontendAsset, FrontendContract, GraphContract, ImageLayoutKind,
-    ImagePreprocessorKind, Initializer, InputIndexing, IterationBounds, MediaBucketSpec,
-    MediaModality, MediaPixelFormat, PagePlane, PayloadDescriptor, PayloadRole, PayloadSlice,
-    PayloadUse, ProgramKind, PublisherMetadata, RankBody, ReasoningParser, ReasoningParserKind,
-    RelocationKind, SamplingFloatRange, SamplingIntRange, SamplingRanges, ScalePlaneDescriptor,
-    ServingContract, SpeculativeContract, StartupTuningProgram, StateAccess, StateAccessKind,
-    StateRegion, StorageClass, TensorDType, TensorDescriptor, TieredSlabDesc, ToolParser,
-    ToolParserKind, TunedBinding, TypedRelocation, ValueBinding, ValueSource, VisionCapacity,
-    VocabContract,
+    AdapterBaseSpan, AdapterInfo, Allocation, AllocationOffset, ArgBinding, ArgBindingTarget,
+    AudioPcmFormat, CacheGeometry, CompletionCursor, ContinuationLayout, CoreBody,
+    CoreParameterSpec, DefaultSamplingParameters, DeploymentBody, DiffusionContract,
+    DynamicCapacityGroup, DynamicSizing, EmbeddingTableDesc, ExecutableKind, FrontendAsset,
+    FrontendContract, GraphContract, ImageLayoutKind, ImagePreprocessorKind, Initializer,
+    InputIndexing, IterationBounds, MediaBucketSpec, MediaModality, MediaPixelFormat, PagePlane,
+    PayloadDescriptor, PayloadRole, PayloadSlice, PayloadUse, ProgramKind, PublisherMetadata,
+    RankBody, ReasoningParser, ReasoningParserKind, RelocationKind, SamplingFloatRange,
+    SamplingIntRange, SamplingRanges, ScalePlaneDescriptor, ServingContract, SpeculativeContract,
+    StartupTuningProgram, StateAccess, StateAccessKind, StateRegion, StorageClass, TensorDType,
+    TensorDescriptor, TieredSlabDesc, ToolParser, ToolParserKind, TunedBinding, TypedRelocation,
+    ValueBinding, ValueSource, VisionCapacity, VocabContract,
 };
 use superalloy_ingot::{
     build_inspect_report, cache_geometry_fingerprint, collective_dtype_element_bytes,
-    encode_executable, key_fingerprint, resolve_completion_token_capacity, sha256_bytes,
-    sign_protected_core, verify_and_decode_executable, write_directory_ingot, write_packed_ingot,
+    compute_base_span_metadata_commitment, encode_executable, key_fingerprint,
+    resolve_completion_token_capacity, sha256_bytes, sign_protected_core,
+    verify_and_decode_executable, write_directory_ingot, write_packed_ingot, AdapterInspect,
     ContainerForm, CoreClaim, EncodedExecutable, IngotContainer, NamedPayload, PreparedContract,
     PublisherProfile, PublisherTrustStore, SpeculativeInspect, VerifiedCore, COLLECTIVE_OP_KINDS,
     INGOT_ALIGNMENT, SUPPORTED_PAYLOAD_FORMAT_VERSION,
@@ -1182,6 +1183,12 @@ pub fn verify_ingot_native(
             "page_tokens": serving.page_tokens,
             "resolved_completion_token_capacity": resolve_completion_token_capacity(serving.completion_token_capacity),
             "vision_enabled": vision.is_vision_enabled(),
+            "is_encode_only": serving.is_encode_only(),
+            "is_diffusion_only": serving.is_diffusion_only(),
+            "is_adapter_core": serving.is_adapter_core(),
+            "adapter": serving.adapter.as_ref().map(|info| {
+                AdapterInspect::from_contract(info, &serving.adapter_base_spans, &serving.graphs)
+            }),
             "cache_geometry_fingerprint": hex::encode(cache_geometry_fingerprint(geo)),
             "continuation_row_bytes": cont.row_bytes,
             "state_rows_per_request": cont.state_rows_per_request,
@@ -1346,23 +1353,25 @@ fn parse_contract_and_rank(
             next_id += 1;
         }
         if let Some(cont) = &continuation {
-            allocations.push(Allocation {
-                id: next_id,
-                name: cache_geometry
-                    .as_ref()
-                    .map(|g| g.row_plane_name.clone())
-                    .unwrap_or_else(|| "continuation.rows".to_string()),
-                storage_class: StorageClass::RetainedStorage as i32,
-                nbytes: 0,
-                alignment: 256,
-                sizing: Some(DynamicSizing {
-                    group: DynamicCapacityGroup::StateRows as i32,
-                    unit_bytes: cont.row_bytes,
-                    maximum: 0,
-                }),
-                relocations: vec![],
-            });
-            next_id += 1;
+            if cont.row_bytes > 0 {
+                allocations.push(Allocation {
+                    id: next_id,
+                    name: cache_geometry
+                        .as_ref()
+                        .map(|g| g.row_plane_name.clone())
+                        .unwrap_or_else(|| "continuation.rows".to_string()),
+                    storage_class: StorageClass::RetainedStorage as i32,
+                    nbytes: 0,
+                    alignment: 256,
+                    sizing: Some(DynamicSizing {
+                        group: DynamicCapacityGroup::StateRows as i32,
+                        unit_bytes: cont.row_bytes,
+                        maximum: 0,
+                    }),
+                    relocations: vec![],
+                });
+                next_id += 1;
+            }
         }
         if let Some(cg) = &cache_geometry {
             for plane in &cg.planes {
@@ -1501,6 +1510,16 @@ fn parse_contract_and_rank(
         core_parameters,
         speculative,
         diffusion,
+        adapter: match obj.get("adapter") {
+            None | Some(Value::Null) => None,
+            Some(Value::Object(m)) => Some(parse_adapter_info(m)?),
+            Some(_) => {
+                return Err(CrucibleError::Contract(
+                    "adapter must be a JSON object".to_string(),
+                ))
+            }
+        },
+        adapter_base_spans: parse_vec_opt(obj, "adapter_base_spans", parse_adapter_base_span)?,
         tiered_slabs: parse_vec_opt(obj, "tiered_slabs", parse_tiered_slab)?,
         slab_staging_allocation_ids: parse_u32_vec(obj, "slab_staging_allocation_ids")?,
     };
@@ -1551,6 +1570,15 @@ fn opt_u64(obj: &serde_json::Map<String, Value>, key: &str) -> Result<Option<u64
             .map(Some)
             .ok_or_else(|| CrucibleError::Contract(format!("field `{key}` must be uint"))),
     }
+}
+
+fn checked_u32(val: u64, key: &str) -> Result<u32, CrucibleError> {
+    u32::try_from(val).map_err(|_| {
+        CrucibleError::Contract(format!(
+            "field `{key}` value {val} overflows u32 (max {})",
+            u32::MAX
+        ))
+    })
 }
 
 fn opt_i64(obj: &serde_json::Map<String, Value>, key: &str) -> Result<Option<i64>, CrucibleError> {
@@ -2070,6 +2098,9 @@ fn parse_program_kind(val: &Value) -> Result<i32, CrucibleError> {
             "diffusion_encode" => ProgramKind::DiffusionEncode,
             "diffusion_denoise" => ProgramKind::DiffusionDenoise,
             "diffusion_decode" => ProgramKind::DiffusionDecode,
+            "patch_begin" => ProgramKind::PatchBegin,
+            "patch_accumulate" => ProgramKind::PatchAccumulate,
+            "patch_commit" => ProgramKind::PatchCommit,
             other => {
                 return Err(CrucibleError::Contract(format!(
                     "unknown ProgramKind `{other}`"
@@ -2151,6 +2182,7 @@ fn parse_value_source(val: &Value) -> Result<i32, CrucibleError> {
             "reference_media_meta" => ValueSource::ReferenceMediaMeta,
             "negative_prompt_token" => ValueSource::NegativePromptToken,
             "negative_query_length" => ValueSource::NegativeQueryLength,
+            "adapter_scale" => ValueSource::AdapterScale,
             "tiered_slab_slot" => ValueSource::TieredSlabSlot,
             other => {
                 return Err(CrucibleError::Contract(format!(
@@ -2333,7 +2365,124 @@ fn parse_graph(obj: &serde_json::Map<String, Value>) -> Result<GraphContract, Cr
                 })
             })
             .transpose()?,
+        patch_target: opt_str(obj, "patch_target").unwrap_or_default(),
     })
+}
+
+fn parse_bytes_field(
+    obj: &serde_json::Map<String, Value>,
+    key: &str,
+) -> Result<Vec<u8>, CrucibleError> {
+    match obj.get(key) {
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                Ok(Vec::new())
+            } else {
+                hex::decode(trimmed)
+                    .map_err(|e| CrucibleError::Contract(format!("invalid `{key}` hex: {e}")))
+            }
+        }
+        Some(Value::Array(arr)) => arr
+            .iter()
+            .map(|v| {
+                v.as_u64()
+                    .and_then(|n| u8::try_from(n).ok())
+                    .ok_or_else(|| {
+                        CrucibleError::Contract(format!(
+                            "`{key}` array elements must be bytes (0..=255)"
+                        ))
+                    })
+            })
+            .collect(),
+        Some(_) => Err(CrucibleError::Contract(format!(
+            "`{key}` must be a hex string or byte array"
+        ))),
+    }
+}
+
+fn parse_adapter_info(obj: &serde_json::Map<String, Value>) -> Result<AdapterInfo, CrucibleError> {
+    let staging_allocation_id = match opt_u64(obj, "staging_allocation_id")? {
+        Some(v) => checked_u32(v, "staging_allocation_id")?,
+        None => 0,
+    };
+    Ok(AdapterInfo {
+        base_model_identity: req_str(obj, "base_model_identity")?,
+        adapter_name: req_str(obj, "adapter_name")?,
+        source_base_core_id: parse_bytes_field(obj, "source_base_core_id")?,
+        default_scale: opt_f32(obj, "default_scale")?.unwrap_or(1.0),
+        staging_allocation_id,
+        staging_nbytes: opt_u64(obj, "staging_nbytes")?.unwrap_or(0),
+    })
+}
+
+fn parse_adapter_base_span(
+    obj: &serde_json::Map<String, Value>,
+) -> Result<AdapterBaseSpan, CrucibleError> {
+    let base_allocation_id = checked_u32(req_u64(obj, "base_allocation_id")?, "base_allocation_id")?;
+    Ok(AdapterBaseSpan {
+        base_allocation_id,
+        byte_offset: opt_u64(obj, "byte_offset")?.unwrap_or(0),
+        byte_length: req_u64(obj, "byte_length")?,
+        base_payload_sha256: parse_bytes_field(obj, "base_payload_sha256")?,
+    })
+}
+
+/// Compute the zero-I/O 32-byte SHA-256 base-span metadata commitment for a base ingot's
+/// allocation span `[byte_offset, byte_offset + byte_length)` using `superalloy-ingot`.
+pub fn compute_base_span_metadata_commitment_native(
+    base_ingot_path: &Path,
+    base_allocation_id: u32,
+    byte_offset: u64,
+    byte_length: u64,
+    deployment_id: Option<&str>,
+    rank: u32,
+) -> Result<String, CrucibleError> {
+    let container = IngotContainer::open(base_ingot_path)?;
+    let protected = container.protected_core();
+    let mut selected: Option<(usize, DeploymentBody)> = None;
+    for (dep_pos, signed_dep) in protected.deployments.iter().enumerate() {
+        let dep_body = DeploymentBody::decode(signed_dep.body.as_slice())
+            .map_err(superalloy_ingot::IngotError::from)?;
+        if deployment_id.is_none_or(|wanted| dep_body.deployment_id == wanted) {
+            selected = Some((dep_pos, dep_body));
+            break;
+        }
+    }
+    let (dep_pos, dep_body) = selected.ok_or_else(|| {
+        CrucibleError::Contract(format!(
+            "deployment {:?} not found in base ingot `{}`",
+            deployment_id,
+            base_ingot_path.display()
+        ))
+    })?;
+    let dep_index = u32::try_from(dep_pos).map_err(|_| {
+        CrucibleError::Contract(format!("deployment index {dep_pos} overflows u32"))
+    })?;
+    let serving = dep_body.contract.ok_or_else(|| {
+        CrucibleError::Contract("base deployment missing ServingContract".to_string())
+    })?;
+    let signed_rank = protected
+        .ranks
+        .iter()
+        .find(|r| r.deployment == dep_index && r.rank == rank)
+        .ok_or_else(|| {
+            CrucibleError::Contract(format!(
+                "rank {rank} not found in deployment `{}`",
+                dep_body.deployment_id
+            ))
+        })?;
+    let rank_body = RankBody::decode(signed_rank.body.as_slice())
+        .map_err(superalloy_ingot::IngotError::from)?;
+    let prepared = PreparedContract::new(serving, rank_body.allocations, rank_body.initializers);
+    let digest = compute_base_span_metadata_commitment(
+        &prepared,
+        base_allocation_id,
+        byte_offset,
+        byte_length,
+    )?;
+    Ok(hex::encode(digest))
 }
 
 fn parse_diffusion_contract(
@@ -2895,5 +3044,56 @@ mod diffusion_parse_tests {
         // ValueSource::TieredSlabSlot string parsing
         let vs = parse_value_source(&json!("tiered_slab_slot")).expect("parse tiered_slab_slot");
         assert_eq!(vs, ValueSource::TieredSlabSlot as i32);
+    }
+
+    #[test]
+    fn parse_adapter_info_and_base_span_reject_u32_overflow() {
+        let valid_info = json!({
+            "base_model_identity": "base-v1",
+            "adapter_name": "style-a",
+            "default_scale": 0.5,
+            "staging_allocation_id": u32::MAX,
+            "staging_nbytes": 4096
+        });
+        let parsed = parse_adapter_info(valid_info.as_object().unwrap()).expect("u32::MAX valid");
+        assert_eq!(parsed.staging_allocation_id, u32::MAX);
+
+        let overflow_info = json!({
+            "base_model_identity": "base-v1",
+            "adapter_name": "style-a",
+            "staging_allocation_id": 4_294_967_296u64,
+            "staging_nbytes": 4096
+        });
+        let err = parse_adapter_info(overflow_info.as_object().unwrap())
+            .expect_err("staging_allocation_id > u32::MAX must fail closed");
+        assert!(
+            matches!(err, CrucibleError::Contract(_))
+                && err.to_string().contains("staging_allocation_id"),
+            "unexpected error: {err}"
+        );
+
+        let valid_span = json!({
+            "base_allocation_id": u32::MAX,
+            "byte_offset": 0,
+            "byte_length": 4096,
+            "base_payload_sha256": "aa".repeat(32)
+        });
+        let parsed_span =
+            parse_adapter_base_span(valid_span.as_object().unwrap()).expect("u32::MAX span valid");
+        assert_eq!(parsed_span.base_allocation_id, u32::MAX);
+
+        let overflow_span = json!({
+            "base_allocation_id": 4_294_967_296u64,
+            "byte_offset": 0,
+            "byte_length": 4096,
+            "base_payload_sha256": "aa".repeat(32)
+        });
+        let err = parse_adapter_base_span(overflow_span.as_object().unwrap())
+            .expect_err("base_allocation_id > u32::MAX must fail closed");
+        assert!(
+            matches!(err, CrucibleError::Contract(_))
+                && err.to_string().contains("base_allocation_id"),
+            "unexpected error: {err}"
+        );
     }
 }

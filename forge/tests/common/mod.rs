@@ -447,6 +447,7 @@ pub fn build_real_metal4_ingot(
                 tuned_bindings: vec![],
                 arg_bindings: vec![],
                 media_bucket_index: None,
+                patch_target: String::new(),
             },
             GraphContract {
                 name: "decode_b1".to_string(),
@@ -468,6 +469,7 @@ pub fn build_real_metal4_ingot(
                 }],
                 arg_bindings: vec![],
                 media_bucket_index: None,
+                patch_target: String::new(),
             },
             GraphContract {
                 name: "decode_b4".to_string(),
@@ -486,6 +488,7 @@ pub fn build_real_metal4_ingot(
                 tuned_bindings: vec![],
                 arg_bindings: vec![],
                 media_bucket_index: None,
+                patch_target: String::new(),
             },
         ],
         startup_tuning: vec![StartupTuningProgram {
@@ -505,6 +508,8 @@ pub fn build_real_metal4_ingot(
         }],
         speculative: None,
         diffusion: None,
+        adapter: None,
+        adapter_base_spans: Vec::new(),
         tiered_slabs: Vec::new(),
         slab_staging_allocation_ids: Vec::new(),
     };
@@ -1097,6 +1102,8 @@ pub fn build_pipelined_metal4_ingot(
         core_parameters: vec![],
         speculative: None,
         diffusion: None,
+        adapter: None,
+        adapter_base_spans: Vec::new(),
         tiered_slabs: Vec::new(),
         slab_staging_allocation_ids: Vec::new(),
     };
