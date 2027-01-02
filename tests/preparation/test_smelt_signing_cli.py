@@ -411,3 +411,47 @@ def test_export_signing_rejects_invalid_combinations(tmp_path: Path, capsys: pyt
     )
     assert rc == 2
     assert "PKCS#8" in capsys.readouterr().err
+
+
+def test_export_emits_mac_metal_engine_banner_to_stderr_without_polluting_json_stdout(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import json
+
+    from smelt.cli.banner import CUBE_LINES, format_export_banner
+
+    out_dir = tmp_path / "banner_out"
+    fake_result = SimpleNamespace(
+        output_path=out_dir,
+        output_format=SimpleNamespace(value="directory"),
+        program_count=1,
+        scratch_peak_bytes=0,
+        contract_sha256="d" * 64,
+        to_dict=lambda: {"ok": True, "recipe": "dummy_recipe"},
+    )
+    with patch.object(smelt_cli.RuntimeCoreExporter, "export", return_value=fake_result):
+        rc = smelt_cli.main(
+            [
+                "export",
+                "--recipe",
+                "dummy_recipe",
+                "--output",
+                str(out_dir),
+                "--json",
+            ],
+            recipes=(_fake_recipe(),),
+        )
+    assert rc == 0
+    captured = capsys.readouterr()
+    # stdout must remain pure parseable JSON with zero banner lines
+    payload = json.loads(captured.out)
+    assert payload["ok"] is True
+    assert "MAC-METAL ENGINE" not in captured.out
+    # stderr carries the 7-line 3D cube + MAC-METAL ENGINE banner without ANSI on non-TTY
+    assert "MAC-METAL ENGINE" in captured.err
+    assert "Exporting dummy_recipe" in captured.err
+    assert "\x1b[" not in captured.err
+
+    colored = format_export_banner(use_color=True)
+    assert "\x1b[" in colored
+    assert len(colored.splitlines()) == len(CUBE_LINES)

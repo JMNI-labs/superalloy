@@ -26,6 +26,7 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
+from smelt.cli.banner import print_export_banner
 from smelt.direct.runner import DirectRequest, DirectRunner
 from smelt.preparation.compact import (
     COMPACT_CLI_HELP,
@@ -646,6 +647,13 @@ def main(
 
         raw_out = Path(parsed.output)
         out_format = IngotOutputFormat(parsed.format)
+        print_export_banner(
+            detail_line_1=(
+                f"Exporting {parsed.recipe} · arm={parsed.arm} · "
+                f"format={out_format.value} · compact={compact_mode.value}"
+            ),
+            detail_line_2=f"Target: {device.name} -> {raw_out}",
+        )
         pre_existing_outputs: set[Path] = set()
         pre_existing_dir_entries: set[Path] = set()
         if deferred_encrypted_key is not None:
