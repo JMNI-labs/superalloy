@@ -42,7 +42,7 @@ zero Python and zero model-family branches.
 ## Pull Request Description
 
 Every PR must stand on its own and answer four questions in order (see
-[.github/PULL_REQUEST_TEMPLATE.md](.github/PULL_REQUEST_TEMPLATE.md)):
+[.github/pull_request_template.md](.github/pull_request_template.md)):
 
 1. **Why is this change proposed?**
 2. **What exactly changed?**

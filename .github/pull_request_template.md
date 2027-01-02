@@ -10,6 +10,13 @@
 ## 4. What evidence supports those claims?
 <!-- cargo test (-D warnings), otool -L zero libpython, pytest tests/preparation/ (-W error incl. test_core_boundary.py), clink measurements, hardware chip, skipped checks, and reproduction commands. -->
 
-## Cross-repo dependencies (DAG: `grain` -> `superalloy` -> `alloys`)
-<!-- e.g. Depends on nero-/grain#N, or None -->
+## Cross-repo dependencies (DAG: `grain` -> `superalloy` -> `alloys` / `diffusion-alloys`)
+<!-- e.g. Depends on JMNI-labs/grain#N, or None -->
 - None
+
+## Contributor Sign-off & AI Disclosure
+<!-- Required for external contributors before merge (see CONTRIBUTING.md and CLA.md).
+     Signed-off-by must be a human name and email. Anthropic / Claude models and tools are prohibited. -->
+- `Signed-off-by: Your Name <you@example.com> (agreeing to CLA.md)`
+- `Discord: your_discord_handle`
+- `AI-assisted-by: none`
