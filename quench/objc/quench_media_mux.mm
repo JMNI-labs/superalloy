@@ -269,9 +269,10 @@ extern "C" QuenchStatus quench_mux_mp4_h264_aac(
                                            sourcePixelBufferAttributes:pixelBufAttrs];
 
         // 2. Configure optional AAC stereo audio track (float32 linear PCM source -> AAC).
+        // Hold CMAudioFormatDescriptionRef in a shared_ptr with CFRelease deleter so its
+        // lifetime matches any escaping GCD audio readiness block.
         AVAssetWriterInput* audioInput = nil;
-        CMAudioFormatDescriptionRef audioFmtDesc = nullptr;
-        CfReleaseGuard audioFmtGuard;
+        std::shared_ptr<const void> audioFmtOwner;
         if (has_audio) {
             AudioChannelLayout acl = {};
             acl.mChannelLayoutTag = kAudioChannelLayoutTag_Stereo;
@@ -287,6 +288,7 @@ extern "C" QuenchStatus quench_mux_mp4_h264_aac(
             srcAsbd.mChannelsPerFrame = 2;
             srcAsbd.mBitsPerChannel = 32;
 
+            CMAudioFormatDescriptionRef rawFmtDesc = nullptr;
             OSStatus fmtStatus = CMAudioFormatDescriptionCreate(
                 kCFAllocatorDefault,
                 &srcAsbd,
@@ -295,8 +297,8 @@ extern "C" QuenchStatus quench_mux_mp4_h264_aac(
                 0,
                 nullptr,
                 nullptr,
-                &audioFmtDesc);
-            if (fmtStatus != noErr || audioFmtDesc == nullptr) {
+                &rawFmtDesc);
+            if (fmtStatus != noErr || rawFmtDesc == nullptr) {
                 cleanup_tmp();
                 write_err(
                     err_buf,
@@ -305,7 +307,11 @@ extern "C" QuenchStatus quench_mux_mp4_h264_aac(
                         std::to_string(static_cast<long>(fmtStatus)));
                 return QUENCH_ERR_INTERNAL;
             }
-            audioFmtGuard.ref = audioFmtDesc;
+            audioFmtOwner = std::shared_ptr<const void>(rawFmtDesc, [](const void* p) {
+                if (p != nullptr) {
+                    CFRelease(static_cast<CFTypeRef>(p));
+                }
+            });
 
             NSDictionary<NSString*, id>* audioSettings = @{
                 AVFormatIDKey : @(kAudioFormatMPEG4AAC),
@@ -323,9 +329,11 @@ extern "C" QuenchStatus quench_mux_mp4_h264_aac(
                 return QUENCH_ERR_INVALID_ARG;
             }
 
-            audioInput = [AVAssetWriterInput assetWriterInputWithMediaType:AVMediaTypeAudio
-                                                            outputSettings:audioSettings
-                                                          sourceFormatHint:audioFmtDesc];
+            audioInput = [AVAssetWriterInput
+                assetWriterInputWithMediaType:AVMediaTypeAudio
+                               outputSettings:audioSettings
+                             sourceFormatHint:static_cast<CMAudioFormatDescriptionRef>(
+                                                  audioFmtOwner.get())];
             audioInput.expectsMediaDataInRealTime = NO;
             if (![writer canAddInput:audioInput]) {
                 cleanup_tmp();
@@ -446,6 +454,11 @@ extern "C" QuenchStatus quench_mux_mp4_h264_aac(
                     return;
                 }
 
+                if (state->cancelled.load(std::memory_order_acquire)) {
+                    CVPixelBufferUnlockBaseAddress(pxBuf, 0);
+                    abortAll(QUENCH_ERR_INTERNAL, "AVAssetWriter mux cancelled");
+                    return;
+                }
                 const uint8_t* srcRgb =
                     rgb_frames + static_cast<size_t>(vcur) * frame_rgb_bytes;
                 uint8_t* dstBgra = static_cast<uint8_t*>(CVPixelBufferGetBaseAddress(pxBuf));
@@ -526,6 +539,10 @@ extern "C" QuenchStatus quench_mux_mp4_h264_aac(
                     }
                     CfReleaseGuard bbGuard(blockBuf);
 
+                    if (state->cancelled.load(std::memory_order_acquire)) {
+                        abortAll(QUENCH_ERR_INTERNAL, "AVAssetWriter mux cancelled");
+                        return;
+                    }
                     OSStatus copySt =
                         CMBlockBufferReplaceDataBytes(srcPcm, blockBuf, 0, chunkBytes);
                     if (copySt != noErr) {
@@ -544,7 +561,7 @@ extern "C" QuenchStatus quench_mux_mp4_h264_aac(
                     OSStatus sbSt = CMAudioSampleBufferCreateReadyWithPacketDescriptions(
                         kCFAllocatorDefault,
                         blockBuf,
-                        audioFmtDesc,
+                        static_cast<CMAudioFormatDescriptionRef>(audioFmtOwner.get()),
                         static_cast<CMItemCount>(chunkFrames),
                         pts,
                         nullptr,
