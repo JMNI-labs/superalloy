@@ -485,7 +485,7 @@ class RuntimeCoreExporter:
 
             # Stage 7: strip_pack_scratch
             t0 = time.perf_counter()
-            arena = storage.allocate_scratch_arena()
+            arena = storage.get_or_allocate_scratch_arena()
             program_reqs = {
                 prog.name: prog.scratch_requests
                 for prog in catalog.programs
@@ -515,7 +515,7 @@ class RuntimeCoreExporter:
                     elapsed_ms=(time.perf_counter() - t0) * 1000.0,
                     details={
                         "scratch_allocation_id": arena.id,
-                        "scratch_peak_bytes": storage.allocate_scratch_arena().nbytes,
+                        "scratch_peak_bytes": storage.get_or_allocate_scratch_arena().nbytes,
                         "poison_guard_bytes": self.poison_guard_bytes,
                     },
                 )
@@ -728,7 +728,7 @@ class RuntimeCoreExporter:
             stages=tuple(stages),
             contract_sha256=contract_sha256,
             archive_manifest=archive_manifest,
-            scratch_peak_bytes=storage.allocate_scratch_arena().nbytes,
+            scratch_peak_bytes=storage.get_or_allocate_scratch_arena().nbytes,
             program_count=len(catalog),
             emitted_files=tuple(emitted),
             used_crucible=used_crucible,

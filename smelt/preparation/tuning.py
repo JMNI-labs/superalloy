@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -31,6 +32,21 @@ from typing import Any
 MSL_LANGUAGE_VERSION_4_1: str = "MTLLanguageVersion4_1"
 DEFAULT_SUBMISSION_MODE: str = "direct_cb_split_250"
 DEFAULT_OPS_PER_CB_SPLIT: int = 250
+_HW_TOKEN_DISALLOWED_RE = re.compile(r"[^A-Za-z0-9._-]+")
+
+
+def _normalize_hw_component(
+    value: str,
+    *,
+    lowercase: bool = False,
+    strip_apple_prefix: bool = False,
+) -> str:
+    text = value.strip()
+    if strip_apple_prefix and text.lower().startswith("apple "):
+        text = text[len("apple ") :].strip()
+    if lowercase:
+        text = text.lower()
+    return _HW_TOKEN_DISALLOWED_RE.sub("-", text).strip("-")
 
 
 def _div_ceil(num: int, den: int) -> int:
@@ -98,7 +114,21 @@ class DeviceProfile:
 
     @property
     def hardware_identity(self) -> str:
-        return f"{self.name}|{self.hw_model}|{self.gpu_family}|{self.macos_version}|{self.msl_version}"
+        """Canonical ``CoreBody.hardware_identity`` accepted by ``ingot`` validation.
+
+        Emits structured ``"<family>:<chip>:<os_build>"`` (e.g.
+        ``"apple10:m5-pro:27.2.1"``) when chip and OS build tokens are present,
+        falling back to the canonical family tag (``"apple10"``) otherwise.
+        """
+        raw_family = self.gpu_family.strip().lower()
+        family = "apple10" if raw_family == "apple10-metal4" else raw_family
+        chip = _normalize_hw_component(
+            self.name, lowercase=True, strip_apple_prefix=True
+        ) or _normalize_hw_component(self.hw_model, lowercase=True)
+        os_build = _normalize_hw_component(self.macos_version)
+        if family and chip and os_build:
+            return f"{family}:{chip}:{os_build}"
+        return raw_family or "apple10"
 
     def to_dict(self) -> dict[str, Any]:
         return {
