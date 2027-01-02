@@ -270,19 +270,21 @@ def test_local_crate_names_uses_only_package_section(tmp_path: Path) -> None:
 
 
 def test_check_versions_passes_on_real_repo_root() -> None:
+    expected = read_manifest_version(REPO_ROOT / "pyproject.toml")
+    validate_semver(expected)
     result = check_versions(REPO_ROOT)
     assert result.ok
-    assert result.version == "0.1.0"
+    assert result.version == expected
     assert len(result.manifests) == 14
     assert len(result.lockfiles) == 12
     assert not result.mismatches
     assert not result.lockfile_mismatches
-    assert set(result.versions.values()) == {"0.1.0"}
+    assert set(result.versions.values()) == {expected}
     assert len(result.lockfile_versions) == 12
     for lockfile in result.lockfiles:
         entries = result.lockfile_versions[lockfile]
         assert entries, lockfile
-        assert set(entries.values()) == {"0.1.0"}, lockfile
+        assert set(entries.values()) == {expected}, lockfile
 
 
 def test_check_versions_passes_on_matching_workspace(tmp_path: Path) -> None:
@@ -662,9 +664,10 @@ def test_bump_versions_to_same_version_with_lockfiles_reports_unchanged(
 
 
 def test_cli_check_real_repo_root(capsys: pytest.CaptureFixture[str]) -> None:
+    expected = read_manifest_version(REPO_ROOT / "pyproject.toml")
     assert main(["--check"]) == 0
     captured = capsys.readouterr()
-    assert captured.out == "0.1.0 (14 manifests and 12 lockfiles match)\n"
+    assert captured.out == f"{expected} (14 manifests and 12 lockfiles match)\n"
     assert captured.err == ""
 
 
@@ -757,6 +760,7 @@ def test_cli_rejects_invalid_version_without_writing(
 
 
 def test_script_runs_standalone_as_subprocess() -> None:
+    expected = read_manifest_version(REPO_ROOT / "pyproject.toml")
     completed = subprocess.run(
         [sys.executable, str(SCRIPT_PATH), "--check"],
         capture_output=True,
@@ -764,5 +768,5 @@ def test_script_runs_standalone_as_subprocess() -> None:
         check=False,
     )
     assert completed.returncode == 0
-    assert "0.1.0" in completed.stdout
+    assert expected in completed.stdout
     assert completed.stderr == ""

@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "superalloy-crucible"
-version = "0.1.0"
+version = "0.2.0"
 description = "PyO3 preparation bridge for superalloy: Metal 4 archive bundler, 16 KiB ingot exporter, and qualification replay"
 license = { text = "Apache-2.0" }
 authors = [{ name = "superalloy contributors" }]
