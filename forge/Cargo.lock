@@ -1043,7 +1043,7 @@ checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
 
 [[package]]
 name = "superalloy-flux"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "libc",
  "serde",
@@ -1053,7 +1053,7 @@ dependencies = [
 
 [[package]]
 name = "superalloy-forge"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "axum",
  "blake2",
@@ -1084,7 +1084,7 @@ dependencies = [
 
 [[package]]
 name = "superalloy-ingot"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "blake2",
  "ed25519-dalek",
@@ -1100,7 +1100,7 @@ dependencies = [
 
 [[package]]
 name = "superalloy-lattice"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ed25519-dalek",
  "hex",
@@ -1113,7 +1113,7 @@ dependencies = [
 
 [[package]]
 name = "superalloy-quench"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "cc",
  "libc",
@@ -1125,7 +1125,7 @@ dependencies = [
 
 [[package]]
 name = "superalloy-temper"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "blake2",
  "hex",
