@@ -21,6 +21,60 @@ fn shell_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
 }
 
+/// Builds the POSIX `sh` auto-discovery snippet that probes `initial_ports`
+/// (and optionally listening `superalloy` TCP ports via `pgrep`/`lsof`, echoing
+/// the local-discovery precedent in `clink/src/discovery/local.rs` while staying
+/// self-contained for agentless SSH execution on remote macOS hosts).
+fn build_auto_metrics_selection_script(initial_ports: &str, scan_lsof: bool) -> String {
+    let mut script = format!("_pyro_ports={}\n", shell_quote(initial_ports));
+    if scan_lsof {
+        script.push_str(
+            "if command -v lsof >/dev/null 2>&1; then\n\
+               _pyro_pids=\"\"\n\
+               if command -v pgrep >/dev/null 2>&1; then\n\
+                 _pyro_pids=$(pgrep -x superalloy 2>/dev/null | paste -sd, -)\n\
+               fi\n\
+               if [ -n \"$_pyro_pids\" ]; then\n\
+                 _pyro_extra=$(lsof -nP -a -iTCP -sTCP:LISTEN -p \"$_pyro_pids\" -Fn 2>/dev/null | sed -n 's/^n.*:\\([0-9][0-9]*\\)$/\\1/p' | sort -nu)\n\
+               else\n\
+                 _pyro_extra=$(lsof -nP -a -iTCP -sTCP:LISTEN -c superalloy -Fn 2>/dev/null | sed -n 's/^n.*:\\([0-9][0-9]*\\)$/\\1/p' | sort -nu)\n\
+               fi\n\
+               for _p in $_pyro_extra; do\n\
+                 case \" $_pyro_ports \" in *\" $_p \"*) ;; *) _pyro_ports=\"$_pyro_ports $_p\" ;; esac\n\
+               done\n\
+             fi\n",
+        );
+    }
+    script.push_str(
+        "_pyro_best_port=\"\"\n\
+         _pyro_best_body=\"\"\n\
+         for _p in $_pyro_ports; do\n\
+           _body=$(curl -sf --max-time 0.5 \"http://127.0.0.1:${_p}/metrics\" 2>/dev/null || true)\n\
+           [ -n \"$_body\" ] || continue\n\
+           if printf '%s\\n' \"$_body\" | grep -qE '^(superalloy_|vllm:)'; then\n\
+             if [ -z \"$_pyro_best_port\" ]; then\n\
+               _pyro_best_port=\"$_p\"\n\
+               _pyro_best_body=\"$_body\"\n\
+             fi\n\
+             if printf '%s\\n' \"$_body\" | grep -qE '^(superalloy_(requests_active|active_requests|kv_pages_total) [1-9]|vllm:num_requests_running(\\{[^}]*\\})? [1-9])'; then\n\
+               _pyro_best_port=\"$_p\"\n\
+               _pyro_best_body=\"$_body\"\n\
+               break\n\
+             fi\n\
+           fi\n\
+         done\n",
+    );
+    push_probe_section(&mut script, "METRICS");
+    script.push_str(
+        "if [ -n \"$_pyro_best_body\" ]; then printf '%s\\n' \"$_pyro_best_body\"; fi\n",
+    );
+    push_probe_section(&mut script, "MODELS");
+    script.push_str(
+        "if [ -n \"$_pyro_best_port\" ]; then curl -sf --max-time 1.5 \"http://127.0.0.1:${_pyro_best_port}/v1/models\" 2>/dev/null || true; fi\nprintf '\\n'\n",
+    );
+    script
+}
+
 /// Builds the compound macOS probe script. The same script runs locally via `sh -c`
 /// and remotely over SSH; sections are separated by `===PYRO:<NAME>===` markers.
 pub fn build_macos_probe_script(metrics_url: Option<&str>) -> String {
@@ -52,48 +106,7 @@ pub fn build_macos_probe_script(metrics_url: Option<&str>) -> String {
 
     if let Some(url) = metrics_url {
         if url.eq_ignore_ascii_case(AUTO_METRICS_URL) {
-            script.push_str(
-                "_pyro_ports='8080 8000'\n\
-                 if command -v lsof >/dev/null 2>&1; then\n\
-                   _pyro_pids=\"\"\n\
-                   if command -v pgrep >/dev/null 2>&1; then\n\
-                     _pyro_pids=$(pgrep -x superalloy 2>/dev/null | paste -sd, -)\n\
-                   fi\n\
-                   if [ -n \"$_pyro_pids\" ]; then\n\
-                     _pyro_extra=$(lsof -nP -a -iTCP -sTCP:LISTEN -p \"$_pyro_pids\" -Fn 2>/dev/null | sed -n 's/^n.*:\\([0-9][0-9]*\\)$/\\1/p' | sort -nu)\n\
-                   else\n\
-                     _pyro_extra=$(lsof -nP -a -iTCP -sTCP:LISTEN -c superalloy -Fn 2>/dev/null | sed -n 's/^n.*:\\([0-9][0-9]*\\)$/\\1/p' | sort -nu)\n\
-                   fi\n\
-                   for _p in $_pyro_extra; do\n\
-                     case \" $_pyro_ports \" in *\" $_p \"*) ;; *) _pyro_ports=\"$_pyro_ports $_p\" ;; esac\n\
-                   done\n\
-                 fi\n\
-                 _pyro_best_port=\"\"\n\
-                 _pyro_best_body=\"\"\n\
-                 for _p in $_pyro_ports; do\n\
-                   _body=$(curl -sf --max-time 0.5 \"http://127.0.0.1:${_p}/metrics\" 2>/dev/null || true)\n\
-                   [ -n \"$_body\" ] || continue\n\
-                   if printf '%s\\n' \"$_body\" | grep -qE '^(superalloy_|vllm:)'; then\n\
-                     if [ -z \"$_pyro_best_port\" ]; then\n\
-                       _pyro_best_port=\"$_p\"\n\
-                       _pyro_best_body=\"$_body\"\n\
-                     fi\n\
-                     if printf '%s\\n' \"$_body\" | grep -qE '^(superalloy_(requests_active|active_requests|kv_pages_total) [1-9]|vllm:)'; then\n\
-                       _pyro_best_port=\"$_p\"\n\
-                       _pyro_best_body=\"$_body\"\n\
-                       break\n\
-                     fi\n\
-                   fi\n\
-                 done\n",
-            );
-            push_probe_section(&mut script, "METRICS");
-            script.push_str(
-                "if [ -n \"$_pyro_best_body\" ]; then printf '%s\\n' \"$_pyro_best_body\"; fi\n",
-            );
-            push_probe_section(&mut script, "MODELS");
-            script.push_str(
-                "if [ -n \"$_pyro_best_port\" ]; then curl -sf --max-time 1.5 \"http://127.0.0.1:${_pyro_best_port}/v1/models\" 2>/dev/null || true; fi\nprintf '\\n'\n",
-            );
+            script.push_str(&build_auto_metrics_selection_script("8080 8000", true));
         } else {
             let base = url.trim_end_matches('/');
             let metrics_url = shell_quote(&format!("{base}/metrics"));
@@ -1129,6 +1142,94 @@ mod tests {
             .status()
             .expect("spawn sh -n");
         assert!(syntax.success(), "auto-discovery probe script must be valid sh");
+    }
+
+    fn spawn_mock_metrics_server(
+        metrics_body: &'static str,
+        models_body: &'static str,
+        max_requests: usize,
+    ) -> (u16, std::thread::JoinHandle<()>) {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock server");
+        let port = listener.local_addr().unwrap().port();
+        let handle = std::thread::spawn(move || {
+            for _ in 0..max_requests {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let mut buf = [0u8; 1024];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let body = if req.starts_with("GET /v1/models") {
+                    models_body
+                } else {
+                    metrics_body
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+        (port, handle)
+    }
+
+    #[test]
+    fn auto_discovery_prefers_active_llm_over_idle_vllm_and_diffusion() {
+        // Case 1: Idle vllm on first port must NOT preempt active superalloy LLM on second port.
+        let (vllm_port, h1) = spawn_mock_metrics_server(
+            "vllm:num_requests_running{model_name=\"idle-vllm\"} 0\nvllm:prompt_tokens_total 0\n",
+            r#"{"data":[{"id":"idle-vllm"}]}"#,
+            1,
+        );
+        let (sa_port, h2) = spawn_mock_metrics_server(
+            "superalloy_requests_active 1\nsuperalloy_kv_pages_total 256\nsuperalloy_decode_tokens_total 42\n",
+            r#"{"data":[{"id":"active-llm"}]}"#,
+            2,
+        );
+        let script = build_auto_metrics_selection_script(&format!("{vllm_port} {sa_port}"), false);
+        let out = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(&script)
+            .output()
+            .expect("run auto-discovery script");
+        assert!(out.status.success());
+        let sample = parse_macos_probe_output(&String::from_utf8_lossy(&out.stdout), 1, 1);
+        let serve = sample.serve.expect("selected active superalloy");
+        assert_eq!(serve.stack, "superalloy");
+        assert_eq!(serve.model.as_deref(), Some("active-llm"));
+        assert_eq!(serve.decode_tokens_total, 42);
+        let _ = h1.join();
+        let _ = h2.join();
+
+        // Case 2: Idle diffusion server (kv_pages_total=0, active=0) on first port yields to LLM (kv_pages_total>0) on second port.
+        let (diff_port, h3) = spawn_mock_metrics_server(
+            "superalloy_requests_active 0\nsuperalloy_kv_pages_total 0\n",
+            r#"{"data":[{"id":"image-model"}]}"#,
+            1,
+        );
+        let (llm_port, h4) = spawn_mock_metrics_server(
+            "superalloy_requests_active 0\nsuperalloy_kv_pages_total 1024\n",
+            r#"{"data":[{"id":"chat-model"}]}"#,
+            2,
+        );
+        let script2 = build_auto_metrics_selection_script(&format!("{diff_port} {llm_port}"), false);
+        let out2 = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(&script2)
+            .output()
+            .expect("run diffusion-vs-llm script");
+        assert!(out2.status.success());
+        let sample2 = parse_macos_probe_output(&String::from_utf8_lossy(&out2.stdout), 2, 2);
+        let serve2 = sample2.serve.expect("selected kv-backed llm");
+        assert_eq!(serve2.model.as_deref(), Some("chat-model"));
+        assert_eq!(serve2.kv_pages_total, 1024);
+        let _ = h3.join();
+        let _ = h4.join();
     }
 
     #[test]

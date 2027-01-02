@@ -288,7 +288,7 @@ fn standalone_proc(sample: &Sample) -> Option<String> {
             .unwrap_or("")
             .trim_end_matches(':');
         let lower = exe.to_ascii_lowercase();
-        if matches!(lower.as_str(), "superalloy" | "superalloy-server" | "vllm")
+        if matches!(lower.as_str(), "superalloy" | "vllm")
             || lower.starts_with("superalloy-")
             || lower.starts_with("vllm-")
         {
