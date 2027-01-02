@@ -724,6 +724,32 @@ def test_orthogonal_tiered_slabs_contract_validation_and_protobuf_wire() -> None
     with pytest.raises(ValueError, match="Duplicate slab_staging_allocation_id"):
         bad_dup.validate(storage)
 
+    # 2b. More than 2 slab_staging_allocation_ids rejected (ping-pong max = 2).
+    slot2 = storage.allocate_retained("slab.slot2", 32_768, alignment=16_384)
+    bad_too_many = ServingContractSpec(
+        **{
+            f: getattr(contract, f)
+            for f in contract.__dataclass_fields__
+            if f != "slab_staging_allocation_ids"
+        },
+        slab_staging_allocation_ids=(slot0.id, slot1.id, slot2.id),
+    )
+    with pytest.raises(ValueError, match="exceeding ping-pong maximum"):
+        bad_too_many.validate(storage)
+
+    # 2c. Statically initialized allocation (PERSISTENT_WEIGHTS / payload_name) rejected.
+    static_w = storage.allocate_persistent("static.weights", 32_768, alignment=16_384)
+    bad_init = ServingContractSpec(
+        **{
+            f: getattr(contract, f)
+            for f in contract.__dataclass_fields__
+            if f != "slab_staging_allocation_ids"
+        },
+        slab_staging_allocation_ids=(slot0.id, static_w.id),
+    )
+    with pytest.raises(ValueError, match="cannot carry static initializers"):
+        bad_init.validate(storage)
+
     # 3. Non-16 KiB-aligned byte_length rejected.
     with pytest.raises(ValueError, match="16 KiB aligned"):
         TieredSlabDesc(

@@ -1,15 +1,15 @@
 //! Real Metal 4 hardware E2E test for orthogonal tiered-slab weight streaming:
 //! 1. Validates `ServingContract` with orthogonal `tiered_slabs` (tag 27),
-//!    `slab_staging_allocation_ids` (tag 28), and `ValueSource::TieredSlabSlot` (62)
+//!    `slab_staging_allocation_ids` (tag 28), and `ValueSource::TieredSlabSlot` (63)
 //!    alongside Contract v4 `DiffusionContract` (tag 24), including Protobuf round-trip.
 //! 2. Creates 5 real 16 KiB-aligned external slab files on disk and verifies:
 //!    - Lazy default startup (`verify_on_open == false`) + explicit `verify_all_slabs()`
-//!    - Strict `resident_slab_count` cap (`resident_slab_count == 0` pins 0 slabs even when
-//!      `pin_resident == true`; mixed `pin_resident` ordering never exceeds configured cap)
+//!    - Default `resident_slab_count == None` honors `pin_resident == true`, while explicit
+//!      `Some(0)` pins 0 slabs and `Some(cap)` enforces a strict UMA cap
 //!    - Opt-in `verify_on_stream == true` tamper rejection (`ForgeError::Contract`)
-//!    - RAII `SlabBufferView` slot lease guard + `release_slot`
+//!    - RAII `SlabBufferView` slot lease guard + `drop`
 //! 3. Compiles an MSL 4.1 kernel offline into a fat `MTL4Archive`, reloads zero-JIT via `Archive`,
-//!    and streams slabs via overlapped `prefetch_next` / `acquire_slot` / `release_slot` across
+//!    and streams slabs via overlapped `prefetch_slab` / `acquire_slab` / `drop` across
 //!    3 iterations × 5 layers, verifying exact FP32 parity against CPU reference!
 
 use std::fs;
@@ -323,10 +323,11 @@ fn e2e_metal4_orthogonal_tiered_slabs_and_ping_pong_prefetch() {
         .load_pipeline("tiered_slab_layer_f32", "tiered_slab_layer_f32", 0, false)
         .expect("load PSO from archive");
 
-    // 4. Open TieredSlabStore with default lazy open (`verify_on_open = false`), pin 2 slabs,
+    // 4. Open TieredSlabStore with default lazy open (`verify_on_open = false`) and
+    //    `resident_slab_count = None` (honors contract `pin_resident == true` on slabs 0 and 1),
     //    then run explicit `verify_all_slabs()`.
     let slab_cfg = TieredSlabConfig {
-        resident_slab_count: 2,
+        resident_slab_count: None,
         io_workers: 4,
         chunk_bytes: PAGE_SIZE_BYTES,
         verify_on_open: false,
@@ -372,8 +373,8 @@ fn e2e_metal4_orthogonal_tiered_slabs_and_ping_pong_prefetch() {
     residency.commit().expect("commit residency");
     queue.add_residency_set(&residency).expect("attach residency");
 
-    // 5. Run 3 iterations x 5 layers with overlapped ping-pong slab prefetch (`prefetch_next` /
-    //    `acquire_slot` / `release_slot`).
+    // 5. Run 3 iterations x 5 layers with overlapped ping-pong slab prefetch (`prefetch_slab` /
+    //    `acquire_slab` / `drop`).
     let step_scales: [f32; 3] = [1.0, 0.5, 0.25];
     let layers: Vec<usize> = store
         .layer_indices()
@@ -388,7 +389,7 @@ fn e2e_metal4_orthogonal_tiered_slabs_and_ping_pong_prefetch() {
         let mut streamed_slot = 0usize;
         if let Some(&first_streamed) = layers.iter().find(|&&s| !store.is_resident(s)) {
             store
-                .prefetch_next(first_streamed, streamed_slot)
+                .prefetch_slab(first_streamed, streamed_slot)
                 .expect("prefetch first streamed slab");
         }
 
@@ -401,8 +402,8 @@ fn e2e_metal4_orthogonal_tiered_slabs_and_ping_pong_prefetch() {
                 s
             };
             let view = store
-                .acquire_slot(slab_idx, slot_for_this)
-                .expect("acquire_slot");
+                .acquire_slab(slab_idx, slot_for_this)
+                .expect("acquire_slab");
 
             // Overlap NVMe prefetch of the NEXT non-resident slab into the alternate slot!
             if let Some(&next_streamed) = layers[pos + 1..]
@@ -416,8 +417,8 @@ fn e2e_metal4_orthogonal_tiered_slabs_and_ping_pong_prefetch() {
                 };
                 if next_streamed != slab_idx {
                     store
-                        .prefetch_next(next_streamed, next_slot)
-                        .expect("overlapped prefetch_next");
+                        .prefetch_slab(next_streamed, next_slot)
+                        .expect("overlapped prefetch_slab");
                 }
             }
 
@@ -466,7 +467,7 @@ fn e2e_metal4_orthogonal_tiered_slabs_and_ping_pong_prefetch() {
                 .expect("submit layer program");
             event.wait(seq, 10_000).expect("wait GPU layer");
             allocator.reset().expect("reset allocator");
-            TieredSlabStore::release_slot(view);
+            drop(view);
         }
     }
 
@@ -552,9 +553,27 @@ fn e2e_metal4_tiered_slab_cap_lazy_verify_and_slot_lease_guards() {
         },
     ];
 
-    // 1. Strict cap: resident_slab_count == 0 pins ZERO slabs even when pin_resident == true!
-    let zero_pin_store = TieredSlabStore::open(&dev, &tmp, &descs, TieredSlabConfig::default())
-        .expect("open with resident_slab_count=0");
+    // 1a. Default (`resident_slab_count == None`) honors contract `pin_resident == true` (slabs 0, 1).
+    let default_pin_store = TieredSlabStore::open(&dev, &tmp, &descs, TieredSlabConfig::default())
+        .expect("open with resident_slab_count=None");
+    assert_eq!(default_pin_store.stats().resident_slabs, 2);
+    assert_eq!(default_pin_store.stats().streamed_slabs, 1);
+    assert!(default_pin_store.is_resident(0));
+    assert!(default_pin_store.is_resident(1));
+    assert!(!default_pin_store.is_resident(2));
+    drop(default_pin_store);
+
+    // 1b. Strict cap: `resident_slab_count == Some(0)` pins ZERO slabs even when pin_resident == true!
+    let zero_pin_store = TieredSlabStore::open(
+        &dev,
+        &tmp,
+        &descs,
+        TieredSlabConfig {
+            resident_slab_count: Some(0),
+            ..TieredSlabConfig::default()
+        },
+    )
+    .expect("open with resident_slab_count=Some(0)");
     assert_eq!(zero_pin_store.stats().resident_slabs, 0);
     assert_eq!(zero_pin_store.stats().streamed_slabs, 3);
     assert!(!zero_pin_store.is_resident(0));
@@ -573,7 +592,7 @@ fn e2e_metal4_tiered_slab_cap_lazy_verify_and_slot_lease_guards() {
         &tmp,
         &descs,
         TieredSlabConfig {
-            resident_slab_count: 1,
+            resident_slab_count: Some(1),
             io_workers: 2,
             chunk_bytes: PAGE_SIZE_BYTES,
             verify_on_open: false,
@@ -587,7 +606,7 @@ fn e2e_metal4_tiered_slab_cap_lazy_verify_and_slot_lease_guards() {
     assert!(matches!(verify_err, ForgeError::Contract(_)), "got {verify_err:?}");
 
     // Streaming tampered slab 1 with verify_on_stream=true must also fail with ForgeError::Contract.
-    let stream_err = match lazy_store.acquire_slot(1, 0) {
+    let stream_err = match lazy_store.acquire_slab(1, 0) {
         Ok(_) => panic!("verify_on_stream must reject tampered slab"),
         Err(e) => e,
     };
@@ -604,7 +623,7 @@ fn e2e_metal4_tiered_slab_cap_lazy_verify_and_slot_lease_guards() {
             &tmp,
             &descs,
             TieredSlabConfig {
-                resident_slab_count: 1,
+                resident_slab_count: Some(1),
                 io_workers: 2,
                 chunk_bytes: PAGE_SIZE_BYTES,
                 verify_on_open: true,
@@ -615,22 +634,22 @@ fn e2e_metal4_tiered_slab_cap_lazy_verify_and_slot_lease_guards() {
     );
     store.verify_all_slabs().expect("verify_all_slabs pass");
 
-    // 3. Active SlabBufferView lease guard prevents overwriting same slot until release_slot.
-    let view1 = store.acquire_slot(1, 0).expect("sync acquire slab 1");
+    // 3. Active SlabBufferView lease guard prevents overwriting same slot until dropped.
+    let view1 = store.acquire_slab(1, 0).expect("sync acquire slab 1");
     let data1 = unsafe { std::slice::from_raw_parts(view1.buffer.contents_ptr(), SLAB_BYTES) };
     assert!(data1.iter().all(|&b| b == 0x22));
 
     let pf_err = store
-        .prefetch_next(2, 0)
-        .expect_err("prefetch_next must refuse overwriting an active SlabBufferView");
+        .prefetch_slab(2, 0)
+        .expect_err("prefetch_slab must refuse overwriting an active SlabBufferView");
     assert!(matches!(pf_err, ForgeError::InvalidRequest(_)));
 
-    TieredSlabStore::release_slot(view1);
-    store.prefetch_next(2, 0).expect("prefetch slab 2 after release");
-    let view2 = store.acquire_slot(2, 0).expect("acquire slab 2");
+    drop(view1);
+    store.prefetch_slab(2, 0).expect("prefetch slab 2 after release");
+    let view2 = store.acquire_slab(2, 0).expect("acquire slab 2");
     let data2 = unsafe { std::slice::from_raw_parts(view2.buffer.contents_ptr(), SLAB_BYTES) };
     assert!(data2.iter().all(|&b| b == 0x33));
-    TieredSlabStore::release_slot(view2);
+    drop(view2);
 
     let _ = fs::remove_dir_all(&tmp);
 }

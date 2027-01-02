@@ -405,8 +405,10 @@ impl NativeModel {
         for alloc in &rank_body.allocations {
             if slab_staging_ids.contains(&alloc.id) {
                 // Backed directly by `TieredSlabStore`'s ping-pong staging slots; do NOT
-                // allocate a separate GPU `MTLBuffer` here.
-                let nbytes = usize::try_from(alloc.nbytes).map_err(|_| {
+                // allocate a separate GPU `MTLBuffer` here. Floor at 1 byte so any declared
+                // staging ID guarantees dedicated 16 KiB-aligned staging buffers (never aliasing
+                // pinned resident weight buffers even if all slabs are pinned).
+                let nbytes = usize::try_from(alloc.nbytes.max(1)).map_err(|_| {
                     ForgeError::Capacity(format!(
                         "slab staging allocation `{}` size ({}) overflows usize",
                         alloc.name, alloc.nbytes
@@ -565,7 +567,8 @@ impl NativeModel {
         }
 
         // 7. Create all declared `MTLTensor` handles (single-plane & multi-plane UE8M0).
-        let slab_staging_bufs = build_slab_staging_buffer_map(&serving, tiered_slab_store.as_ref());
+        let slab_staging_bufs =
+            build_slab_staging_buffer_map(&serving, tiered_slab_store.as_ref())?;
         let mut tensors: HashMap<u32, Tensor> = HashMap::new();
         for td in &serving.tensors {
             let tensor = build_live_tensor(&device, td, &allocations, &slab_staging_bufs)?;
@@ -2427,22 +2430,32 @@ pub(crate) fn skipped_slab_staging_ids(serving: &ServingContract) -> HashSet<u32
 fn build_slab_staging_buffer_map<'a>(
     serving: &ServingContract,
     store: Option<&'a TieredSlabStore>,
-) -> HashMap<u32, &'a Buffer> {
+) -> Result<HashMap<u32, &'a Buffer>, ForgeError> {
     let mut map = HashMap::new();
-    let Some(store) = store else {
-        return map;
-    };
-    if store.is_empty() {
-        return map;
+    if serving.slab_staging_allocation_ids.is_empty() {
+        return Ok(map);
     }
+    if serving.slab_staging_allocation_ids.len() > SLAB_PING_PONG_SLOTS {
+        return Err(ForgeError::Contract(format!(
+            "slab_staging_allocation_ids has {} entries, exceeding ping-pong slot count {SLAB_PING_PONG_SLOTS}",
+            serving.slab_staging_allocation_ids.len()
+        )));
+    }
+    let store = store.ok_or_else(|| {
+        ForgeError::Contract(
+            "slab_staging_allocation_ids declared without an open TieredSlabStore".to_string(),
+        )
+    })?;
+    let pair = store.staging_buffers().ok_or_else(|| {
+        ForgeError::Contract(
+            "slab_staging_allocation_ids declared but TieredSlabStore has no dedicated staging buffers"
+                .to_string(),
+        )
+    })?;
     for (idx, &alloc_id) in serving.slab_staging_allocation_ids.iter().enumerate() {
-        if let Some(pair) = store.staging_buffers() {
-            map.insert(alloc_id, &pair[idx % SLAB_PING_PONG_SLOTS]);
-        } else if let Some(buf) = store.resident_buffer(idx % store.len()) {
-            map.insert(alloc_id, buf);
-        }
+        map.insert(alloc_id, &pair[idx]);
     }
-    map
+    Ok(map)
 }
 
 #[inline]
@@ -4487,6 +4500,28 @@ mod tests {
             skipped_slab_staging_ids(&serving),
             HashSet::from([10, 11])
         );
+    }
+
+    #[test]
+    fn build_slab_staging_buffer_map_fails_closed_on_overflow_or_missing_store() {
+        let mut serving = synthetic_serving(1, 8192, 16);
+        assert!(build_slab_staging_buffer_map(&serving, None)
+            .expect("empty staging ids ok")
+            .is_empty());
+
+        serving.slab_staging_allocation_ids = vec![10, 11, 12];
+        let err = match build_slab_staging_buffer_map(&serving, None) {
+            Ok(_) => panic!(">2 staging ids must fail closed"),
+            Err(e) => e,
+        };
+        assert!(matches!(err, ForgeError::Contract(_)), "got {err:?}");
+
+        serving.slab_staging_allocation_ids = vec![10, 11];
+        let err = match build_slab_staging_buffer_map(&serving, None) {
+            Ok(_) => panic!("declared staging ids without open store must fail closed"),
+            Err(e) => e,
+        };
+        assert!(matches!(err, ForgeError::Contract(_)), "got {err:?}");
     }
 }
 

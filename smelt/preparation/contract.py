@@ -60,6 +60,7 @@ MODEL_CONTRACT_VERSION: int = 3
 SUPPORTED_MODEL_CONTRACT_VERSIONS: frozenset[int] = frozenset({1, 2, 3, 4})
 PAYLOAD_FORMAT_VERSION: int = 2
 VALID_PAGE_TOKENS: frozenset[int] = frozenset({16, 32, 64, 128, 256})
+MAX_SLAB_STAGING_ALLOCATIONS: int = 2
 
 
 def minimum_pages_for_request(page_tokens: int, min_request_tokens: int = 8192) -> int:
@@ -947,6 +948,23 @@ class ServingContractSpec:
                 raise ValueError(f"Duplicate CoreParameterSpec parameter_index: {cp.parameter_index}")
             seen_param_names.add(cp.name)
             seen_param_indices.add(cp.parameter_index)
+        if len(self.slab_staging_allocation_ids) > MAX_SLAB_STAGING_ALLOCATIONS:
+            raise ValueError(
+                f"slab_staging_allocation_ids has {len(self.slab_staging_allocation_ids)} entries, "
+                f"exceeding ping-pong maximum of {MAX_SLAB_STAGING_ALLOCATIONS}"
+            )
+        initialized_alloc_ids: set[int] = set()
+        if storage is not None:
+            raw_inits = getattr(storage, "initializers", None)
+            if raw_inits:
+                for init in raw_inits:
+                    aid = (
+                        init.allocation_id
+                        if hasattr(init, "allocation_id")
+                        else init.get("allocation_id")
+                    )
+                    if aid is not None:
+                        initialized_alloc_ids.add(int(aid))
         seen_staging_ids: set[int] = set()
         for sid in self.slab_staging_allocation_ids:
             if isinstance(sid, bool) or not isinstance(sid, int) or sid < 0 or sid > 0xFFFF_FFFF:
@@ -964,6 +982,14 @@ class ServingContractSpec:
                 if rec.sizing is not None:
                     raise ValueError(
                         f"slab_staging_allocation_id {sid} ({rec.name!r}) cannot reference a dynamic allocation"
+                    )
+                if (
+                    rec.storage_class is StorageClass.PERSISTENT_WEIGHTS
+                    or rec.payload_name is not None
+                    or sid in initialized_alloc_ids
+                ):
+                    raise ValueError(
+                        f"slab_staging_allocation_id {sid} ({rec.name!r}) cannot carry static initializers"
                     )
         if self.slab_staging_allocation_ids and not self.tiered_slabs:
             raise ValueError(

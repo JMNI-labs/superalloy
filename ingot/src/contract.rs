@@ -1803,7 +1803,11 @@ pub fn validate_embedding_tables(tables: &[EmbeddingTableDesc]) -> Result<(), In
     Ok(())
 }
 
-fn validate_safe_relative_slab_path(slab_name: &str, filename: &str) -> Result<(), IngotError> {
+/// Maximum number of ping-pong slab staging allocation IDs supported by `TieredSlabStore`.
+pub const MAX_SLAB_STAGING_ALLOCATIONS: usize = 2;
+
+/// Validate that a tiered slab `shard_filename` is a non-empty safe relative path.
+pub fn validate_safe_relative_slab_path(slab_name: &str, filename: &str) -> Result<(), IngotError> {
     if filename.is_empty() || filename.trim().is_empty() {
         return Err(IngotError::ContractValidation(format!(
             "tiered_slab `{slab_name}` shard_filename must be non-empty"
@@ -1837,6 +1841,12 @@ pub fn validate_tiered_slabs(
     alloc_by_id: &HashMap<u32, &Allocation>,
     initialized_allocs: &HashSet<u32>,
 ) -> Result<HashSet<u32>, IngotError> {
+    if slab_staging_allocation_ids.len() > MAX_SLAB_STAGING_ALLOCATIONS {
+        return Err(IngotError::ContractValidation(format!(
+            "slab_staging_allocation_ids has {} entries, exceeding ping-pong maximum of {MAX_SLAB_STAGING_ALLOCATIONS}",
+            slab_staging_allocation_ids.len()
+        )));
+    }
     let mut staging_set: HashSet<u32> = HashSet::with_capacity(slab_staging_allocation_ids.len());
     for &sid in slab_staging_allocation_ids {
         if !staging_set.insert(sid) {
@@ -4255,6 +4265,27 @@ mod tests {
         assert!(PreparedContract::new(dup_stage, llm_allocs.clone(), vec![])
             .validate()
             .is_err());
+
+        // 3b2. More than MAX_SLAB_STAGING_ALLOCATIONS (2) staging allocation IDs rejected.
+        let mut too_many_allocs = llm_allocs.clone();
+        too_many_allocs.push(Allocation {
+            id: 23,
+            name: "slab.slot2".to_string(),
+            storage_class: StorageClass::Transient as i32,
+            nbytes: 32_768,
+            alignment: 16_384,
+            sizing: None,
+            relocations: vec![],
+        });
+        let mut too_many_stage = llm_serving.clone();
+        too_many_stage.slab_staging_allocation_ids = vec![20, 21, 23];
+        let err = PreparedContract::new(too_many_stage, too_many_allocs, vec![])
+            .validate()
+            .expect_err(">2 slab_staging_allocation_ids must be rejected");
+        assert!(
+            err.to_string().contains("exceeding ping-pong maximum"),
+            "unexpected error: {err}"
+        );
 
         // 3c. slab_staging_allocation_ids without tiered_slabs
         let mut no_slabs = llm_serving.clone();

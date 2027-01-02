@@ -1270,8 +1270,11 @@ fn build_plan_preview(
     };
     let mut dynamic_specs: Vec<&Allocation> = Vec::new();
     let mut fixed_bytes: u64 = 0;
+    let mut max_declared_slab_staging_bytes: u64 = 0;
     for alloc in allocations {
         if slab_staging_ids.contains(&alloc.id) {
+            max_declared_slab_staging_bytes =
+                max_declared_slab_staging_bytes.max(alloc.nbytes.max(1));
             continue;
         }
         if let Ok(StorageClass::Transient) = StorageClass::try_from(alloc.storage_class) {
@@ -1288,6 +1291,7 @@ fn build_plan_preview(
             superalloy_forge::estimate_tiered_slab_gpu_bytes(
                 &serving.tiered_slabs,
                 &superalloy_forge::TieredSlabConfig::default(),
+                max_declared_slab_staging_bytes,
             ),
         );
     }

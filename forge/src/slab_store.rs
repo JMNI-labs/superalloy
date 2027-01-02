@@ -10,15 +10,18 @@
 //! - Supports opt-in startup verification (`TieredSlabConfig::verify_on_open`), explicit
 //!   on-demand verification (`TieredSlabStore::verify_all_slabs`), and opt-in on-stream
 //!   verification (`TieredSlabConfig::verify_on_stream`).
-//! - Strictly caps pinned resident slabs at `min(config.resident_slab_count, descs.len())`,
-//!   prioritizing `desc.pin_resident == true` slabs first while preserving declaration order.
+//! - By default (`config.resident_slab_count == None`), honors every slab's contract
+//!   `pin_resident == true` declaration; when `config.resident_slab_count == Some(cap)` is set,
+//!   strictly caps pinned resident slabs at `min(cap, descs.len())`, prioritizing
+//!   `desc.pin_resident == true` slabs first while preserving declaration order.
 //! - Allocates 2 ping-pong 16 KiB-aligned `MTLStorageModeShared` staging `quench::Buffer`s
-//!   and streams non-resident slabs asynchronously on a persistent N-thread `pread` worker pool
-//!   (default 4 threads, 16 MiB chunks, zero per-slab thread spawn) directly into GPU-visible
-//!   unified memory, guarded by RAII [`SlabBufferView`] slot leases.
+//!   whenever any slab is non-resident or `min_staging_slot_bytes > 0` (declared
+//!   `slab_staging_allocation_ids`), and streams non-resident slabs asynchronously on a persistent
+//!   N-thread `pread` worker pool (default 4 threads, 16 MiB chunks, zero per-slab thread spawn)
+//!   directly into GPU-visible unified memory, guarded by RAII [`SlabBufferView`] slot leases.
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
@@ -45,12 +48,13 @@ const SHA256_VERIFY_CHUNK_BYTES: usize = 4 * 1024 * 1024;
 /// Runtime configuration for [`TieredSlabStore`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TieredSlabConfig {
-    /// Strict upper bound on slabs pinned permanently in unified memory.
+    /// Optional runtime UMA cap on slabs pinned permanently in unified memory.
     ///
-    /// Slabs with `pin_resident == true` are prioritized first (in declaration order), followed
-    /// by remaining slabs, strictly capped at `min(resident_slab_count, tiered_slabs.len())`.
-    /// Setting `resident_slab_count = 0` pins **0 slabs** even if `pin_resident == true`.
-    pub resident_slab_count: usize,
+    /// - `None` (default): honors every slab's contract `pin_resident == true` declaration.
+    /// - `Some(cap)`: strictly caps pinned slabs at `min(cap, tiered_slabs.len())`, prioritizing
+    ///   `pin_resident == true` slabs first (in declaration order), followed by remaining slabs.
+    ///   Setting `Some(0)` pins **0 slabs** even if `pin_resident == true`.
+    pub resident_slab_count: Option<usize>,
     /// Number of persistent parallel `F_NOCACHE` `pread` workers (`1..=16`; default `4`).
     pub io_workers: usize,
     /// Read chunk granularity in bytes (aligned to 16 KiB; default `16 MiB`).
@@ -69,7 +73,7 @@ pub struct TieredSlabConfig {
 impl Default for TieredSlabConfig {
     fn default() -> Self {
         Self {
-            resident_slab_count: 0,
+            resident_slab_count: None,
             io_workers: DEFAULT_SLAB_IO_WORKERS,
             chunk_bytes: SLAB_IO_CHUNK_BYTES,
             verify_on_open: false,
@@ -80,30 +84,46 @@ impl Default for TieredSlabConfig {
 
 /// Select which slab indices to pin permanently in unified memory.
 ///
-/// Strictly enforces `selected.len() == min(resident_slab_count, descs.len())`:
-/// - `resident_slab_count == 0` ALWAYS returns an empty set (even when `pin_resident == true`).
-/// - Slabs with `pin_resident == true` are prioritized first (preserving original order),
-///   followed by remaining slabs (preserving original order), truncated to the exact cap.
+/// - `resident_slab_count == None` (default): honors every slab's contract `pin_resident == true`
+///   declaration cleanly.
+/// - `resident_slab_count == Some(cap)`: strictly enforces `selected.len() == min(cap, descs.len())`:
+///   - `Some(0)` ALWAYS returns an empty set (even when `pin_resident == true`).
+///   - Slabs with `pin_resident == true` are prioritized first (preserving original order),
+///     followed by remaining slabs (preserving original order), truncated to the exact cap.
 pub fn select_resident_slab_indices(
     descs: &[TieredSlabDesc],
-    resident_slab_count: usize,
+    resident_slab_count: Option<usize>,
 ) -> HashSet<usize> {
-    let cap = resident_slab_count.min(descs.len());
-    if cap == 0 {
-        return HashSet::new();
+    match resident_slab_count {
+        None => descs
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, d)| d.pin_resident.then_some(idx))
+            .collect(),
+        Some(cap) => {
+            let cap = cap.min(descs.len());
+            if cap == 0 {
+                return HashSet::new();
+            }
+            let mut order: Vec<usize> = (0..descs.len()).collect();
+            order.sort_by_key(|&idx| (!descs[idx].pin_resident, idx));
+            order.truncate(cap);
+            order.into_iter().collect()
+        }
     }
-    let mut order: Vec<usize> = (0..descs.len()).collect();
-    order.sort_by_key(|&idx| (!descs[idx].pin_resident, idx));
-    order.truncate(cap);
-    order.into_iter().collect()
 }
 
-/// Estimate total GPU unified-memory bytes committed by [`TieredSlabStore::open`] for a given
-/// slab catalog and [`TieredSlabConfig`] (pinned resident slabs + 2 ping-pong staging slots
-/// when any slab is non-resident).
+/// Estimate total GPU unified-memory bytes committed by [`TieredSlabStore::open`] /
+/// `open_with_min_staging` for a given slab catalog, [`TieredSlabConfig`], and minimum
+/// declared staging slot size (`min_staging_slot_bytes`, derived from the contract's
+/// `slab_staging_allocation_ids`).
+///
+/// Allocates 2 ping-pong staging slots whenever either at least one slab is non-resident
+/// OR `min_staging_slot_bytes > 0` (matching `open_with_min_staging` byte-for-byte).
 pub fn estimate_tiered_slab_gpu_bytes(
     descs: &[TieredSlabDesc],
     config: &TieredSlabConfig,
+    min_staging_slot_bytes: u64,
 ) -> u64 {
     if descs.is_empty() {
         return 0;
@@ -118,7 +138,14 @@ pub fn estimate_tiered_slab_gpu_bytes(
             max_streamed_bytes = max_streamed_bytes.max(desc.byte_length);
         }
     }
-    let staging_bytes = max_streamed_bytes.saturating_mul(SLAB_PING_PONG_SLOTS as u64);
+    let page = PAGE_SIZE_BYTES as u64;
+    let min_aligned = if min_staging_slot_bytes > 0 {
+        min_staging_slot_bytes.div_ceil(page).saturating_mul(page)
+    } else {
+        0
+    };
+    let staging_slot_bytes = max_streamed_bytes.max(min_aligned);
+    let staging_bytes = staging_slot_bytes.saturating_mul(SLAB_PING_PONG_SLOTS as u64);
     resident_bytes.saturating_add(staging_bytes)
 }
 
@@ -168,9 +195,9 @@ impl Drop for SlotLease {
 /// staging slot).
 ///
 /// For streamed slabs, holding this view pins the backing staging slot so concurrent
-/// [`TieredSlabStore::prefetch_next`] or [`TieredSlabStore::acquire_slot`] calls for a different
+/// [`TieredSlabStore::prefetch_slab`] or [`TieredSlabStore::acquire_slab`] calls for a different
 /// slab cannot overwrite the buffer while the GPU or caller is still using it. Dropping the view
-/// (or passing it to [`TieredSlabStore::release_slot`]) releases the slot lease.
+/// releases the slot lease.
 pub struct SlabBufferView<'a> {
     pub slab_id: u32,
     pub layer_index: u32,
@@ -485,31 +512,14 @@ fn verify_slab_sha256_direct_file(
     Ok(())
 }
 
-fn resolve_safe_shard_path(shard_dir: &Path, filename: &str) -> Result<PathBuf, ForgeError> {
-    if filename.is_empty()
-        || filename.trim().is_empty()
-        || filename.starts_with('/')
-        || filename.contains('\\')
-        || filename.contains('\0')
-    {
-        return Err(ForgeError::Contract(format!(
-            "tiered slab shard_filename `{filename}` must be a safe relative path"
-        )));
-    }
-    let rel = Path::new(filename);
-    if rel.is_absolute()
-        || rel.components().any(|c| {
-            matches!(
-                c,
-                Component::ParentDir | Component::RootDir | Component::Prefix(_)
-            )
-        })
-    {
-        return Err(ForgeError::Contract(format!(
-            "tiered slab shard_filename `{filename}` must be a safe relative path"
-        )));
-    }
-    Ok(shard_dir.join(rel))
+fn resolve_safe_shard_path(
+    shard_dir: &Path,
+    slab_name: &str,
+    filename: &str,
+) -> Result<PathBuf, ForgeError> {
+    superalloy_ingot::validate_safe_relative_slab_path(slab_name, filename)
+        .map_err(|e| ForgeError::Contract(e.to_string()))?;
+    Ok(shard_dir.join(Path::new(filename)))
 }
 
 /// RAII rollback guard so a synchronous fallback error/panic never leaves a slot stuck `InFlight`.
@@ -625,7 +635,7 @@ impl TieredSlabStore {
                 )));
             }
 
-            let shard_path = resolve_safe_shard_path(shard_dir, &desc.shard_filename)?;
+            let shard_path = resolve_safe_shard_path(shard_dir, &desc.name, &desc.shard_filename)?;
             let file = Arc::new(DirectFile::open_readonly(&shard_path).map_err(|e| {
                 ForgeError::Io(std::io::Error::other(format!(
                     "failed to open tiered slab `{}` ({}): {e}",
@@ -697,16 +707,12 @@ impl TieredSlabStore {
         }
         ordered_layers.sort_unstable();
 
-        let staging_slot_bytes = if max_streamed_bytes > 0 {
-            let min_aligned = if min_staging_slot_bytes > 0 {
-                align_up(min_staging_slot_bytes, PAGE_SIZE_BYTES)
-            } else {
-                0
-            };
-            max_streamed_bytes.max(min_aligned)
+        let min_aligned = if min_staging_slot_bytes > 0 {
+            align_up(min_staging_slot_bytes, PAGE_SIZE_BYTES)
         } else {
             0
         };
+        let staging_slot_bytes = max_streamed_bytes.max(min_aligned);
 
         let staging_buffers = if staging_slot_bytes > 0 {
             let b0 = device.alloc_buffer(staging_slot_bytes)?;
@@ -725,7 +731,7 @@ impl TieredSlabStore {
             Condvar::new(),
         ));
 
-        let worker_thread = if staging_buffers.is_some() {
+        let worker_thread = if max_streamed_bytes > 0 && staging_buffers.is_some() {
             let shared_bg = Arc::clone(&shared);
             let pool_bg = Arc::clone(&io_pool);
             let bg_chunk = chunk_bytes;
@@ -830,7 +836,7 @@ impl TieredSlabStore {
         if config.verify_on_open {
             // Resident slabs were already verified immediately after load; stream-verify
             // all non-resident slabs via chunked F_NOCACHE pread.
-            store.verify_non_resident_slabs()?;
+            store.verify_slabs(false)?;
         }
 
         Ok(store)
@@ -842,12 +848,19 @@ impl TieredSlabStore {
     /// Uses a dedicated 16 KiB-aligned anonymous scratch buffer (`F_NOCACHE`, zero page-cache
     /// bloat, zero contention with active ping-pong staging buffers).
     pub fn verify_all_slabs(&self) -> Result<(), ForgeError> {
+        self.verify_slabs(true)
+    }
+
+    fn verify_slabs(&self, include_resident: bool) -> Result<(), ForgeError> {
         let mut scratch: Option<MappedRegion> = None;
         for slab in &self.slabs {
             if slab.desc.shard_sha256.is_empty() {
                 continue;
             }
             if let Some(ref buf) = slab.resident_buf {
+                if !include_resident {
+                    continue;
+                }
                 let slice =
                     unsafe { std::slice::from_raw_parts(buf.contents_ptr(), slab.aligned_len) };
                 verify_slab_sha256_bytes(&slab.desc.name, &slab.desc.shard_sha256, slice)?;
@@ -881,44 +894,6 @@ impl TieredSlabStore {
                     buf,
                 )?;
             }
-        }
-        Ok(())
-    }
-
-    fn verify_non_resident_slabs(&self) -> Result<(), ForgeError> {
-        let mut scratch: Option<MappedRegion> = None;
-        for slab in &self.slabs {
-            if slab.resident_buf.is_some() || slab.desc.shard_sha256.is_empty() {
-                continue;
-            }
-            let region = match scratch.as_mut() {
-                Some(r) => r,
-                None => {
-                    let cap = self
-                        .staging_slot_bytes
-                        .clamp(PAGE_SIZE_BYTES, SHA256_VERIFY_CHUNK_BYTES);
-                    let cap = align_up(cap, PAGE_SIZE_BYTES);
-                    let r = MappedRegion::map_anonymous(cap).map_err(|e| {
-                        ForgeError::Io(std::io::Error::other(format!(
-                            "alloc slab verify scratch ({cap} B): {e}"
-                        )))
-                    })?;
-                    scratch.insert(r)
-                }
-            };
-            let buf = region.as_mut_slice().map_err(|e| {
-                ForgeError::Io(std::io::Error::other(format!(
-                    "slab verify scratch region is not writable: {e}"
-                )))
-            })?;
-            verify_slab_sha256_direct_file(
-                &slab.desc.name,
-                &slab.file,
-                slab.desc.data_offset,
-                slab.desc.byte_length,
-                &slab.desc.shard_sha256,
-                buf,
-            )?;
         }
         Ok(())
     }
@@ -1007,13 +982,6 @@ impl TieredSlabStore {
     }
 
     /// Kick off an asynchronous multi-threaded `F_NOCACHE` prefetch of `slab_idx` into ping-pong
-    /// `slot` (`0` or `1`). Alias for [`Self::prefetch_slab`].
-    #[inline]
-    pub fn prefetch_next(&self, slab_idx: usize, slot: usize) -> Result<(), ForgeError> {
-        self.prefetch_slab(slab_idx, slot)
-    }
-
-    /// Kick off an asynchronous multi-threaded `F_NOCACHE` prefetch of `slab_idx` into ping-pong
     /// `slot` (`0` or `1`). No-op if `slab_idx` is already resident in unified memory or already
     /// ready/in-flight in `slot`. Refuses with `ForgeError::InvalidRequest` if `slot` currently
     /// has an active [`SlabBufferView`] lease for a different slab.
@@ -1079,24 +1047,6 @@ impl TieredSlabStore {
         });
         cv.notify_one();
         Ok(())
-    }
-
-    /// Acquire a GPU-ready [`SlabBufferView`] for `slab_idx` in ping-pong `slot` (`0` or `1`).
-    /// Alias for [`Self::acquire_slab`].
-    #[inline]
-    pub fn acquire_slot(
-        &self,
-        slab_idx: usize,
-        slot: usize,
-    ) -> Result<SlabBufferView<'_>, ForgeError> {
-        self.acquire_slab(slab_idx, slot)
-    }
-
-    /// Explicitly release a leased [`SlabBufferView`], freeing its ping-pong staging slot for
-    /// subsequent [`Self::prefetch_next`] / [`Self::acquire_slot`] calls.
-    #[inline]
-    pub fn release_slot(view: SlabBufferView<'_>) {
-        drop(view);
     }
 
     /// Acquire a GPU-ready [`SlabBufferView`] for `slab_idx` (returning the pinned resident
@@ -1313,9 +1263,9 @@ mod tests {
     }
 
     #[test]
-    fn default_config_disables_eager_open_and_stream_hashing() {
+    fn default_config_honors_pin_resident_and_disables_eager_hashing() {
         let cfg = TieredSlabConfig::default();
-        assert_eq!(cfg.resident_slab_count, 0);
+        assert_eq!(cfg.resident_slab_count, None);
         assert_eq!(cfg.io_workers, DEFAULT_SLAB_IO_WORKERS);
         assert_eq!(cfg.chunk_bytes, SLAB_IO_CHUNK_BYTES);
         assert!(!cfg.verify_on_open);
@@ -1323,20 +1273,34 @@ mod tests {
     }
 
     #[test]
-    fn resident_slab_count_zero_pins_zero_even_when_pin_resident_is_true() {
+    fn none_honors_pin_resident_while_some_zero_forces_all_streamed() {
         let descs = vec![
             mk_slab(0, 65_536, true),
-            mk_slab(1, 65_536, true),
+            mk_slab(1, 65_536, false),
             mk_slab(2, 65_536, true),
         ];
-        let pinned = select_resident_slab_indices(&descs, 0);
+        // None (default) -> honors every contract pin_resident=true slab!
+        assert_eq!(
+            select_resident_slab_indices(&descs, None),
+            HashSet::from([0, 2])
+        );
+        assert_eq!(
+            estimate_tiered_slab_gpu_bytes(&descs, &TieredSlabConfig::default(), 0),
+            65_536 * 2 + 65_536 * SLAB_PING_PONG_SLOTS as u64
+        );
+
+        // Some(0) -> strictly pins 0 slabs even when pin_resident=true!
+        let pinned = select_resident_slab_indices(&descs, Some(0));
         assert!(
             pinned.is_empty(),
-            "--resident-slabs 0 must pin 0 slabs even when pin_resident=true (got {pinned:?})"
+            "Some(0) must pin 0 slabs even when pin_resident=true (got {pinned:?})"
         );
-        // With 0 resident slabs, GPU budget is strictly the 2 ping-pong staging slots.
+        let zero_cfg = TieredSlabConfig {
+            resident_slab_count: Some(0),
+            ..TieredSlabConfig::default()
+        };
         assert_eq!(
-            estimate_tiered_slab_gpu_bytes(&descs, &TieredSlabConfig::default()),
+            estimate_tiered_slab_gpu_bytes(&descs, &zero_cfg, 0),
             65_536 * SLAB_PING_PONG_SLOTS as u64
         );
     }
@@ -1352,55 +1316,71 @@ mod tests {
             mk_slab(4, 32_768, false),
         ];
 
-        // Cap 0 -> empty
-        assert_eq!(select_resident_slab_indices(&descs, 0), HashSet::new());
-
-        // Cap 1 -> strictly 1 slab: first pin_resident=true slab (index 1)
+        // None -> honors pin_resident=true slabs (indices 1, 3)
         assert_eq!(
-            select_resident_slab_indices(&descs, 1),
-            HashSet::from([1])
-        );
-
-        // Cap 2 -> strictly 2 slabs: both pin_resident=true slabs (indices 1, 3)
-        assert_eq!(
-            select_resident_slab_indices(&descs, 2),
+            select_resident_slab_indices(&descs, None),
             HashSet::from([1, 3])
         );
 
-        // Cap 3 -> pin_resident=true slabs (1, 3) + first non-pinned slab (0)
+        // Some(0) -> empty
+        assert_eq!(select_resident_slab_indices(&descs, Some(0)), HashSet::new());
+
+        // Some(1) -> strictly 1 slab: first pin_resident=true slab (index 1)
         assert_eq!(
-            select_resident_slab_indices(&descs, 3),
+            select_resident_slab_indices(&descs, Some(1)),
+            HashSet::from([1])
+        );
+
+        // Some(2) -> strictly 2 slabs: both pin_resident=true slabs (indices 1, 3)
+        assert_eq!(
+            select_resident_slab_indices(&descs, Some(2)),
+            HashSet::from([1, 3])
+        );
+
+        // Some(3) -> pin_resident=true slabs (1, 3) + first non-pinned slab (0)
+        assert_eq!(
+            select_resident_slab_indices(&descs, Some(3)),
             HashSet::from([0, 1, 3])
         );
 
-        // Cap >= len -> all 5 slabs, 0 staging bytes
-        let all = select_resident_slab_indices(&descs, 99);
+        // Some(99) >= len -> all 5 slabs; 0 staging bytes when min_staging_slot_bytes == 0,
+        // or 2 * align_up(min_staging_slot_bytes, 16 KiB) when staging IDs are declared!
+        let all = select_resident_slab_indices(&descs, Some(99));
         assert_eq!(all, HashSet::from([0, 1, 2, 3, 4]));
         let all_cfg = TieredSlabConfig {
-            resident_slab_count: 99,
+            resident_slab_count: Some(99),
             ..TieredSlabConfig::default()
         };
         assert_eq!(
-            estimate_tiered_slab_gpu_bytes(&descs, &all_cfg),
+            estimate_tiered_slab_gpu_bytes(&descs, &all_cfg, 0),
             32_768 * 3 + 65_536 * 2
+        );
+        assert_eq!(
+            estimate_tiered_slab_gpu_bytes(&descs, &all_cfg, 20_000),
+            32_768 * 3 + 65_536 * 2 + 32_768 * SLAB_PING_PONG_SLOTS as u64
         );
 
         // Cap 2 -> resident 2*64K + staging 2*32K (max streamed slab is 32K)
         let cap2_cfg = TieredSlabConfig {
-            resident_slab_count: 2,
+            resident_slab_count: Some(2),
             ..TieredSlabConfig::default()
         };
         assert_eq!(
-            estimate_tiered_slab_gpu_bytes(&descs, &cap2_cfg),
+            estimate_tiered_slab_gpu_bytes(&descs, &cap2_cfg, 0),
             65_536 * 2 + 32_768 * SLAB_PING_PONG_SLOTS as u64
+        );
+        // When min_staging_slot_bytes exceeds max_streamed_bytes (32K), staging uses min_aligned (64K).
+        assert_eq!(
+            estimate_tiered_slab_gpu_bytes(&descs, &cap2_cfg, 65_536),
+            65_536 * 2 + 65_536 * SLAB_PING_PONG_SLOTS as u64
         );
     }
 
     #[test]
     fn safe_relative_shard_path_rejects_traversal_absolute_and_nul() {
         let root = Path::new("/tmp/superalloy_slabs");
-        assert!(resolve_safe_shard_path(root, "slabs/layer00.bin").is_ok());
-        assert!(resolve_safe_shard_path(root, "layer00.bin").is_ok());
+        assert!(resolve_safe_shard_path(root, "s", "slabs/layer00.bin").is_ok());
+        assert!(resolve_safe_shard_path(root, "s", "layer00.bin").is_ok());
         for bad in [
             "",
             "   ",
@@ -1411,7 +1391,7 @@ mod tests {
             "slabs/layer\0.bin",
         ] {
             assert!(
-                resolve_safe_shard_path(root, bad).is_err(),
+                resolve_safe_shard_path(root, "s", bad).is_err(),
                 "expected `{bad}` to be rejected"
             );
         }
