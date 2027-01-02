@@ -2266,7 +2266,15 @@ fn parse_graph(obj: &serde_json::Map<String, Value>) -> Result<GraphContract, Cr
         embedding_tables: parse_u32_vec(obj, "embedding_tables")?,
         tuned_bindings,
         arg_bindings,
-        media_bucket_index: opt_u64(obj, "media_bucket_index")?.map(|v| v as u32),
+        media_bucket_index: opt_u64(obj, "media_bucket_index")?
+            .map(|v| {
+                u32::try_from(v).map_err(|_| {
+                    CrucibleError::Contract(format!(
+                        "graph `media_bucket_index` ({v}) overflows u32"
+                    ))
+                })
+            })
+            .transpose()?,
     })
 }
 
@@ -2712,4 +2720,65 @@ fn parse_initializer(
             role,
         }),
     })
+}
+
+#[cfg(test)]
+mod diffusion_parse_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn parse_graph_rejects_u32_overflow_media_bucket_index() {
+        let g = json!({
+            "name": "diff_denoise",
+            "kind": "diffusion_denoise",
+            "batch_capacity": 1,
+            "media_bucket_index": 4294967297u64
+        });
+        let err = parse_graph(g.as_object().unwrap()).expect_err("must reject u32 overflow");
+        assert!(err.to_string().contains("media_bucket_index"));
+    }
+
+    #[test]
+    fn parse_diffusion_contract_validates_and_fails_closed() {
+        let good = json!({
+            "modality": "image",
+            "pixel_format": "rgba8",
+            "audio_format": "unspecified",
+            "iterations": {"min_steps": 4, "default_steps": 8, "max_steps": 16},
+            "default_bucket_index": 0,
+            "buckets": [{
+                "bucket_index": 0,
+                "label": "1024x1024",
+                "width": 1024,
+                "height": 1024,
+                "frames": 1,
+                "visual_output_bytes": 4194304,
+                "required_state_row_bytes": 4096
+            }],
+            "max_batch_outputs": 1,
+            "supports_edits": false,
+            "supported_output_formats": ["png", "webp"],
+            "default_output_format": "png"
+        });
+        let parsed = parse_diffusion_contract(good.as_object().unwrap()).expect("valid contract");
+        assert_eq!(parsed.modality, MediaModality::Image as i32);
+        assert_eq!(parsed.pixel_format, MediaPixelFormat::Rgba8 as i32);
+        assert_eq!(parsed.buckets.len(), 1);
+
+        // Wrong-typed iterations must fail closed.
+        let mut bad_iter = good.clone();
+        bad_iter["iterations"] = json!("not-an-object");
+        assert!(parse_diffusion_contract(bad_iter.as_object().unwrap()).is_err());
+
+        // Wrong-typed boolean must fail closed.
+        let mut bad_bool = good.clone();
+        bad_bool["supports_edits"] = json!("yes");
+        assert!(parse_diffusion_contract(bad_bool.as_object().unwrap()).is_err());
+
+        // Unknown enum value must fail closed.
+        let mut bad_mod = good.clone();
+        bad_mod["modality"] = json!(99);
+        assert!(parse_diffusion_contract(bad_mod.as_object().unwrap()).is_err());
+    }
 }

@@ -6638,7 +6638,7 @@ fn step_active_diffusion_job(
                 elapsed_ms: job.started_at.elapsed().as_millis() as u64,
             });
 
-            // Zero-copy UMA slice borrow over the bound `MediaOutputBytes` allocation.
+            // Copy decoded pixel bytes out of the bound UMA `MediaOutputBytes` allocation.
             let out_binding = executor.model().programs()[dec_idx]
                 .contract
                 .inputs
