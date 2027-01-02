@@ -264,6 +264,9 @@ pub struct DeploymentInspect {
     pub is_encode_only: bool,
     pub is_diffusion_only: bool,
     pub is_omni: bool,
+    pub tiered_slab_count: usize,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub slab_staging_allocation_ids: Vec<u32>,
     pub supported_reasoning_efforts: Vec<String>,
     pub default_reasoning_effort: String,
     pub cache_geometry_fingerprint: String,
@@ -497,6 +500,8 @@ pub fn build_inspect_report_with_options(
             is_encode_only: contract.is_encode_only(),
             is_diffusion_only: contract.is_diffusion_only(),
             is_omni: contract.is_omni(),
+            tiered_slab_count: contract.tiered_slabs.len(),
+            slab_staging_allocation_ids: contract.slab_staging_allocation_ids.clone(),
             supported_reasoning_efforts,
             default_reasoning_effort,
             cache_geometry_fingerprint: hex::encode(cache_geometry_fingerprint_for_ranks(

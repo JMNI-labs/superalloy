@@ -60,6 +60,7 @@ MODEL_CONTRACT_VERSION: int = 3
 SUPPORTED_MODEL_CONTRACT_VERSIONS: frozenset[int] = frozenset({1, 2, 3, 4})
 PAYLOAD_FORMAT_VERSION: int = 2
 VALID_PAGE_TOKENS: frozenset[int] = frozenset({16, 32, 64, 128, 256})
+MAX_SLAB_STAGING_ALLOCATIONS: int = 2
 
 
 def minimum_pages_for_request(page_tokens: int, min_request_tokens: int = 8192) -> int:
@@ -114,6 +115,7 @@ _register_enum_member(ValueSourceKind, "AUDIO_OUTPUT_BYTES", 58)
 _register_enum_member(ValueSourceKind, "REFERENCE_MEDIA_META", 59)
 _register_enum_member(ValueSourceKind, "NEGATIVE_PROMPT_TOKEN", 60)
 _register_enum_member(ValueSourceKind, "NEGATIVE_QUERY_LENGTH", 61)
+_register_enum_member(ValueSourceKind, "TIERED_SLAB_SLOT", 63)
 
 DIFFUSION_PROGRAM_KINDS: frozenset[ProgramKind] = frozenset(
     {
@@ -647,6 +649,85 @@ class RebuildManifest:
         }
 
 
+@dataclass(frozen=True, slots=True)
+class TieredSlabDesc:
+    """Declarative descriptor for a 16 KiB-aligned external per-layer weight slab."""
+
+    id: int
+    name: str
+    layer_index: int
+    byte_length: int
+    shard_filename: str
+    data_offset: int = 0
+    shard_sha256: str = ""
+    pin_resident: bool = False
+
+    def shard_sha256_bytes(self) -> bytes:
+        if not self.shard_sha256:
+            return b""
+        if len(self.shard_sha256) != 64 or any(
+            ch not in "0123456789abcdefABCDEF" for ch in self.shard_sha256
+        ):
+            raise ValueError(
+                f"TieredSlabDesc.shard_sha256 must be 64 hex chars (got len={len(self.shard_sha256)})"
+            )
+        return bytes.fromhex(self.shard_sha256)
+
+    def validate(self) -> None:
+        if isinstance(self.id, bool) or self.id < 0 or self.id > 0xFFFF_FFFF:
+            raise ValueError(f"TieredSlabDesc.id must be uint32, got {self.id!r}")
+        if not self.name or not self.name.strip():
+            raise ValueError("TieredSlabDesc.name must be non-empty")
+        if (
+            isinstance(self.layer_index, bool)
+            or self.layer_index < 0
+            or self.layer_index > 0xFFFF_FFFF
+        ):
+            raise ValueError(
+                f"TieredSlabDesc.layer_index must be uint32, got {self.layer_index!r}"
+            )
+        if self.byte_length <= 0:
+            raise ValueError(f"TieredSlabDesc.byte_length must be > 0, got {self.byte_length}")
+        if (self.byte_length % 16_384) != 0:
+            raise ValueError(
+                f"TieredSlabDesc.byte_length ({self.byte_length}) must be 16 KiB aligned"
+            )
+        if self.data_offset < 0 or (self.data_offset % 16_384) != 0:
+            raise ValueError(
+                f"TieredSlabDesc.data_offset ({self.data_offset}) must be 16 KiB aligned"
+            )
+        if self.data_offset + self.byte_length > 0xFFFF_FFFF_FFFF_FFFF:
+            raise ValueError("TieredSlabDesc data_offset + byte_length overflows uint64")
+        if not self.shard_filename or not self.shard_filename.strip():
+            raise ValueError("TieredSlabDesc.shard_filename must be non-empty")
+        if (
+            self.shard_filename.startswith("/")
+            or "\\" in self.shard_filename
+            or "\x00" in self.shard_filename
+            or ".." in PurePosixPath(self.shard_filename).parts
+        ):
+            raise ValueError(
+                f"TieredSlabDesc {self.name!r} shard_filename {self.shard_filename!r} "
+                "must be a safe relative path"
+            )
+        if self.shard_sha256:
+            raw = self.shard_sha256_bytes()
+            if len(raw) != 32:
+                raise ValueError("TieredSlabDesc.shard_sha256 must decode to 32 bytes")
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "id": self.id,
+            "name": self.name,
+            "layer_index": self.layer_index,
+            "byte_length": self.byte_length,
+            "data_offset": self.data_offset,
+            "shard_filename": self.shard_filename,
+            "shard_sha256": self.shard_sha256_bytes().hex(),
+            "pin_resident": bool(self.pin_resident),
+        }
+
+
 @dataclass(slots=True)
 class ServingContractSpec:
     """Complete validated ``ServingContract`` / ``PreparedContract``."""
@@ -677,6 +758,8 @@ class ServingContractSpec:
     core_parameters: tuple[CoreParameterSpec, ...] = ()
     speculative: SpeculativeContractSpec | None = None
     diffusion: DiffusionDeliveryContract | None = None
+    tiered_slabs: tuple[TieredSlabDesc, ...] = ()
+    slab_staging_allocation_ids: tuple[int, ...] = ()
 
     def resolved_completion_token_capacity(self) -> int:
         return (
@@ -750,6 +833,8 @@ class ServingContractSpec:
                 "DefaultSamplingParameters is required for autoregressive ServingContract"
             )
         self.frontend.validate(vision_enabled=self.vision.max_images_per_request > 0)
+        if self.cache_geometry is None:  # type: ignore[comparison-overlap]
+            raise ValueError("CacheGeometryContract must be non-null")
         self.cache_geometry.validate(encode_only=encode_only, diffusion_only=diffusion_only)
         if encode_only:
             cont = self.continuation
@@ -863,10 +948,79 @@ class ServingContractSpec:
                 raise ValueError(f"Duplicate CoreParameterSpec parameter_index: {cp.parameter_index}")
             seen_param_names.add(cp.name)
             seen_param_indices.add(cp.parameter_index)
+        if len(self.slab_staging_allocation_ids) > MAX_SLAB_STAGING_ALLOCATIONS:
+            raise ValueError(
+                f"slab_staging_allocation_ids has {len(self.slab_staging_allocation_ids)} entries, "
+                f"exceeding ping-pong maximum of {MAX_SLAB_STAGING_ALLOCATIONS}"
+            )
+        initialized_alloc_ids: set[int] = set()
+        if storage is not None:
+            raw_inits = getattr(storage, "initializers", None)
+            if raw_inits:
+                for init in raw_inits:
+                    aid = (
+                        init.allocation_id
+                        if hasattr(init, "allocation_id")
+                        else init.get("allocation_id")
+                    )
+                    if aid is not None:
+                        initialized_alloc_ids.add(int(aid))
+        seen_staging_ids: set[int] = set()
+        for sid in self.slab_staging_allocation_ids:
+            if isinstance(sid, bool) or not isinstance(sid, int) or sid < 0 or sid > 0xFFFF_FFFF:
+                raise ValueError(f"slab_staging_allocation_id must be uint32, got {sid!r}")
+            if sid in seen_staging_ids:
+                raise ValueError(f"Duplicate slab_staging_allocation_id: {sid}")
+            seen_staging_ids.add(sid)
+            if storage is not None:
+                try:
+                    rec = storage.get(sid)
+                except KeyError as exc:
+                    raise ValueError(
+                        f"slab_staging_allocation_id {sid} does not exist in storage"
+                    ) from exc
+                if rec.sizing is not None:
+                    raise ValueError(
+                        f"slab_staging_allocation_id {sid} ({rec.name!r}) cannot reference a dynamic allocation"
+                    )
+                if (
+                    rec.storage_class is StorageClass.PERSISTENT_WEIGHTS
+                    or rec.payload_name is not None
+                    or sid in initialized_alloc_ids
+                ):
+                    raise ValueError(
+                        f"slab_staging_allocation_id {sid} ({rec.name!r}) cannot carry static initializers"
+                    )
+        if self.slab_staging_allocation_ids and not self.tiered_slabs:
+            raise ValueError(
+                "slab_staging_allocation_ids requires at least one entry in tiered_slabs"
+            )
+        seen_slab_names: set[str] = set()
+        seen_slab_layers: set[int] = set()
+        for idx, slab in enumerate(self.tiered_slabs):
+            slab.validate()
+            if slab.id != idx:
+                raise ValueError(f"tiered_slabs[{idx}].id ({slab.id}) must equal index {idx}")
+            if slab.name in seen_slab_names:
+                raise ValueError(f"Duplicate TieredSlabDesc name: {slab.name!r}")
+            if slab.layer_index in seen_slab_layers:
+                raise ValueError(f"Duplicate TieredSlabDesc layer_index: {slab.layer_index}")
+            seen_slab_names.add(slab.name)
+            seen_slab_layers.add(slab.layer_index)
         for prog in self.catalog.programs:
             bound_param_indices: set[int] = set()
             for inp in prog.inputs:
-                if inp.source is ValueSourceKind.CORE_PARAMETER:
+                if inp.source is ValueSourceKind.TIERED_SLAB_SLOT:
+                    if not self.tiered_slabs:
+                        raise ValueError(
+                            f"Program {prog.name!r} binds TIERED_SLAB_SLOT without any tiered_slabs"
+                        )
+                    if inp.allocation_id not in seen_staging_ids:
+                        raise ValueError(
+                            f"Program {prog.name!r} TIERED_SLAB_SLOT allocation {inp.allocation_id} "
+                            "is not listed in slab_staging_allocation_ids"
+                        )
+                elif inp.source is ValueSourceKind.CORE_PARAMETER:
                     if inp.core_parameter_index not in seen_param_indices:
                         raise ValueError(
                             f"Program {prog.name!r} binds CORE_PARAMETER index "
@@ -1226,6 +1380,8 @@ class ServingContractSpec:
             "diffusion": (
                 self.diffusion.to_dict() if self.diffusion is not None else None
             ),
+            "tiered_slabs": [s.to_dict() for s in self.tiered_slabs],
+            "slab_staging_allocation_ids": list(self.slab_staging_allocation_ids),
             "rebuild_manifest": self.rebuild_manifest.to_dict(),
         }
 
@@ -1570,6 +1726,23 @@ def encode_serving_contract_pb(contract: ServingContractSpec) -> bytes:
         buf += _pb_bytes(23, _encode_speculative_pb(contract.speculative), emit_empty=True)
     if contract.diffusion is not None:
         buf += _pb_bytes(24, _encode_diffusion_pb(contract.diffusion), emit_empty=True)
+    for slab in contract.tiered_slabs:
+        sbuf = bytearray()
+        sbuf += _pb_uint(1, slab.id)
+        sbuf += _pb_string(2, slab.name)
+        sbuf += _pb_uint(3, slab.layer_index)
+        sbuf += _pb_uint(4, slab.byte_length)
+        sbuf += _pb_uint(5, slab.data_offset)
+        sbuf += _pb_string(6, slab.shard_filename)
+        sha_raw = slab.shard_sha256_bytes()
+        if sha_raw:
+            sbuf += _pb_bytes(7, sha_raw)
+        if slab.pin_resident:
+            sbuf += _pb_uint(8, 1)
+        buf += _pb_bytes(27, bytes(sbuf))
+    if contract.slab_staging_allocation_ids:
+        packed = b"".join(_pb_varint(int(x)) for x in contract.slab_staging_allocation_ids)
+        buf += _pb_bytes(28, packed)
     return bytes(buf)
 
 
@@ -1816,6 +1989,7 @@ __all__ = [
     "SUPPORTED_MODEL_CONTRACT_VERSIONS",
     "ServingContractSpec",
     "TEXT_FORWARD_PROGRAM_KINDS",
+    "TieredSlabDesc",
     "ToolParserContract",
     "ToolParserKind",
     "VALID_PAGE_TOKENS",

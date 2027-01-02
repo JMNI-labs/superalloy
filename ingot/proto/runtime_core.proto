@@ -309,6 +309,7 @@ enum ValueSource {
   VALUE_SOURCE_REFERENCE_MEDIA_META = 59;
   VALUE_SOURCE_NEGATIVE_PROMPT_TOKEN = 60;
   VALUE_SOURCE_NEGATIVE_QUERY_LENGTH = 61;
+  VALUE_SOURCE_TIERED_SLAB_SLOT = 63;
 }
 
 enum InputIndexing {
@@ -479,6 +480,17 @@ message DiffusionContract {
   string default_output_format = 15;
 }
 
+message TieredSlabDesc {
+  uint32 id = 1;
+  string name = 2;
+  uint32 layer_index = 3;
+  uint64 byte_length = 4;
+  uint64 data_offset = 5;
+  string shard_filename = 6;
+  bytes shard_sha256 = 7;
+  bool pin_resident = 8;
+}
+
 message ServingContract {
   string model_id = 1;
   string identity = 2;
@@ -504,4 +516,6 @@ message ServingContract {
   repeated CoreParameterSpec core_parameters = 22;
   SpeculativeContract speculative = 23;
   DiffusionContract diffusion = 24;
+  repeated TieredSlabDesc tiered_slabs = 27;
+  repeated uint32 slab_staging_allocation_ids = 28;
 }

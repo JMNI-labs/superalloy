@@ -1268,9 +1268,20 @@ fn build_plan_preview(
     host: &HostInfo,
     doctor: &DoctorReport,
 ) -> Result<PlanPreview, SuperalloyError> {
+    let slab_staging_ids: std::collections::HashSet<u32> = if !serving.tiered_slabs.is_empty() {
+        serving.slab_staging_allocation_ids.iter().copied().collect()
+    } else {
+        std::collections::HashSet::new()
+    };
     let mut dynamic_specs: Vec<&Allocation> = Vec::new();
     let mut fixed_bytes: u64 = 0;
+    let mut max_declared_slab_staging_bytes: u64 = 0;
     for alloc in allocations {
+        if slab_staging_ids.contains(&alloc.id) {
+            max_declared_slab_staging_bytes =
+                max_declared_slab_staging_bytes.max(alloc.nbytes.max(1));
+            continue;
+        }
         if let Ok(StorageClass::Transient) = StorageClass::try_from(alloc.storage_class) {
             continue;
         }
@@ -1279,6 +1290,15 @@ fn build_plan_preview(
             continue;
         }
         fixed_bytes = fixed_bytes.saturating_add(allocation_metal_bytes(alloc));
+    }
+    if !serving.tiered_slabs.is_empty() {
+        fixed_bytes = fixed_bytes.saturating_add(
+            superalloy_forge::estimate_tiered_slab_gpu_bytes(
+                &serving.tiered_slabs,
+                &superalloy_forge::TieredSlabConfig::default(),
+                max_declared_slab_staging_bytes,
+            ),
+        );
     }
 
     let memory_limit = args.memory_limit.or(file_cfg.memory_limit);
@@ -3261,6 +3281,8 @@ mod tests {
             core_parameters: vec![],
             speculative: None,
             diffusion: None,
+            tiered_slabs: vec![],
+            slab_staging_allocation_ids: vec![],
         };
         let kv_alloc = Allocation {
             id: 1,
@@ -3468,6 +3490,8 @@ mod tests {
             core_parameters: vec![],
             speculative: None,
             diffusion: None,
+            tiered_slabs: vec![],
+            slab_staging_allocation_ids: vec![],
         };
         let allocations = vec![
             Allocation {

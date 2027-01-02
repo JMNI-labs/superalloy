@@ -15,6 +15,7 @@ pub mod runtime;
 pub mod scheduler;
 pub mod server;
 pub(crate) mod server_transport;
+pub mod slab_store;
 
 pub use error::ForgeError;
 pub use executor::{
@@ -72,3 +73,8 @@ pub use scheduler::{
 };
 pub use server::{build_router, serve};
 pub use server_transport::ServerTransportConfig;
+pub use slab_store::{
+    estimate_tiered_slab_gpu_bytes, select_resident_slab_indices, SlabBufferView,
+    TieredSlabConfig, TieredSlabStats, TieredSlabStore, DEFAULT_SLAB_IO_WORKERS,
+    SLAB_IO_CHUNK_BYTES, SLAB_PING_PONG_SLOTS,
+};

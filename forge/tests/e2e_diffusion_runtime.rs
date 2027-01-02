@@ -696,6 +696,8 @@ fn build_diffusion_ingot(
             supported_output_formats: vec!["png".to_string(), "jpeg".to_string(), "webp".to_string()],
             default_output_format: "png".to_string(),
         }),
+        tiered_slabs: Vec::new(),
+        slab_staging_allocation_ids: Vec::new(),
     };
 
     let rank_body = RankBody {

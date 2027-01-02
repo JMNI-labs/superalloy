@@ -4304,9 +4304,44 @@ fn kv_consumed_before_step(view: &ActiveRequestStageRef<'_>) -> usize {
 
 /// Encode the host-to-GPU staging payload for a single `ValueSource` binding directly into
 /// `out` (zero intermediate `Vec<i32>`/`Vec<u8>` allocations, zero `prompt_tokens` clones!).
-/// Returns `true` when `out` has been populated with non-empty bytes to stage.
+/// Returns `Ok(true)` when `out` has been populated with non-empty bytes to stage, or
+/// `Err(ForgeError::Contract(_))` for unsupported runtime-bound sources such as
+/// `ValueSource::TieredSlabSlot`.
 #[allow(clippy::too_many_arguments)]
 fn encode_value_source_into(
+    src: ValueSource,
+    core_parameter_index: u32,
+    avail_bytes: usize,
+    lane_cap: usize,
+    plan: &ScheduledPlan,
+    lane_views: &[Option<ActiveRequestStageRef<'_>>],
+    streams: &HashMap<u64, ActiveStreamState>,
+    tokenizer: &NativeTokenizer,
+    default_grammar_mask: &[u8],
+    out: &mut Vec<u8>,
+) -> Result<bool, ForgeError> {
+    out.clear();
+    if src == ValueSource::TieredSlabSlot {
+        return Err(ForgeError::Contract(
+            "ValueSource::TieredSlabSlot is not yet bound by the serving loop".to_string(),
+        ));
+    }
+    Ok(encode_value_source_into_inner(
+        src,
+        core_parameter_index,
+        avail_bytes,
+        lane_cap,
+        plan,
+        lane_views,
+        streams,
+        tokenizer,
+        default_grammar_mask,
+        out,
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_value_source_into_inner(
     src: ValueSource,
     core_parameter_index: u32,
     avail_bytes: usize,
@@ -4740,7 +4775,9 @@ fn encode_value_source_bytes(
         tokenizer,
         &default_mask,
         &mut out,
-    ) {
+    )
+    .expect("encode_value_source_into")
+    {
         Some(out)
     } else {
         None
@@ -5797,6 +5834,11 @@ fn upload_plan_inputs_with_vision_override(
         if src == ValueSource::DraftTokens {
             continue;
         }
+        if src == ValueSource::TieredSlabSlot {
+            return Err(ForgeError::Contract(
+                "ValueSource::TieredSlabSlot is not yet bound by the serving loop".to_string(),
+            ));
+        }
         let indexing = InputIndexing::try_from(binding.indexing).unwrap_or(InputIndexing::Unspecified);
         let avail_bytes = executor
             .model()
@@ -5933,7 +5975,7 @@ fn upload_plan_inputs_with_vision_override(
                 tokenizer,
                 default_grammar_mask,
                 scratch_bytes,
-            )
+            )?
         };
         if has_bytes && !scratch_bytes.is_empty() {
             executor.stage_input_write(
@@ -6384,7 +6426,46 @@ enum DiffusionStepOutcome {
 }
 
 /// Encode a single diffusion `ValueSource` binding into `out` (zero domain math).
+///
+/// Fails closed with `Err(ForgeError::Contract(_))` on `ValueSource::TieredSlabSlot` because
+/// the serving loop does not yet bind per-layer slab slots dynamically.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn encode_diffusion_value_source(
+    src: ValueSource,
+    core_parameter_index: u32,
+    avail_bytes: usize,
+    step_index: u32,
+    step_count: u32,
+    state_slot: u32,
+    bucket: &MediaBucketSpec,
+    req: &DiffusionImageRequest,
+    core_param_specs: &[CoreParameterSpec],
+    vision_feature_slots: &[u32],
+    out: &mut Vec<u8>,
+) -> Result<bool, ForgeError> {
+    out.clear();
+    if src == ValueSource::TieredSlabSlot {
+        return Err(ForgeError::Contract(
+            "ValueSource::TieredSlabSlot is not yet bound by the serving loop".to_string(),
+        ));
+    }
+    Ok(encode_diffusion_value_source_inner(
+        src,
+        core_parameter_index,
+        avail_bytes,
+        step_index,
+        step_count,
+        state_slot,
+        bucket,
+        req,
+        core_param_specs,
+        vision_feature_slots,
+        out,
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_diffusion_value_source_inner(
     src: ValueSource,
     core_parameter_index: u32,
     avail_bytes: usize,
@@ -6588,7 +6669,7 @@ fn stage_diffusion_program_inputs(
             core_param_specs,
             &job.vision_feature_slots,
             staging_scratch,
-        ) && !staging_scratch.is_empty()
+        )? && !staging_scratch.is_empty()
         {
             executor.model_mut().write_allocation_bytes(
                 b.allocation_id,
@@ -10175,7 +10256,8 @@ mod tests {
             &tok,
             &default_mask,
             &mut enc_buf,
-        ));
+        )
+        .expect("RequestSlot"));
         let slots: Vec<i32> = enc_buf
             .chunks_exact(4)
             .map(|c| i32::from_le_bytes(c.try_into().unwrap()))
@@ -10193,7 +10275,8 @@ mod tests {
             &tok,
             &default_mask,
             &mut enc_buf,
-        ));
+        )
+        .expect("PendingToken"));
         let pending: Vec<i32> = enc_buf
             .chunks_exact(4)
             .map(|c| i32::from_le_bytes(c.try_into().unwrap()))
@@ -10211,7 +10294,8 @@ mod tests {
             &tok,
             &default_mask,
             &mut enc_buf,
-        ));
+        )
+        .expect("QueryLength"));
         let qlens: Vec<i32> = enc_buf
             .chunks_exact(4)
             .map(|c| i32::from_le_bytes(c.try_into().unwrap()))
@@ -10982,7 +11066,8 @@ mod tests {
             &specs,
             &[0, 1],
             &mut buf,
-        ));
+        )
+        .expect("DiffusionStepIndex"));
         assert_eq!(buf, 5u32.to_le_bytes());
 
         assert!(encode_diffusion_value_source(
@@ -10997,7 +11082,8 @@ mod tests {
             &specs,
             &[0, 1],
             &mut buf,
-        ));
+        )
+        .expect("DiffusionStepCount"));
         assert_eq!(buf, 12u32.to_le_bytes());
 
         assert!(encode_diffusion_value_source(
@@ -11012,7 +11098,8 @@ mod tests {
             &specs,
             &[0, 1],
             &mut buf,
-        ));
+        )
+        .expect("DiffusionSeed"));
         assert_eq!(buf, 0x0123_4567_89AB_CDEFu64.to_le_bytes());
 
         assert!(encode_diffusion_value_source(
@@ -11027,7 +11114,8 @@ mod tests {
             &specs,
             &[0, 1],
             &mut buf,
-        ));
+        )
+        .expect("DiffusionBucketIndex"));
         assert_eq!(buf, 2u32.to_le_bytes());
 
         assert!(encode_diffusion_value_source(
@@ -11042,7 +11130,8 @@ mod tests {
             &specs,
             &[0, 1],
             &mut buf,
-        ));
+        )
+        .expect("DiffusionDims"));
         assert_eq!(buf.len(), 16);
         assert_eq!(u32::from_le_bytes(buf[0..4].try_into().unwrap()), 1280);
         assert_eq!(u32::from_le_bytes(buf[4..8].try_into().unwrap()), 720);
@@ -11061,7 +11150,8 @@ mod tests {
             &specs,
             &[3, 7],
             &mut buf,
-        ));
+        )
+        .expect("ImageFeatureSlot"));
         assert_eq!(buf, [3u32.to_le_bytes(), 7u32.to_le_bytes()].concat());
 
         assert!(encode_diffusion_value_source(
@@ -11076,7 +11166,8 @@ mod tests {
             &specs,
             &[],
             &mut buf,
-        ));
+        )
+        .expect("CoreParameter"));
         assert_eq!(buf, 4.5f32.to_le_bytes());
 
         assert!(!encode_diffusion_value_source(
@@ -11091,7 +11182,75 @@ mod tests {
             &specs,
             &[],
             &mut buf,
-        ));
+        )
+        .expect("MediaOutputBytes"));
+    }
+
+    #[test]
+    fn tiered_slab_slot_value_source_fails_closed_in_diffusion_and_ar_staging() {
+        let diff = sample_diffusion_contract();
+        let bucket = &diff.buckets[0];
+        let req = DiffusionImageRequest {
+            prompt: "test".to_string(),
+            prompt_tokens: vec![1, 2],
+            negative_prompt_tokens: vec![],
+            size: None,
+            bucket_index: 0,
+            steps: 4,
+            seed: 42,
+            output_format: "png".to_string(),
+            reference_images: vec![],
+            reference_image_tensor_bytes: None,
+            reference_vision_grid_thw: None,
+            reference_media_meta: vec![],
+            stream: false,
+            core_parameters: vec![],
+        };
+        let mut buf = Vec::new();
+        for avail in [0usize, 64usize] {
+            let err = encode_diffusion_value_source(
+                ValueSource::TieredSlabSlot,
+                0,
+                avail,
+                0,
+                4,
+                1,
+                bucket,
+                &req,
+                &[],
+                &[],
+                &mut buf,
+            )
+            .expect_err("diffusion staging must fail closed on TieredSlabSlot");
+            assert!(
+                matches!(err, ForgeError::Contract(ref msg) if msg.contains("TieredSlabSlot")),
+                "expected ForgeError::Contract mentioning TieredSlabSlot (avail={avail}), got {err:?}"
+            );
+        }
+
+        let plan = ScheduledPlan::test_stub(ProgramKind::Decode, -1, vec![]);
+        let tok = NativeTokenizer::byte_fallback(256, vec![0]);
+        let default_mask = vec![0xFFu8; 32];
+        let streams = HashMap::new();
+        for avail in [0usize, 64usize] {
+            let err = encode_value_source_into(
+                ValueSource::TieredSlabSlot,
+                0,
+                avail,
+                1,
+                &plan,
+                &[],
+                &streams,
+                &tok,
+                &default_mask,
+                &mut buf,
+            )
+            .expect_err("AR staging must fail closed on TieredSlabSlot");
+            assert!(
+                matches!(err, ForgeError::Contract(ref msg) if msg.contains("TieredSlabSlot")),
+                "expected ForgeError::Contract mentioning TieredSlabSlot (avail={avail}), got {err:?}"
+            );
+        }
     }
 
     #[test]

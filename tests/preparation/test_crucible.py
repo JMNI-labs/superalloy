@@ -516,3 +516,322 @@ def test_runtime_core_exporter_nine_stage_crucible_directory_and_packed(tmp_path
         )
         got = np.frombuffer(replay.read_buffer(out_id, 0, n * 4), dtype=np.float32)
         np.testing.assert_array_equal(got.view(np.uint32), expected.view(np.uint32))
+
+
+def test_orthogonal_tiered_slabs_contract_validation_and_protobuf_wire() -> None:
+    """Pure-CPU 1:1 validation & Protobuf wire encoding for orthogonal tiered_slabs
+    (tag 27), slab_staging_allocation_ids (tag 28), and ValueSourceKind.TIERED_SLAB_SLOT (63)."""
+    from smelt.preparation.contract import (
+        TieredSlabDesc,
+        _pb_iter_fields,
+        encode_serving_contract_pb,
+    )
+    from smelt.preparation.diffusion import (
+        AudioPcmFormat,
+        DiffusionDeliveryContract,
+        IterationBounds,
+        MediaBucketSpec,
+        MediaModality,
+        MediaPixelFormat,
+        bind_diffusion_seed,
+        bind_diffusion_step_count,
+        bind_diffusion_step_index,
+        bind_media_output_bytes,
+        expected_visual_output_bytes,
+    )
+    from smelt.preparation.programs import InputIndexingKind
+
+    assert int(ValueSourceKind.TIERED_SLAB_SLOT) == 63
+
+    width, height = 64, 64
+    vis_bytes = expected_visual_output_bytes(MediaPixelFormat.RGB8, width, height, 1)
+
+    storage = CoreStorage(rank=0)
+    storage.allocate_dynamic(
+        "state.rows",
+        Sizing(DynamicCapacityGroup.STATE_ROWS, unit_bytes=4096, maximum=4),
+        planned_units=4,
+    )
+    scalars = storage.allocate_retained("abi.scalars", 4096, alignment=256)
+    media_out = storage.allocate_retained("abi.media_out", vis_bytes, alignment=256)
+    slot0 = storage.allocate_retained("slab.slot0", 32_768, alignment=16_384)
+    slot1 = storage.allocate_retained("slab.slot1", 32_768, alignment=16_384)
+
+    catalog = ProgramCatalog()
+    enc = ProgramRecorder(
+        ProgramSignature(
+            name="diff_encode",
+            kind=ProgramKind.DIFFUSION_ENCODE,
+            batch_capacity=1,
+            token_capacity=64,
+            media_bucket_index=0,
+        )
+    )
+    bind_diffusion_seed(enc, scalars.id, byte_offset=0)
+    enc.buffer_fill(SymbolicArgBinding.buffer(0, scalars.id, 0), 16, 0)
+    catalog.add_program(enc.finalize())
+
+    den = ProgramRecorder(
+        ProgramSignature(
+            name="diff_denoise",
+            kind=ProgramKind.DIFFUSION_DENOISE,
+            batch_capacity=1,
+            token_capacity=64,
+            media_bucket_index=0,
+        )
+    )
+    bind_diffusion_step_index(den, scalars.id, byte_offset=0)
+    bind_diffusion_step_count(den, scalars.id, byte_offset=16)
+    den.bind_input(
+        slot0.id,
+        ValueSourceKind.TIERED_SLAB_SLOT,
+        byte_offset=0,
+        indexing=InputIndexingKind.SCALAR,
+    )
+    den.buffer_fill(SymbolicArgBinding.buffer(0, scalars.id, 0), 16, 0)
+    catalog.add_program(den.finalize())
+
+    dec = ProgramRecorder(
+        ProgramSignature(
+            name="diff_decode",
+            kind=ProgramKind.DIFFUSION_DECODE,
+            batch_capacity=1,
+            token_capacity=64,
+            media_bucket_index=0,
+        )
+    )
+    bind_media_output_bytes(dec, media_out.id, byte_offset=0)
+    dec.buffer_fill(SymbolicArgBinding.buffer(0, media_out.id, 0), 16, 0)
+    catalog.add_program(dec.finalize())
+
+    slabs = (
+        TieredSlabDesc(
+            id=0,
+            name="layer00.weights",
+            layer_index=0,
+            byte_length=32_768,
+            data_offset=0,
+            shard_filename="slabs/layer00.bin",
+            shard_sha256="ab" * 32,
+            pin_resident=True,
+        ),
+        TieredSlabDesc(
+            id=1,
+            name="layer01.weights",
+            layer_index=1,
+            byte_length=32_768,
+            data_offset=16_384,
+            shard_filename="slabs/layer01.bin",
+            shard_sha256="cd" * 32,
+            pin_resident=False,
+        ),
+    )
+
+    contract = ServingContractSpec(
+        model_id="org/synthetic-orthogonal-slabs",
+        identity="synthetic-orthogonal-slabs-v1",
+        model_contract_version=4,
+        vocab=None,
+        sampling_defaults=None,
+        vision=VisionCapacity(),
+        frontend=FrontendContract(),
+        cache_geometry=CacheGeometryContract(
+            page_tokens=0,
+            planes=(),
+            row_plane_name="state.rows",
+            row_bytes=4096,
+        ),
+        continuation=ContinuationPoolLayout(
+            total_rows=4,
+            execution_rows=1,
+            row_bytes=4096,
+            regions=(StateRegion("latent", 0, 4096),),
+        ),
+        max_active=1,
+        max_sequence_tokens=256,
+        prefill_chunk_size=0,
+        page_tokens=0,
+        completion_token_capacity=8,
+        catalog=catalog,
+        rebuild_manifest=RebuildManifest(
+            reproduction_args=("export", "--recipe", "slabs_smoke"),
+            recipe_name="slabs_smoke",
+            arm_name="bf16",
+            model_id="org/synthetic-orthogonal-slabs",
+            hardware_identity=M5_PRO_ROOFLINE_PROFILE.hardware_identity,
+        ),
+        diffusion=DiffusionDeliveryContract(
+            modality=MediaModality.IMAGE,
+            iterations=IterationBounds(min_steps=1, default_steps=4, max_steps=16),
+            pixel_format=MediaPixelFormat.RGB8,
+            audio_format=AudioPcmFormat.UNSPECIFIED,
+            default_bucket_index=0,
+            buckets=(
+                MediaBucketSpec(
+                    bucket_index=0,
+                    label="64x64",
+                    width=64,
+                    height=64,
+                    frames=1,
+                    visual_output_bytes=vis_bytes,
+                    required_state_row_bytes=4096,
+                ),
+            ),
+            max_batch_outputs=1,
+            supports_edits=False,
+            requires_text_encoder=False,
+            supported_output_formats=("png",),
+            default_output_format="png",
+        ),
+        tiered_slabs=slabs,
+        slab_staging_allocation_ids=(slot0.id, slot1.id),
+    )
+
+    contract.validate(storage)
+    payload = contract.to_dict()
+    assert len(payload["tiered_slabs"]) == 2
+    assert payload["slab_staging_allocation_ids"] == [slot0.id, slot1.id]
+
+    pb = encode_serving_contract_pb(contract)
+    fields = _pb_iter_fields(pb)
+    tag27 = [v for fno, wt, v in fields if fno == 27 and wt == 2]
+    tag28 = [v for fno, wt, v in fields if fno == 28 and wt == 2]
+    assert len(tag27) == 2
+    assert len(tag28) == 1
+
+    # Negative validation checks (1:1 parity with Rust ingot):
+    # 1. Dangling slab_staging_allocation_id rejected.
+    bad_dangling = ServingContractSpec(
+        **{
+            f: getattr(contract, f)
+            for f in contract.__dataclass_fields__
+            if f != "slab_staging_allocation_ids"
+        },
+        slab_staging_allocation_ids=(slot0.id, 9999),
+    )
+    with pytest.raises(ValueError, match="does not exist in storage"):
+        bad_dangling.validate(storage)
+
+    # 2. Duplicate slab_staging_allocation_id rejected.
+    bad_dup = ServingContractSpec(
+        **{
+            f: getattr(contract, f)
+            for f in contract.__dataclass_fields__
+            if f != "slab_staging_allocation_ids"
+        },
+        slab_staging_allocation_ids=(slot0.id, slot0.id),
+    )
+    with pytest.raises(ValueError, match="Duplicate slab_staging_allocation_id"):
+        bad_dup.validate(storage)
+
+    # 2b. More than 2 slab_staging_allocation_ids rejected (ping-pong max = 2).
+    slot2 = storage.allocate_retained("slab.slot2", 32_768, alignment=16_384)
+    bad_too_many = ServingContractSpec(
+        **{
+            f: getattr(contract, f)
+            for f in contract.__dataclass_fields__
+            if f != "slab_staging_allocation_ids"
+        },
+        slab_staging_allocation_ids=(slot0.id, slot1.id, slot2.id),
+    )
+    with pytest.raises(ValueError, match="exceeding ping-pong maximum"):
+        bad_too_many.validate(storage)
+
+    # 2c. Statically initialized allocation (PERSISTENT_WEIGHTS / payload_name) rejected.
+    static_w = storage.allocate_persistent("static.weights", 32_768, alignment=16_384)
+    bad_init = ServingContractSpec(
+        **{
+            f: getattr(contract, f)
+            for f in contract.__dataclass_fields__
+            if f != "slab_staging_allocation_ids"
+        },
+        slab_staging_allocation_ids=(slot0.id, static_w.id),
+    )
+    with pytest.raises(ValueError, match="cannot carry static initializers"):
+        bad_init.validate(storage)
+
+    # 3. Non-16 KiB-aligned byte_length rejected.
+    with pytest.raises(ValueError, match="16 KiB aligned"):
+        TieredSlabDesc(
+            id=0,
+            name="bad.slab",
+            layer_index=0,
+            byte_length=4096,
+            shard_filename="slabs/bad.bin",
+        ).validate()
+
+    # 4. Path traversal, absolute path, and NUL byte rejected.
+    for bad_path in ("../escape.bin", "/abs/path.bin", "slabs/a\x00b.bin", "slabs\\win.bin"):
+        with pytest.raises(ValueError, match="safe relative path"):
+            TieredSlabDesc(
+                id=0,
+                name="bad.path",
+                layer_index=0,
+                byte_length=16_384,
+                shard_filename=bad_path,
+            ).validate()
+
+    # 5. Invalid SHA-256 hex length / non-hex rejected.
+    for bad_sha in ("abcd", "zz" * 32, "ab " * 21 + "a"):
+        with pytest.raises(ValueError, match="64 hex chars"):
+            TieredSlabDesc(
+                id=0,
+                name="bad.sha",
+                layer_index=0,
+                byte_length=16_384,
+                shard_filename="slabs/ok.bin",
+                shard_sha256=bad_sha,
+            ).validate()
+
+
+def test_crucible_orthogonal_tiered_slabs_export_and_verify(tmp_path: Path) -> None:
+    """Full crucible export + verify_ingot roundtrip with orthogonal tiered_slabs and
+    slab_staging_allocation_ids on a standard autoregressive core (diffusion=None)."""
+    from smelt.preparation.contract import TieredSlabDesc
+
+    weights = np.linspace(-0.5, 0.5, 256, dtype=np.float32)
+    sk_hex, pk_hex = superalloy_crucible.generate_ed25519_keypair()
+    art = _build_crucible_artifacts(
+        weights_f32=weights,
+        signing_key_hex=sk_hex,
+        publisher_id="superalloy-slabs-test",
+    )
+    slot0 = art.storage.allocate_retained("slab.slot0", 32_768, alignment=16_384)
+    slot1 = art.storage.allocate_retained("slab.slot1", 32_768, alignment=16_384)
+    art.contract.tiered_slabs = (
+        TieredSlabDesc(
+            id=0,
+            name="layer00.experts",
+            layer_index=0,
+            byte_length=32_768,
+            data_offset=0,
+            shard_filename="slabs/layer00.bin",
+            shard_sha256="11" * 32,
+            pin_resident=True,
+        ),
+        TieredSlabDesc(
+            id=1,
+            name="layer01.experts",
+            layer_index=1,
+            byte_length=32_768,
+            data_offset=16_384,
+            shard_filename="slabs/layer01.bin",
+            shard_sha256="22" * 32,
+            pin_resident=False,
+        ),
+    )
+    art.contract.slab_staging_allocation_ids = (slot0.id, slot1.id)
+    art.contract.validate(art.storage)
+
+    exporter = RuntimeCoreExporter(device=M5_PRO_ROOFLINE_PROFILE)
+    res = exporter.export(
+        recipe_name="slabs_llm_smoke",
+        arm_name="fp32",
+        build_fn=lambda _l, _d: art,
+        output_path=tmp_path / "slabs_llm_ingot",
+        output_format=IngotOutputFormat.DIRECTORY,
+    )
+    assert res.used_crucible is True
+    verified = superalloy_crucible.verify_ingot(str(res.output_path), pk_hex)
+    assert verified["signature_verified"] is True
+    assert verified["alignment_verified"] is True
