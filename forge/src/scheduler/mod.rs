@@ -489,6 +489,8 @@ impl UsefulWorkScheduler {
         let offload_identity = OffloadIdentity::derive(model_id, state_mode);
         let prefix_tree = PrefixCheckpointTree::new(
             if page_tokens == 0 {
+                // Zero-KV diffusion cores (`total_kv_pages == 0`) never populate the prefix tree;
+                // supply a non-zero nominal page size solely to satisfy the constructor invariant.
                 64
             } else {
                 page_tokens as u64

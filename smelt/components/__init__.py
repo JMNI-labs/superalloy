@@ -1,10 +1,9 @@
-"""The 14 forge-ABI runtime interface modules for superalloy preparation."""
+"""The 13 forge-ABI runtime interface modules for superalloy preparation."""
 
 from smelt.components import (
     capacity,
     collectives,
     completion,
-    diffusion_delivery,
     engram,
     grain_sampling,
     logprobs,
@@ -21,7 +20,6 @@ FORGE_ABI_MODULES: tuple[str, ...] = (
     "capacity",
     "collectives",
     "completion",
-    "diffusion_delivery",
     "engram",
     "grain_sampling",
     "logprobs",
@@ -39,7 +37,6 @@ __all__ = [
     "capacity",
     "collectives",
     "completion",
-    "diffusion_delivery",
     "engram",
     "grain_sampling",
     "logprobs",

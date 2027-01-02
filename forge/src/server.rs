@@ -6694,12 +6694,16 @@ async fn execute_image_request(
         Err(resp) => return resp,
     };
 
-    let (req_id, mut rx) = match engine.submit_diffusion(diff_req) {
-        Ok(pair) => pair,
-        Err(e) => return error_response(e),
-    };
-
     if stream {
+        if plan.n > 1 {
+            return unsupported_feature_response(
+                "SSE streaming currently supports n=1; omit `stream` or set `n=1`",
+            );
+        }
+        let (req_id, rx) = match engine.submit_diffusion(diff_req) {
+            Ok(pair) => pair,
+            Err(e) => return error_response(e),
+        };
         let guard = CancelGuard::new(req_id, engine.clone());
         let log_guard = StreamLogGuard::new(request_id_str, "POST", path, request_started);
         let output_format = plan.output_format.clone();
@@ -6795,54 +6799,86 @@ async fn execute_image_request(
             .into_response();
     }
 
-    let mut guard = CancelGuard::new(req_id, engine);
-    while let Some(ev) = rx.recv().await {
-        match ev {
-            DiffusionEvent::Progress { .. } => {}
-            DiffusionEvent::Completed {
-                mime_type,
-                bytes,
-                width,
-                height,
-                steps,
-                seed,
-                encode_ms,
-                denoise_ms,
-                decode_ms,
-            } => {
-                guard.disarm();
-                return Json(json!({
-                    "created": unix_timestamp_s(),
-                    "data": [{
+    let mut data_items: Vec<Value> = Vec::with_capacity(plan.n as usize);
+    let mut total_encode_ms: u64 = 0;
+    let mut total_denoise_ms: u64 = 0;
+    let mut total_decode_ms: u64 = 0;
+    let mut last_mime = String::new();
+    let mut last_width = plan.width;
+    let mut last_height = plan.height;
+    let mut last_steps = plan.steps;
+
+    for idx in 0..plan.n {
+        let mut item_req = diff_req.clone();
+        item_req.seed = plan.seed.wrapping_add(u64::from(idx));
+        let (req_id, mut rx) = match engine.submit_diffusion(item_req) {
+            Ok(pair) => pair,
+            Err(e) => return error_response(e),
+        };
+        let mut guard = CancelGuard::new(req_id, engine.clone());
+        let mut completed = false;
+        while let Some(ev) = rx.recv().await {
+            match ev {
+                DiffusionEvent::Progress { .. } => {}
+                DiffusionEvent::Completed {
+                    mime_type,
+                    bytes,
+                    width,
+                    height,
+                    steps,
+                    seed: _,
+                    encode_ms,
+                    denoise_ms,
+                    decode_ms,
+                } => {
+                    guard.disarm();
+                    last_mime = mime_type;
+                    last_width = width;
+                    last_height = height;
+                    last_steps = steps;
+                    total_encode_ms = total_encode_ms.saturating_add(encode_ms);
+                    total_denoise_ms = total_denoise_ms.saturating_add(denoise_ms);
+                    total_decode_ms = total_decode_ms.saturating_add(decode_ms);
+                    data_items.push(json!({
                         "b64_json": base64_encode(&bytes),
-                    }],
-                    "output_format": plan.output_format,
-                    "mime_type": mime_type,
-                    "size": format!("{width}x{height}"),
-                    "usage": {
-                        "encode_ms": encode_ms,
-                        "denoise_ms": denoise_ms,
-                        "decode_ms": decode_ms,
-                        "steps": steps,
-                        "seed": seed,
-                    }
-                }))
-                .into_response();
-            }
-            DiffusionEvent::Error { message, poisoned } => {
-                guard.disarm();
-                let err = if poisoned {
-                    ForgeError::Poisoned(message)
-                } else {
-                    ForgeError::InvalidRequest(message)
-                };
-                return error_response(err);
+                    }));
+                    completed = true;
+                    break;
+                }
+                DiffusionEvent::Error { message, poisoned } => {
+                    guard.disarm();
+                    let err = if poisoned {
+                        ForgeError::Poisoned(message)
+                    } else {
+                        ForgeError::InvalidRequest(message)
+                    };
+                    return error_response(err);
+                }
             }
         }
+        if !completed {
+            return error_response(ForgeError::Contract(
+                "diffusion stream closed before completion".to_string(),
+            ));
+        }
     }
-    error_response(ForgeError::Contract(
-        "diffusion stream closed before completion".to_string(),
-    ))
+
+    Json(json!({
+        "created": unix_timestamp_s(),
+        "data": data_items,
+        "output_format": plan.output_format,
+        "mime_type": last_mime,
+        "size": format!("{last_width}x{last_height}"),
+        "usage": {
+            "encode_ms": total_encode_ms,
+            "denoise_ms": total_denoise_ms,
+            "decode_ms": total_decode_ms,
+            "steps": last_steps,
+            "seed": plan.seed,
+            "n": plan.n,
+        }
+    }))
+    .into_response()
 }
 
 fn async_stream_unfold<S, F, Fut, T>(
@@ -8260,7 +8296,6 @@ mod tests {
             default_core_parameters: BTreeMap::new(),
             diffusion: None,
             is_diffusion_only: false,
-            is_omni: false,
         };
 
         let text_meta = superalloy_model_metadata_for_info(&make_info(VisionCapacity::text_only()));
@@ -8928,7 +8963,6 @@ mod tests {
                 default_output_format: "png".to_string(),
             }),
             is_diffusion_only: true,
-            is_omni: false,
         }
     }
 

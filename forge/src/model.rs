@@ -886,40 +886,6 @@ impl NativeModel {
             .map(|(idx, _)| idx)
     }
 
-    /// Borrow a zero-copy immutable UMA slice over a live shared allocation after GPU completion.
-    pub fn read_allocation_slice(
-        &self,
-        allocation_id: u32,
-        byte_offset: u64,
-        len: usize,
-    ) -> Result<&[u8], ForgeError> {
-        std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
-        let alloc = self.allocations.get(&allocation_id).ok_or_else(|| {
-            ForgeError::Contract(format!("allocation {allocation_id} not found"))
-        })?;
-        let start = usize::try_from(byte_offset).map_err(|_| {
-            ForgeError::Capacity(format!(
-                "allocation `{}` (id={allocation_id}) byte_offset {byte_offset} overflow",
-                alloc.name
-            ))
-        })?;
-        let end = start.checked_add(len).ok_or_else(|| {
-            ForgeError::Capacity(format!(
-                "allocation `{}` (id={allocation_id}) read range overflow",
-                alloc.name
-            ))
-        })?;
-        let src = alloc.buffer.as_bytes();
-        if end > src.len() {
-            return Err(ForgeError::Contract(format!(
-                "UMA read [{start}, {end}) exceeds allocation `{}` length {}",
-                alloc.name,
-                src.len()
-            )));
-        }
-        Ok(&src[start..end])
-    }
-
     /// Resolve `(alloc_id, feature_slots, feature_row_bytes)` for `state.vision_features` when
     /// the core declares vision feature staging with a positive, evenly divisible slot count.
     pub fn vision_features_layout(&self) -> Option<(u32, usize, usize)> {
@@ -1913,8 +1879,19 @@ pub fn plan_serving_capacity(
         let state_row_cap = state_row_max.min(u64::from(u32::MAX)) as u32;
         let mut active = requested_max_active.max(1);
         loop {
-            let execution_state_rows = (u64::from(active) * state_rows_per_req) as u32;
-            let first_snapshot_row = 1 + execution_state_rows;
+            let execution_state_rows = u32::try_from(
+                u64::from(active).saturating_mul(state_rows_per_req),
+            )
+            .map_err(|_| {
+                ForgeError::Capacity(format!(
+                    "diffusion execution state rows ({active} * {state_rows_per_req}) overflows u32"
+                ))
+            })?;
+            let first_snapshot_row = execution_state_rows.checked_add(1).ok_or_else(|| {
+                ForgeError::Capacity(format!(
+                    "diffusion first_snapshot_row ({execution_state_rows} + 1) overflows u32"
+                ))
+            })?;
             let desired_rows = first_snapshot_row.max(2);
             let total_state_rows = match config.state_rows_override {
                 Some(ov) if ov > state_row_cap => {

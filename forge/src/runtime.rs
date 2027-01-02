@@ -255,7 +255,6 @@ pub struct ModelInfo {
     pub default_core_parameters: BTreeMap<String, f32>,
     pub diffusion: Option<DiffusionContract>,
     pub is_diffusion_only: bool,
-    pub is_omni: bool,
 }
 
 impl ModelInfo {
@@ -475,7 +474,6 @@ impl EngineHandle {
             .unwrap_or_else(VisionCapacity::text_only);
 
         let is_diffusion_only = serving.is_diffusion_only();
-        let is_omni = serving.is_omni();
         let info = Arc::new(ModelInfo {
             model_id: serving.model_id.clone(),
             served_model_name: config.served_model_name.clone(),
@@ -500,7 +498,6 @@ impl EngineHandle {
             default_core_parameters: config.default_core_parameters.clone(),
             diffusion: serving.diffusion.clone(),
             is_diffusion_only,
-            is_omni,
         });
 
         let poison = PoisonState::new();
@@ -2030,13 +2027,16 @@ fn run_worker_loop(
                     // once the slot is actually released (never prematurely while in-flight!).
                     scheduler.cancel_request(request_id);
                     streams.remove(&request_id);
-                    cancelled_diffusion.insert(request_id);
                     let before = diffusion_queue.len();
                     diffusion_queue.retain(|p| p.request_id != request_id);
                     let removed = (before - diffusion_queue.len()) as u64;
                     if removed > 0 {
-                        cancelled_diffusion.remove(&request_id);
                         tracked_ingress.fetch_sub(removed, Ordering::AcqRel);
+                    } else if active_diffusion
+                        .as_ref()
+                        .is_some_and(|job| job.request_id == request_id)
+                    {
+                        cancelled_diffusion.insert(request_id);
                     }
                 }
                 WorkerCommand::InjectFault { reason } => {
@@ -6664,12 +6664,12 @@ fn step_active_diffusion_job(
             };
             let pixel_format =
                 MediaPixelFormat::try_from(diff.pixel_format).unwrap_or(MediaPixelFormat::Rgb8);
-            let pixel_bytes = match executor.model().read_allocation_slice(
+            let pixel_bytes = match executor.model().read_allocation_bytes(
                 out_binding.allocation_id,
                 out_binding.byte_offset,
                 visual_len,
             ) {
-                Ok(slice) => slice.to_vec(),
+                Ok(bytes) => bytes,
                 Err(e) => {
                     let _ = job.tx.send(DiffusionWorkerEvent::Error {
                         message: format!("UMA MediaOutputBytes readback failed: {e}"),

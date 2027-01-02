@@ -1,7 +1,7 @@
 """Core boundary enforcement tests for superalloy.
 
 Enforces the 4-repo acyclic dependency DAG (`grain` <- `superalloy` <- `{alloys, diffusion-alloys}`):
-1. `smelt/components/` contains strictly `__init__.py` and the 14 `forge`-ABI modules.
+1. `smelt/components/` contains strictly `__init__.py` and the 13 `forge`-ABI modules.
 2. `smelt/` has no `recipes/` directory and never imports `alloys`, `diffusion_alloys`, or `qualify`.
 3. `pyproject.toml` never depends on `alloys`, `diffusion_alloys`, or `qualify`.
 4. All Rust/C/ObjC++ crates in `superalloy` never reference `alloys`, `diffusion_alloys`, or model/recipe names.
@@ -27,7 +27,6 @@ ALLOWED_SMELT_COMPONENT_MODULES: frozenset[str] = frozenset(
         "capacity.py",
         "collectives.py",
         "completion.py",
-        "diffusion_delivery.py",
         "engram.py",
         "grain_sampling.py",
         "logprobs.py",
@@ -105,7 +104,7 @@ def _extract_imported_roots(tree: ast.AST) -> set[str]:
 
 
 def test_smelt_components_exact_allowlist() -> None:
-    """`smelt/components/` must hold strictly `__init__.py` and the 14 `forge`-ABI modules."""
+    """`smelt/components/` must hold strictly `__init__.py` and the 13 `forge`-ABI modules."""
     assert SMELT_COMPONENTS_DIR.is_dir(), f"Missing {SMELT_COMPONENTS_DIR}"
     entries = {
         p.name
@@ -189,7 +188,7 @@ def test_rust_crates_never_reference_alloys_or_recipe_names() -> None:
 
 
 def test_smelt_component_contracts_validate() -> None:
-    """All 14 forge-ABI modules import cleanly and enforce their core invariants."""
+    """All 13 forge-ABI modules import cleanly and enforce their core invariants."""
     from smelt.components import FORGE_ABI_MODULES
     from smelt.components.capacity import ModelCapacity, VisionCapacity
     from smelt.components.completion import CompletionCursor, CompletionRecordLayout
@@ -201,7 +200,7 @@ def test_smelt_component_contracts_validate() -> None:
         VisionDeliveryContract,
     )
 
-    assert len(FORGE_ABI_MODULES) == 14
+    assert len(FORGE_ABI_MODULES) == 13
     for mod_name in FORGE_ABI_MODULES:
         mod = importlib.import_module(f"smelt.components.{mod_name}")
         assert mod is not None

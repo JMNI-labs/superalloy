@@ -5,7 +5,7 @@ from __future__ import annotations
 import pytest
 
 from smelt.components.capacity import ProgramKind, VisionCapacity
-from smelt.components.diffusion_delivery import (
+from smelt.preparation.diffusion import (
     AudioPcmFormat,
     DiffusionDeliveryContract,
     IterationBounds,

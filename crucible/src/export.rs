@@ -2273,8 +2273,50 @@ fn parse_graph(obj: &serde_json::Map<String, Value>) -> Result<GraphContract, Cr
 fn parse_diffusion_contract(
     obj: &serde_json::Map<String, Value>,
 ) -> Result<DiffusionContract, CrucibleError> {
+    let req_u32_field = |m: &serde_json::Map<String, Value>, key: &str| -> Result<u32, CrucibleError> {
+        let v = opt_u64(m, key)?.ok_or_else(|| {
+            CrucibleError::Contract(format!("diffusion contract missing required integer `{key}`"))
+        })?;
+        u32::try_from(v)
+            .map_err(|_| CrucibleError::Contract(format!("diffusion `{key}` ({v}) overflows u32")))
+    };
+    let opt_u32_field =
+        |m: &serde_json::Map<String, Value>, key: &str, default: u32| -> Result<u32, CrucibleError> {
+            match opt_u64(m, key)? {
+                Some(v) => u32::try_from(v).map_err(|_| {
+                    CrucibleError::Contract(format!("diffusion `{key}` ({v}) overflows u32"))
+                }),
+                None => Ok(default),
+            }
+        };
+    let opt_bool_field =
+        |m: &serde_json::Map<String, Value>, key: &str, default: bool| -> Result<bool, CrucibleError> {
+            match m.get(key) {
+                None | Some(Value::Null) => Ok(default),
+                Some(Value::Bool(b)) => Ok(*b),
+                Some(other) => Err(CrucibleError::Contract(format!(
+                    "diffusion `{key}` must be a boolean, got {other}"
+                ))),
+            }
+        };
+
     let modality = match obj.get("modality") {
-        Some(Value::Number(n)) => n.as_i64().unwrap_or(0) as i32,
+        Some(Value::Number(n)) => {
+            let v = n.as_i64().ok_or_else(|| {
+                CrucibleError::Contract(format!("invalid integer MediaModality `{n}`"))
+            })?;
+            let iv = i32::try_from(v).map_err(|_| {
+                CrucibleError::Contract(format!("MediaModality `{v}` overflows i32"))
+            })?;
+            match MediaModality::try_from(iv) {
+                Ok(m) if m != MediaModality::Unspecified => m as i32,
+                _ => {
+                    return Err(CrucibleError::Contract(format!(
+                        "invalid or unspecified MediaModality `{v}`"
+                    )))
+                }
+            }
+        }
         Some(Value::String(s)) => match s.trim().to_ascii_lowercase().as_str() {
             "image" => MediaModality::Image as i32,
             "video" => MediaModality::Video as i32,
@@ -2286,10 +2328,26 @@ fn parse_diffusion_contract(
                 )))
             }
         },
-        _ => MediaModality::Unspecified as i32,
+        other => {
+            return Err(CrucibleError::Contract(format!(
+                "diffusion `modality` must be a valid MediaModality int or string, got {other:?}"
+            )))
+        }
     };
+
     let pixel_format = match obj.get("pixel_format") {
-        Some(Value::Number(n)) => n.as_i64().unwrap_or(0) as i32,
+        None | Some(Value::Null) => MediaPixelFormat::Unspecified as i32,
+        Some(Value::Number(n)) => {
+            let v = n.as_i64().ok_or_else(|| {
+                CrucibleError::Contract(format!("invalid integer MediaPixelFormat `{n}`"))
+            })?;
+            let iv = i32::try_from(v).map_err(|_| {
+                CrucibleError::Contract(format!("MediaPixelFormat `{v}` overflows i32"))
+            })?;
+            MediaPixelFormat::try_from(iv).map_err(|_| {
+                CrucibleError::Contract(format!("unknown MediaPixelFormat `{v}`"))
+            })? as i32
+        }
         Some(Value::String(s)) => match s.trim().to_ascii_lowercase().as_str() {
             "rgb8" => MediaPixelFormat::Rgb8 as i32,
             "rgba8" => MediaPixelFormat::Rgba8 as i32,
@@ -2301,10 +2359,26 @@ fn parse_diffusion_contract(
                 )))
             }
         },
-        _ => MediaPixelFormat::Unspecified as i32,
+        Some(other) => {
+            return Err(CrucibleError::Contract(format!(
+                "diffusion `pixel_format` must be int or string, got {other}"
+            )))
+        }
     };
+
     let audio_format = match obj.get("audio_format") {
-        Some(Value::Number(n)) => n.as_i64().unwrap_or(0) as i32,
+        None | Some(Value::Null) => AudioPcmFormat::Unspecified as i32,
+        Some(Value::Number(n)) => {
+            let v = n.as_i64().ok_or_else(|| {
+                CrucibleError::Contract(format!("invalid integer AudioPcmFormat `{n}`"))
+            })?;
+            let iv = i32::try_from(v).map_err(|_| {
+                CrucibleError::Contract(format!("AudioPcmFormat `{v}` overflows i32"))
+            })?;
+            AudioPcmFormat::try_from(iv).map_err(|_| {
+                CrucibleError::Contract(format!("unknown AudioPcmFormat `{v}`"))
+            })? as i32
+        }
         Some(Value::String(s)) => match s.trim().to_ascii_lowercase().as_str() {
             "pcm_s16le" => AudioPcmFormat::PcmS16le as i32,
             "pcm_f32le" => AudioPcmFormat::PcmF32le as i32,
@@ -2315,79 +2389,104 @@ fn parse_diffusion_contract(
                 )))
             }
         },
-        _ => AudioPcmFormat::Unspecified as i32,
+        Some(other) => {
+            return Err(CrucibleError::Contract(format!(
+                "diffusion `audio_format` must be int or string, got {other}"
+            )))
+        }
     };
-    let iterations = obj
+
+    let it = obj
         .get("iterations")
         .and_then(Value::as_object)
-        .map(|it| {
-            Ok::<_, CrucibleError>(IterationBounds {
-                min_steps: opt_u64(it, "min_steps")?.unwrap_or(0) as u32,
-                default_steps: opt_u64(it, "default_steps")?.unwrap_or(0) as u32,
-                max_steps: opt_u64(it, "max_steps")?.unwrap_or(0) as u32,
-            })
-        })
-        .transpose()?;
-    let mut buckets = Vec::new();
-    if let Some(arr) = obj.get("buckets").and_then(Value::as_array) {
-        for item in arr {
-            let bo = item.as_object().ok_or_else(|| {
-                CrucibleError::Contract("MediaBucketSpec entry must be an object".to_string())
-            })?;
-            buckets.push(MediaBucketSpec {
-                bucket_index: opt_u64(bo, "bucket_index")?.unwrap_or(0) as u32,
-                label: opt_str(bo, "label").unwrap_or_default(),
-                width: opt_u64(bo, "width")?.unwrap_or(0) as u32,
-                height: opt_u64(bo, "height")?.unwrap_or(0) as u32,
-                frames: opt_u64(bo, "frames")?.unwrap_or(0) as u32,
-                fps_numerator: opt_u64(bo, "fps_numerator")?.unwrap_or(0) as u32,
-                fps_denominator: opt_u64(bo, "fps_denominator")?.unwrap_or(0) as u32,
-                audio_sample_rate_hz: opt_u64(bo, "audio_sample_rate_hz")?.unwrap_or(0) as u32,
-                audio_channels: opt_u64(bo, "audio_channels")?.unwrap_or(0) as u32,
-                audio_samples: opt_u64(bo, "audio_samples")?.unwrap_or(0),
-                visual_output_bytes: opt_u64(bo, "visual_output_bytes")?.unwrap_or(0),
-                audio_output_bytes: opt_u64(bo, "audio_output_bytes")?.unwrap_or(0),
-                required_state_row_bytes: opt_u64(bo, "required_state_row_bytes")?.unwrap_or(0),
-            });
-        }
+        .ok_or_else(|| {
+            CrucibleError::Contract("diffusion `iterations` must be an object".to_string())
+        })?;
+    let iterations = Some(IterationBounds {
+        min_steps: req_u32_field(it, "min_steps")?,
+        default_steps: req_u32_field(it, "default_steps")?,
+        max_steps: req_u32_field(it, "max_steps")?,
+    });
+
+    let arr = obj
+        .get("buckets")
+        .and_then(Value::as_array)
+        .ok_or_else(|| {
+            CrucibleError::Contract("diffusion `buckets` must be a non-empty array".to_string())
+        })?;
+    let mut buckets = Vec::with_capacity(arr.len());
+    for item in arr {
+        let bo = item.as_object().ok_or_else(|| {
+            CrucibleError::Contract("MediaBucketSpec entry must be an object".to_string())
+        })?;
+        let label = bo
+            .get("label")
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                CrucibleError::Contract("MediaBucketSpec missing string `label`".to_string())
+            })?
+            .to_string();
+        buckets.push(MediaBucketSpec {
+            bucket_index: req_u32_field(bo, "bucket_index")?,
+            label,
+            width: opt_u32_field(bo, "width", 0)?,
+            height: opt_u32_field(bo, "height", 0)?,
+            frames: opt_u32_field(bo, "frames", 1)?,
+            fps_numerator: opt_u32_field(bo, "fps_numerator", 0)?,
+            fps_denominator: opt_u32_field(bo, "fps_denominator", 0)?,
+            audio_sample_rate_hz: opt_u32_field(bo, "audio_sample_rate_hz", 0)?,
+            audio_channels: opt_u32_field(bo, "audio_channels", 0)?,
+            audio_samples: opt_u64(bo, "audio_samples")?.unwrap_or(0),
+            visual_output_bytes: opt_u64(bo, "visual_output_bytes")?.unwrap_or(0),
+            audio_output_bytes: opt_u64(bo, "audio_output_bytes")?.unwrap_or(0),
+            required_state_row_bytes: opt_u64(bo, "required_state_row_bytes")?.unwrap_or(0),
+        });
     }
-    let supported_output_formats = obj
+
+    let fmt_arr = obj
         .get("supported_output_formats")
         .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|v| v.as_str().map(ToString::to_string))
-                .collect()
-        })
-        .unwrap_or_default();
+        .ok_or_else(|| {
+            CrucibleError::Contract(
+                "diffusion `supported_output_formats` must be an array of strings".to_string(),
+            )
+        })?;
+    let mut supported_output_formats = Vec::with_capacity(fmt_arr.len());
+    for v in fmt_arr {
+        let s = v.as_str().ok_or_else(|| {
+            CrucibleError::Contract(format!(
+                "diffusion `supported_output_formats` entry must be string, got {v}"
+            ))
+        })?;
+        supported_output_formats.push(s.to_string());
+    }
+
+    let default_output_format = obj
+        .get("default_output_format")
+        .and_then(Value::as_str)
+        .ok_or_else(|| {
+            CrucibleError::Contract(
+                "diffusion `default_output_format` must be a string".to_string(),
+            )
+        })?
+        .to_string();
+
     Ok(DiffusionContract {
         modality,
         iterations,
         pixel_format,
         audio_format,
-        default_bucket_index: opt_u64(obj, "default_bucket_index")?.unwrap_or(0) as u32,
+        default_bucket_index: opt_u32_field(obj, "default_bucket_index", 0)?,
         buckets,
-        max_batch_outputs: opt_u64(obj, "max_batch_outputs")?.unwrap_or(1) as u32,
-        supports_edits: obj
-            .get("supports_edits")
-            .and_then(Value::as_bool)
-            .unwrap_or(false),
-        supports_mask: obj
-            .get("supports_mask")
-            .and_then(Value::as_bool)
-            .unwrap_or(false),
-        supports_negative_prompt: obj
-            .get("supports_negative_prompt")
-            .and_then(Value::as_bool)
-            .unwrap_or(false),
-        max_reference_media: opt_u64(obj, "max_reference_media")?.unwrap_or(0) as u32,
+        max_batch_outputs: opt_u32_field(obj, "max_batch_outputs", 1)?,
+        supports_edits: opt_bool_field(obj, "supports_edits", false)?,
+        supports_mask: opt_bool_field(obj, "supports_mask", false)?,
+        supports_negative_prompt: opt_bool_field(obj, "supports_negative_prompt", false)?,
+        max_reference_media: opt_u32_field(obj, "max_reference_media", 0)?,
         max_reference_media_bytes: opt_u64(obj, "max_reference_media_bytes")?.unwrap_or(0),
-        requires_text_encoder: obj
-            .get("requires_text_encoder")
-            .and_then(Value::as_bool)
-            .unwrap_or(true),
+        requires_text_encoder: opt_bool_field(obj, "requires_text_encoder", true)?,
         supported_output_formats,
-        default_output_format: opt_str(obj, "default_output_format").unwrap_or_default(),
+        default_output_format,
     })
 }
 

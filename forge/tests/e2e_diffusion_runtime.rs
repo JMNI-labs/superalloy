@@ -652,7 +652,7 @@ fn build_diffusion_ingot(
             }],
             state_rows_per_request: 1,
         }),
-        max_active: 1,
+        max_active: 2,
         max_sequence_tokens: 64,
         prefill_chunk_size: 64,
         page_tokens: 0,
@@ -686,7 +686,7 @@ fn build_diffusion_ingot(
             audio_format: AudioPcmFormat::Unspecified as i32,
             default_bucket_index: 0,
             buckets,
-            max_batch_outputs: 1,
+            max_batch_outputs: 2,
             supports_edits,
             supports_mask: false,
             supports_negative_prompt: false,
@@ -962,6 +962,64 @@ async fn e2e_metal4_diffusion_only_generations_json_and_sse() {
     let expected_step_acc = 10u32;
     let expected_g = 42u32;
     let expected_seed_lo = 1337u32 & 0xFF;
+
+    // 2b. POST /v1/images/generations with n=2 returns 2 distinct GPU-rendered images (seed & seed+1).
+    let req_n2 = json!({
+        "prompt": prompt,
+        "size": "16x16",
+        "steps": 4,
+        "seed": 1337,
+        "n": 2,
+        "guidance_scale": 4.2,
+        "output_format": "png"
+    });
+    let resp_n2 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/images/generations")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(req_n2.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_n2.status(), StatusCode::OK);
+    let gen_n2: Value =
+        serde_json::from_slice(&resp_n2.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let arr_n2 = gen_n2["data"].as_array().expect("data array");
+    assert_eq!(arr_n2.len(), 2, "n=2 must return 2 images");
+    let img0 = image::load_from_memory(&b64_decode(arr_n2[0]["b64_json"].as_str().unwrap()))
+        .expect("decode img0")
+        .to_rgb8();
+    let img1 = image::load_from_memory(&b64_decode(arr_n2[1]["b64_json"].as_str().unwrap()))
+        .expect("decode img1")
+        .to_rgb8();
+    assert_eq!(img0.get_pixel(0, 0).0[1], (expected_seed_lo & 0xFF) as u8);
+    assert_eq!(img1.get_pixel(0, 0).0[1], ((expected_seed_lo + 1) & 0xFF) as u8);
+
+    // 2c. SSE streaming with n=2 fails closed with HTTP 400 unsupported_feature.
+    let req_n2_sse = json!({
+        "prompt": prompt,
+        "size": "16x16",
+        "steps": 4,
+        "n": 2,
+        "stream": true
+    });
+    let resp_n2_sse = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/images/generations")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(req_n2_sse.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_n2_sse.status(), StatusCode::BAD_REQUEST);
     for y in 0..16u32 {
         for x in 0..16u32 {
             let px = img.get_pixel(x, y);
