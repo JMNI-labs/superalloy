@@ -51,6 +51,48 @@ impl Program {
         self.bindings.clear();
     }
 
+    /// Replace `self`'s ops and bindings with an exact copy of `base`, reusing existing `Vec`
+    /// capacity (zero steady-state heap allocation).
+    pub fn copy_from(&mut self, base: &Program) {
+        self.ops.clear();
+        self.bindings.clear();
+        self.ops.extend_from_slice(&base.ops);
+        self.bindings.extend_from_slice(&base.bindings);
+    }
+
+    /// Remap every `ArgKind::GpuAddress` binding (and any `ComputeDispatchIndirect` indirect
+    /// argument buffer GPU address) falling in `[old_base, old_base + old_len)` to
+    /// `new_base + (addr - old_base)`.
+    ///
+    /// Returns the total number of remapped addresses. Used to bind pinned resident tiered weight
+    /// slabs zero-copy without touching staging buffers.
+    pub fn remap_gpu_address_range(&mut self, old_base: u64, old_len: u64, new_base: u64) -> usize {
+        if old_len == 0 || old_base == new_base {
+            return 0;
+        }
+        let old_end = old_base.saturating_add(old_len);
+        let mut count = 0usize;
+        for b in &mut self.bindings {
+            if b.kind == ArgKind::GpuAddress as u8 && b.value >= old_base && b.value < old_end {
+                let offset = b.value - old_base;
+                b.value = new_base.wrapping_add(offset);
+                count += 1;
+            }
+        }
+        for op in &mut self.ops {
+            if op.op_type == OpType::ComputeDispatchIndirect as u32 {
+                let addr = u64::from(op.grid[0]) | (u64::from(op.grid[1]) << 32);
+                if addr >= old_base && addr < old_end {
+                    let remapped = new_base.wrapping_add(addr - old_base);
+                    op.grid[0] = remapped as u32;
+                    op.grid[1] = (remapped >> 32) as u32;
+                    count += 1;
+                }
+            }
+        }
+        count
+    }
+
     pub fn ops(&self) -> &[QuenchOpDesc] {
         &self.ops
     }
@@ -305,5 +347,43 @@ impl IcbBatch {
 
     pub(crate) fn bindings(&self) -> &[QuenchIcbBufferBinding] {
         &self.bindings
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn remap_gpu_address_range_rewrites_matching_offsets_only() {
+        let mut prog = Program::new();
+        prog.push_dispatch(
+            0,
+            [1, 1, 1],
+            [32, 1, 1],
+            0,
+            BarrierMode::None,
+            &[
+                ArgBinding::gpu_address(0, 0x1000_0000),
+                ArgBinding::gpu_address(1, 0x1000_0400),
+                ArgBinding::gpu_address(2, 0x2000_0000),
+                ArgBinding::gpu_address(3, 0x1001_0000), // exact end (exclusive)
+            ],
+        );
+
+        let mut copy = Program::with_capacity(4, 8);
+        copy.copy_from(&prog);
+        let remapped = copy.remap_gpu_address_range(0x1000_0000, 0x1_0000, 0x5000_0000);
+        assert_eq!(remapped, 2);
+        assert_eq!(copy.bindings()[0].value, 0x5000_0000);
+        assert_eq!(copy.bindings()[1].value, 0x5000_0400);
+        assert_eq!(copy.bindings()[2].value, 0x2000_0000);
+        assert_eq!(copy.bindings()[3].value, 0x1001_0000);
+        // Zero-length or identical base is a no-op.
+        assert_eq!(copy.remap_gpu_address_range(0x5000_0000, 0, 0x6000_0000), 0);
+        assert_eq!(
+            copy.remap_gpu_address_range(0x5000_0000, 0x1_0000, 0x5000_0000),
+            0
+        );
     }
 }

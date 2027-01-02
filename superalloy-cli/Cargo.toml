@@ -14,7 +14,7 @@ path = "src/main.rs"
 
 [features]
 default = []
-media-io = ["superalloy-quench/media-io"]
+media-io = ["superalloy-forge/media-io", "superalloy-quench/media-io"]
 
 [dependencies]
 clap = { version = "4", features = ["derive"] }

@@ -20,6 +20,7 @@ use superalloy_quench::{
 use crate::error::ForgeError;
 use crate::model::{CollectiveStage, NativeModel};
 use crate::program_format::CollectiveOpKind;
+use crate::slab_store::{resolve_tiered_slab_slot_bindings, OwnedSlabLease};
 
 /// Execution ABI 6 double-buffer frame count.
 pub const COMPLETION_FRAMES: usize = 2;
@@ -335,7 +336,7 @@ pub struct CompletedFrame {
     pub timing: FrameTiming,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 struct InflightFrame {
     frame_index: usize,
     fence: u64,
@@ -346,6 +347,9 @@ struct InflightFrame {
     was_exclusive: bool,
     extra_gpu_ns: u64,
     extra_wall_ns: u64,
+    /// RAII tiered slab slot leases held until this frame's GPU fence completes.
+    #[allow(dead_code)]
+    slab_leases: Vec<OwnedSlabLease>,
 }
 
 /// Staged host-to-GPU copy queued into a frame's command buffer so 2-frame pipelining
@@ -468,6 +472,13 @@ pub struct ProgramExecutor {
     exec_residency: ResidencySet,
     /// Pending staged copies for the next frame submission.
     pending_copies: Vec<StagedCopy>,
+    /// Pending RAII tiered slab slot leases acquired for the next submission.
+    pending_slab_leases: Vec<OwnedSlabLease>,
+    /// Pending zero-copy `(staging_gpu_addr, staging_slot_bytes, resident_gpu_addr)` remaps for
+    /// pinned resident tiered slabs bound to the next submission.
+    pending_slab_rebinds: Vec<(u64, u64, u64)>,
+    /// Active RAII tiered slab slot leases pinned for an in-flight auxiliary submission.
+    aux_slab_leases: Vec<OwnedSlabLease>,
     staging_cursor: usize,
     /// Pre-allocated reusable command list scratch buffer for staged-copy + prepared-program
     /// submission (eliminates per-step `Program` / per-op `Vec` allocations).
@@ -735,6 +746,9 @@ impl ProgramExecutor {
             staging_bufs: [staging0, staging1],
             exec_residency,
             pending_copies: Vec::with_capacity(16),
+            pending_slab_leases: Vec::new(),
+            pending_slab_rebinds: Vec::new(),
+            aux_slab_leases: Vec::new(),
             staging_cursor: 0,
             staged_program: Program::with_capacity(max_ops + 32, max_bindings + 64),
             shared_event,
@@ -1043,6 +1057,108 @@ impl ProgramExecutor {
         Ok(())
     }
 
+    #[inline]
+    fn clear_pending_submission_state(&mut self) {
+        self.pending_copies.clear();
+        self.staging_cursor = 0;
+        self.pending_slab_leases.clear();
+        self.pending_slab_rebinds.clear();
+    }
+
+    /// Release any staged-but-unsubmitted tiered slab slot leases and address remaps.
+    #[inline]
+    pub fn clear_pending_tiered_slab_leases(&mut self) {
+        self.pending_slab_leases.clear();
+        self.pending_slab_rebinds.clear();
+    }
+
+    /// Returns `true` when tiered slab slot leases are staged for the next GPU submission.
+    #[inline]
+    pub fn has_pending_tiered_slab_leases(&self) -> bool {
+        !self.pending_slab_leases.is_empty()
+    }
+
+    /// Resolve and acquire RAII [`OwnedSlabLease`]s for every `ValueSource::TieredSlabSlot`
+    /// input binding declared on `programs[program_index]`.
+    ///
+    /// - Returns `Ok(0)` immediately for programs with zero `TieredSlabSlot` bindings.
+    /// - Fails closed with `ForgeError::Contract` if `TieredSlabStore` is not open, an
+    ///   `allocation_id` is not in `slab_staging_allocation_ids`, `byte_offset != 0`,
+    ///   `value_offset` is negative or out of bounds, a slab exceeds staging slot capacity,
+    ///   or two bindings specify conflicting slabs for the same staging slot.
+    /// - Overlaps `prefetch_slab` across all non-resident bindings before acquiring leases.
+    /// - Records zero-copy GPU address remaps for pinned resident slabs whenever the staging
+    ///   allocation is referenced purely via `ArgKind::GpuAddress`; otherwise materializes into
+    ///   the staging slot via [`crate::TieredSlabStore::acquire_slab_in_staging_slot`].
+    /// - Holds acquired leases until the subsequent GPU submission completes (or immediately
+    ///   drops them on any error).
+    pub fn bind_tiered_slab_slots(&mut self, program_index: usize) -> Result<usize, ForgeError> {
+        self.clear_pending_tiered_slab_leases();
+        let (resolved, needs_copy_flags) = {
+            let model = self.model();
+            let prog = model.programs().get(program_index).ok_or_else(|| {
+                ForgeError::Contract(format!("invalid program_index {program_index}"))
+            })?;
+            let serving = model.serving_contract();
+            let staging_slot_bytes = model
+                .tiered_slab_store()
+                .map(|s| s.staging_slot_bytes())
+                .unwrap_or(0);
+            let resolved = resolve_tiered_slab_slot_bindings(
+                &prog.contract.inputs,
+                &serving.slab_staging_allocation_ids,
+                &serving.tiered_slabs,
+                staging_slot_bytes,
+            )?;
+            let needs_copy: Vec<bool> = resolved
+                .iter()
+                .map(|r| model.slab_staging_requires_copy(r.allocation_id))
+                .collect();
+            (resolved, needs_copy)
+        };
+
+        if resolved.is_empty() {
+            return Ok(0);
+        }
+
+        let (leases, rebinds) = {
+            let model = self.model();
+            let store = model.tiered_slab_store().ok_or_else(|| {
+                ForgeError::Contract(
+                    "program binds ValueSource::TieredSlabSlot but TieredSlabStore is not open on NativeModel"
+                        .to_string(),
+                )
+            })?;
+
+            // Kick off overlapped F_NOCACHE prefetch for all non-resident bound slabs first.
+            for r in &resolved {
+                if !store.is_resident(r.slab_idx) {
+                    store.prefetch_slab(r.slab_idx, r.slot)?;
+                }
+            }
+
+            let mut leases = Vec::with_capacity(resolved.len());
+            let mut rebinds = Vec::new();
+            for (r, requires_copy) in resolved.iter().zip(needs_copy_flags.into_iter()) {
+                let lease = if requires_copy {
+                    store.acquire_slab_in_staging_slot(r.slab_idx, r.slot)?
+                } else {
+                    store.acquire_slab_lease(r.slab_idx, r.slot)?
+                };
+                if let Some(remap) = lease.needs_address_remap() {
+                    rebinds.push(remap);
+                }
+                leases.push(lease);
+            }
+            (leases, rebinds)
+        };
+
+        let count = leases.len();
+        self.pending_slab_leases = leases;
+        self.pending_slab_rebinds = rebinds;
+        Ok(count)
+    }
+
     /// Snapshot all currently staged `(dst_alloc_id, dst_offset, bytes)` input writes from the
     /// upcoming frame's staging buffer (used by rank 0 in multi-rank deployments to replicate
     /// exact step inputs to follower ranks before calling `submit`).
@@ -1239,10 +1355,12 @@ impl ProgramExecutor {
         &mut self,
         program_index: usize,
     ) -> Result<AuxiliarySubmission, ForgeError> {
-        self.check_not_poisoned()?;
+        if let Err(e) = self.check_not_poisoned() {
+            self.clear_pending_submission_state();
+            return Err(e);
+        }
         if !self.inflight.is_empty() || self.aux_inflight {
-            self.pending_copies.clear();
-            self.staging_cursor = 0;
+            self.clear_pending_submission_state();
             return Err(ForgeError::Contract(format!(
                 "execute_auxiliary_program requires empty inflight window (currently {} in flight, aux_inflight={})",
                 self.inflight.len(),
@@ -1250,8 +1368,7 @@ impl ProgramExecutor {
             )));
         }
         if program_index >= self.model().programs().len() {
-            self.pending_copies.clear();
-            self.staging_cursor = 0;
+            self.clear_pending_submission_state();
             return Err(ForgeError::Contract(format!(
                 "invalid auxiliary program_index {program_index}"
             )));
@@ -1260,8 +1377,7 @@ impl ProgramExecutor {
             .collective_stages
             .is_empty()
         {
-            self.pending_copies.clear();
-            self.staging_cursor = 0;
+            self.clear_pending_submission_state();
             return Err(ForgeError::Contract(
                 "auxiliary programs must not contain SymbolicOp::Collective stages".to_string(),
             ));
@@ -1269,8 +1385,7 @@ impl ProgramExecutor {
 
         let frame_index = self.next_frame;
         if let Err(e) = self.allocators[frame_index].reset() {
-            self.pending_copies.clear();
-            self.staging_cursor = 0;
+            self.clear_pending_submission_state();
             self.poison
                 .poison(format!("auxiliary allocator reset failed: {e}"));
             return Err(ForgeError::Poisoned(e.to_string()));
@@ -1289,8 +1404,7 @@ impl ProgramExecutor {
             if let Err(e) =
                 self.stage_input_write(alloc_id, off, &(frame_index as i32).to_le_bytes())
             {
-                self.pending_copies.clear();
-                self.staging_cursor = 0;
+                self.clear_pending_submission_state();
                 return Err(e);
             }
         }
@@ -1298,8 +1412,7 @@ impl ProgramExecutor {
             if let Err(e) =
                 self.stage_input_write(alloc_id, off, &(aux_fence as i64).to_le_bytes())
             {
-                self.pending_copies.clear();
-                self.staging_cursor = 0;
+                self.clear_pending_submission_state();
                 return Err(e);
             }
         }
@@ -1312,8 +1425,7 @@ impl ProgramExecutor {
         // after scratch poisoning to avoid cloning `base_prog` and issuing GPU copy/barrier ops.
         if self.completed_fence == self.next_fence {
             if let Err(e) = self.flush_pending_copies_direct_uma(frame_index) {
-                self.pending_copies.clear();
-                self.staging_cursor = 0;
+                self.clear_pending_submission_state();
                 return Err(e);
             }
         }
@@ -1333,7 +1445,7 @@ impl ProgramExecutor {
             let base_prog = &model.programs()[program_index].quench_program;
             if base_prog.is_empty() {
                 model.queue.signal_event(&self.shared_event, aux_fence)
-            } else if self.pending_copies.is_empty() {
+            } else if self.pending_copies.is_empty() && self.pending_slab_rebinds.is_empty() {
                 model.queue.submit_program_raw(
                     &self.allocators[frame_index],
                     &self.cmd_buf_ptrs[frame_index],
@@ -1345,15 +1457,21 @@ impl ProgramExecutor {
                     Some((metal_commit_error_cb, err_ctx_ptr)),
                 )
             } else {
-                if let Err(e) = build_staged_program_into(
+                if self.pending_copies.is_empty() {
+                    self.staged_program.copy_from(base_prog);
+                } else if let Err(e) = build_staged_program_into(
                     &mut self.staged_program,
                     &self.staging_bufs[frame_index],
                     &self.pending_copies,
                     model,
                     base_prog,
                 ) {
-                    self.pending_copies.clear();
+                    self.clear_pending_submission_state();
                     return Err(e);
+                }
+                for &(old_base, old_len, new_base) in &self.pending_slab_rebinds {
+                    self.staged_program
+                        .remap_gpu_address_range(old_base, old_len, new_base);
                 }
                 model.queue.submit_program_raw(
                     &self.allocators[frame_index],
@@ -1368,12 +1486,15 @@ impl ProgramExecutor {
             }
         };
         self.pending_copies.clear();
+        self.pending_slab_rebinds.clear();
 
         if let Err(e) = submit_res {
+            self.pending_slab_leases.clear();
             self.poison
                 .poison(format!("Metal 4 auxiliary submit failed: {e}"));
             return Err(ForgeError::Poisoned(e.to_string()));
         }
+        self.aux_slab_leases = std::mem::take(&mut self.pending_slab_leases);
         self.next_fence = aux_fence;
         self.aux_inflight = true;
 
@@ -1404,6 +1525,8 @@ impl ProgramExecutor {
         // Check if Metal async commit feedback handler observed a GPU error.
         self.check_not_poisoned()?;
         self.completed_fence = self.completed_fence.max(submission.aux_fence);
+        // GPU fence confirmed complete: release any pinned tiered slab slot leases.
+        self.aux_slab_leases.clear();
 
         if self.model().config.poison_scratch {
             if let Err(e) = self.model().verify_null_state_row_zero() {
@@ -1533,10 +1656,12 @@ impl ProgramExecutor {
     {
         let extra_gpu_ns = std::mem::take(&mut self.pending_aux_gpu_ns);
         let extra_wall_ns = std::mem::take(&mut self.pending_aux_wall_ns);
-        self.check_not_poisoned()?;
+        if let Err(e) = self.check_not_poisoned() {
+            self.clear_pending_submission_state();
+            return Err(e);
+        }
         if !self.is_strictly_idle() {
-            self.pending_copies.clear();
-            self.staging_cursor = 0;
+            self.clear_pending_submission_state();
             return Err(ForgeError::Contract(format!(
                 "submit_with_pipelined_embeddings requires idle GPU (inflight={}, aux_inflight={}, completed={}, next={})",
                 self.inflight.len(),
@@ -1550,8 +1675,7 @@ impl ProgramExecutor {
                 .collective_stages
                 .is_empty()
         {
-            self.pending_copies.clear();
-            self.staging_cursor = 0;
+            self.clear_pending_submission_state();
             return Err(ForgeError::Contract(
                 "pipelined embedding/draft segment submission does not support SymbolicOp::Collective stages"
                     .to_string(),
@@ -1561,16 +1685,14 @@ impl ProgramExecutor {
         if stage_split_ops.len() < min_stages
             || stage_split_ops.windows(2).any(|w| w[1] <= w[0])
         {
-            self.pending_copies.clear();
-            self.staging_cursor = 0;
+            self.clear_pending_submission_state();
             return Err(ForgeError::Contract(format!(
                 "submit_with_pipelined_embeddings requires >= {min_stages} strictly increasing stage_split_ops"
             )));
         }
         if let Some(draft_ready_op) = fused_draft_ready_op {
             if draft_ready_op == 0 || draft_ready_op > stage_split_ops[0] {
-                self.pending_copies.clear();
-                self.staging_cursor = 0;
+                self.clear_pending_submission_state();
                 return Err(ForgeError::Contract(format!(
                     "invalid fused_draft_ready_op {draft_ready_op} for stage_split_ops[0] {}",
                     stage_split_ops[0]
@@ -1585,8 +1707,7 @@ impl ProgramExecutor {
             (prog.kind, prog.quench_program.len())
         };
         if total_ops == 0 || *stage_split_ops.last().unwrap() >= total_ops {
-            self.pending_copies.clear();
-            self.staging_cursor = 0;
+            self.clear_pending_submission_state();
             return Err(ForgeError::Contract(format!(
                 "invalid stage_split_ops {:?} for program len {total_ops}",
                 stage_split_ops
@@ -1759,6 +1880,16 @@ impl ProgramExecutor {
         let submit_res: Result<(), superalloy_quench::QuenchError> = {
             let model = self.model.as_ref().unwrap();
             let base_prog = &model.programs()[program_index].quench_program;
+            let exec_prog = if self.pending_slab_rebinds.is_empty() {
+                base_prog
+            } else {
+                self.staged_program.copy_from(base_prog);
+                for &(old_base, old_len, new_base) in &self.pending_slab_rebinds {
+                    self.staged_program
+                        .remap_gpu_address_range(old_base, old_len, new_base);
+                }
+                &self.staged_program
+            };
             let mut cb_cursor = 0usize;
             let mut res = Ok(());
             for (seg_idx, seg) in segments.iter().enumerate() {
@@ -1791,7 +1922,7 @@ impl ProgramExecutor {
                     seg_cb_ptrs,
                     ops_split,
                     model.pipeline_ptrs(),
-                    base_prog,
+                    exec_prog,
                     seg.start..seg.end,
                     Some((&self.counter_heap, ts_start_idx, ts_resolve_addr)),
                     ts_flags,
@@ -1805,13 +1936,16 @@ impl ProgramExecutor {
             }
             res
         };
+        self.pending_slab_rebinds.clear();
 
         if let Err(e) = submit_res {
             drop(stage_guard);
+            self.pending_slab_leases.clear();
             self.poison
                 .poison(format!("Metal 4 pipelined embedding submit failed: {e}"));
             return Err(ForgeError::Poisoned(e.to_string()));
         }
+        let slab_leases = std::mem::take(&mut self.pending_slab_leases);
 
         // All GPU sub-CBs are now committed non-blockingly! Run CPU mailbox / embedding gathers
         // per table stage, signaling each stage immediately upon completion while GPU executes.
@@ -1830,6 +1964,9 @@ impl ProgramExecutor {
             self.completed_fence = self
                 .completed_fence
                 .max(self.shared_event.signaled_value());
+            if self.completed_fence < fence {
+                std::mem::forget(slab_leases);
+            }
             self.poison
                 .poison(format!("pipelined embedding gather failed: {e}"));
             return Err(e);
@@ -1847,6 +1984,7 @@ impl ProgramExecutor {
             was_exclusive,
             extra_gpu_ns,
             extra_wall_ns,
+            slab_leases,
         });
 
         let depth = self.inflight.len() as u64;
@@ -1872,10 +2010,12 @@ impl ProgramExecutor {
     ) -> Result<u64, ForgeError> {
         let extra_gpu_ns = std::mem::take(&mut self.pending_aux_gpu_ns);
         let extra_wall_ns = std::mem::take(&mut self.pending_aux_wall_ns);
-        self.check_not_poisoned()?;
+        if let Err(e) = self.check_not_poisoned() {
+            self.clear_pending_submission_state();
+            return Err(e);
+        }
         if self.aux_inflight {
-            self.pending_copies.clear();
-            self.staging_cursor = 0;
+            self.clear_pending_submission_state();
             return Err(ForgeError::Contract(
                 "pipelining violation: auxiliary submission is still in flight".to_string(),
             ));
@@ -1916,6 +2056,7 @@ impl ProgramExecutor {
                 .any(|f| f.was_constrained || f.was_exclusive))
             && !self.inflight.is_empty()
         {
+            self.clear_pending_submission_state();
             return Err(ForgeError::Contract(format!(
                 "pipelining violation: program kind {kind:?} (grammar={}, stops={}, host_pending={}, cost_unknown_or_stale={}) requires empty window, but {} frames are in flight",
                 ctx.has_active_grammar,
@@ -1926,6 +2067,7 @@ impl ProgramExecutor {
             )));
         }
         if self.inflight.len() >= COMPLETION_FRAMES {
+            self.clear_pending_submission_state();
             return Err(ForgeError::Contract(
                 "pipelining violation: both execution frames already occupied".to_string(),
             ));
@@ -1949,6 +2091,7 @@ impl ProgramExecutor {
 
         // Safe allocator reset ONLY when no in-flight frame is using `frame_index`.
         if let Err(e) = self.allocators[frame_index].reset() {
+            self.clear_pending_submission_state();
             self.poison.poison(format!("allocator reset failed: {e}"));
             return Err(ForgeError::Poisoned(e.to_string()));
         }
@@ -1982,15 +2125,13 @@ impl ProgramExecutor {
             if let Err(e) =
                 self.stage_input_write(alloc_id, off, &(frame_index as i32).to_le_bytes())
             {
-                self.pending_copies.clear();
-                self.staging_cursor = 0;
+                self.clear_pending_submission_state();
                 return Err(e);
             }
         }
         if let Some((alloc_id, off)) = seq_alloc {
             if let Err(e) = self.stage_input_write(alloc_id, off, &(fence as i64).to_le_bytes()) {
-                self.pending_copies.clear();
-                self.staging_cursor = 0;
+                self.clear_pending_submission_state();
                 return Err(e);
             }
         }
@@ -1999,7 +2140,12 @@ impl ProgramExecutor {
         // (wait for GPU idle first if an earlier frame is still in flight so CPU fill never races).
         if poison_scratch {
             if !was_isolated && prev_fence > 0 {
-                wait_fence_or_poison(&self.shared_event, &self.poison, prev_fence, 60_000)?;
+                if let Err(e) =
+                    wait_fence_or_poison(&self.shared_event, &self.poison, prev_fence, 60_000)
+                {
+                    self.clear_pending_submission_state();
+                    return Err(e);
+                }
             }
             self.model_mut().poison_scratch_arenas();
         }
@@ -2011,8 +2157,7 @@ impl ProgramExecutor {
         // so GPU blits execute strictly after `queue.wait_event(prev_fence)`.
         if was_isolated && self.completed_fence == prev_fence {
             if let Err(e) = self.flush_pending_copies_direct_uma(frame_index) {
-                self.pending_copies.clear();
-                self.staging_cursor = 0;
+                self.clear_pending_submission_state();
                 return Err(e);
             }
         }
@@ -2021,6 +2166,7 @@ impl ProgramExecutor {
         if !was_isolated && prev_fence > 0 {
             let model = self.model.as_ref().unwrap();
             if let Err(e) = model.queue.wait_event(&self.shared_event, prev_fence) {
+                self.clear_pending_submission_state();
                 self.poison
                     .poison(format!("Metal 4 queue wait_event failed: {e}"));
                 return Err(ForgeError::Poisoned(e.to_string()));
@@ -2039,7 +2185,7 @@ impl ProgramExecutor {
             if base_prog.is_empty() {
                 // Empty synthetic program (no GPU ops): signal event directly on queue.
                 model.queue.signal_event(&self.shared_event, fence)
-            } else if self.pending_copies.is_empty() {
+            } else if self.pending_copies.is_empty() && self.pending_slab_rebinds.is_empty() {
                 let n_cbs = self.cmd_buf_ptrs[frame_index].len().max(1);
                 let eff_split = if ops_split == 0 {
                     0
@@ -2058,16 +2204,23 @@ impl ProgramExecutor {
                 )
             } else {
                 // Assemble staged BufferCopies + DeviceFlush barrier + prepared model ops into
-                // the pre-allocated reusable `staged_program` scratch buffer (zero per-step allocs!).
-                if let Err(e) = build_staged_program_into(
+                // the pre-allocated reusable `staged_program` scratch buffer (zero per-step allocs!),
+                // and apply any zero-copy resident tiered slab GPU-address remaps.
+                if self.pending_copies.is_empty() {
+                    self.staged_program.copy_from(base_prog);
+                } else if let Err(e) = build_staged_program_into(
                     &mut self.staged_program,
                     &self.staging_bufs[frame_index],
                     &self.pending_copies,
                     model,
                     base_prog,
                 ) {
-                    self.pending_copies.clear();
+                    self.clear_pending_submission_state();
                     return Err(e);
+                }
+                for &(old_base, old_len, new_base) in &self.pending_slab_rebinds {
+                    self.staged_program
+                        .remap_gpu_address_range(old_base, old_len, new_base);
                 }
                 let n_cbs = self.cmd_buf_ptrs[frame_index].len().max(1);
                 let eff_split = if ops_split == 0 {
@@ -2088,11 +2241,14 @@ impl ProgramExecutor {
             }
         };
         self.pending_copies.clear();
+        self.pending_slab_rebinds.clear();
 
         if let Err(e) = submit_res {
+            self.pending_slab_leases.clear();
             self.poison.poison(format!("Metal 4 submit failed: {e}"));
             return Err(ForgeError::Poisoned(e.to_string()));
         }
+        let slab_leases = std::mem::take(&mut self.pending_slab_leases);
 
         self.next_fence = fence;
         self.next_frame = (frame_index + 1) % COMPLETION_FRAMES;
@@ -2107,6 +2263,7 @@ impl ProgramExecutor {
             was_exclusive,
             extra_gpu_ns,
             extra_wall_ns,
+            slab_leases,
         });
 
         let depth = self.inflight.len() as u64;
@@ -2141,8 +2298,7 @@ impl ProgramExecutor {
         extra_wall_ns: u64,
     ) -> Result<u64, ForgeError> {
         let transport = self.collective_transport.clone().ok_or_else(|| {
-            self.pending_copies.clear();
-            self.staging_cursor = 0;
+            self.clear_pending_submission_state();
             ForgeError::Contract(
                 "program contains SymbolicOp::Collective stages but no CollectiveTransport is attached"
                     .to_string(),
@@ -2156,8 +2312,7 @@ impl ProgramExecutor {
             if let Err(e) =
                 wait_fence_or_poison(&self.shared_event, &self.poison, self.next_fence, 60_000)
             {
-                self.pending_copies.clear();
-                self.staging_cursor = 0;
+                self.clear_pending_submission_state();
                 return Err(e);
             }
             self.completed_fence = self.next_fence;
@@ -2165,8 +2320,7 @@ impl ProgramExecutor {
 
         let frame_index = self.next_frame;
         if let Err(e) = self.allocators[frame_index].reset() {
-            self.pending_copies.clear();
-            self.staging_cursor = 0;
+            self.clear_pending_submission_state();
             self.poison.poison(format!("allocator reset failed: {e}"));
             return Err(ForgeError::Poisoned(e.to_string()));
         }
@@ -2194,15 +2348,13 @@ impl ProgramExecutor {
             if let Err(e) =
                 self.stage_input_write(alloc_id, off, &(frame_index as i32).to_le_bytes())
             {
-                self.pending_copies.clear();
-                self.staging_cursor = 0;
+                self.clear_pending_submission_state();
                 return Err(e);
             }
         }
         if let Some((alloc_id, off)) = seq_alloc {
             if let Err(e) = self.stage_input_write(alloc_id, off, &(fence as i64).to_le_bytes()) {
-                self.pending_copies.clear();
-                self.staging_cursor = 0;
+                self.clear_pending_submission_state();
                 return Err(e);
             }
         }
@@ -2210,8 +2362,7 @@ impl ProgramExecutor {
             self.model_mut().poison_scratch_arenas();
         }
         if let Err(e) = self.flush_pending_copies_direct_uma(frame_index) {
-            self.pending_copies.clear();
-            self.staging_cursor = 0;
+            self.clear_pending_submission_state();
             return Err(e);
         }
         self.staging_cursor = 0;
@@ -2318,12 +2469,25 @@ impl ProgramExecutor {
         // Segment 1 queued behind `cpu_done = 1`), then encode & commit Segment `k + 2` while
         // GPU executes Segment `k + 1`. Hides steady-state CB encoding behind GPU compute
         // and eliminates the post-Segment-0 GPU idle bubble.
+        let use_staged_rebind = !self.pending_slab_rebinds.is_empty();
+        if use_staged_rebind {
+            let base_prog = &self.model.as_ref().unwrap().programs()[program_index].quench_program;
+            self.staged_program.copy_from(base_prog);
+            for &(old_base, old_len, new_base) in &self.pending_slab_rebinds {
+                self.staged_program
+                    .remap_gpu_address_range(old_base, old_len, new_base);
+            }
+        }
+        self.pending_slab_rebinds.clear();
+        let slab_leases = std::mem::take(&mut self.pending_slab_leases);
+
         let mut next_seg_to_submit = 0usize;
         let mut cb_cursor = 0usize;
         let mut last_submitted_gpu_sig: Option<u64> = None;
         let mut final_fence_submitted = false;
 
         let mut submit_next_seg = |model: &NativeModel,
+                                   staged_prog: &Program,
                                    allocator: &CommandAllocator,
                                    cmd_buf_ptrs: &[*mut superalloy_quench::ffi::QuenchCmdBuf],
                                    counter_heap: &CounterHeap,
@@ -2336,7 +2500,11 @@ impl ProgramExecutor {
             }
             let seg_idx = next_seg_to_submit;
             let seg = &gpu_segs[seg_idx];
-            let base_prog = &model.programs()[program_index].quench_program;
+            let base_prog = if use_staged_rebind {
+                staged_prog
+            } else {
+                &model.programs()[program_index].quench_program
+            };
             if let Some(wait_val) = seg.wait_cpu_val {
                 model.queue.wait_event(cpu_done_ev, wait_val)?;
             }
@@ -2382,6 +2550,7 @@ impl ProgramExecutor {
             for _ in 0..initial_segs {
                 if let Err(e) = submit_next_seg(
                     model,
+                    &self.staged_program,
                     &self.allocators[frame_index],
                     &self.cmd_buf_ptrs[frame_index],
                     &self.counter_heap,
@@ -2398,8 +2567,14 @@ impl ProgramExecutor {
         if let Some(e) = submit_err {
             drop(stage_guard);
             drop(submit_next_seg);
+            let mut drained = true;
             if let Some(sig) = last_submitted_gpu_sig {
-                let _ = self.collective_gpu_done_event.wait(sig, 5_000);
+                if self.collective_gpu_done_event.wait(sig, 5_000).is_err() {
+                    drained = false;
+                }
+            }
+            if !drained {
+                std::mem::forget(slab_leases);
             }
             self.poison
                 .poison(format!("Metal 4 segmented collective submit failed: {e}"));
@@ -2452,6 +2627,7 @@ impl ProgramExecutor {
                 let model = self.model.as_ref().unwrap();
                 if let Err(e) = submit_next_seg(
                     model,
+                    &self.staged_program,
                     &self.allocators[frame_index],
                     &self.cmd_buf_ptrs[frame_index],
                     &self.counter_heap,
@@ -2471,6 +2647,7 @@ impl ProgramExecutor {
             loop {
                 match submit_next_seg(
                     model,
+                    &self.staged_program,
                     &self.allocators[frame_index],
                     &self.cmd_buf_ptrs[frame_index],
                     &self.counter_heap,
@@ -2493,13 +2670,21 @@ impl ProgramExecutor {
         drop(submit_next_seg);
 
         if let Err(e) = coll_res {
+            let mut drained = true;
             if final_fence_submitted {
-                let _ = self.shared_event.wait(fence, 5_000);
+                if self.shared_event.wait(fence, 5_000).is_err() {
+                    drained = false;
+                }
                 self.completed_fence = self
                     .completed_fence
                     .max(self.shared_event.signaled_value());
             } else if let Some(sig) = last_submitted_gpu_sig {
-                let _ = self.collective_gpu_done_event.wait(sig, 5_000);
+                if self.collective_gpu_done_event.wait(sig, 5_000).is_err() {
+                    drained = false;
+                }
+            }
+            if !drained {
+                std::mem::forget(slab_leases);
             }
             self.poison.poison(format!("collective execution failed: {e}"));
             return Err(ForgeError::Poisoned(e.to_string()));
@@ -2527,6 +2712,7 @@ impl ProgramExecutor {
             was_exclusive,
             extra_gpu_ns,
             extra_wall_ns,
+            slab_leases,
         });
         let depth = self.inflight.len() as u64;
         self.max_inflight_observed
@@ -2720,6 +2906,8 @@ impl ProgramExecutor {
 
         if confirmed {
             self.inflight.clear();
+            self.aux_slab_leases.clear();
+            self.pending_slab_leases.clear();
             // Safe to drop NativeModel + Metal handles cleanly.
             drop(self);
             true

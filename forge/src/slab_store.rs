@@ -31,7 +31,7 @@ use sha2::{Digest, Sha256};
 use superalloy_flux::{
     align_up, set_current_thread_qos, DirectFile, MappedRegion, ThreadQosClass, PAGE_SIZE_BYTES,
 };
-use superalloy_ingot::proto::TieredSlabDesc;
+use superalloy_ingot::proto::{TieredSlabDesc, ValueBinding, ValueSource};
 use superalloy_quench::{Buffer, Device};
 
 use crate::error::ForgeError;
@@ -173,6 +173,116 @@ impl TieredSlabStats {
     }
 }
 
+/// Resolved `ValueSource::TieredSlabSlot` binding validated against a contract's
+/// `slab_staging_allocation_ids` and `tiered_slabs`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ResolvedSlabSlotBinding {
+    pub allocation_id: u32,
+    pub slot: usize,
+    pub slab_idx: usize,
+    pub byte_length: u64,
+}
+
+/// Resolve and strictly validate every `ValueSource::TieredSlabSlot` binding on a program's
+/// `inputs` slice against the contract's `slab_staging_allocation_ids`, `tiered_slabs`, and
+/// live `staging_slot_bytes` capacity.
+///
+/// Fails closed with `ForgeError::Contract` on:
+/// - missing `tiered_slabs` or `slab_staging_allocation_ids`,
+/// - more than `SLAB_PING_PONG_SLOTS` (2) staging allocation IDs,
+/// - `allocation_id` not listed in `slab_staging_allocation_ids`,
+/// - non-zero `byte_offset`,
+/// - negative or out-of-bounds `value_offset` (`slab_idx >= tiered_slabs.len()`),
+/// - `tiered_slabs[slab_idx].byte_length > staging_slot_bytes` (when `staging_slot_bytes > 0`),
+/// - conflicting `slab_idx` targeting the same ping-pong staging `slot`.
+///
+/// Identical `(slot, slab_idx)` bindings are deduplicated cleanly.
+pub fn resolve_tiered_slab_slot_bindings(
+    inputs: &[ValueBinding],
+    slab_staging_allocation_ids: &[u32],
+    tiered_slabs: &[TieredSlabDesc],
+    staging_slot_bytes: usize,
+) -> Result<Vec<ResolvedSlabSlotBinding>, ForgeError> {
+    let mut resolved: Vec<ResolvedSlabSlotBinding> = Vec::new();
+    let mut slot_assignment: [Option<usize>; SLAB_PING_PONG_SLOTS] = [None; SLAB_PING_PONG_SLOTS];
+
+    for b in inputs {
+        if ValueSource::try_from(b.source).unwrap_or(ValueSource::Unspecified)
+            != ValueSource::TieredSlabSlot
+        {
+            continue;
+        }
+        if tiered_slabs.is_empty() {
+            return Err(ForgeError::Contract(
+                "ValueSource::TieredSlabSlot bound on a core with zero tiered_slabs".to_string(),
+            ));
+        }
+        if slab_staging_allocation_ids.is_empty() {
+            return Err(ForgeError::Contract(
+                "ValueSource::TieredSlabSlot bound on a core with empty slab_staging_allocation_ids"
+                    .to_string(),
+            ));
+        }
+        if slab_staging_allocation_ids.len() > SLAB_PING_PONG_SLOTS {
+            return Err(ForgeError::Contract(format!(
+                "slab_staging_allocation_ids length {} exceeds ping-pong slot count {SLAB_PING_PONG_SLOTS}",
+                slab_staging_allocation_ids.len()
+            )));
+        }
+        let slot = slab_staging_allocation_ids
+            .iter()
+            .position(|&id| id == b.allocation_id)
+            .ok_or_else(|| {
+                ForgeError::Contract(format!(
+                    "ValueSource::TieredSlabSlot allocation {} is not listed in slab_staging_allocation_ids {:?}",
+                    b.allocation_id, slab_staging_allocation_ids
+                ))
+            })?;
+        if b.byte_offset != 0 {
+            return Err(ForgeError::Contract(format!(
+                "ValueSource::TieredSlabSlot allocation {} must have byte_offset == 0 (got {})",
+                b.allocation_id, b.byte_offset
+            )));
+        }
+        let slab_idx = usize::try_from(b.value_offset).map_err(|_| {
+            ForgeError::Contract(format!(
+                "ValueSource::TieredSlabSlot value_offset {} must be a non-negative slab index",
+                b.value_offset
+            ))
+        })?;
+        let desc = tiered_slabs.get(slab_idx).ok_or_else(|| {
+            ForgeError::Contract(format!(
+                "ValueSource::TieredSlabSlot slab index {slab_idx} out of bounds (tiered_slabs len {})",
+                tiered_slabs.len()
+            ))
+        })?;
+        if staging_slot_bytes > 0 && desc.byte_length > staging_slot_bytes as u64 {
+            return Err(ForgeError::Contract(format!(
+                "tiered slab `{}` (index {slab_idx}) byte_length ({}) exceeds staging slot capacity ({staging_slot_bytes})",
+                desc.name, desc.byte_length
+            )));
+        }
+        if let Some(prev_slab) = slot_assignment[slot] {
+            if prev_slab != slab_idx {
+                return Err(ForgeError::Contract(format!(
+                    "conflicting ValueSource::TieredSlabSlot bindings on staging slot {slot} (allocation {}): slab {prev_slab} vs slab {slab_idx}",
+                    b.allocation_id
+                )));
+            }
+            continue;
+        }
+        slot_assignment[slot] = Some(slab_idx);
+        resolved.push(ResolvedSlabSlotBinding {
+            allocation_id: b.allocation_id,
+            slot,
+            slab_idx,
+            byte_length: desc.byte_length,
+        });
+    }
+
+    Ok(resolved)
+}
+
 struct SlotLease {
     shared: Arc<(Mutex<PrefetchShared>, Condvar)>,
     slot: usize,
@@ -191,6 +301,56 @@ impl Drop for SlotLease {
     }
 }
 
+/// Owned `'static` RAII lease for an acquired tiered weight slab.
+///
+/// Detached from `&TieredSlabStore` so [`crate::ProgramExecutor`] can hold active slot leases
+/// across `&mut self` GPU command submission and fence completion without borrow-checker
+/// conflicts, while preserving the exact same pin-until-drop safety guarantee as
+/// [`SlabBufferView`].
+pub struct OwnedSlabLease {
+    pub slab_id: u32,
+    pub layer_index: u32,
+    pub byte_length: u64,
+    pub is_resident: bool,
+    pub slot: Option<usize>,
+    pub gpu_address: u64,
+    pub staging_gpu_address: Option<u64>,
+    pub staging_slot_bytes: usize,
+    _lease: Option<SlotLease>,
+}
+
+impl std::fmt::Debug for OwnedSlabLease {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OwnedSlabLease")
+            .field("slab_id", &self.slab_id)
+            .field("layer_index", &self.layer_index)
+            .field("byte_length", &self.byte_length)
+            .field("is_resident", &self.is_resident)
+            .field("slot", &self.slot)
+            .field("gpu_address", &self.gpu_address)
+            .field("staging_gpu_address", &self.staging_gpu_address)
+            .field("staging_slot_bytes", &self.staging_slot_bytes)
+            .finish()
+    }
+}
+
+impl OwnedSlabLease {
+    /// Returns `Some((staging_gpu_address, staging_slot_bytes, resident_gpu_address))` when this
+    /// lease resolved to a pinned resident slab whose live `MTLBuffer` address differs from the
+    /// statically rebased ping-pong staging slot address (enabling zero-copy GPU address remapping).
+    #[inline]
+    pub fn needs_address_remap(&self) -> Option<(u64, u64, u64)> {
+        if !self.is_resident || self.staging_slot_bytes == 0 {
+            return None;
+        }
+        let stg_addr = self.staging_gpu_address?;
+        if stg_addr == self.gpu_address {
+            return None;
+        }
+        Some((stg_addr, self.staging_slot_bytes as u64, self.gpu_address))
+    }
+}
+
 /// Resolved live Metal 4 buffer view for one slab (either pinned resident or a leased ping-pong
 /// staging slot).
 ///
@@ -206,6 +366,28 @@ pub struct SlabBufferView<'a> {
     pub slot: Option<usize>,
     pub buffer: &'a Buffer,
     _lease: Option<SlotLease>,
+}
+
+impl<'a> SlabBufferView<'a> {
+    /// Detach the RAII slot lease into an owned `'static` [`OwnedSlabLease`] preserving the
+    /// live `MTLBuffer` GPU address and slot residency lock until dropped.
+    pub fn into_owned_lease(
+        self,
+        staging_gpu_address: Option<u64>,
+        staging_slot_bytes: usize,
+    ) -> OwnedSlabLease {
+        OwnedSlabLease {
+            slab_id: self.slab_id,
+            layer_index: self.layer_index,
+            byte_length: self.byte_length,
+            is_resident: self.is_resident,
+            slot: self.slot,
+            gpu_address: self.buffer.gpu_address(),
+            staging_gpu_address,
+            staging_slot_bytes,
+            _lease: self._lease,
+        }
+    }
 }
 
 struct OpenedSlab {
@@ -1205,6 +1387,151 @@ impl TieredSlabStore {
         })
     }
 
+    /// Acquire a GPU-ready owned [`OwnedSlabLease`] for `slab_idx` targeting staging `slot`.
+    ///
+    /// - If `slab_idx` is pinned resident, returns an owned lease referencing the pinned resident
+    ///   buffer's GPU address together with `staging_gpu_address` so `ProgramExecutor` can remap
+    ///   buffer bindings zero-copy without occupying `slot`.
+    /// - If `slab_idx` is streamed, acquires the RAII slot lease on `staging_buffers[slot]` so
+    ///   concurrent prefetch/acquire cannot overwrite it until the lease is dropped after GPU
+    ///   completion.
+    pub fn acquire_slab_lease(
+        &self,
+        slab_idx: usize,
+        slot: usize,
+    ) -> Result<OwnedSlabLease, ForgeError> {
+        let slot_mod = slot % SLAB_PING_PONG_SLOTS;
+        let staging_gpu_address = self
+            .staging_buffers
+            .as_ref()
+            .map(|pair| pair[slot_mod].gpu_address());
+        let view = self.acquire_slab(slab_idx, slot_mod)?;
+        Ok(view.into_owned_lease(staging_gpu_address, self.staging_slot_bytes))
+    }
+
+    /// Acquire an [`OwnedSlabLease`] whose bytes are guaranteed to reside physically inside
+    /// `staging_buffers[slot]` (required when a `TensorDescriptor`, `TypedRelocation`, or
+    /// `BufferCopy`/`BufferFill` references the staging allocation directly).
+    ///
+    /// For streamed slabs this delegates directly to [`Self::acquire_slab_lease`]. For pinned
+    /// resident slabs, this reuses `staging_buffers[slot]` with zero copy if `slab_idx` is already
+    /// materialized there, or copies from the resident UMA buffer into `staging_buffers[slot]`
+    /// under an exclusive `InFlight` transition and pins it with a [`SlotLease`].
+    pub fn acquire_slab_in_staging_slot(
+        &self,
+        slab_idx: usize,
+        slot: usize,
+    ) -> Result<OwnedSlabLease, ForgeError> {
+        let slab = self.slabs.get(slab_idx).ok_or_else(|| {
+            ForgeError::InvalidRequest(format!(
+                "slab_idx {slab_idx} out of bounds (len={})",
+                self.slabs.len()
+            ))
+        })?;
+        let Some(ref resident) = slab.resident_buf else {
+            return self.acquire_slab_lease(slab_idx, slot);
+        };
+
+        let slot = slot % SLAB_PING_PONG_SLOTS;
+        let staging = self.staging_buffers.as_ref().ok_or_else(|| {
+            ForgeError::Capacity("no staging buffers allocated for tiered slab slot".to_string())
+        })?;
+        if slab.aligned_len > self.staging_slot_bytes {
+            return Err(ForgeError::Contract(format!(
+                "resident slab `{}` byte_length ({}) exceeds staging slot capacity ({})",
+                slab.desc.name, slab.aligned_len, self.staging_slot_bytes
+            )));
+        }
+
+        let (lock, cv) = &*self.shared;
+        let mut guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+        while matches!(guard.slots[slot], SlotState::InFlight { .. }) {
+            guard = cv.wait(guard).unwrap_or_else(|p| p.into_inner());
+        }
+
+        match &mut guard.slots[slot] {
+            SlotState::Ready {
+                slab_idx: ready_idx,
+                readers,
+                ..
+            } if *ready_idx == slab_idx => {
+                *readers += 1;
+                let stg_addr = staging[slot].gpu_address();
+                return Ok(OwnedSlabLease {
+                    slab_id: slab.desc.id,
+                    layer_index: slab.desc.layer_index,
+                    byte_length: slab.desc.byte_length,
+                    is_resident: false,
+                    slot: Some(slot),
+                    gpu_address: stg_addr,
+                    staging_gpu_address: Some(stg_addr),
+                    staging_slot_bytes: self.staging_slot_bytes,
+                    _lease: Some(SlotLease {
+                        shared: Arc::clone(&self.shared),
+                        slot,
+                    }),
+                });
+            }
+            SlotState::Ready {
+                slab_idx: active_slab,
+                readers,
+                ..
+            } if *readers > 0 => {
+                return Err(ForgeError::InvalidRequest(format!(
+                    "cannot materialize resident slab {slab_idx} into staging slot {slot}: \
+                     {readers} active SlabBufferView lease(s) still reference slab {active_slab}"
+                )));
+            }
+            _ => {}
+        }
+
+        guard.slots[slot] = SlotState::InFlight { slab_idx };
+        let mut sync_guard = SyncSlotGuard {
+            shared: &self.shared,
+            slot,
+            slab_idx,
+            armed: true,
+        };
+        drop(guard);
+
+        // SAFETY: `resident` is an immutable pinned UMA buffer of length >= `slab.aligned_len`,
+        // `staging[slot]` is exclusively owned under `SlotState::InFlight` with length >=
+        // `slab.aligned_len`, and both are distinct Metal shared buffers.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                resident.contents_ptr(),
+                staging[slot].contents_ptr(),
+                slab.aligned_len,
+            );
+        }
+
+        let mut guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+        sync_guard.disarm();
+        guard.slots[slot] = SlotState::Ready {
+            slab_idx,
+            elapsed_us: 0,
+            counted: true,
+            readers: 1,
+        };
+        cv.notify_all();
+
+        let stg_addr = staging[slot].gpu_address();
+        Ok(OwnedSlabLease {
+            slab_id: slab.desc.id,
+            layer_index: slab.desc.layer_index,
+            byte_length: slab.desc.byte_length,
+            is_resident: false,
+            slot: Some(slot),
+            gpu_address: stg_addr,
+            staging_gpu_address: Some(stg_addr),
+            staging_slot_bytes: self.staging_slot_bytes,
+            _lease: Some(SlotLease {
+                shared: Arc::clone(&self.shared),
+                slot,
+            }),
+        })
+    }
+
     /// Snapshot current memory residency and NVMe streaming telemetry.
     pub fn stats(&self) -> TieredSlabStats {
         let resident_slabs = self
@@ -1427,5 +1754,309 @@ mod tests {
         assert!(matches!(err, ForgeError::Contract(_)), "got {err:?}");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn mk_slab_binding(alloc_id: u32, byte_offset: u64, value_offset: i64) -> ValueBinding {
+        use superalloy_ingot::proto::InputIndexing;
+        ValueBinding {
+            allocation_id: alloc_id,
+            byte_offset,
+            source: ValueSource::TieredSlabSlot as i32,
+            indexing: InputIndexing::Scalar as i32,
+            value_offset,
+            padding: 0,
+            core_parameter_index: 0,
+            embedding_table_id: 0,
+        }
+    }
+
+    #[test]
+    fn resolve_tiered_slab_slot_bindings_validates_slots_bounds_dedup_and_conflicts() {
+        let slabs = vec![
+            mk_slab(0, 32_768, true),
+            mk_slab(1, 65_536, false),
+            mk_slab(2, 65_536, false),
+        ];
+        let staging_ids = [20u32, 21u32];
+
+        // Non-slab inputs resolve cleanly to empty vec even without tiered slabs.
+        let other = ValueBinding {
+            allocation_id: 1,
+            byte_offset: 0,
+            source: ValueSource::DiffusionStepIndex as i32,
+            indexing: 1,
+            value_offset: 0,
+            padding: 0,
+            core_parameter_index: 0,
+            embedding_table_id: 0,
+        };
+        assert!(
+            resolve_tiered_slab_slot_bindings(&[other], &[], &[], 0)
+                .unwrap()
+                .is_empty()
+        );
+
+        // Dual ping-pong bindings + duplicate identical binding deduplicate cleanly.
+        let inputs = vec![
+            other,
+            mk_slab_binding(20, 0, 0),
+            mk_slab_binding(21, 0, 2),
+            mk_slab_binding(20, 0, 0),
+        ];
+        let resolved =
+            resolve_tiered_slab_slot_bindings(&inputs, &staging_ids, &slabs, 65_536).unwrap();
+        assert_eq!(
+            resolved,
+            vec![
+                ResolvedSlabSlotBinding {
+                    allocation_id: 20,
+                    slot: 0,
+                    slab_idx: 0,
+                    byte_length: 32_768,
+                },
+                ResolvedSlabSlotBinding {
+                    allocation_id: 21,
+                    slot: 1,
+                    slab_idx: 2,
+                    byte_length: 65_536,
+                },
+            ]
+        );
+
+        // Fail closed: empty tiered_slabs.
+        let err = resolve_tiered_slab_slot_bindings(
+            &[mk_slab_binding(20, 0, 0)],
+            &staging_ids,
+            &[],
+            65_536,
+        )
+        .expect_err("empty tiered_slabs must fail");
+        assert!(matches!(err, ForgeError::Contract(_)), "got {err:?}");
+
+        // Fail closed: empty staging IDs.
+        let err =
+            resolve_tiered_slab_slot_bindings(&[mk_slab_binding(20, 0, 0)], &[], &slabs, 65_536)
+                .expect_err("empty staging IDs must fail");
+        assert!(matches!(err, ForgeError::Contract(_)), "got {err:?}");
+
+        // Fail closed: > SLAB_PING_PONG_SLOTS staging IDs.
+        let err = resolve_tiered_slab_slot_bindings(
+            &[mk_slab_binding(20, 0, 0)],
+            &[20, 21, 22],
+            &slabs,
+            65_536,
+        )
+        .expect_err(">2 staging IDs must fail");
+        assert!(matches!(err, ForgeError::Contract(_)), "got {err:?}");
+
+        // Fail closed: unlisted allocation ID.
+        let err = resolve_tiered_slab_slot_bindings(
+            &[mk_slab_binding(99, 0, 0)],
+            &staging_ids,
+            &slabs,
+            65_536,
+        )
+        .expect_err("unlisted allocation ID must fail");
+        assert!(matches!(err, ForgeError::Contract(_)), "got {err:?}");
+
+        // Fail closed: non-zero byte_offset.
+        let err = resolve_tiered_slab_slot_bindings(
+            &[mk_slab_binding(20, 16, 0)],
+            &staging_ids,
+            &slabs,
+            65_536,
+        )
+        .expect_err("non-zero byte_offset must fail");
+        assert!(matches!(err, ForgeError::Contract(_)), "got {err:?}");
+
+        // Fail closed: negative value_offset.
+        let err = resolve_tiered_slab_slot_bindings(
+            &[mk_slab_binding(20, 0, -1)],
+            &staging_ids,
+            &slabs,
+            65_536,
+        )
+        .expect_err("negative value_offset must fail");
+        assert!(matches!(err, ForgeError::Contract(_)), "got {err:?}");
+
+        // Fail closed: out-of-bounds slab index.
+        let err = resolve_tiered_slab_slot_bindings(
+            &[mk_slab_binding(20, 0, 3)],
+            &staging_ids,
+            &slabs,
+            65_536,
+        )
+        .expect_err("slab_idx >= len must fail");
+        assert!(matches!(err, ForgeError::Contract(_)), "got {err:?}");
+
+        // Fail closed: slab byte_length exceeds staging slot capacity.
+        let err = resolve_tiered_slab_slot_bindings(
+            &[mk_slab_binding(20, 0, 1)],
+            &staging_ids,
+            &slabs,
+            32_768,
+        )
+        .expect_err("oversized slab must fail");
+        assert!(matches!(err, ForgeError::Contract(_)), "got {err:?}");
+
+        // Fail closed: conflicting slab indices on the same staging slot.
+        let err = resolve_tiered_slab_slot_bindings(
+            &[mk_slab_binding(20, 0, 0), mk_slab_binding(20, 0, 1)],
+            &staging_ids,
+            &slabs,
+            65_536,
+        )
+        .expect_err("conflicting slab indices on same slot must fail");
+        assert!(matches!(err, ForgeError::Contract(_)), "got {err:?}");
+    }
+
+    #[test]
+    fn owned_slab_lease_residency_handoff_and_address_remap() {
+        // 1. Resident lease reports exact zero-copy remap tuple; streamed lease reports None.
+        let resident_lease = OwnedSlabLease {
+            slab_id: 0,
+            layer_index: 0,
+            byte_length: 65_536,
+            is_resident: true,
+            slot: None,
+            gpu_address: 0x1000_0000,
+            staging_gpu_address: Some(0x8000_0000),
+            staging_slot_bytes: 65_536,
+            _lease: None,
+        };
+        assert_eq!(
+            resident_lease.needs_address_remap(),
+            Some((0x8000_0000, 65_536, 0x1000_0000))
+        );
+
+        let streamed_lease = OwnedSlabLease {
+            slab_id: 2,
+            layer_index: 2,
+            byte_length: 65_536,
+            is_resident: false,
+            slot: Some(0),
+            gpu_address: 0x8000_0000,
+            staging_gpu_address: Some(0x8000_0000),
+            staging_slot_bytes: 65_536,
+            _lease: None,
+        };
+        assert_eq!(streamed_lease.needs_address_remap(), None);
+
+        // 2. CPU state-machine verification of RAII SlotLease pinning and handoff on drop.
+        let shared = Arc::new((
+            Mutex::new(PrefetchShared {
+                queue: VecDeque::new(),
+                slots: [
+                    SlotState::Ready {
+                        slab_idx: 2,
+                        elapsed_us: 0,
+                        counted: true,
+                        readers: 2,
+                    },
+                    SlotState::Idle,
+                ],
+                shutdown: false,
+            }),
+            Condvar::new(),
+        ));
+
+        let lease_a = OwnedSlabLease {
+            slab_id: 2,
+            layer_index: 2,
+            byte_length: 65_536,
+            is_resident: false,
+            slot: Some(0),
+            gpu_address: 0x8000_0000,
+            staging_gpu_address: Some(0x8000_0000),
+            staging_slot_bytes: 65_536,
+            _lease: Some(SlotLease {
+                shared: Arc::clone(&shared),
+                slot: 0,
+            }),
+        };
+        let lease_b = OwnedSlabLease {
+            slab_id: 2,
+            layer_index: 2,
+            byte_length: 65_536,
+            is_resident: false,
+            slot: Some(0),
+            gpu_address: 0x8000_0000,
+            staging_gpu_address: Some(0x8000_0000),
+            staging_slot_bytes: 65_536,
+            _lease: Some(SlotLease {
+                shared: Arc::clone(&shared),
+                slot: 0,
+            }),
+        };
+
+        // While two leases are alive, readers == 2 so slot 0 cannot be handed off.
+        {
+            let guard = shared.0.lock().unwrap();
+            assert!(matches!(
+                guard.slots[0],
+                SlotState::Ready {
+                    slab_idx: 2,
+                    readers: 2,
+                    ..
+                }
+            ));
+        }
+
+        drop(lease_a);
+        {
+            let guard = shared.0.lock().unwrap();
+            assert!(matches!(
+                guard.slots[0],
+                SlotState::Ready {
+                    slab_idx: 2,
+                    readers: 1,
+                    ..
+                }
+            ));
+        }
+
+        // Dropping the final lease drops readers -> 0, enabling clean handoff to slab 3.
+        drop(lease_b);
+        {
+            let mut guard = shared.0.lock().unwrap();
+            assert!(matches!(
+                guard.slots[0],
+                SlotState::Ready {
+                    slab_idx: 2,
+                    readers: 0,
+                    ..
+                }
+            ));
+            guard.slots[0] = SlotState::Ready {
+                slab_idx: 3,
+                elapsed_us: 0,
+                counted: true,
+                readers: 1,
+            };
+        }
+        let handoff_lease = OwnedSlabLease {
+            slab_id: 3,
+            layer_index: 3,
+            byte_length: 65_536,
+            is_resident: false,
+            slot: Some(0),
+            gpu_address: 0x8000_0000,
+            staging_gpu_address: Some(0x8000_0000),
+            staging_slot_bytes: 65_536,
+            _lease: Some(SlotLease {
+                shared: Arc::clone(&shared),
+                slot: 0,
+            }),
+        };
+        drop(handoff_lease);
+        let guard = shared.0.lock().unwrap();
+        assert!(matches!(
+            guard.slots[0],
+            SlotState::Ready {
+                slab_idx: 3,
+                readers: 0,
+                ..
+            }
+        ));
     }
 }

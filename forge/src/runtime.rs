@@ -1,6 +1,7 @@
 //! Dedicated P-core-pinned OS model worker thread owning `ProgramExecutor` +
 //! `UsefulWorkScheduler` + `SingleRankCoordinator`, bridged via bounded channels to Axum.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io::Cursor;
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -12,9 +13,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use image::{DynamicImage, ImageFormat, RgbImage, RgbaImage};
 use sha2::{Digest, Sha256};
 use superalloy_ingot::proto::{
-    CoreParameterSpec, DefaultSamplingParameters, DiffusionContract, FrontendContract,
-    GraphContract, InputIndexing, MediaBucketSpec, MediaPixelFormat, ProgramKind, StorageClass,
-    ValueBinding, ValueSource, VisionCapacity,
+    AudioPcmFormat, CoreParameterSpec, DefaultSamplingParameters, DiffusionContract,
+    FrontendContract, GraphContract, InputIndexing, MediaBucketSpec, MediaPixelFormat, ProgramKind,
+    StorageClass, ValueBinding, ValueSource, VisionCapacity,
 };
 use superalloy_ingot::ResolvedSamplingRequest;
 use superalloy_lattice::{
@@ -191,6 +192,9 @@ pub enum DiffusionEvent {
         bytes: Vec<u8>,
         width: u32,
         height: u32,
+        frames: u32,
+        fps: f64,
+        has_audio: bool,
         steps: u32,
         seed: u64,
         encode_ms: u64,
@@ -203,7 +207,8 @@ pub enum DiffusionEvent {
     },
 }
 
-/// Internal worker event carrying zero-copy UMA pixel bytes to Tokio's blocking image encoder.
+/// Internal worker event carrying zero-copy UMA pixel (and optional PCM audio) bytes to Tokio's
+/// blocking media encoder / MP4 muxer.
 enum DiffusionWorkerEvent {
     Progress {
         stage: &'static str,
@@ -214,9 +219,16 @@ enum DiffusionWorkerEvent {
     RawCompleted {
         pixel_format: MediaPixelFormat,
         pixels: Vec<u8>,
+        audio_format: AudioPcmFormat,
+        audio_bytes: Option<Vec<u8>>,
+        audio_sample_rate_hz: u32,
+        audio_channels: u32,
         output_format: String,
         width: u32,
         height: u32,
+        frames: u32,
+        fps_numerator: u32,
+        fps_denominator: u32,
         steps: u32,
         seed: u64,
         encode_ms: u64,
@@ -937,6 +949,13 @@ impl EngineHandle {
                 diff.supported_output_formats.join(", ")
             )));
         }
+        #[cfg(not(feature = "media-io"))]
+        if req.output_format.trim().eq_ignore_ascii_case("mp4") {
+            return Err(ForgeError::NotImplemented(
+                "MP4 video muxing requires compiling superalloy-forge with `--features media-io`"
+                    .to_string(),
+            ));
+        }
         if let Some(ref img_bytes) = req.reference_image_tensor_bytes {
             if img_bytes.len() > self.max_image_tensor_bytes {
                 return Err(ForgeError::InvalidRequest(format!(
@@ -995,21 +1014,41 @@ impl EngineHandle {
                         DiffusionWorkerEvent::RawCompleted {
                             pixel_format,
                             pixels,
+                            audio_format,
+                            audio_bytes,
+                            audio_sample_rate_hz,
+                            audio_channels,
                             output_format,
                             width,
                             height,
+                            frames,
+                            fps_numerator,
+                            fps_denominator,
                             steps,
                             seed,
                             encode_ms,
                             denoise_ms,
                             decode_ms,
                         } => {
+                            let has_audio = audio_bytes.as_ref().is_some_and(|b| !b.is_empty());
+                            let fps = if fps_numerator > 0 && fps_denominator > 0 {
+                                f64::from(fps_numerator) / f64::from(fps_denominator)
+                            } else {
+                                0.0
+                            };
                             let enc_res = tokio::task::spawn_blocking(move || {
-                                encode_media_pixels(
+                                encode_diffusion_media_output(
                                     pixel_format,
                                     &pixels,
                                     width,
                                     height,
+                                    frames,
+                                    fps_numerator,
+                                    fps_denominator,
+                                    audio_format,
+                                    audio_bytes.as_deref(),
+                                    audio_sample_rate_hz,
+                                    audio_channels,
                                     &output_format,
                                 )
                             })
@@ -1021,6 +1060,9 @@ impl EngineHandle {
                                         bytes,
                                         width,
                                         height,
+                                        frames,
+                                        fps,
+                                        has_audio,
                                         steps,
                                         seed,
                                         encode_ms,
@@ -1036,7 +1078,7 @@ impl EngineHandle {
                                 }
                                 Err(e) => {
                                     let _ = out_tx.send(DiffusionEvent::Error {
-                                        message: format!("image encoding task failed: {e}"),
+                                        message: format!("media encoding task failed: {e}"),
                                         poisoned: false,
                                     });
                                 }
@@ -1075,20 +1117,40 @@ impl EngineHandle {
                         DiffusionWorkerEvent::RawCompleted {
                             pixel_format,
                             pixels,
+                            audio_format,
+                            audio_bytes,
+                            audio_sample_rate_hz,
+                            audio_channels,
                             output_format,
                             width,
                             height,
+                            frames,
+                            fps_numerator,
+                            fps_denominator,
                             steps,
                             seed,
                             encode_ms,
                             denoise_ms,
                             decode_ms,
                         } => {
-                            match encode_media_pixels(
+                            let has_audio = audio_bytes.as_ref().is_some_and(|b| !b.is_empty());
+                            let fps = if fps_numerator > 0 && fps_denominator > 0 {
+                                f64::from(fps_numerator) / f64::from(fps_denominator)
+                            } else {
+                                0.0
+                            };
+                            match encode_diffusion_media_output(
                                 pixel_format,
                                 &pixels,
                                 width,
                                 height,
+                                frames,
+                                fps_numerator,
+                                fps_denominator,
+                                audio_format,
+                                audio_bytes.as_deref(),
+                                audio_sample_rate_hz,
+                                audio_channels,
                                 &output_format,
                             ) {
                                 Ok((bytes, mime_type)) => {
@@ -1097,6 +1159,9 @@ impl EngineHandle {
                                         bytes,
                                         width,
                                         height,
+                                        frames,
+                                        fps,
+                                        has_audio,
                                         steps,
                                         seed,
                                         encode_ms,
@@ -4304,9 +4369,9 @@ fn kv_consumed_before_step(view: &ActiveRequestStageRef<'_>) -> usize {
 
 /// Encode the host-to-GPU staging payload for a single `ValueSource` binding directly into
 /// `out` (zero intermediate `Vec<i32>`/`Vec<u8>` allocations, zero `prompt_tokens` clones!).
-/// Returns `Ok(true)` when `out` has been populated with non-empty bytes to stage, or
-/// `Err(ForgeError::Contract(_))` for unsupported runtime-bound sources such as
-/// `ValueSource::TieredSlabSlot`.
+/// Returns `Ok(true)` when `out` has been populated with non-empty bytes to stage, or `Ok(false)`
+/// for buffer-slot / GPU-owned sources (such as `ValueSource::TieredSlabSlot`, which is bound via
+/// `ProgramExecutor::bind_tiered_slab_slots`).
 #[allow(clippy::too_many_arguments)]
 fn encode_value_source_into(
     src: ValueSource,
@@ -4322,9 +4387,7 @@ fn encode_value_source_into(
 ) -> Result<bool, ForgeError> {
     out.clear();
     if src == ValueSource::TieredSlabSlot {
-        return Err(ForgeError::Contract(
-            "ValueSource::TieredSlabSlot is not yet bound by the serving loop".to_string(),
-        ));
+        return Ok(false);
     }
     Ok(encode_value_source_into_inner(
         src,
@@ -5810,6 +5873,50 @@ fn upload_plan_inputs_with_vision_override(
     allow_pipelined_defer: bool,
     embed_upload_mode: EmbedUploadMode,
 ) -> Result<UploadPlanOutcome, ForgeError> {
+    let mut has_tiered_slab_slot = false;
+    let outcome = upload_plan_inputs_inner(
+        executor,
+        program_index,
+        plan,
+        scheduler,
+        streams,
+        tokenizer,
+        default_grammar_mask,
+        grammar_mask_is_default,
+        page_table_written_pages,
+        scratch_bytes,
+        spec_draft_tokens,
+        fused_spec_draft_shape,
+        vision_override,
+        allow_pipelined_defer,
+        embed_upload_mode,
+        &mut has_tiered_slab_slot,
+    )?;
+    if has_tiered_slab_slot {
+        executor.bind_tiered_slab_slots(program_index)?;
+    }
+    Ok(outcome)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn upload_plan_inputs_inner(
+    executor: &mut ProgramExecutor,
+    program_index: usize,
+    plan: &ScheduledPlan,
+    scheduler: &UsefulWorkScheduler,
+    streams: &HashMap<u64, ActiveStreamState>,
+    tokenizer: &NativeTokenizer,
+    default_grammar_mask: &[u8],
+    grammar_mask_is_default: &mut Vec<(u32, u64, bool)>,
+    page_table_written_pages: &mut HashMap<(u32, u64), Vec<usize>>,
+    scratch_bytes: &mut Vec<u8>,
+    spec_draft_tokens: Option<(&[i32], usize)>,
+    fused_spec_draft_shape: Option<(usize, usize)>,
+    vision_override: Option<VisionBatchOverride<'_>>,
+    allow_pipelined_defer: bool,
+    embed_upload_mode: EmbedUploadMode,
+    has_tiered_slab_slot: &mut bool,
+) -> Result<UploadPlanOutcome, ForgeError> {
     let (num_inputs, contract_verify_tokens, contract_batch_cap) = {
         let contract = &executor.model().programs()[program_index].contract;
         (
@@ -5835,9 +5942,8 @@ fn upload_plan_inputs_with_vision_override(
             continue;
         }
         if src == ValueSource::TieredSlabSlot {
-            return Err(ForgeError::Contract(
-                "ValueSource::TieredSlabSlot is not yet bound by the serving loop".to_string(),
-            ));
+            *has_tiered_slab_slot = true;
+            continue;
         }
         let indexing = InputIndexing::try_from(binding.indexing).unwrap_or(InputIndexing::Unspecified);
         let avail_bytes = executor
@@ -6286,6 +6392,369 @@ pub fn snap_media_bucket<'a>(
     })
 }
 
+/// Resolve the target prepared [`MediaBucketSpec`] for a video or audio-video diffusion request
+/// across spatial `(width, height)`, frame count / duration, and frame rate.
+///
+/// - When all of `requested_size` (`None` or `"auto"`), `requested_frames`, `requested_seconds`,
+///   and `requested_fps` are omitted, selects `buckets[default_bucket_index]`.
+/// - Otherwise scores every visual bucket (`width > 0 && height > 0 && frames > 0`) by weighted
+///   log-distance across every requested dimension (exact matches score `0.0`), tie-broken
+///   deterministically by ascending `bucket_index`.
+pub fn snap_video_media_bucket<'a>(
+    diff: &'a DiffusionContract,
+    requested_size: Option<&str>,
+    requested_frames: Option<u32>,
+    requested_seconds: Option<f64>,
+    requested_fps: Option<f64>,
+) -> Result<&'a MediaBucketSpec, ForgeError> {
+    if diff.buckets.is_empty() {
+        return Err(ForgeError::Contract(
+            "DiffusionContract declares no MediaBucketSpec entries".to_string(),
+        ));
+    }
+    if requested_frames == Some(0) {
+        return Err(ForgeError::InvalidRequest(
+            "video `frames` must be >= 1".to_string(),
+        ));
+    }
+    if let Some(secs) = requested_seconds {
+        if !secs.is_finite() || secs <= 0.0 {
+            return Err(ForgeError::InvalidRequest(
+                "video `seconds` must be finite and > 0".to_string(),
+            ));
+        }
+    }
+    if let Some(fps) = requested_fps {
+        if !fps.is_finite() || fps <= 0.0 {
+            return Err(ForgeError::InvalidRequest(
+                "video `fps` must be finite and > 0".to_string(),
+            ));
+        }
+    }
+    let normalized_size = requested_size
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"));
+    let target_dims = match normalized_size {
+        Some(s) => Some(parse_size_string(s)?),
+        None => None,
+    };
+
+    if target_dims.is_none()
+        && requested_frames.is_none()
+        && requested_seconds.is_none()
+        && requested_fps.is_none()
+    {
+        return diff
+            .buckets
+            .get(diff.default_bucket_index as usize)
+            .or_else(|| diff.buckets.first())
+            .ok_or_else(|| {
+                ForgeError::Contract(
+                    "DiffusionContract default_bucket_index out of bounds".to_string(),
+                )
+            });
+    }
+
+    let mut best: Option<(&MediaBucketSpec, f64)> = None;
+    for b in &diff.buckets {
+        if b.width == 0 || b.height == 0 || b.frames == 0 {
+            continue;
+        }
+        let mut score = 0.0f64;
+        if let Some((tw, th)) = target_dims {
+            let req_ar = f64::from(tw) / f64::from(th);
+            let req_area = f64::from(tw) * f64::from(th);
+            let b_ar = f64::from(b.width) / f64::from(b.height);
+            let b_area = f64::from(b.width) * f64::from(b.height);
+            let ar_dist = (b_ar / req_ar).ln().abs();
+            let area_dist = (b_area / req_area).ln().abs();
+            score += ar_dist * 4.0 + area_dist;
+        }
+        let b_fps = if b.fps_numerator > 0 && b.fps_denominator > 0 {
+            Some(f64::from(b.fps_numerator) / f64::from(b.fps_denominator))
+        } else {
+            None
+        };
+        if let Some(tf) = requested_frames {
+            score += (f64::from(b.frames) / f64::from(tf)).ln().abs() * 3.0;
+        } else if let Some(ts) = requested_seconds {
+            if let Some(fps) = b_fps {
+                let b_secs = f64::from(b.frames) / fps;
+                score += (b_secs / ts).ln().abs() * 3.0;
+            } else {
+                score += 1e3;
+            }
+        }
+        if let Some(rf) = requested_fps {
+            if let Some(fps) = b_fps {
+                score += (fps / rf).ln().abs() * 2.0;
+            } else {
+                score += 1e3;
+            }
+        }
+        match best {
+            None => best = Some((b, score)),
+            Some((cur_b, cur_score)) => {
+                if score < cur_score
+                    || ((score - cur_score).abs() < 1e-12 && b.bucket_index < cur_b.bucket_index)
+                {
+                    best = Some((b, score));
+                }
+            }
+        }
+    }
+    best.map(|(b, _)| b).ok_or_else(|| {
+        ForgeError::InvalidRequest("no video MediaBucketSpec available for bucket selection".to_string())
+    })
+}
+
+#[cfg(feature = "media-io")]
+static MP4_MUX_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(feature = "media-io")]
+struct TempMp4Guard(std::path::PathBuf);
+
+#[cfg(feature = "media-io")]
+impl Drop for TempMp4Guard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// Convert raw UMA pixel frames (`RGB8` or `RGBA8`) plus optional PCM audio (`PcmF32le` or
+/// `PcmS16le`, mono or stereo) into an H.264 + AAC `.mp4` container byte buffer via
+/// `superalloy_quench::media::write_mp4_h264_aac`.
+///
+/// Fails closed with [`ForgeError::NotImplemented`] when compiled without `--features media-io`
+/// so default builds carry zero multimedia framework linkage.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_video_mp4(
+    pixel_format: MediaPixelFormat,
+    pixels: &[u8],
+    width: u32,
+    height: u32,
+    frames: u32,
+    fps_numerator: u32,
+    fps_denominator: u32,
+    audio_format: AudioPcmFormat,
+    audio_bytes: Option<&[u8]>,
+    audio_sample_rate_hz: u32,
+    audio_channels: u32,
+    output_format: &str,
+) -> Result<(Vec<u8>, &'static str), ForgeError> {
+    let fmt_lower = output_format.trim().to_ascii_lowercase();
+    if fmt_lower != "mp4" {
+        return Err(ForgeError::InvalidRequest(format!(
+            "unsupported video output_format `{fmt_lower}` (supported: mp4)"
+        )));
+    }
+    if width < 16 || width % 2 != 0 || height < 16 || height % 2 != 0 {
+        return Err(ForgeError::InvalidRequest(format!(
+            "video dimensions must be even and >= 16 for H.264 muxing (got {width}x{height})"
+        )));
+    }
+    if frames == 0 {
+        return Err(ForgeError::InvalidRequest(
+            "video frame count must be >= 1".to_string(),
+        ));
+    }
+    if fps_numerator == 0 || fps_denominator == 0 {
+        return Err(ForgeError::Contract(format!(
+            "video bucket requires positive fps_numerator/fps_denominator (got {fps_numerator}/{fps_denominator})"
+        )));
+    }
+    let fps = f64::from(fps_numerator) / f64::from(fps_denominator);
+    if !fps.is_finite() || fps <= 0.0 {
+        return Err(ForgeError::Contract(format!(
+            "video fps must be finite and > 0 (got {fps})"
+        )));
+    }
+
+    let total_pixels = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|px| px.checked_mul(frames as usize))
+        .ok_or_else(|| ForgeError::InvalidRequest("video frame dimensions overflow".to_string()))?;
+
+    let rgb_frames: Cow<'_, [u8]> = match pixel_format {
+        MediaPixelFormat::Rgb8 => {
+            let expected = total_pixels
+                .checked_mul(3)
+                .ok_or_else(|| ForgeError::InvalidRequest("RGB8 byte size overflow".to_string()))?;
+            if pixels.len() != expected {
+                return Err(ForgeError::Contract(format!(
+                    "RGB8 video buffer length {} != expected {expected} ({width}x{height}x{frames}x3)",
+                    pixels.len()
+                )));
+            }
+            Cow::Borrowed(pixels)
+        }
+        MediaPixelFormat::Rgba8 => {
+            let expected = total_pixels
+                .checked_mul(4)
+                .ok_or_else(|| ForgeError::InvalidRequest("RGBA8 byte size overflow".to_string()))?;
+            if pixels.len() != expected {
+                return Err(ForgeError::Contract(format!(
+                    "RGBA8 video buffer length {} != expected {expected} ({width}x{height}x{frames}x4)",
+                    pixels.len()
+                )));
+            }
+            let mut rgb = Vec::with_capacity(total_pixels * 3);
+            for px in pixels.chunks_exact(4) {
+                rgb.extend_from_slice(&px[..3]);
+            }
+            Cow::Owned(rgb)
+        }
+        other => {
+            return Err(ForgeError::InvalidRequest(format!(
+                "pixel format {other:?} is not supported for MP4 video muxing"
+            )));
+        }
+    };
+
+    let audio_pcm: Option<Vec<f32>> = match audio_bytes {
+        None | Some(&[]) => None,
+        Some(raw) => {
+            if audio_sample_rate_hz == 0 {
+                return Err(ForgeError::Contract(
+                    "audio_sample_rate_hz must be > 0 when audio_bytes is present".to_string(),
+                ));
+            }
+            if audio_channels != 1 && audio_channels != 2 {
+                return Err(ForgeError::Contract(format!(
+                    "audio_channels must be 1 (mono) or 2 (stereo) for AAC muxing (got {audio_channels})"
+                )));
+            }
+            let ch = audio_channels as usize;
+            match audio_format {
+                AudioPcmFormat::PcmF32le => {
+                    let frame_stride = ch * 4;
+                    if raw.len() % frame_stride != 0 {
+                        return Err(ForgeError::Contract(format!(
+                            "PcmF32le audio byte length {} is not a multiple of {frame_stride} ({audio_channels} ch x 4 B)",
+                            raw.len()
+                        )));
+                    }
+                    let num_frames = raw.len() / frame_stride;
+                    let mut stereo = Vec::with_capacity(num_frames * 2);
+                    if ch == 2 {
+                        for chunk in raw.chunks_exact(4) {
+                            stereo.push(f32::from_le_bytes(chunk.try_into().unwrap()));
+                        }
+                    } else {
+                        for chunk in raw.chunks_exact(4) {
+                            let s = f32::from_le_bytes(chunk.try_into().unwrap());
+                            stereo.push(s);
+                            stereo.push(s);
+                        }
+                    }
+                    Some(stereo)
+                }
+                AudioPcmFormat::PcmS16le => {
+                    let frame_stride = ch * 2;
+                    if raw.len() % frame_stride != 0 {
+                        return Err(ForgeError::Contract(format!(
+                            "PcmS16le audio byte length {} is not a multiple of {frame_stride} ({audio_channels} ch x 2 B)",
+                            raw.len()
+                        )));
+                    }
+                    let num_frames = raw.len() / frame_stride;
+                    let mut stereo = Vec::with_capacity(num_frames * 2);
+                    if ch == 2 {
+                        for chunk in raw.chunks_exact(2) {
+                            let s = (f32::from(i16::from_le_bytes(chunk.try_into().unwrap()))
+                                / 32768.0)
+                                .clamp(-1.0, 1.0);
+                            stereo.push(s);
+                        }
+                    } else {
+                        for chunk in raw.chunks_exact(2) {
+                            let s = (f32::from(i16::from_le_bytes(chunk.try_into().unwrap()))
+                                / 32768.0)
+                                .clamp(-1.0, 1.0);
+                            stereo.push(s);
+                            stereo.push(s);
+                        }
+                    }
+                    Some(stereo)
+                }
+                AudioPcmFormat::Unspecified => {
+                    return Err(ForgeError::Contract(
+                        "AudioPcmFormat::Unspecified cannot be muxed when audio_bytes is present"
+                            .to_string(),
+                    ));
+                }
+            }
+        }
+    };
+
+    #[cfg(feature = "media-io")]
+    {
+        let mut cfg = superalloy_quench::media::Mp4MuxConfig::new(width, height, fps);
+        if audio_pcm.is_some() {
+            cfg.audio_sample_rate = audio_sample_rate_hz;
+        }
+        let seq = MP4_MUX_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let tmp_path = std::env::temp_dir().join(format!(
+            "superalloy_forge_mux_{}_{seq}.mp4",
+            std::process::id()
+        ));
+        let guard = TempMp4Guard(tmp_path);
+        superalloy_quench::media::write_mp4_h264_aac(
+            &guard.0,
+            &rgb_frames,
+            audio_pcm.as_deref(),
+            &cfg,
+        )?;
+        let mp4_bytes = std::fs::read(&guard.0)?;
+        drop(guard);
+        Ok((mp4_bytes, "video/mp4"))
+    }
+
+    #[cfg(not(feature = "media-io"))]
+    {
+        let _ = (&rgb_frames, &audio_pcm, fps);
+        Err(ForgeError::NotImplemented(
+            "MP4 video muxing requires compiling superalloy-forge with `--features media-io`"
+                .to_string(),
+        ))
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_diffusion_media_output(
+    pixel_format: MediaPixelFormat,
+    pixels: &[u8],
+    width: u32,
+    height: u32,
+    frames: u32,
+    fps_numerator: u32,
+    fps_denominator: u32,
+    audio_format: AudioPcmFormat,
+    audio_bytes: Option<&[u8]>,
+    audio_sample_rate_hz: u32,
+    audio_channels: u32,
+    output_format: &str,
+) -> Result<(Vec<u8>, &'static str), ForgeError> {
+    if output_format.trim().eq_ignore_ascii_case("mp4") {
+        encode_video_mp4(
+            pixel_format,
+            pixels,
+            width,
+            height,
+            frames,
+            fps_numerator,
+            fps_denominator,
+            audio_format,
+            audio_bytes,
+            audio_sample_rate_hz,
+            audio_channels,
+            output_format,
+        )
+    } else {
+        encode_media_pixels(pixel_format, pixels, width, height, output_format)
+    }
+}
+
 /// Encode raw UMA pixel bytes (`RGB8` or `RGBA8`) into PNG, JPEG, or WebP via the `image` crate.
 pub fn encode_media_pixels(
     pixel_format: MediaPixelFormat,
@@ -6427,8 +6896,9 @@ enum DiffusionStepOutcome {
 
 /// Encode a single diffusion `ValueSource` binding into `out` (zero domain math).
 ///
-/// Fails closed with `Err(ForgeError::Contract(_))` on `ValueSource::TieredSlabSlot` because
-/// the serving loop does not yet bind per-layer slab slots dynamically.
+/// Returns `Ok(false)` for GPU-owned buffer-slot / readback bindings (`TieredSlabSlot`,
+/// `MediaOutputBytes`, `AudioOutputBytes`) which are bound via
+/// [`ProgramExecutor::bind_tiered_slab_slots`] or read back after `DiffusionDecode`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn encode_diffusion_value_source(
     src: ValueSource,
@@ -6445,9 +6915,7 @@ pub(crate) fn encode_diffusion_value_source(
 ) -> Result<bool, ForgeError> {
     out.clear();
     if src == ValueSource::TieredSlabSlot {
-        return Err(ForgeError::Contract(
-            "ValueSource::TieredSlabSlot is not yet bound by the serving loop".to_string(),
-        ));
+        return Ok(false);
     }
     Ok(encode_diffusion_value_source_inner(
         src,
@@ -6650,8 +7118,13 @@ fn stage_diffusion_program_inputs(
         .contract
         .inputs
         .clone();
+    let mut has_tiered_slab_slot = false;
     for b in &inputs {
         let src = ValueSource::try_from(b.source).unwrap_or(ValueSource::Unspecified);
+        if src == ValueSource::TieredSlabSlot {
+            has_tiered_slab_slot = true;
+            continue;
+        }
         let avail = executor
             .model()
             .allocation(b.allocation_id)
@@ -6677,6 +7150,9 @@ fn stage_diffusion_program_inputs(
                 staging_scratch,
             )?;
         }
+    }
+    if has_tiered_slab_slot {
+        executor.bind_tiered_slab_slots(program_index)?;
     }
     Ok(())
 }
@@ -6947,12 +7423,70 @@ fn step_active_diffusion_job(
                     return DiffusionStepOutcome::Failed;
                 }
             };
+
+            // Optionally copy decoded PCM audio bytes out of the bound UMA `AudioOutputBytes`
+            // allocation for `MediaModality::AudioVideo` buckets.
+            let audio_format =
+                AudioPcmFormat::try_from(diff.audio_format).unwrap_or(AudioPcmFormat::Unspecified);
+            let audio_bytes = if bucket.audio_output_bytes > 0 {
+                let audio_binding = executor.model().programs()[dec_idx]
+                    .contract
+                    .inputs
+                    .iter()
+                    .find(|inp| {
+                        ValueSource::try_from(inp.source) == Ok(ValueSource::AudioOutputBytes)
+                    })
+                    .copied();
+                let Some(audio_binding) = audio_binding else {
+                    let _ = job.tx.send(DiffusionWorkerEvent::Error {
+                        message:
+                            "DiffusionDecode program missing AudioOutputBytes binding for audio bucket"
+                                .to_string(),
+                        poisoned: false,
+                    });
+                    return DiffusionStepOutcome::Failed;
+                };
+                let audio_len = match usize::try_from(bucket.audio_output_bytes) {
+                    Ok(n) => n,
+                    Err(_) => {
+                        let _ = job.tx.send(DiffusionWorkerEvent::Error {
+                            message: "audio_output_bytes overflows usize".to_string(),
+                            poisoned: false,
+                        });
+                        return DiffusionStepOutcome::Failed;
+                    }
+                };
+                match executor.model().read_allocation_bytes(
+                    audio_binding.allocation_id,
+                    audio_binding.byte_offset,
+                    audio_len,
+                ) {
+                    Ok(bytes) => Some(bytes),
+                    Err(e) => {
+                        let _ = job.tx.send(DiffusionWorkerEvent::Error {
+                            message: format!("UMA AudioOutputBytes readback failed: {e}"),
+                            poisoned: false,
+                        });
+                        return DiffusionStepOutcome::Failed;
+                    }
+                }
+            } else {
+                None
+            };
+
             let _ = job.tx.send(DiffusionWorkerEvent::RawCompleted {
                 pixel_format,
                 pixels: pixel_bytes,
+                audio_format,
+                audio_bytes,
+                audio_sample_rate_hz: bucket.audio_sample_rate_hz,
+                audio_channels: bucket.audio_channels,
                 output_format: job.req.output_format.clone(),
                 width: bucket.width,
                 height: bucket.height,
+                frames: bucket.frames,
+                fps_numerator: bucket.fps_numerator,
+                fps_denominator: bucket.fps_denominator,
                 steps: job.req.steps,
                 seed: job.req.seed,
                 encode_ms: job.encode_ms,
@@ -11187,7 +11721,7 @@ mod tests {
     }
 
     #[test]
-    fn tiered_slab_slot_value_source_fails_closed_in_diffusion_and_ar_staging() {
+    fn tiered_slab_slot_value_source_defers_scalar_write_to_slot_binder() {
         let diff = sample_diffusion_contract();
         let bucket = &diff.buckets[0];
         let req = DiffusionImageRequest {
@@ -11208,7 +11742,7 @@ mod tests {
         };
         let mut buf = Vec::new();
         for avail in [0usize, 64usize] {
-            let err = encode_diffusion_value_source(
+            let wrote = encode_diffusion_value_source(
                 ValueSource::TieredSlabSlot,
                 0,
                 avail,
@@ -11221,11 +11755,9 @@ mod tests {
                 &[],
                 &mut buf,
             )
-            .expect_err("diffusion staging must fail closed on TieredSlabSlot");
-            assert!(
-                matches!(err, ForgeError::Contract(ref msg) if msg.contains("TieredSlabSlot")),
-                "expected ForgeError::Contract mentioning TieredSlabSlot (avail={avail}), got {err:?}"
-            );
+            .expect("diffusion scalar encoder must defer TieredSlabSlot cleanly");
+            assert!(!wrote);
+            assert!(buf.is_empty());
         }
 
         let plan = ScheduledPlan::test_stub(ProgramKind::Decode, -1, vec![]);
@@ -11233,7 +11765,7 @@ mod tests {
         let default_mask = vec![0xFFu8; 32];
         let streams = HashMap::new();
         for avail in [0usize, 64usize] {
-            let err = encode_value_source_into(
+            let wrote = encode_value_source_into(
                 ValueSource::TieredSlabSlot,
                 0,
                 avail,
@@ -11245,11 +11777,231 @@ mod tests {
                 &default_mask,
                 &mut buf,
             )
-            .expect_err("AR staging must fail closed on TieredSlabSlot");
+            .expect("AR scalar encoder must defer TieredSlabSlot cleanly");
+            assert!(!wrote);
+            assert!(buf.is_empty());
+        }
+    }
+
+    fn sample_audio_video_diffusion_contract() -> DiffusionContract {
+        use superalloy_ingot::proto::{IterationBounds, MediaModality};
+        DiffusionContract {
+            modality: MediaModality::AudioVideo as i32,
+            iterations: Some(IterationBounds {
+                min_steps: 1,
+                default_steps: 8,
+                max_steps: 32,
+            }),
+            pixel_format: MediaPixelFormat::Rgb8 as i32,
+            audio_format: AudioPcmFormat::PcmF32le as i32,
+            default_bucket_index: 0,
+            buckets: vec![
+                MediaBucketSpec {
+                    bucket_index: 0,
+                    label: "768x432x24f@24fps".to_string(),
+                    width: 768,
+                    height: 432,
+                    frames: 24,
+                    fps_numerator: 24,
+                    fps_denominator: 1,
+                    audio_sample_rate_hz: 44_100,
+                    audio_channels: 2,
+                    audio_samples: 44_100,
+                    visual_output_bytes: 768 * 432 * 24 * 3,
+                    audio_output_bytes: 44_100 * 2 * 4,
+                    required_state_row_bytes: 4096,
+                },
+                MediaBucketSpec {
+                    bucket_index: 1,
+                    label: "768x432x120f@24fps".to_string(),
+                    width: 768,
+                    height: 432,
+                    frames: 120,
+                    fps_numerator: 24,
+                    fps_denominator: 1,
+                    audio_sample_rate_hz: 44_100,
+                    audio_channels: 2,
+                    audio_samples: 44_100 * 5,
+                    visual_output_bytes: 768 * 432 * 120 * 3,
+                    audio_output_bytes: 44_100 * 5 * 2 * 4,
+                    required_state_row_bytes: 4096,
+                },
+                MediaBucketSpec {
+                    bucket_index: 2,
+                    label: "1280x720x96f@24fps".to_string(),
+                    width: 1280,
+                    height: 720,
+                    frames: 96,
+                    fps_numerator: 24,
+                    fps_denominator: 1,
+                    audio_sample_rate_hz: 48_000,
+                    audio_channels: 2,
+                    audio_samples: 48_000 * 4,
+                    visual_output_bytes: 1280 * 720 * 96 * 3,
+                    audio_output_bytes: 48_000 * 4 * 2 * 4,
+                    required_state_row_bytes: 4096,
+                },
+            ],
+            max_batch_outputs: 1,
+            supports_edits: false,
+            supports_mask: false,
+            supports_negative_prompt: true,
+            max_reference_media: 0,
+            max_reference_media_bytes: 0,
+            requires_text_encoder: true,
+            supported_output_formats: vec!["mp4".to_string()],
+            default_output_format: "mp4".to_string(),
+        }
+    }
+
+    #[test]
+    fn video_bucket_selection_snaps_size_frames_seconds_and_fps() {
+        let diff = sample_audio_video_diffusion_contract();
+
+        // Omitted / auto returns default_bucket_index (0).
+        assert_eq!(
+            snap_video_media_bucket(&diff, None, None, None, None)
+                .unwrap()
+                .bucket_index,
+            0
+        );
+        assert_eq!(
+            snap_video_media_bucket(&diff, Some("auto"), None, None, None)
+                .unwrap()
+                .bucket_index,
+            0
+        );
+
+        // Requesting 5 seconds selects the 120f@24fps bucket (index 1).
+        assert_eq!(
+            snap_video_media_bucket(&diff, Some("768x432"), None, Some(5.0), Some(24.0))
+                .unwrap()
+                .bucket_index,
+            1
+        );
+
+        // Requesting 1280x720 + 96 frames selects bucket 2.
+        assert_eq!(
+            snap_video_media_bucket(&diff, Some("1280x720"), Some(96), None, None)
+                .unwrap()
+                .bucket_index,
+            2
+        );
+
+        // Invalid parameters fail closed.
+        assert!(snap_video_media_bucket(&diff, None, Some(0), None, None).is_err());
+        assert!(snap_video_media_bucket(&diff, None, None, Some(-1.0), None).is_err());
+        assert!(snap_video_media_bucket(&diff, None, None, None, Some(0.0)).is_err());
+        assert!(snap_video_media_bucket(&diff, Some("not-a-size"), None, None, None).is_err());
+    }
+
+    #[test]
+    fn encode_video_mp4_validates_inputs_and_respects_media_io_feature_gate() {
+        let w = 32u32;
+        let h = 32u32;
+        let frames = 4u32;
+        let rgb = vec![0x7Fu8; (w * h * frames * 3) as usize];
+        // 4 frames at 24 fps ~ 0.1667 s @ 44.1 kHz => 7350 stereo f32 frames.
+        let audio_samples = 7_350usize;
+        let mut audio_f32_bytes = Vec::with_capacity(audio_samples * 2 * 4);
+        for i in 0..audio_samples {
+            let s = ((i as f32) * 0.05).sin() * 0.1;
+            audio_f32_bytes.extend_from_slice(&s.to_le_bytes());
+            audio_f32_bytes.extend_from_slice(&s.to_le_bytes());
+        }
+
+        // Invalid dimensions / format / buffer length fail closed in ALL builds.
+        assert!(encode_video_mp4(
+            MediaPixelFormat::Rgb8,
+            &rgb,
+            15,
+            32,
+            frames,
+            24,
+            1,
+            AudioPcmFormat::PcmF32le,
+            None,
+            0,
+            0,
+            "mp4",
+        )
+        .is_err());
+        assert!(encode_video_mp4(
+            MediaPixelFormat::Rgb8,
+            &rgb[..10],
+            w,
+            h,
+            frames,
+            24,
+            1,
+            AudioPcmFormat::PcmF32le,
+            None,
+            0,
+            0,
+            "mp4",
+        )
+        .is_err());
+        assert!(encode_video_mp4(
+            MediaPixelFormat::Rgb8,
+            &rgb,
+            w,
+            h,
+            frames,
+            24,
+            1,
+            AudioPcmFormat::PcmF32le,
+            None,
+            0,
+            0,
+            "webm",
+        )
+        .is_err());
+        assert!(encode_video_mp4(
+            MediaPixelFormat::Rgb8,
+            &rgb,
+            w,
+            h,
+            frames,
+            24,
+            1,
+            AudioPcmFormat::PcmF32le,
+            Some(&[0u8; 5]), // misaligned stereo f32
+            44_100,
+            2,
+            "mp4",
+        )
+        .is_err());
+
+        let res = encode_video_mp4(
+            MediaPixelFormat::Rgb8,
+            &rgb,
+            w,
+            h,
+            frames,
+            24,
+            1,
+            AudioPcmFormat::PcmF32le,
+            Some(&audio_f32_bytes),
+            44_100,
+            2,
+            "mp4",
+        );
+
+        #[cfg(not(feature = "media-io"))]
+        {
+            let err = res.expect_err("without media-io feature, MP4 muxing must fail closed");
             assert!(
-                matches!(err, ForgeError::Contract(ref msg) if msg.contains("TieredSlabSlot")),
-                "expected ForgeError::Contract mentioning TieredSlabSlot (avail={avail}), got {err:?}"
+                matches!(err, ForgeError::NotImplemented(ref m) if m.contains("media-io")),
+                "expected ForgeError::NotImplemented mentioning media-io, got {err:?}"
             );
+        }
+
+        #[cfg(feature = "media-io")]
+        {
+            let (mp4_bytes, mime) = res.expect("with media-io feature, MP4 muxing must succeed");
+            assert_eq!(mime, "video/mp4");
+            assert!(mp4_bytes.len() > 128, "expected non-trivial MP4 container");
+            assert_eq!(&mp4_bytes[4..8], b"ftyp", "expected ISO BMFF ftyp box");
         }
     }
 
